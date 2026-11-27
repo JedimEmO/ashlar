@@ -983,6 +983,7 @@ fn read_takes(source: &Path) -> Result<Vec<ReadTake>> {
     names.sort_unstable();
     names.dedup();
     let mut takes = Vec::new();
+    let mut follows = Vec::new();
     for name in names {
         let sidecar = fs::read(source.join(format!("motion/{name}.json")))
             .with_context(|| format!("the sidecar of the take `{name}`"))?;
@@ -995,6 +996,45 @@ fn read_takes(source: &Path) -> Result<Vec<ReadTake>> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&sidecar).update(&npz);
         takes.push((name, Retarget::from(&take), motion, hasher.finalize()));
+        follows.push(take.follows);
+    }
+    // A take that follows another is placed by where that one ends, once that one is
+    // placed, and is cooked again whenever it changes.
+    let mut placed: Vec<bool> = follows.iter().map(Option::is_none).collect();
+    while placed.contains(&false) {
+        let mut moved = false;
+        for index in 0..takes.len() {
+            let Some(after) = follows[index].as_deref().filter(|_| !placed[index]) else {
+                continue;
+            };
+            let Some(other) = takes.iter().position(|(name, ..)| *name == after) else {
+                bail!(
+                    "the take `{}` follows `{after}`, which nobody is given",
+                    takes[index].0
+                );
+            };
+            if !placed[other] {
+                continue;
+            }
+            let (_, after_how, after_motion, after_hash) = &takes[other];
+            let shift = ashlar_people_bake::anim::following(
+                &takes[index].2,
+                &takes[index].1,
+                after_motion,
+                after_how,
+            )
+            .with_context(|| format!("the take `{after}` keeps no frames"))?;
+            let after_hash = *after_hash;
+            let (_, how, _, hash) = &mut takes[index];
+            how.shift = shift;
+            *hash = blake3::Hasher::new()
+                .update(hash.as_bytes())
+                .update(after_hash.as_bytes())
+                .finalize();
+            placed[index] = true;
+            moved = true;
+        }
+        anyhow::ensure!(moved, "the takes follow one another round in a ring");
     }
     Ok(takes)
 }

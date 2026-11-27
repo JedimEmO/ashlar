@@ -33,6 +33,10 @@ pub struct Retarget {
     pub loop_blend: f32,
     /// The point of the take's first frame that stands at the person's feet.
     pub anchor: Anchor,
+    /// How far that point is moved along the ground, in the take's space: where a take
+    /// that follows another is placed so its hips start where the other's end. See
+    /// [`following`].
+    pub shift: Vec3,
 }
 
 /// The point of a take's first frame that becomes the person's own place on the ground.
@@ -67,6 +71,12 @@ pub struct Take {
     /// the sidecar says otherwise.
     #[serde(default, skip_serializing_if = "is_hips")]
     pub anchor: Anchor,
+    /// The take this one follows, if it is placed by where that one ends: its first
+    /// frame's hips stand where the other's last frame leaves them, so a fade from one into
+    /// the other does not slide the hips. Sitting follows sitting down, and getting up
+    /// follows sitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// The text the model was given.
     pub prompt: String,
     /// The seed it was given.
@@ -126,6 +136,7 @@ impl Retarget {
             looped: true,
             loop_blend: 0.15,
             anchor: Anchor::Hips,
+            shift: Vec3::ZERO,
         }
     }
 
@@ -135,6 +146,50 @@ impl Retarget {
         self.window = Some((start, end));
         self
     }
+}
+
+/// The part of `motion` that `how` keeps.
+fn kept<'a>(motion: &'a Motion, how: &Retarget) -> std::borrow::Cow<'a, Motion> {
+    match how.window {
+        Some((start, end)) => std::borrow::Cow::Owned(motion.window(start, end)),
+        None => std::borrow::Cow::Borrowed(motion),
+    }
+}
+
+/// Where `how` places the take's own origin, in its space, on the ground.
+fn origin_of(motion: &Motion, how: &Retarget) -> Option<Vec3> {
+    let first = kept(motion, how).frames.first()?.clone();
+    let at = how.anchor.of(&first) + how.shift;
+    Some(Vec3::new(at.x, 0.0, at.z))
+}
+
+/// The [`Retarget::shift`] that places `motion`, kept and anchored by `how`, so that its
+/// first frame's hips stand where `after`, placed by `after_how`, leaves its hips in its
+/// last frame. Both are in their takes' own space, and every person's clips are scaled by
+/// the same leg length, so what agrees in the takes agrees on each person. Nothing when
+/// either keeps no frames.
+///
+/// A clip of sitting placed by its feet and one of sitting down placed by theirs do not
+/// agree where the hips are, since two takes do not sit the same distance behind their
+/// feet; the fade from one to the other slid the hips along the seat. Following moves the
+/// feet instead, which the feet's lock holds where they were put down.
+#[must_use]
+pub fn following(
+    motion: &Motion,
+    how: &Retarget,
+    after: &Motion,
+    after_how: &Retarget,
+) -> Option<Vec3> {
+    let hips = Joint::Hips as usize;
+    let after_kept = kept(after, after_how);
+    let ends = after_kept.frames.last()?.positions[hips] - origin_of(after, after_how)?;
+    let first = kept(motion, how).frames.first()?.clone();
+    let starts = first.positions[hips];
+    // The origin that puts this take's first hips at `ends`, less where the anchor alone
+    // would put it.
+    let origin = starts - ends;
+    let anchor = how.anchor.of(&first);
+    Some(Vec3::new(origin.x - anchor.x, 0.0, origin.z - anchor.z))
 }
 
 /// One of our bones, the take's joint that drives it, and that joint's child, which says
@@ -182,7 +237,7 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
     } else {
         Vec3::ZERO
     };
-    let anchor = how.anchor.of(first);
+    let anchor = how.anchor.of(first) + how.shift;
     let origin = Vec3::new(anchor.x, 0.0, anchor.z);
 
     let links = links(rig);
@@ -499,11 +554,74 @@ mod tests {
     }
 
     #[test]
+    fn a_take_that_follows_another_starts_its_hips_where_the_other_leaves_them() {
+        let rig = rig();
+        // Two takes that sit, by their feet, 0.4 m lower than standing: one that ends with
+        // the hips 0.3 m behind the feet, one with them 0.4 m behind all through. A take's
+        // first frame gives its bones' lengths, so both start alike.
+        let is_foot = |joint: usize| {
+            matches!(
+                crate::motion::tests::joint_at(joint),
+                Joint::LeftFoot | Joint::RightFoot | Joint::LeftToeBase | Joint::RightToeBase
+            )
+        };
+        let mut sit = walking(3);
+        for frame in &mut sit.frames {
+            for (joint, position) in frame.positions.iter_mut().enumerate() {
+                if !is_foot(joint) {
+                    *position += Vec3::new(0.0, -0.4, -0.4);
+                }
+            }
+        }
+        let mut down = sit.clone();
+        let last = down.frames.len() - 1;
+        for (joint, position) in down.frames[last].positions.iter_mut().enumerate() {
+            if !is_foot(joint) {
+                position.z += 0.1;
+            }
+        }
+        let by_feet = |name: &str| Retarget {
+            looped: false,
+            anchor: Anchor::Feet,
+            ..Retarget::looping(name)
+        };
+        let down_how = by_feet("sit-down");
+        let shift = following(&sit, &by_feet("sit"), &down, &down_how).expect("frames");
+        let sit_how = Retarget {
+            shift,
+            ..by_feet("sit")
+        };
+        let ends = retarget(&down, &rig, &down_how).expect("a clip");
+        let starts = retarget(&sit, &rig, &sit_how).expect("a clip");
+        let hips = |clip: &Clip, index: usize| clip.frames()[index].position(&rig, rig.pelvis);
+        let last = ends.frames().len() - 1;
+        assert!(
+            hips(&ends, last).distance(hips(&starts, 0)) < 1e-3,
+            "the hips meet: {} and {}",
+            hips(&ends, last),
+            hips(&starts, 0)
+        );
+        // And the feet are 0.1 m of the take further out instead.
+        let (thigh, calf) = rig.leg_lengths();
+        let source =
+            sit.rest_offset(Joint::LeftLeg).length() + sit.rest_offset(Joint::LeftFoot).length();
+        let ankle = starts.frames()[0].position(&rig, rig.leg(Side::Left).end).z
+            - ends.frames()[last]
+                .position(&rig, rig.leg(Side::Left).end)
+                .z;
+        assert!(
+            (ankle - 0.1 * (thigh + calf) / source).abs() < 0.01,
+            "{ankle}"
+        );
+    }
+
+    #[test]
     fn a_sidecar_without_an_anchor_anchors_at_the_hips() {
         let text = r#"{"name": "idle", "looped": true, "window": [0.0, 1.0], "prompt": "",
             "seed": 0, "model": "", "source": "", "commit": "", "generated": ""}"#;
         let take: Take = serde_json::from_str(text).expect("it reads");
         assert_eq!(take.anchor, Anchor::Hips);
+        assert_eq!(take.follows, None);
         let feet: Take =
             serde_json::from_str(&text.replace("\"seed\"", "\"anchor\": \"feet\", \"seed\""))
                 .expect("it reads");

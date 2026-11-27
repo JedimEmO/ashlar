@@ -6,6 +6,7 @@
     2.0
   ],
   "anchor": "feet",
+  "follows": "sit",
   "prompt": "A person stands up from a chair.",
   "seed": 1,
   "sample": 3,

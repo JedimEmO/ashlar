@@ -83,10 +83,10 @@ pub const NODES: [[f32; 2]; 40] = [
 /// beside the well, whose lanes would take a walker over its wall.
 pub const NARROWS: [u16; 12] = [11, 12, 13, 18, 21, 24, 32, 33, 34, 35, 36, 37];
 
-/// How far in front of a bench's seat a sitter's feet are, metres: the `sit` take sits
-/// with its hips half a metre behind its feet, and a clip of sitting is placed by its
-/// feet.
-pub const SEAT_REACH: f32 = 0.5;
+/// How far in front of a bench's seat a sitter's feet are, metres: `sit-down` ends with its
+/// hips 0.43 m of the take behind its feet, a little less on most bodies, and sitting and
+/// getting up follow it, so the hips stay where it put them.
+pub const SEAT_REACH: f32 = 0.40;
 
 /// How far inside its door a house's people stand to be indoors, from the doorstep, metres:
 /// the 1.2 m the doorstep stands out, and a stride and a half past the wall.
