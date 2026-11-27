@@ -574,8 +574,9 @@ fn piece_of(whole: &CookedMesh, triangles: &[[u32; 3]], shapes: bool) -> CookedM
 /// shapes or materials into the same layout is cooked again.
 ///
 /// Revision 1 turns a shape's normals over the skin as one surface, where they were turned
-/// over it cut along its seams.
-pub const COOK_REVISION: u32 = 1;
+/// over it cut along its seams. Revision 2 shades the inside of the mouth by how far into
+/// it a vertex is.
+pub const COOK_REVISION: u32 = 2;
 
 /// How far off a part of that name is still worth a draw, in metres, or `None` for a
 /// part that is drawn at any distance.

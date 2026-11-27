@@ -851,7 +851,7 @@ fn build_aux_mesh(
 
     let fallback = if aux.name.contains("teeth") {
         PbrFallback {
-            base_color: [0.84, 0.80, 0.72, 1.0],
+            base_color: [0.78, 0.70, 0.50, 1.0],
             metallic: 0.0,
             roughness: 0.16,
             ior: 1.5,

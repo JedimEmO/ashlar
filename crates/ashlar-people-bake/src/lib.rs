@@ -109,8 +109,33 @@ fn init_shared_render_resources(mut commands: Commands, mut images: ResMut<Asset
 
 /// Direction from the subject to the key softbox in [`generate_studio_hdr_cubemap`].
 pub const STUDIO_KEY_DIRECTION: Vec3 = Vec3::new(0.55, 0.52, 0.66);
-/// Share of the light outside that reaches the teeth and tongue.
-const MOUTH_INTERIOR_LIGHT: f32 = 0.3;
+/// Share of the light outside that reaches the front of the teeth.
+const MOUTH_INTERIOR_LIGHT: f32 = 0.5;
+
+/// How far into the mouth the light falls to a little over a third, in metres.
+const MOUTH_DEPTH_M: f32 = 0.012;
+
+/// The colour of the light deep in the mouth, which has come in off its walls, for the
+/// light outside.
+const MOUTH_WALLS: [f32; 3] = [1.0, 0.6, 0.55];
+
+/// Each vertex's share of the light, as a vertex colour: most of it at `front`, the
+/// front of the teeth, falling off into the mouth and warming as it does, and less again
+/// on a face turned away from the opening. Even at the front a good part of the light
+/// has come in off the lips and the tongue.
+fn mouth_shade(part: &BakedMesh, front: f32) -> Vec<[f32; 4]> {
+    part.positions
+        .iter()
+        .zip(&part.normals)
+        .map(|(p, n)| {
+            let deep = (front - p.z).max(0.0);
+            let lit = ((-deep / MOUTH_DEPTH_M).exp() * (0.6 + 0.4 * n.z.max(0.0))).clamp(0.04, 1.0);
+            let warm = 0.4 + 0.6 * (1.0 - lit);
+            let [r, g, b] = MOUTH_WALLS.map(|wall| lit * (1.0 + (wall - 1.0) * warm));
+            [r, g, b, 1.0]
+        })
+        .collect()
+}
 
 /// Direction from the subject to the fill panel in [`generate_studio_hdr_cubemap`].
 pub const STUDIO_FILL_DIRECTION: Vec3 = Vec3::new(-0.77, 0.11, 0.63);
@@ -697,11 +722,20 @@ pub fn spawn_equipped_character_styled(
 
     // Spawn auxiliary anatomical meshes (teeth, tongue).
     let mut shaped_parts = Vec::new();
+    let mouth_front = equipped
+        .character
+        .aux_meshes
+        .iter()
+        .flat_map(|aux| &aux.positions)
+        .map(|p| p.z)
+        .fold(f32::NEG_INFINITY, f32::max);
     for aux in &equipped.character.aux_meshes {
         if aux.positions.is_empty() || aux.indices.is_empty() {
             continue;
         }
-        let mesh_h = stores.meshes.add(baked_mesh_to_bevy(aux));
+        let mut mouth_mesh = baked_mesh_to_bevy(aux);
+        mouth_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, mouth_shade(aux, mouth_front));
+        let mesh_h = stores.meshes.add(mouth_mesh);
         // Teeth and tongue sit inside the mouth, which no light or sky reaches. Lit as
         // if in the open they show through the lips as a bright, sky-tinted line.
         let mut mouth_material = material_binding_to_standard(&aux.material);
@@ -1402,6 +1436,32 @@ mod tests {
     };
     use ashlar_people_wardrobe::{EquipmentLoadout, EquipmentRegistry, WardrobeSpec, starter};
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn the_inside_of_the_mouth_darkens_and_warms_away_from_the_front_of_the_teeth() {
+        let mut part = sample_baked_mesh();
+        // A face of the incisors at the front, a molar 3 cm back, and a face at the front
+        // turned into the mouth.
+        part.positions = vec![
+            Vec3::new(0.0, 1.6, 0.15),
+            Vec3::new(0.03, 1.6, 0.12),
+            Vec3::new(0.0, 1.6, 0.15),
+        ];
+        part.normals = vec![Vec3::Z, Vec3::X, -Vec3::Z];
+        let shade = mouth_shade(&part, 0.15);
+        let light = |c: [f32; 4]| c[0] + c[1] + c[2];
+        assert!(light(shade[0]) > 4.0 * light(shade[1]), "{shade:?}");
+        assert!(
+            light(shade[0]) > light(shade[2]),
+            "a face turned away gets less"
+        );
+        let warmth = |c: [f32; 4]| c[0] / c[2];
+        assert!(
+            warmth(shade[1]) > warmth(shade[0]) && warmth(shade[0]) > 1.0,
+            "{shade:?}"
+        );
+        assert!(shade.iter().all(|c| c[0] <= 1.0 && c[2] > 0.0));
+    }
 
     fn sample_baked_mesh() -> BakedMesh {
         BakedMesh {
