@@ -64,6 +64,8 @@ pub struct Villager {
     /// The clip they were in when they were given back, the time into it then, and the
     /// clock's seconds then: what their first clip of the plan comes in over.
     handed: Option<(String, f32, f32)>,
+    /// The clip they were in last frame, and how far into it.
+    last: Option<(String, f32)>,
 }
 
 impl Villager {
@@ -83,6 +85,7 @@ impl Villager {
             stopped: 0.0,
             taken: false,
             handed: None,
+            last: None,
         }
     }
 
@@ -145,6 +148,13 @@ fn clip_at(
     first_held(clips, table(moment.doing, moment.voice)).to_owned()
 }
 
+/// How far into the clip `clip` that travels a walker `metres` along it is, seconds, as
+/// the drive plays it.
+fn travelled(clips: &PersonClips, clip: &str, metres: f32) -> f32 {
+    let speed = clips.0.get(clip).map_or(0.0, |clip| clip.speed);
+    if speed > 1e-3 { metres / speed } else { metres }
+}
+
 /// Whether `feet` stand in the way of a walker at `at` heading by `heading`.
 fn in_the_way(at: Vec2, heading: Vec2, feet: Vec3, settings: &LifeSettings) -> bool {
     let ahead = at + heading * settings.way_ahead;
@@ -198,6 +208,7 @@ pub(crate) fn drive_villagers<F: Footing>(
                 life.take(index, mine);
                 villager.taken = true;
                 villager.doing = None;
+                villager.last = None;
             }
             continue;
         }
@@ -211,13 +222,7 @@ pub(crate) fn drive_villagers<F: Footing>(
                 Motion::Rest => None,
                 Motion::Play { clip, time } => Some((clip.clone(), *time, seconds)),
                 Motion::Travel { clip, metres } => {
-                    let speed = clips.0.get(clip).map_or(0.0, |clip| clip.speed);
-                    let time = if speed > 1e-3 {
-                        metres / speed
-                    } else {
-                        *metres
-                    };
-                    Some((clip.clone(), time, seconds))
+                    Some((clip.clone(), travelled(clips, clip, *metres), seconds))
                 }
             };
         }
@@ -251,6 +256,7 @@ pub(crate) fn drive_villagers<F: Footing>(
         let Some(height) = height else {
             drive.seen = false;
             villager.doing = None;
+            villager.last = None;
             continue;
         };
         // One who has stopped for somebody has not put their tool down, and one who is
@@ -269,7 +275,8 @@ pub(crate) fn drive_villagers<F: Footing>(
         });
 
         // One going faster than they walk is running, if they have a clip for it.
-        let running = moment.pace > life.village().residents[index].pace * settings.running;
+        let pace = life.village().residents[index].pace;
+        let running = moment.pace > pace * settings.running;
         let gait = if running {
             villager.run.clone().or_else(|| villager.gait.clone())
         } else {
@@ -280,17 +287,21 @@ pub(crate) fn drive_villagers<F: Footing>(
         // hold the ground; anything else runs on the clock.
         let into = if walking { moment.into } else { seconds };
         let mut leaving = None;
-        if moment.into < fade
-            && let Some((before, lasted)) = moment.before
-        {
-            // The step before runs on past its end while this one comes in.
-            let old = if before == Activity::Walk {
-                gait.clone().unwrap_or_else(|| "idle".to_owned())
+        if moment.into < fade && moment.before.is_some() {
+            // The step before is faded out of in the clip it ended in: the walk or the run
+            // it was walked at, the talk or the listening it was in company. A walk ends
+            // where it ended and runs on no further, the feet where they were put down;
+            // anything else runs on on the clock while this one comes in.
+            let was = life.moment(index, mine - f64::from(moment.into) - 1e-3);
+            let was_running = was.pace > pace * settings.running;
+            let was_gait = if was_running {
+                villager.run.clone().or_else(|| villager.gait.clone())
             } else {
-                first_held(clips, (settings.clips)(before, Voice::Alone)).to_owned()
+                villager.gait.clone()
             };
-            let time = if before == Activity::Walk {
-                lasted + moment.into
+            let old = clip_at(&was, clips, was_gait.as_deref(), settings.clips);
+            let time = if was.doing == Activity::Walk {
+                travelled(clips, &old, was.walked)
             } else {
                 seconds
             };
@@ -353,6 +364,20 @@ pub(crate) fn drive_villagers<F: Footing>(
         } else {
             Motion::Play { clip, time: into }
         };
+        // A clip that changes with nothing planned to fade it in, as when the company
+        // somebody was talking in breaks up, comes in over the last one all the same.
+        let (ours, ours_at) = match &motion {
+            Motion::Travel { clip, metres } => (clip.clone(), travelled(clips, clip, *metres)),
+            Motion::Play { clip, time } => (clip.clone(), *time),
+            Motion::Rest => (String::new(), 0.0),
+        };
+        if let Some((last, at)) = villager.last.replace((ours.clone(), ours_at))
+            && leaving.is_none()
+            && villager.handed.is_none()
+            && last != ours
+        {
+            villager.handed = Some((last, at, seconds));
+        }
         // Given back, they leave the clip they were handed in over a fade, unless their day
         // has them in it.
         let leaving = match villager.handed.take() {
