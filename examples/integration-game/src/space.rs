@@ -167,10 +167,8 @@ pub struct StationFlood;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct FloodsHung;
 
-/// Hang a spot light at the lens of every floodlight of a cooked
-/// structure, out of its `+Z`, casting shadows so that it lights the hull
-/// and what a viewport lets it into and nothing through a wall. Each is
-/// hidden until [`show_floods`] sees the camera outside.
+/// Mark the lens of every floodlight of a cooked structure, out of its
+/// `+Z`, for [`show_floods`] to light.
 #[allow(
     clippy::needless_pass_by_value,
     reason = "a Bevy system's parameters are its inputs"
@@ -205,36 +203,53 @@ pub fn hang_floods(
             commands.entity(root).with_child((
                 Name::new(instance.id.clone()),
                 StationFlood,
-                SpotLight {
-                    intensity: FLOOD_LUMENS,
-                    range: FLOOD_RANGE,
-                    color: Color::linear_rgb(1.0, 0.96, 0.88),
-                    shadow_maps_enabled: true,
-                    inner_angle: FLOOD_CONE[0],
-                    outer_angle: FLOOD_CONE[1],
-                    ..default()
-                },
                 Transform::from_translation(at).looking_to(aim, Vec3::Y),
-                Visibility::Hidden,
+                Visibility::Inherited,
             ));
         }
     }
 }
 
-/// The floodlights burn only while the camera is outside the hull. From
-/// inside they light nothing but what a viewport shows of the hull, and
-/// left off there the rooms draw as they did before there were any.
+/// A floodlight's light: a spot casting shadows, so that it lights the hull
+/// and what a viewport lets it into, and nothing through a wall.
+#[must_use]
+pub fn flood_light() -> SpotLight {
+    SpotLight {
+        intensity: FLOOD_LUMENS,
+        range: FLOOD_RANGE,
+        color: Color::linear_rgb(1.0, 0.96, 0.88),
+        shadow_maps_enabled: true,
+        inner_angle: FLOOD_CONE[0],
+        outer_angle: FLOOD_CONE[1],
+        ..default()
+    }
+}
+
+/// The floodlights burn only while the camera is outside the hull: each
+/// gets its light as the camera goes out and loses it as it comes in. From
+/// inside they would light nothing but what a viewport shows of the hull,
+/// and a hidden light still drew its shadow maps, three quarters of a
+/// millisecond in every room; with no light there the rooms draw as they
+/// did before there were any.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 pub fn show_floods(
+    mut commands: Commands,
     indoors: Res<crate::lights::Indoors>,
-    mut floods: Query<&mut Visibility, With<StationFlood>>,
+    floods: Query<(Entity, Has<SpotLight>), With<StationFlood>>,
 ) {
-    let wanted = if indoors.0 {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    };
-    for mut shown in &mut floods {
-        shown.set_if_neq(wanted);
+    for (flood, lit) in &floods {
+        match (indoors.0, lit) {
+            (false, false) => {
+                commands.entity(flood).insert(flood_light());
+            }
+            (true, true) => {
+                commands.entity(flood).remove::<SpotLight>();
+            }
+            _ => {}
+        }
     }
 }
 
