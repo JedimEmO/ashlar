@@ -312,6 +312,11 @@ fn write_people(test: &str) -> PathBuf {
             .to_bytes()
             .expect("it encodes"),
     );
+    // The night watch's head for close-ups, with a colour map of its own.
+    let mut close = head(fit, [0.6, 0.5, 0.45, 1.0], [0.7, 0.8, 0.6, 1.0], 90);
+    close.drawn.images.push(map(200));
+    close.drawn.materials[0].base.base_color_texture = Some(1);
+    write("close-watch.head", close.to_bytes().expect("it encodes"));
     let garments = [
         (
             "trousers",
@@ -819,6 +824,53 @@ fn a_close_up_head_is_put_on_and_taken_off_and_nothing_else_of_the_person_change
         app.update();
     }
     assert_eq!(face(app.world_mut()), Some(own));
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn a_close_up_head_with_a_map_of_its_own_is_drawn_in_it_over_the_body_s_other_maps() {
+    let assets = write_people("own-map");
+    let mut app = app(&assets);
+    let server = app.world().resource::<AssetServer>().clone();
+    let person = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/day-watch.person")))
+        .id();
+    run_until(&mut app, |world| spawned(world, &[person]));
+    let body_skin = skin_of(app.world_mut(), person, "human_body");
+    app.world_mut()
+        .entity_mut(person)
+        .insert(CloseUp(server.load("people/close-watch.head")));
+    run_until(&mut app, |world| {
+        skin_of(world, person, "human_head") != body_skin
+    });
+    let world = app.world_mut();
+    assert_eq!(
+        skin_of(world, person, "human_body"),
+        body_skin,
+        "the skin below the neck is as it was"
+    );
+    let face = skin_of(world, person, "human_head");
+    let skins = world.resource::<Assets<SkinMaterial>>();
+    let (face, body) = (
+        skins.get(face).expect("the face's skin"),
+        skins.get(body_skin).expect("the body's skin"),
+    );
+    let map = face.base.base_color_texture.as_ref().expect("a map");
+    assert_ne!(Some(map), body.base.base_color_texture.as_ref());
+    let server = world.resource::<AssetServer>();
+    assert_eq!(
+        server.get_path(map).map(|path| path.to_string()),
+        Some("people/close-watch.head#skin-map".to_owned()),
+        "the face is drawn in the head's own map"
+    );
+    assert_eq!(
+        face.base.base_color.to_linear(),
+        LinearRgba::WHITE,
+        "the map is in the person's colouring already"
+    );
+    assert_eq!(face.base.normal_map_texture, body.base.normal_map_texture);
+    assert_eq!(face.extension.params, body.extension.params);
     let _ = std::fs::remove_dir_all(assets);
 }
 

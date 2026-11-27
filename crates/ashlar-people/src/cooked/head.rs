@@ -22,9 +22,11 @@ pub const HEAD_EXTENSION: &str = "head";
 /// teeth and the tongue carry the ones that move the jaw, under the same names.
 ///
 /// The skin is drawn with the body's maps. A part of the head shown
-/// [`super::Shown::Uncovered`] is skin, and its material, which names no maps, is the
-/// person's colouring: its base colour is laid over the body's maps and its skin values
-/// are the person's, on every piece of skin they have, the body's as well as the head's.
+/// [`super::Shown::Uncovered`] is skin, and its material is the person's colouring: its
+/// base colour is laid over the body's maps and its skin values are the person's, on every
+/// piece of skin they have, the body's as well as the head's. A head cooked for close-ups
+/// names a colour map of its own there, in the person's colouring, which its skin is drawn
+/// in over the body's normal and roughness maps; it names no other map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedHead {
     /// The [`super::CookedBody::fit`] of the body it was cut for. It is put on nobody else.

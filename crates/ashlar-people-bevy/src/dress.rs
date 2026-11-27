@@ -70,6 +70,7 @@ impl Plugin for DressPlugin {
             .init_asset_loader::<HeadLoader>()
             .init_asset_loader::<GarmentLoader>()
             .init_resource::<SkinTones>()
+            .init_resource::<HeadSkins>()
             .init_resource::<MergedMeshes>()
             .add_systems(
                 Update,
@@ -119,6 +120,11 @@ pub struct CloseUp(pub Handle<HeadAsset>);
 /// body's skin and colouring, so two people of one colouring on one body share it.
 #[derive(Resource, Default)]
 pub(crate) struct SkinTones(HashMap<(AssetId<SkinMaterial>, [u32; 8]), Handle<SkinMaterial>>);
+
+/// The skin materials made for heads with a colour map of their own: one for each skin a
+/// head is put on and each map, so a head on a person twice is drawn in one.
+#[derive(Resource, Default)]
+pub(crate) struct HeadSkins(HashMap<(AssetId<SkinMaterial>, AssetId<Image>), Handle<SkinMaterial>>);
 
 /// The stores a person's merged meshes go to, and the material they are drawn in, made
 /// the first time anybody is spawned.
@@ -332,6 +338,7 @@ pub(crate) fn spawn_bodies(
     garments: Res<Assets<GarmentAsset>>,
     mut skins: ResMut<Assets<SkinMaterial>>,
     mut tones: ResMut<SkinTones>,
+    mut head_skins: ResMut<HeadSkins>,
     server: Res<AssetServer>,
     mut distant: DistantStores,
     presence: Option<Res<crate::presence::PresenceSettings>>,
@@ -380,12 +387,16 @@ pub(crate) fn spawn_bodies(
                 });
                 let tone = head.and_then(|head| head.tone);
                 let skin = tone.and_then(|tone| skin_in(asset, tone, &mut skins, &mut tones));
+                let face_skin = head.and_then(|head| {
+                    let under = skin.clone().or_else(|| body_skin(asset));
+                    head_skin_in(under.as_ref(), head, &mut skins, &mut head_skins)
+                });
                 let material = distant.material();
                 let mut wearing = spawn_body(
                     &mut commands,
                     (asset, body.0.id()),
                     head.zip(head_id),
-                    skin,
+                    (skin, face_skin),
                     material,
                     entity,
                 );
@@ -426,12 +437,7 @@ fn skin_in(
     skins: &mut Assets<SkinMaterial>,
     tones: &mut SkinTones,
 ) -> Option<Handle<SkinMaterial>> {
-    let own = body.parts.iter().find_map(|drawable| {
-        match (&drawable.part.shown, &drawable.material) {
-            (Shown::Uncovered(_), AnyMaterial::Skin(handle)) => Some(handle.clone()),
-            _ => None,
-        }
-    })?;
+    let own = body_skin(body)?;
     let material = skins.get(&own)?;
     if material.base.base_color.to_linear() == tone.base_color
         && material.extension.params == tone.params
@@ -461,6 +467,39 @@ fn skin_in(
     let handle = skins.add(theirs);
     tones.0.insert(key, handle.clone());
     Some(handle)
+}
+
+/// The body's own skin material, when its skin is drawn in the people's skin material.
+fn body_skin(body: &BodyAsset) -> Option<Handle<SkinMaterial>> {
+    body.parts.iter().find_map(
+        |drawable| match (&drawable.part.shown, &drawable.material) {
+            (Shown::Uncovered(_), AnyMaterial::Skin(handle)) => Some(handle.clone()),
+            _ => None,
+        },
+    )
+}
+
+/// The skin material a head with a colour map of its own is drawn in, when it is put on a
+/// person whose skin is drawn in `skin`: `skin` with the head's map in place of the body's,
+/// at the map's own colour, since the map is in the person's colouring already. `None` for
+/// a head with no map of its own, which is drawn in `skin`.
+fn head_skin_in(
+    skin: Option<&Handle<SkinMaterial>>,
+    head: &HeadAsset,
+    skins: &mut Assets<SkinMaterial>,
+    made: &mut HeadSkins,
+) -> Option<AnyMaterial> {
+    let (skin, map) = (skin?, head.skin_map.as_ref()?);
+    let key = (skin.id(), map.id());
+    if let Some(handle) = made.0.get(&key) {
+        return Some(AnyMaterial::Skin(handle.clone()));
+    }
+    let mut theirs = skins.get(skin)?.clone();
+    theirs.base.base_color_texture = Some(map.clone());
+    theirs.base.base_color = Color::WHITE;
+    let handle = skins.add(theirs);
+    made.0.insert(key, handle.clone());
+    Some(AnyMaterial::Skin(handle))
 }
 
 /// Puts on each spawned person the outfit they were given since they were last dressed,
@@ -680,7 +719,8 @@ fn hair_cut(
 }
 
 /// Spawns a body and its head under `root` and puts [`AshlarPerson`], [`PersonClips`] and
-/// a [`PersonAnimation`] on it. Every piece of skin is drawn in `skin`, when there is one.
+/// a [`PersonAnimation`] on it. Every piece of skin is drawn in `skin`, when there is one,
+/// but the head's, which is drawn in `face_skin` when the head has a colour map of its own.
 /// When the body, and the head if there is one, have pieces past street detail, the
 /// meshes of the mid and the far level are spawned too, drawn in `distant`, and are given
 /// what they draw when the person is dressed.
@@ -692,7 +732,7 @@ fn spawn_body(
     commands: &mut Commands,
     (body, body_id): (&BodyAsset, AssetId<BodyAsset>),
     head: Option<(&HeadAsset, AssetId<HeadAsset>)>,
-    skin: Option<Handle<SkinMaterial>>,
+    (skin, face_skin): (Option<Handle<SkinMaterial>>, Option<AnyMaterial>),
     distant: Handle<StandardMaterial>,
     root: Entity,
 ) -> Wearing {
@@ -755,7 +795,7 @@ fn spawn_body(
         spawn_head(
             commands,
             head,
-            head_skin.as_ref(),
+            face_skin.as_ref().or(head_skin.as_ref()),
             root,
             (&joints, &body.inverse_bindposes),
             leveled,
@@ -905,6 +945,8 @@ pub(crate) fn swap_heads(
     >,
     heads: Res<Assets<HeadAsset>>,
     garments: Res<Assets<GarmentAsset>>,
+    mut skins: ResMut<Assets<SkinMaterial>>,
+    mut head_skins: ResMut<HeadSkins>,
     mut refused: Local<Vec<AssetId<HeadAsset>>>,
 ) {
     for (root, mut wearing, mut person, close) in &mut people {
@@ -935,10 +977,15 @@ pub(crate) fn swap_heads(
             commands.entity(*entity).try_despawn();
         }
         wearing.shown.retain(|(entity, _)| !old.contains(entity));
+        let under = match &wearing.head_skin {
+            Some(AnyMaterial::Skin(handle)) => Some(handle.clone()),
+            _ => None,
+        };
+        let face_skin = head_skin_in(under.as_ref(), head, &mut skins, &mut head_skins);
         let drawn = spawn_head(
             &mut commands,
             head,
-            wearing.head_skin.as_ref(),
+            face_skin.as_ref().or(wearing.head_skin.as_ref()),
             root,
             (&wearing.joints, &wearing.inverse_bindposes),
             wearing.levels.is_some(),

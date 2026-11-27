@@ -105,6 +105,9 @@ pub struct HeadAsset {
     pub(crate) skin: Vec<(CookedPart, Handle<Mesh>, u32)>,
     /// The person's colouring, which their skin is drawn in.
     pub(crate) tone: Option<SkinTone>,
+    /// The colour map of the head's own skin, in the person's colouring, for a head cooked
+    /// for close-ups. Its skin is drawn in it over the body's other maps.
+    pub(crate) skin_map: Option<Handle<Image>>,
     /// The head past street detail.
     pub(crate) distant: Vec<CookedDistant>,
 }
@@ -328,6 +331,13 @@ impl AssetLoader for HeadLoader {
                 params: Vec4::from_array(params),
             })
         });
+        let skin_map = skin.parts.first().and_then(|part| {
+            let material = skin.materials.get(part.material as usize)?;
+            let image = skin
+                .images
+                .get(material.base.base_color_texture? as usize)?;
+            Some(context.add_labeled_asset("skin-map".to_owned(), image_of(image)))
+        });
         let meshes: Vec<(Handle<Mesh>, u32)> = skin
             .meshes
             .iter()
@@ -352,6 +362,7 @@ impl AssetLoader for HeadLoader {
                 })
                 .collect(),
             tone,
+            skin_map,
             distant: head.distant,
         })
     }

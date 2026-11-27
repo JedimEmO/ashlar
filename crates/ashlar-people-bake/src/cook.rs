@@ -156,7 +156,9 @@ impl PeopleWorkshop {
     /// With `head` the same as `body` it is that body's own head. With another person it
     /// is theirs, put where the body's head is and giving way down the neck to the body's
     /// own, as [`ashlar_people::generate_character_with_head`] puts it. The skin is drawn
-    /// with the body's maps, in the colour of `head`'s skin over the colour of `body`'s.
+    /// with the body's maps, in the colour of `head`'s skin over the colour of `body`'s;
+    /// at a detail with [`crate::PeopleDetail::head_maps`] the head keeps its own colour
+    /// map, and the body's normal and roughness maps serve it.
     ///
     /// # Errors
     ///
@@ -200,11 +202,14 @@ impl PeopleWorkshop {
             far.extend(part_pieces(&whole.drawn, &ibp, |_| true, false));
         }
         let tint = skin_tint(&body.appearance, &head.appearance);
+        let own_map = self.detail().head_maps;
         for part in &whole.drawn.parts {
             if part.name == HEAD_PIECE {
                 let skin = &mut whole.drawn.materials[part.material as usize].base;
                 skin.base_color = tint;
-                skin.base_color_texture = None;
+                if !own_map {
+                    skin.base_color_texture = None;
+                }
                 skin.emissive_texture = None;
                 skin.metallic_roughness_texture = None;
                 skin.normal_map_texture = None;
@@ -1075,6 +1080,51 @@ mod tests {
         workshop()
             .cook_head(&CharacterSpec::default(), of, HairStyle::default(), clips)
             .expect("the head cooks")
+    }
+
+    #[test]
+    fn a_head_cooked_with_maps_of_its_own_keeps_its_colour_map_and_no_other() {
+        let skin_of = |head: &CookedHead| {
+            let part = head
+                .drawn
+                .parts
+                .iter()
+                .find(|part| part.name == HEAD_PIECE)
+                .expect("the head's skin");
+            head.drawn.materials[part.material as usize].base.clone()
+        };
+        let street = skin_of(&head(&stranger(), &[]));
+        let own = PeopleWorkshop::new(
+            build_synthetic_pack(),
+            PeopleDetail {
+                head_maps: true,
+                ..workshop().detail()
+            },
+        )
+        .cook_head(
+            &CharacterSpec::default(),
+            &stranger(),
+            HairStyle::default(),
+            &[],
+        )
+        .expect("the head cooks");
+        let close = skin_of(&own);
+        assert_eq!(street.base_color_texture, None, "drawn in the body's maps");
+        let map = close.base_color_texture.expect("a colour map of its own");
+        assert_eq!(own.drawn.images[map as usize].width, 64);
+        assert_eq!(
+            (
+                close.normal_map_texture,
+                close.metallic_roughness_texture,
+                close.occlusion_texture
+            ),
+            (None, None, None),
+            "the body's other maps serve it"
+        );
+        assert_eq!(
+            close.base_color, street.base_color,
+            "the person's colouring"
+        );
     }
 
     /// Somebody else, whose head is not the default body's.

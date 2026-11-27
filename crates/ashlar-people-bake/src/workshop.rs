@@ -56,6 +56,10 @@ pub struct PeopleDetail {
     /// Whether each file holds the pieces a person is drawn with past street detail, at
     /// the mid and the far level. See [`crate::DISTANT_LEVELS`].
     pub distant: bool,
+    /// Whether a head keeps its own skin colour map, at [`Self::skin`], where its skin is
+    /// otherwise drawn in the body's. The body's normal and roughness maps serve it either
+    /// way, since both are laid out on the one atlas.
+    pub head_maps: bool,
 }
 
 impl PeopleDetail {
@@ -71,15 +75,19 @@ impl PeopleDetail {
         small_shadows: true,
         near_parts: false,
         distant: false,
+        head_maps: false,
     };
     /// For a head cooked for close-ups beside a person cooked at [`Self::STREET`]: the
-    /// face keeps its shapes and the eyes and the hair have portrait maps, while the skin
-    /// is drawn with the street body's maps, so its own are baked no larger than the
-    /// street's. A head cooked at it has no pieces for further off and is drawn near only.
+    /// face keeps its shapes, the eyes and the hair have portrait maps, and the skin has a
+    /// colour map of its own, the street body's size, over the body's normal and roughness
+    /// maps. At twice the side a close-up's skin looks no sharper: the bake paints nothing
+    /// finer than the street's maps hold. A head cooked at it has no pieces for further
+    /// off and is drawn near only.
     pub const CLOSE_UP: Self = Self {
         skin: 1024,
         garments: 256,
         cloth: false,
+        head_maps: true,
         ..Self::PORTRAIT
     };
     /// For people met in a street, a few metres off.
@@ -94,6 +102,7 @@ impl PeopleDetail {
         small_shadows: false,
         near_parts: true,
         distant: true,
+        head_maps: false,
     };
 }
 
