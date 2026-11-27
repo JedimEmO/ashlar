@@ -10,16 +10,16 @@
 //! oval where they are wide and low. The space between the rooms and the
 //! tube is service volume; nobody sees into it.
 //!
-//! Where two tubes meet the larger tapers down onto the smaller over a
+//! Where two tubes meet the larger eases down onto the smaller over a
 //! shoulder, and a collar rings the smaller there. The station's two free
 //! ends close in faceted caps: the dock's round its docking port, the
 //! bridge's as a nose with the bridge's viewports in it. Every viewport the
 //! plans cut runs out through the tube in a lined tunnel that flares as it
-//! goes, so the eye inside sees the tunnel's lining and then space, and
-//! never the back of the tube.
+//! goes, cut off flush with the tube's curve, so the eye inside sees the
+//! tunnel's lining and then space, and never the back of the tube.
 //!
-//! On the tubes stand ring frames at every other rib of the roof,
-//! handrails along the top, floodlights on booms over the north
+//! On the tubes stand ring frames at every rib of the roof, handrails
+//! along the top, floodlights on booms over the north
 //! flanks the sun never reaches, and on the airlock hazard bands and two
 //! beacons.
 //!
@@ -58,7 +58,7 @@ pub const MARGIN: f64 = 0.3;
 /// one tube.
 pub const SPAN_STEP: f64 = 1.0;
 /// The segments round a tube.
-pub const SEGMENTS: u32 = 28;
+pub const SEGMENTS: u32 = 48;
 /// The segments round a free end's cap: few, so the cap reads faceted.
 pub const CAP_SEGMENTS: u32 = 12;
 /// How far a free end's cap reaches past the end wall, west and east.
@@ -67,13 +67,16 @@ pub const CAP: [f64; 2] = [1.0, 0.9];
 /// dock's closes onto its docking port, the bridge's stays wide enough for
 /// the bridge's viewports to come out through its face.
 pub const CAP_SCALE: [f64; 2] = [0.55, 0.8];
-/// How far the larger of two meeting tubes tapers onto the smaller.
-pub const SHOULDER: f64 = 1.2;
+/// The most the larger of two meeting tubes tapers onto the smaller, and
+/// the share of the smaller's span it takes at most: [`shoulder_length`].
+pub const SHOULDER: [f64; 2] = [3.0, 0.4];
+/// The stations a shoulder's loft is cut in, along its ease.
+pub const SHOULDER_STATIONS: u32 = 8;
 /// A ring frame's width along the spine, how far it stands off the tube,
 /// and how far it sinks into it.
 pub const FRAME: [f64; 3] = [0.24, 0.16, 0.05];
-/// The pitch of the ring frames: every other rib of the roof inside.
-pub const FRAME_PITCH: f64 = 2.0 * hull::RIB_PITCH;
+/// The pitch of the ring frames: the roof's rib pitch inside.
+pub const FRAME_PITCH: f64 = hull::RIB_PITCH;
 /// A collar's width, and how far it stands off the smaller tube.
 pub const COLLAR: [f64; 2] = [0.5, 0.35];
 /// How a viewport's tunnel flares, metres out for each metre along: through
@@ -82,8 +85,8 @@ pub const COLLAR: [f64; 2] = [0.5, 0.35];
 pub const FLARE: [f64; 2] = [0.45, 0.15];
 /// A tunnel's lining's thickness.
 pub const LINER: f64 = 0.1;
-/// How far inside the tube a tunnel's lining ends, where the tube is
-/// nearest the wall.
+/// How far proud of the tube a tunnel's lining is cut off, a lip round
+/// its mouth that follows the curve.
 pub const MOUTH: f64 = 0.04;
 /// How far the handrails stand over the tube, and how far apart their
 /// stand-offs are.
@@ -350,9 +353,37 @@ fn joints(shells: &[Shell]) -> Vec<Joint<'_>> {
     out
 }
 
-/// The shoulders of `shells`: where two tubes meet, the larger's ellipse at
-/// the joint, the smaller's [`SHOULDER`] into it, and which way that is.
-/// For a test to hold the rooms inside them.
+/// How far the larger tube tapers onto `smaller`: [`SHOULDER`]'s length,
+/// or its share of the smaller's span if that is less, so a short tube met
+/// at both ends keeps a stretch of its own between the shoulders.
+#[must_use]
+pub fn shoulder_length(smaller: &Shell) -> f64 {
+    SHOULDER[0].min(SHOULDER[1] * (smaller.x[1] - smaller.x[0]))
+}
+
+/// The ellipse a shoulder from `larger` to `smaller` has `t` of the way
+/// along it, eased so that it leaves the one and meets the other with no
+/// crease: a smoothstep of `t`.
+#[must_use]
+pub fn taper(larger: &Shell, smaller: &Shell, t: f64) -> Shell {
+    let e = t * t * (3.0 - 2.0 * t);
+    let lerp = |a: f64, b: f64| a + (b - a) * e;
+    Shell {
+        centre: [
+            lerp(larger.centre[0], smaller.centre[0]),
+            lerp(larger.centre[1], smaller.centre[1]),
+        ],
+        radii: [
+            lerp(larger.radii[0], smaller.radii[0]),
+            lerp(larger.radii[1], smaller.radii[1]),
+        ],
+        ..smaller.clone()
+    }
+}
+
+/// The shoulders of `shells`: where two tubes meet, the larger and the
+/// smaller, and which way the smaller lies. For a test to hold the rooms
+/// inside them, with [`shoulder_length`] and [`taper`].
 #[must_use]
 pub fn shoulders(shells: &[Shell]) -> Vec<(f64, Shell, Shell, f64)> {
     joints(shells)
@@ -393,28 +424,36 @@ fn ring(shell: &Shell, x: f64, width: f64, out: f64, into: f64) -> Geometry {
     ))
 }
 
-/// The shoulder at `joint`: the larger tube tapering onto the smaller over
-/// [`SHOULDER`].
-fn shoulder(joint: &Joint<'_>) -> Geometry {
-    let end = joint.x + joint.towards * SHOULDER;
-    let at = |shell: &Shell, x: f64| {
-        let [y, z] = shell.centre;
-        station([x, y, z], shell.radii, SEGMENTS)
-    };
-    let (a, b) = (at(joint.larger, joint.x), at(joint.smaller, end));
-    if joint.towards > 0.0 {
-        Geometry::loft([a, b])
-    } else {
-        Geometry::loft([b, a])
+/// The shoulder at `joint`, grown by `grow`: the larger tube easing onto
+/// the smaller over [`shoulder_length`], through [`SHOULDER_STATIONS`]
+/// ellipses of [`taper`].
+fn shoulder(joint: &Joint<'_>, grow: f64) -> Geometry {
+    let length = shoulder_length(joint.smaller);
+    let mut stations: Vec<LoftStation> = (0..=SHOULDER_STATIONS)
+        .map(|k| {
+            let t = f64::from(k) / f64::from(SHOULDER_STATIONS);
+            let shell = taper(joint.larger, joint.smaller, t);
+            let [y, z] = shell.centre;
+            let x = joint.x + joint.towards * length * t;
+            station(
+                [x, y, z],
+                [shell.radii[0] + grow, shell.radii[1] + grow],
+                SEGMENTS,
+            )
+        })
+        .collect();
+    if joint.towards < 0.0 {
+        stations.reverse();
     }
+    Geometry::loft(stations)
 }
 
 /// The cap that closes `shell` at its free end on `side` (`1.0` east):
 /// from a faceted ellipse a little round the tube, so the tube's own facets
 /// stay inside it, to [`CAP_SCALE`] of it [`CAP`] past the end wall.
-fn cap(shell: &Shell, side: f64) -> Geometry {
+fn cap(shell: &Shell, side: f64, grow: f64) -> Geometry {
     let [y, z] = shell.centre;
-    let [across, up] = shell.radii;
+    let [across, up] = [shell.radii[0] + grow, shell.radii[1] + grow];
     let round = 1.0 / (PI / f64::from(CAP_SEGMENTS)).cos();
     let (end, reach) = if side > 0.0 {
         (shell.x[1], CAP[1])
@@ -525,8 +564,12 @@ fn octagon(opening: &Opening, [a, b]: [f64; 2], cut: f64, s: f64) -> [[f64; 3]; 
 pub struct Tunnel {
     /// The opening.
     pub opening: Opening,
-    /// From the wall's outer face to the lining's mouth.
+    /// From the wall's outer face to past the tube, where the lining is
+    /// cut off flush with the tube.
     pub depth: f64,
+    /// From the wall's outer face to where the tube is nearest across the
+    /// mouth: the far glow's pane stands a little inside it.
+    pub pane: f64,
     /// How it flares, metres out for each metre along.
     pub flare: f64,
 }
@@ -555,8 +598,9 @@ impl Tunnel {
     }
 
     /// The tunnel's lining: [`LINER`] and `nudge` round its hole, from the
-    /// wall's face to its mouth. Neighbouring linings that meet are nudged
-    /// apart by a few millimetres, so no two lie in one plane.
+    /// wall's face out past the tube, to be cut off flush with it.
+    /// Neighbouring linings that meet are nudged apart by a few millimetres,
+    /// so no two lie in one plane.
     fn lining(&self, nudge: f64) -> Geometry {
         let grow = |[a, b]: [f64; 2]| [a + LINER + nudge, b + LINER + nudge];
         Geometry::hull(
@@ -575,9 +619,8 @@ impl Tunnel {
 
 /// The tunnel of every viewport of `section` through `shells`: out through
 /// the tube's side for a viewport in a long wall, and out through the cap
-/// for one in an end wall. Its lining ends where the tube is nearest the
-/// wall across the tunnel's mouth, so it never stands out of the tube; past
-/// it the tunnel is the tube's own cut, which runs on to the surface.
+/// for one in an end wall. Its lining reaches past the tube everywhere
+/// across its mouth, and the skin cuts it off flush with the tube's curve.
 #[must_use]
 pub fn tunnels(section: &Section, shells: &[Shell]) -> Vec<Tunnel> {
     hull::openings(section)
@@ -596,17 +639,21 @@ pub fn tunnels(section: &Section, shells: &[Shell]) -> Vec<Tunnel> {
                 let middle = gap(opening.at[1])?;
                 // The mouth's reach up and down at that depth.
                 let half = opening.size[1] * 0.5 + 0.01 + middle * FLARE[0] + LINER;
-                (0..=10)
+                let gaps: Vec<f64> = (0..=10)
                     .filter_map(|k| gap(opening.at[1] - half + 2.0 * half * f64::from(k) / 10.0))
-                    .reduce(f64::min)?
-                    - MOUTH
+                    .collect();
+                let near = gaps.iter().copied().reduce(f64::min)?;
+                let far = gaps.iter().copied().reduce(f64::max)?;
+                (far + 0.3, near - MOUTH)
             } else {
-                CAP[usize::from(nx > 0.0)] - MOUTH
+                let cap = CAP[usize::from(nx > 0.0)];
+                (cap + 0.3, cap - MOUTH)
             };
             let flare = FLARE[usize::from(nz.abs() <= 0.5)];
             Some(Tunnel {
                 opening,
-                depth,
+                depth: depth.0,
+                pane: depth.1,
                 flare,
             })
         })
@@ -779,33 +826,40 @@ pub fn skin(section: &Section, sections: &[Section]) -> Result<(Part, Vec<Instan
     // ends, as one solid with the rooms and the tunnels cut out.
     let mut body: Vec<Geometry> = mine.iter().map(|s| tube(s, 0.0, s.x)).collect();
     let mut frames = Vec::new();
+    let mut envelope: Vec<Geometry> = mine.iter().map(|s| tube(s, MOUTH, s.x)).collect();
     for joint in &joints {
         if joint.larger.section == section.id {
-            body.push(shoulder(joint));
+            body.push(shoulder(joint, 0.0));
+            envelope.push(shoulder(joint, MOUTH));
         }
         if joint.smaller.section == section.id {
-            let at = joint.x + joint.towards * (SHOULDER + COLLAR[0] * 0.5);
+            let length = shoulder_length(joint.smaller);
+            let at = joint.x + joint.towards * (length + COLLAR[0] * 0.5);
             frames.push(ring(joint.smaller, at, COLLAR[0], COLLAR[1], FRAME[2]));
         }
     }
     if let Some(shell) = west {
-        body.push(cap(shell, -1.0));
+        body.push(cap(shell, -1.0, 0.0));
+        envelope.push(cap(shell, -1.0, MOUTH));
         frames.push(ring(shell, shell.x[0] + 0.1, 0.3, 0.22, FRAME[2]));
     }
     if let Some(shell) = east {
-        body.push(cap(shell, 1.0));
+        body.push(cap(shell, 1.0, 0.0));
+        envelope.push(cap(shell, 1.0, MOUTH));
         frames.push(ring(shell, shell.x[1] - 0.1, 0.3, 0.22, FRAME[2]));
     }
-    // The ring frames at every other rib of the roof, clear of the
-    // shoulders. The plating's own seams are the map's: a groove cut round
-    // the tube between the frames cost a fifth of the exterior's file.
+    // The ring frames at every rib of the roof, clear of the shoulders. The
+    // seams are the plating map's: a groove cut round the tube between two
+    // frames read as little more than the map's own line, and cost an eighth
+    // of the exterior's file.
     for shell in &mine {
         let (mut lo, mut hi) = (shell.x[0], shell.x[1]);
         for joint in joints.iter().filter(|j| std::ptr::eq(j.smaller, *shell)) {
+            let length = shoulder_length(joint.smaller);
             if joint.towards > 0.0 {
-                lo = lo.max(joint.x + SHOULDER + COLLAR[0] + 0.2);
+                lo = lo.max(joint.x + length + COLLAR[0] + 0.2);
             } else {
-                hi = hi.min(joint.x - SHOULDER - COLLAR[0] - 0.2);
+                hi = hi.min(joint.x - length - COLLAR[0] - 0.2);
             }
         }
         for x in multiples(FRAME_PITCH, lo, hi, 0.4) {
@@ -829,16 +883,20 @@ pub fn skin(section: &Section, sections: &[Section]) -> Result<(Part, Vec<Instan
         );
     }
     if !own_tunnels.is_empty() {
-        part = part.element(
-            Element::new(
-                "linings",
-                home(join(own_tunnels.iter().enumerate().map(|(k, t)| {
-                    t.lining(0.003 * f64::from(u8::try_from(k).unwrap_or(0)))
-                }))),
-                "rib",
-            )
-            .lod_size(1.0),
-        );
+        part =
+            part.element(
+                Element::new(
+                    "linings",
+                    home(
+                        join(own_tunnels.iter().enumerate().map(|(k, t)| {
+                            t.lining(0.003 * f64::from(u8::try_from(k).unwrap_or(0)))
+                        }))
+                        .intersect(join(envelope)),
+                    ),
+                    "rib",
+                )
+                .lod_size(1.0),
+            );
     }
     let rails: Vec<Geometry> = mine.iter().filter_map(|s| rails(s)).collect();
     if !rails.is_empty() {
@@ -930,7 +988,7 @@ pub fn glow(section: &Section) -> Result<Option<(Part, Instance)>> {
     }
     let [mx, mz] = middle(section);
     let panes = join(tunnels.iter().map(|t| {
-        let s = t.depth - 0.3;
+        let s = t.pane - 0.1;
         let [a, b] = t.hole(s);
         corners(
             on_opening(&t.opening, [-a + 0.02, -b + 0.02, s]),

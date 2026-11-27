@@ -211,8 +211,8 @@
             far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 0, thing_bytes: 815721),
         ),
         "integration-station": (
-            near: (roots: 7, pieces: 3179, joints: 92, materials: 85, terrain_bytes: 109203, file_bytes: 5651025, things: 275, thing_bytes: 2843850),
-            far: (roots: 7, pieces: 139, joints: 25, materials: 85, terrain_bytes: 109203, file_bytes: 5651025, things: 0, thing_bytes: 2843850),
+            near: (roots: 7, pieces: 3179, joints: 92, materials: 85, terrain_bytes: 33088, file_bytes: 6330000, things: 275, thing_bytes: 2843850),
+            far: (roots: 7, pieces: 136, joints: 25, materials: 85, terrain_bytes: 33088, file_bytes: 6330000, things: 0, thing_bytes: 2843850),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

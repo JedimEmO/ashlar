@@ -232,7 +232,7 @@ const BUDGETS: [(&str, usize, usize); 6] = [
     ("station-dock", 100_000, 2_400_000),
     ("station-bridge", 90_000, 2_200_000),
     ("station-hull", 20_000, 500_000),
-    ("station-exterior", 60_000, 1_500_000),
+    ("station-exterior", 60_000, 1_600_000),
 ];
 /// A room's ceilings at level 0: triangles and merged batches.
 const ROOM: (usize, usize) = (48_000, 31);

@@ -578,21 +578,11 @@ fn every_room_and_its_hull_plates_stand_inside_a_tube() {
     }
     assert_eq!(out, Vec::<String>::new(), "room corners outside every tube");
     for (x, larger, smaller, towards) in skin::shoulders(&shells) {
+        let length = skin::shoulder_length(&smaller);
         for k in 0..=10 {
             let t = f64::from(k) / 10.0;
-            let at = x + towards * skin::SHOULDER * t;
-            let lerp = |a: f64, b: f64| a + (b - a) * t;
-            let taper = skin::Shell {
-                centre: [
-                    lerp(larger.centre[0], smaller.centre[0]),
-                    lerp(larger.centre[1], smaller.centre[1]),
-                ],
-                radii: [
-                    lerp(larger.radii[0], smaller.radii[0]),
-                    lerp(larger.radii[1], smaller.radii[1]),
-                ],
-                ..smaller.clone()
-            };
+            let at = x + towards * length * t;
+            let taper = skin::taper(&larger, &smaller, t);
             let [a, b] = smaller.radii;
             for angle in 0..16 {
                 let turn = std::f64::consts::TAU * f64::from(angle) / 16.0;
