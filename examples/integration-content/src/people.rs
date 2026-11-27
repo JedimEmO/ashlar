@@ -104,13 +104,16 @@ pub const GESTURES: [&str; 8] = [
     "nod", "point", "shrug", "beckon", "bow", "hand-up", "give", "take",
 ];
 
-/// The clips that set out from a stand into a walk and bring one to a stand, each cut from
-/// the take of its walk: a villager is given those of their own walk, and walks without
-/// where there is none. `walk` holds no stop in its take, and `stroll` no start.
-pub const WALK_ENDS: [&str; 4] = [
+/// The clips that set out from a stand into a walk and bring one to a stand: a villager
+/// is given those of their own walk. Four are cut from the take of their walk; `walk`
+/// holds no stop in its take and `stroll` no start, and those two are takes of their own,
+/// picked from a sweep by how near their pose comes to the loop's first.
+pub const WALK_ENDS: [&str; 6] = [
     "walk-start",
+    "walk-stop",
     "walk-elegant-start",
     "walk-elegant-stop",
+    "stroll-start",
     "stroll-stop",
 ];
 
