@@ -119,7 +119,7 @@ fn options() -> Options {
             "--time" => options.time = arguments.next().map(PathBuf::from),
             "--film" => options.film = arguments.next().map(PathBuf::from),
             "--film-for" | "--film-every" | "--film-step" | "--film-follow" | "--film-storm"
-            | "--film-dolly" | "--film-player" | "--film-feet" => {
+            | "--film-dolly" | "--film-player" | "--film-feet" | "--film-before" => {
                 let film = film.get_or_insert_with(integration_game::film::Film::default);
                 let value = arguments.next();
                 match argument.as_str() {
@@ -143,6 +143,9 @@ fn options() -> Options {
                     }
                     "--film-every" => {
                         film.every = value.and_then(|v| v.parse().ok()).unwrap_or(film.every);
+                    }
+                    "--film-before" => {
+                        film.before = value.and_then(|v| v.parse().ok()).unwrap_or(film.before);
                     }
                     _ => {
                         film.follow = value

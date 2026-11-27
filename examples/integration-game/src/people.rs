@@ -175,7 +175,7 @@ impl Footing for Collisions {
 /// A tool lies flat in its file: its handle along `x` with the head at `+x`, the middle
 /// of its length at the origin, and the handle's line `z` metres in from the origin's
 /// edge, where `z` is half the head's width.
-fn held_at(thing: &str) -> Grip {
+pub(crate) fn held_at(thing: &str) -> Grip {
     let (at, both_hands) = if thing.contains("broom") {
         (Vec3::new(0.05, 0.015, 0.12), true)
     } else if thing.contains("rake") {

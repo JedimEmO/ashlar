@@ -23,6 +23,10 @@
 //! `--film-feet free` leaves everybody's feet where their clips have them, unheld, to
 //! set a film beside the same one with them held.
 //!
+//! `--film-before N` writes the first `N` frames the game draws, before the film starts,
+//! into `<dir>/b<frame>.png`, counted from the first as `before.txt` counts them: what
+//! somebody looked like while the shot was loading.
+//!
 //! `--film-follow NAME@DX,DY,DZ[,LOOK]` keeps the camera at that offset from the
 //! person called `NAME`, in world axes, looking at their feet `LOOK` metres up (0.9 by
 //! default), so the ground moves under them and a foot that slides can be seen against
@@ -34,13 +38,19 @@
 //! their level of detail, whether they are posed and whether they are drawn, how far
 //! their head is turned to look at something, and where their ankles and the balls of
 //! their feet are, left then right, and where their drive puts their feet and whether
-//! it has them seen. The frames before the film starts are logged into
+//! it has them seen, and where the grips of their right and left hands are. A line a
+//! frame for every tool of somebody's work says where the point it is held at is and
+//! which way its handle runs. The frames before the film starts are logged into
 //! `<dir>/before.txt`, counted from the first.
 
 use std::{fmt::Write as _, io::Write as _, path::PathBuf};
 
 use ashlar_people_bevy::{PersonAnimation, PersonLevel, Posed};
-use bevy::{prelude::*, transform::TransformSystems};
+use bevy::{
+    prelude::*,
+    render::view::screenshot::{Screenshot, save_to_disk},
+    transform::TransformSystems,
+};
 
 use crate::SliceCamera;
 
@@ -66,6 +76,8 @@ pub struct Film {
     pub free_feet: bool,
     /// The film's directory, where the frames before it starts are logged too.
     pub dir: Option<PathBuf>,
+    /// How many of the frames before it starts are written.
+    pub before: u32,
 }
 
 impl Default for Film {
@@ -80,6 +92,7 @@ impl Default for Film {
             player: None,
             free_feet: false,
             dir: None,
+            before: 0,
         }
     }
 }
@@ -137,6 +150,7 @@ pub fn plugin(app: &mut App) {
                 follow.before(TransformSystems::Propagate),
                 log.after(TransformSystems::Propagate)
                     .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+                write_before,
             ),
         );
 }
@@ -228,6 +242,33 @@ fn follow(
     }
 }
 
+/// Writes each of the first [`Film::before`] frames before the film starts, counted as
+/// the log counts them.
+fn write_before(
+    mut commands: Commands,
+    filming: Res<Filming>,
+    film: Option<Res<Film>>,
+    target: Option<Res<crate::capture::RenderTo>>,
+    mut before: Local<u32>,
+) {
+    let Some(film) = film else {
+        return;
+    };
+    let Some(dir) = film.dir.clone().filter(|_| filming.dir.is_none()) else {
+        return;
+    };
+    *before += 1;
+    if *before > film.before {
+        return;
+    }
+    let screenshot = target.map_or_else(Screenshot::primary_window, |target| {
+        Screenshot::image(target.0.clone())
+    });
+    commands
+        .spawn(screenshot)
+        .observe(save_to_disk(dir.join(format!("b{:05}.png", *before))));
+}
+
 /// A line a person a frame, into `film.txt`.
 #[allow(clippy::type_complexity, reason = "a Bevy query")]
 #[allow(
@@ -251,6 +292,7 @@ fn log(
         Option<&ashlar_people_bevy::PersonDrive>,
     )>,
     joints: Query<&GlobalTransform>,
+    tools: Query<(&ashlar_bevy::prelude::AshlarThing, &GlobalTransform)>,
 ) {
     // Before the film starts its frames are counted from the first, into `before.txt`.
     let (dir, frame, log_file) = match (&filming.dir, filming.frame) {
@@ -304,6 +346,18 @@ fn log(
         for at in bones {
             let _ = write!(soles, " {:.4} {:.4} {:.4}", at.x, at.y, at.z);
         }
+        // The grips of the right hand and the left.
+        let _ = write!(soles, " hands");
+        for socket in [
+            ashlar_people_bevy::SocketId::HandGripR,
+            ashlar_people_bevy::SocketId::HandGripL,
+        ] {
+            let at = person
+                .and_then(|person| person.socket_entities.get(&socket))
+                .and_then(|joint| joints.get(*joint).ok())
+                .map_or(Vec3::NAN, GlobalTransform::translation);
+            let _ = write!(soles, " {:.4} {:.4} {:.4}", at.x, at.y, at.z);
+        }
         let _ = writeln!(
             lines,
             "{frame} {:.4} {name} feet {:.3} {:.3} {:.3} facing {:.3} {:.3} clip {} {:.3}{leaving} \
@@ -327,11 +381,35 @@ fn log(
             drive.is_some_and(|drive| drive.seen),
         );
     }
+    log_tools(&mut lines, frame, time.elapsed_secs(), &tools);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join(log_file))
     {
         let _ = file.write_all(lines.as_bytes());
+    }
+}
+
+/// A line a tool of somebody's work, into the film's log: the point it is held at, and
+/// which way its handle runs.
+fn log_tools(
+    lines: &mut String,
+    frame: u32,
+    seconds: f32,
+    tools: &Query<(&ashlar_bevy::prelude::AshlarThing, &GlobalTransform)>,
+) {
+    for (thing, place) in tools {
+        if !thing.id.contains("carried-") {
+            continue;
+        }
+        let grip = crate::people::held_at(&thing.id);
+        let at = place.transform_point(grip.at);
+        let handle = place.rotation() * Vec3::X;
+        let _ = writeln!(
+            lines,
+            "{frame} {:.4} tool {} grip {:.4} {:.4} {:.4} handle {:.4} {:.4} {:.4} both {}",
+            seconds, thing.id, at.x, at.y, at.z, handle.x, handle.y, handle.z, grip.both_hands,
+        );
     }
 }
