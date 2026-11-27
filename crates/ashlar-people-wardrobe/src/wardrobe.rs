@@ -1242,6 +1242,12 @@ impl EquipmentPartBuilder for TorsoBuilder {
         let mut mask = BodyRegionMask::NONE;
         if pattern.sleeve_length >= 0.62 {
             mask = mask.union(BodyRegionMask::UPPER_ARMS);
+            // A bound neck is cut wide and low, and the tops of the shoulders show in it.
+            if pattern.collar == crate::CollarCut::Bound {
+                mask = BodyRegionMask(
+                    mask.0 & !(BodyRegion::ShoulderL.bit().0 | BodyRegion::ShoulderR.bit().0),
+                );
+            }
         }
         mask
     }

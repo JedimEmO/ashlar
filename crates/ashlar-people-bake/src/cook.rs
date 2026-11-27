@@ -88,7 +88,7 @@ const HEAD_PIECE: &str = "human_head";
 /// the regions in it. The first is the head and the neck. The others are each a set of
 /// regions a garment of the wardrobe hides together; the rest of the skin, the chest and
 /// the hands among it, is one piece more, the body proper.
-const SKIN_PIECES: [(&str, BodyRegionMask); 6] = [
+const SKIN_PIECES: [(&str, BodyRegionMask); 7] = [
     (HEAD_PIECE, BodyRegionMask::HEAD_AND_NECK),
     (
         "human_body_waist",
@@ -100,7 +100,17 @@ const SKIN_PIECES: [(&str, BodyRegionMask); 6] = [
     ),
     ("human_body_shins", BodyRegionMask::LOWER_LEGS),
     ("human_body_feet", BodyRegion::Feet.bit()),
-    ("human_body_arms", BodyRegionMask::UPPER_ARMS),
+    // The shoulders are a piece of their own: a garment with a wide neck shows the tops
+    // of them while its sleeves cover the upper arms, and hidden with the arms the
+    // garment's inside would show where they should be.
+    (
+        "human_body_shoulders",
+        BodyRegionMask(BodyRegion::ShoulderL.bit().0 | BodyRegion::ShoulderR.bit().0),
+    ),
+    (
+        "human_body_arms",
+        BodyRegionMask(BodyRegion::UpperArmL.bit().0 | BodyRegion::UpperArmR.bit().0),
+    ),
 ];
 
 impl PeopleWorkshop {
@@ -575,8 +585,8 @@ fn piece_of(whole: &CookedMesh, triangles: &[[u32; 3]], shapes: bool) -> CookedM
 ///
 /// Revision 1 turns a shape's normals over the skin as one surface, where they were turned
 /// over it cut along its seams. Revision 2 shades the inside of the mouth by how far into
-/// it a vertex is.
-pub const COOK_REVISION: u32 = 2;
+/// it a vertex is. Revision 3 cuts the shoulders' skin into a piece of their own.
+pub const COOK_REVISION: u32 = 3;
 
 /// How far off a part of that name is still worth a draw, in metres, or `None` for a
 /// part that is drawn at any distance.
@@ -1167,11 +1177,7 @@ mod tests {
             body.drawn.parts.len(),
             "a body is its skin and nothing else"
         );
-        assert_eq!(
-            pieces.len(),
-            SKIN_PIECES.len(),
-            "five pieces and the proper"
-        );
+        assert_eq!(pieces.len(), SKIN_PIECES.len(), "six pieces and the proper");
         assert!(pieces.iter().all(|part| part.role == PartRole::Other
             && part.morph_weights == 0
             && part.material == pieces[0].material));

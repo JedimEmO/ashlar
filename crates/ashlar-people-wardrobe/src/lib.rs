@@ -333,6 +333,27 @@ mod tests {
     }
 
     #[test]
+    fn a_bound_neck_leaves_the_shoulders_uncovered_and_a_collar_covers_them() {
+        use ashlar_people::BodyRegion;
+        let pack = build_synthetic_pack();
+        let spec = CharacterSpec::default();
+        let covers = |preset: OutfitPreset| {
+            assemble_wardrobe(&pack, &spec, &preset.build(), &EquipmentLoadout::default())
+                .expect("assemble wardrobe")
+                .worn
+                .iter()
+                .fold(BodyRegionMask::NONE, |mask, worn| mask.union(worn.covers))
+        };
+        let robe = covers(OutfitPreset::Robe);
+        assert!(robe.contains(BodyRegion::UpperArmL) && robe.contains(BodyRegion::UpperArmR));
+        assert!(!robe.contains(BodyRegion::ShoulderL) && !robe.contains(BodyRegion::ShoulderR));
+        let gambeson = covers(OutfitPreset::Gambeson);
+        assert!(
+            gambeson.contains(BodyRegion::ShoulderL) && gambeson.contains(BodyRegion::ShoulderR)
+        );
+    }
+
+    #[test]
     fn slip_strap_triangles_clear_the_back_of_the_shoulder() {
         let Some(pack) = canonical_pack() else {
             return;
