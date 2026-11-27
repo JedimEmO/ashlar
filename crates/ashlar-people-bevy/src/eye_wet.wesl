@@ -36,6 +36,10 @@ fn fragment(
     in.uv = in.uv + vec2<f32>(dot(refr, t), dot(refr, b)) * depth;
 
     var pbr_input = pbr_input_from_standard_material(in, is_front);
+    // The wet coat lies on the eyeball. The coat's normal as the material gives it turns away
+    // from the camera over the eye, and a coat seen edge on mirrors nearly all the light and
+    // lets almost none through to the iris and the white under it.
+    pbr_input.clearcoat_N = pbr_input.N;
 
     // The lids and lashes shade the eyeball: most at the corners and under the upper lid.
     // Without this the white of the eye stays bright when the face around it is in shadow.
@@ -62,8 +66,8 @@ fn fragment(
     // The studio's light panels, and outdoors the open sky, are far brighter than an iris
     // in the shade of its socket. Mirrored at full strength they wash the whole eye out to
     // a pale disc with no iris in it, so the room's reflection is held well under the
-    // catchlight drawn below. At three tenths a watchman's eyes read white head-on under
-    // a noon sky.
+    // catchlight drawn below. With the coat on the eyeball, three tenths and the 0.08 held
+    // here look alike outdoors; the lower holds the studio's panels down.
     let room_reflection = 0.08;
     pbr_input.specular_occlusion = pbr_input.specular_occlusion * mix(1.0, lid_shade, 0.5) * open_sky * room_reflection;
         var lit = apply_pbr_lighting(pbr_input);
