@@ -124,6 +124,11 @@ pub fn hull(id: &str, plates: &[Plate], openings: &[Opening]) -> Result<Part, Va
     part.build()
 }
 
+/// What the hull's plating's UVs are scaled by, on the skin, the hull and
+/// the shuttle alike: the graph's two-metre repeat drawn at about four and
+/// a half metres, where its own half-metre panels read as brickwork.
+pub const PANEL_SCALE: [f64; 2] = [0.45, 0.45];
+
 /// A lit room's light through a viewport, seen from outside, linear:
 /// what [`materials`] gives `station:window-lit` to glow with by day. It
 /// is about what the room seen through the pane comes to from outside, at

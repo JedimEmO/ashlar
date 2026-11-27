@@ -25,8 +25,8 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use ashlar::{
-    Element, Geometry, LoftStation, MaterialDefinition, ParamValue, Part, Pose, Profile2D,
-    ValidationError,
+    Axis, Element, Geometry, LoftStation, MaterialDefinition, ParamValue, Part, Pose, Profile2D,
+    UvMode, ValidationError,
 };
 use glam::{DQuat, DVec3};
 
@@ -139,10 +139,15 @@ pub fn truss(id: &str, length: f64, section: f64, bay: f64) -> Result<Part, Vali
         diagonal([-h, h, 0.0], [-h, -h, step]),
     ]);
     let along = Pose::at([0.0, 0.0, step]);
+    // A small truss's lattice is a few centimetres and goes at the first
+    // coarse level; a main truss's is kept through it.
+    let lattice = if section < 1.0 { 0.0 } else { 1.0 };
     Part::builder(id)
         .element(Element::new("longerons", longerons, "truss").far())
-        .element(Element::new("battens", frame.arrayed(bays, along), "truss").lod_size(1.0))
-        .element(Element::new("diagonals", diagonals.arrayed(bays, along), "truss").lod_size(1.0))
+        .element(Element::new("battens", frame.arrayed(bays, along), "truss").lod_size(lattice))
+        .element(
+            Element::new("diagonals", diagonals.arrayed(bays, along), "truss").lod_size(lattice),
+        )
         .collated()
         .build()
 }
@@ -344,22 +349,53 @@ pub fn solar_wing(id: &str) -> Result<Part, ValidationError> {
         .placed(Pose::at([-0.72, 0.0, 0.0]).rotated(DQuat::from_rotation_z(-FRAC_PI_2)));
     // A spar under the middle beam the whole length, and stays from the
     // barrel to its ends, so the wing has a depth to it edge on.
-    let spar = Geometry::union_all([
-        boxed([-half, -0.46, middle - 0.14], [half, -beam, middle + 0.14]),
-        strut([-0.6, -0.1, 0.25], [-half + 0.4, -0.3, middle], 0.08),
-        strut([0.6, -0.1, 0.25], [half - 0.4, -0.3, middle], 0.08),
-    ]);
+    // The spar is a lattice under the middle beam the whole length: two
+    // chords and a zigzag between them, so the wing edge on shows its
+    // structure and not a slab.
+    let low = -0.5;
+    let bays = 12;
+    let step = length / f64::from(bays);
+    let mut lattice = vec![
+        boxed(
+            [-half, low - 0.05, middle - 0.05],
+            [half, low + 0.05, middle + 0.05],
+        ),
+        boxed(
+            [-half, -beam - 0.08, middle - 0.18],
+            [half, -beam, middle - 0.1],
+        ),
+        boxed(
+            [-half, -beam - 0.08, middle + 0.1],
+            [half, -beam, middle + 0.18],
+        ),
+    ];
+    for k in 0..bays {
+        let x0 = -half + step * f64::from(k);
+        let x1 = x0 + step;
+        for dz in [-0.14, 0.14] {
+            lattice.push(strut(
+                [x0 + 0.06, -beam - 0.04, middle + dz],
+                [x1 - 0.06, low, middle],
+                0.05,
+            ));
+        }
+    }
+    lattice.push(strut([-0.6, -0.1, 0.25], [-half + 0.4, low, middle], 0.08));
+    lattice.push(strut([0.6, -0.1, 0.25], [half - 0.4, low, middle], 0.08));
+    let spar = Geometry::union_all(lattice);
     let yoke = Geometry::union_all([
         strut([-0.45, 0.0, 0.2], [-0.45, 0.0, inner - beam], 0.12),
         strut([0.45, 0.0, 0.2], [0.45, 0.0, inner - beam], 0.12),
-        spar,
     ]);
+    // Past the first coarse level the cells and the spar's lattice are under
+    // a pixel; the backing, the frame and the yoke keep the wing's outline.
     Part::builder(id)
-        .element(Element::new("cells", cells, "solar").far())
+        .element(Element::new("cells", cells, "solar").lod_size(1.0))
         .element(Element::new("backing", backing, "dark").far())
         .element(Element::new("frame", beams, "truss").far())
         .element(Element::new("barrel", barrel, "truss").far())
         .element(Element::new("yoke", yoke, "truss").far())
+        .element(Element::new("spar", spar, "truss").lod_size(1.0))
         .collated()
         .build()
 }
@@ -375,21 +411,33 @@ pub fn solar_wing(id: &str) -> Result<Part, ValidationError> {
 pub fn radiator(id: &str) -> Result<Part, ValidationError> {
     let [length, drop] = RADIATOR;
     let panels = 4;
-    let gap = 0.1;
+    let gap = 0.25;
     let width = (length - gap * f64::from(panels - 1)) / f64::from(panels);
     let top = -0.22;
-    let panel = bevelled([-0.045, top - drop + 0.2, 0.0], [0.045, top, width], 0.02);
+    // A thin panel in a frame of tube: the frame reads at a distance and
+    // the panel between is no slab.
+    let bottom = top - drop + 0.2;
+    let panel = boxed([-0.02, bottom, 0.0], [0.02, top, width]);
+    let frame = Geometry::union_all([
+        boxed(
+            [-0.05, bottom - 0.05, -0.05],
+            [0.05, bottom + 0.05, width + 0.05],
+        ),
+        boxed([-0.05, top - 0.05, -0.05], [0.05, top + 0.05, width + 0.05]),
+        boxed([-0.05, bottom, -0.05], [0.05, top, 0.05]),
+        boxed([-0.05, bottom, width - 0.05], [0.05, top, width + 0.05]),
+    ]);
     let pitch = Pose::at([0.0, 0.0, width + gap]);
     let pipes_per = 8;
     let pipe_step = width / f64::from(pipes_per);
     let pipe = Geometry::union_all([-1.0, 1.0].map(|side: f64| {
         boxed(
             [
-                side * 0.05 - 0.015,
+                side * 0.03 - 0.015,
                 top - drop + 0.25,
                 pipe_step * 0.5 - 0.015,
             ],
-            [side * 0.05 + 0.015, top - 0.05, pipe_step * 0.5 + 0.015],
+            [side * 0.03 + 0.015, top - 0.05, pipe_step * 0.5 + 0.015],
         )
     }))
     .arrayed(pipes_per, Pose::at([0.0, 0.0, pipe_step]));
@@ -421,7 +469,8 @@ pub fn radiator(id: &str) -> Result<Part, ValidationError> {
             panel.arrayed(panels, pitch),
             "radiator",
         ))
-        .element(Element::new("pipes", pipe.arrayed(panels, pitch), "radiator").lod_size(1.0))
+        .element(Element::new("pipes", pipe.arrayed(panels, pitch), "radiator").lod_size(0.0))
+        .element(Element::new("frames", frame.arrayed(panels, pitch), "truss").lod_size(1.0))
         .element(Element::new("header", header, "pipe-yellow").lod_size(0.0))
         .element(Element::new("hangers", hangers, "rib").lod_size(0.0))
         .element(Element::new("arm", arm, "truss").lod_size(1.0))
@@ -450,7 +499,7 @@ pub fn dish(id: &str) -> Result<Part, ValidationError> {
         .collect();
     let mut profile = front.clone();
     profile.extend(front.iter().rev().map(|[r, y]| [*r, y - shell_thickness]));
-    let shell = Geometry::revolve(profile, 32);
+    let shell = Geometry::revolve(profile, 24);
     let rim = lift + radius * radius / (4.0 * focus);
     let feed_at = [0.0, lift + focus, 0.0];
     let struts = Geometry::union_all((0..3).map(|k| {
@@ -643,7 +692,12 @@ pub fn shuttle(id: &str) -> Result<Part, ValidationError> {
     }));
     let light = |z: f64| Geometry::ball(0.07, 3).placed(Pose::at([-7.0, 1.77, z]));
     Part::builder(id)
-        .element(Element::new("hull", body, "shuttle").far())
+        .element(
+            Element::new("hull", body, "shuttle")
+                .far()
+                .uv(UvMode::Cylindrical { axis: Axis::X })
+                .uv_scale(super::hull::PANEL_SCALE),
+        )
         .element(Element::new("cockpit", band, "cockpit").far())
         .element(Element::new("bells", bells, "rib").far())
         .element(Element::new("hatch", hatch, "rib"))
@@ -667,7 +721,7 @@ pub fn shuttle(id: &str) -> Result<Part, ValidationError> {
 pub fn tanks(id: &str, radius: f64, length: f64, at: &[[f64; 2]]) -> Result<Part, ValidationError> {
     let saddle = 0.3;
     let axis = saddle + radius;
-    let rings = 6;
+    let rings = 4;
     let straight = (length - 2.0 * radius).max(0.0);
     // The profile in `[radius, height]` up `+Y`: a dome, the straight and a
     // dome, revolved and laid along `+X`.
@@ -686,7 +740,7 @@ pub fn tanks(id: &str, radius: f64, length: f64, at: &[[f64; 2]]) -> Result<Part
     for [x0, z0] in at {
         let (x0, z0) = (*x0, *z0);
         bodies.push(
-            Geometry::revolve(profile.clone(), 24).placed(Pose::at([x0, axis, z0]).rotated(lay)),
+            Geometry::revolve(profile.clone(), 16).placed(Pose::at([x0, axis, z0]).rotated(lay)),
         );
         for x in stations.map(|x| x0 + x) {
             saddles.push(boxed(
@@ -875,7 +929,7 @@ pub fn materials() -> Vec<(String, MaterialDefinition)> {
             "station:radiator".to_owned(),
             tuned(
                 "library:painted-metal",
-                &[("color", Color([0.56, 0.57, 0.55])), ("wear", Float(0.12))],
+                &[("color", Color([0.34, 0.35, 0.35])), ("wear", Float(0.12))],
             ),
         ),
         (
