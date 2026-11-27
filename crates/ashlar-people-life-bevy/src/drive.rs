@@ -2,9 +2,9 @@
 
 use ashlar_bevy::prelude::AshlarClock;
 use ashlar_people_bevy::{
-    Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonSpawned,
+    Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonRig, PersonSpawned,
 };
-use ashlar_people_life::{Activity, Moment, SAY, Voice};
+use ashlar_people_life::{Activity, Life, Moment, SAY, Voice};
 use bevy::prelude::*;
 
 use crate::{Footing, LifeClock, LifeSettings, Presence, VillageLife};
@@ -37,6 +37,130 @@ pub const fn clips_for(doing: Activity, voice: Voice) -> &'static [&'static str]
     }
 }
 
+/// The clips played once to open a stay and to close it: sitting down before a spell on
+/// a bench and getting up after, picking a tool up before work and putting it down
+/// after.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bracket {
+    /// Played once as the stay begins, after any turn into it.
+    pub begin: Option<&'static str>,
+    /// Played once as it ends, before any turn out of it.
+    pub end: Option<&'static str>,
+}
+
+impl Bracket {
+    /// No clip either side.
+    pub const NONE: Self = Self {
+        begin: None,
+        end: None,
+    };
+}
+
+/// The clips that open and close a stay at `doing`, where `tool` says whether the place
+/// has a tool for it: the table [`LifeSettings`] starts with. Somebody sits down before
+/// they sit and gets up after, and picks up the tool of their work and puts it down.
+#[must_use]
+pub const fn brackets_for(doing: Activity, tool: bool) -> Bracket {
+    match (doing, tool) {
+        (Activity::Sit, _) => Bracket {
+            begin: Some("sit-down"),
+            end: Some("get-up"),
+        },
+        (_, true) => Bracket {
+            begin: Some("pick-up"),
+            end: Some("put-down"),
+        },
+        _ => Bracket::NONE,
+    }
+}
+
+/// A clip played once: its name, its length, and the seconds into it at which a hand is
+/// lowest, where a tool is taken up or let go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Once<'a> {
+    pub(crate) clip: &'a str,
+    pub(crate) lasts: f32,
+    pub(crate) reach: f32,
+}
+
+/// What somebody in a bracketed stay is in at a moment of it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Phase {
+    /// The clip, and the seconds into it.
+    pub(crate) clip: String,
+    pub(crate) time: f32,
+    /// The clip it fades in over, if it does.
+    pub(crate) leaving: Option<Leaving>,
+    /// Whether the tool of the work is in their hands.
+    pub(crate) holding: bool,
+}
+
+/// Where in a stay that opens with `begin` and closes with `end` somebody is `moment`
+/// into it, standing in `stay` on the clock at `seconds` between the two: the opening
+/// clip from the first frame, held while they turn in, the stay faded in over its end,
+/// and the closing one faded in over the stay so that it ends as they turn to go. A stay
+/// too short for both and a fade either side has neither. Everything is read from the
+/// moment, so a still or a jump of the clock finds them where the plan has them.
+pub(crate) fn bracketed(
+    moment: &Moment,
+    stay: &str,
+    seconds: f32,
+    (begin, end): (Option<Once<'_>>, Option<Once<'_>>),
+    fade: f32,
+) -> Option<Phase> {
+    if begin.is_none() && end.is_none() {
+        return None;
+    }
+    let length = moment.into + moment.left;
+    let start = moment.turn_in;
+    let stop = length - moment.turn_out;
+    let opens = begin.map_or(0.0, |once| once.lasts);
+    let closes = end.map_or(0.0, |once| once.lasts);
+    if stop - start < opens + closes + 2.0 * fade {
+        return None;
+    }
+    let t = moment.into;
+    if let Some(once) = begin
+        && t < start + once.lasts
+    {
+        let into = (t - start).max(0.0);
+        return Some(Phase {
+            clip: once.clip.to_owned(),
+            time: into,
+            leaving: None,
+            holding: into >= once.reach,
+        });
+    }
+    if let Some(once) = end
+        && t >= stop - once.lasts
+    {
+        let into = (t - (stop - once.lasts)).min(once.lasts);
+        return Some(Phase {
+            clip: once.clip.to_owned(),
+            time: into,
+            leaving: (into < fade).then(|| Leaving {
+                clip: stay.to_owned(),
+                time: seconds,
+                progress: into / fade,
+            }),
+            holding: into < once.reach,
+        });
+    }
+    let since = t - (start + opens);
+    Some(Phase {
+        clip: stay.to_owned(),
+        time: seconds,
+        leaving: begin.and_then(|once| {
+            (since < fade).then(|| Leaving {
+                clip: once.clip.to_owned(),
+                time: once.lasts,
+                progress: since / fade,
+            })
+        }),
+        holding: true,
+    })
+}
+
 /// A resident of the village, on their person's root.
 #[derive(Component, Clone, Debug)]
 #[require(PersonDrive, Claims)]
@@ -66,6 +190,11 @@ pub struct Villager {
     handed: Option<(String, f32, f32)>,
     /// The clip they were in last frame, and how far into it.
     last: Option<(String, f32)>,
+    /// Whether the tool of their work is in their hands.
+    holding: bool,
+    /// The seconds into each clip played once at which a hand is lowest, by name, as
+    /// they are worked out.
+    reaches: Vec<(String, f32)>,
 }
 
 impl Villager {
@@ -86,6 +215,8 @@ impl Villager {
             taken: false,
             handed: None,
             last: None,
+            holding: false,
+            reaches: Vec::new(),
         }
     }
 
@@ -94,6 +225,14 @@ impl Villager {
     #[must_use]
     pub const fn doing(&self) -> Option<(Activity, u16)> {
         self.doing
+    }
+
+    /// Whether the tool of what they are doing is in their hands: once they have picked
+    /// it up and until they put it down, or all the while they are at it when they do
+    /// neither.
+    #[must_use]
+    pub const fn holding(&self) -> bool {
+        self.holding
     }
 
     /// Their own time at `now`: the village's, less what they are behind it.
@@ -107,9 +246,21 @@ impl Villager {
 /// travels, and whether they have the one to run in.
 pub(crate) fn learn_gait(
     settings: Res<LifeSettings>,
-    mut people: Query<(&PersonClips, &mut Villager), Added<PersonClips>>,
+    mut people: Query<(&PersonClips, Option<&PersonRig>, &mut Villager), Added<PersonClips>>,
 ) {
-    for (clips, mut villager) in &mut people {
+    for (clips, rig, mut villager) in &mut people {
+        // Where in each clip played once a hand comes lowest, for a tool taken up or put
+        // down; at the clip's middle for a person with no rig to tell.
+        villager.reaches = clips
+            .0
+            .clips()
+            .iter()
+            .filter(|clip| !clip.looped)
+            .map(|clip| {
+                let reach = rig.map_or(clip.duration * 0.5, |rig| clip.lowest_hand(&rig.0));
+                (clip.name.clone(), reach)
+            })
+            .collect();
         let run = settings.run.as_str();
         let travels = |running: bool| {
             clips
@@ -146,6 +297,45 @@ fn clip_at(
         return gait.unwrap_or("idle").to_owned();
     }
     first_held(clips, table(moment.doing, moment.voice)).to_owned()
+}
+
+/// The clip `name` played once, as the person has it.
+fn once<'a>(clips: &PersonClips, reaches: &[(String, f32)], name: &'a str) -> Option<Once<'a>> {
+    let clip = clips.0.get(name).filter(|clip| !clip.looped)?;
+    let reach = reaches
+        .iter()
+        .find(|(clip, _)| clip == name)
+        .map_or(clip.duration * 0.5, |(_, reach)| *reach);
+    Some(Once {
+        clip: name,
+        lasts: clip.duration,
+        reach,
+    })
+}
+
+/// Where somebody is in a stay their settings bracket with clips played once, as
+/// [`bracketed`] says; nothing for one who is walking, or whose stay has no bracket
+/// they have the clips for.
+fn phase_of(
+    moment: &Moment,
+    life: &Life,
+    clips: &PersonClips,
+    reaches: &[(String, f32)],
+    seconds: f32,
+    settings: &LifeSettings,
+) -> Option<Phase> {
+    if moment.doing == Activity::Walk || !moment.seen {
+        return None;
+    }
+    let tool = life.village().places[usize::from(moment.place)]
+        .tools
+        .iter()
+        .any(|tool| tool.doing == moment.doing);
+    let bracket = (settings.brackets)(moment.doing, tool);
+    let stay = first_held(clips, (settings.clips)(moment.doing, moment.voice));
+    let begin = bracket.begin.and_then(|name| once(clips, reaches, name));
+    let end = bracket.end.and_then(|name| once(clips, reaches, name));
+    bracketed(moment, stay, seconds, (begin, end), settings.fade)
 }
 
 /// How far into the clip `clip` that travels a walker `metres` along it is, seconds, as
@@ -282,12 +472,22 @@ pub(crate) fn drive_villagers<F: Footing>(
         } else {
             villager.gait.clone()
         };
-        let clip = clip_at(&moment, clips, gait.as_deref(), settings.clips);
-        // A walk is as far into its clip as the walker is into their walk, so the feet
-        // hold the ground; anything else runs on the clock.
-        let into = if walking { moment.into } else { seconds };
-        let mut leaving = None;
-        if moment.into < fade && moment.before.is_some() {
+        // A stay can open and close with a clip played once, read from how far into the
+        // stay they are, and anything else runs on the clock. A walk is as far into its
+        // clip as the walker is into their walk, so the feet hold the ground.
+        let phase = phase_of(&moment, life, clips, &villager.reaches, seconds, &settings);
+        villager.holding = phase.as_ref().is_none_or(|phase| phase.holding);
+        let (clip, into, mut leaving) = match phase {
+            Some(phase) => (phase.clip, phase.time, phase.leaving),
+            None => (
+                clip_at(&moment, clips, gait.as_deref(), settings.clips),
+                if walking { moment.into } else { seconds },
+                None,
+            ),
+        };
+        if leaving.is_some() {
+            // The stay fades between its own clips.
+        } else if moment.into < fade && moment.before.is_some() {
             // The step before is faded out of in the clip it ended in: the walk or the run
             // it was walked at, the talk or the listening it was in company. A walk ends
             // where it ended and runs on no further, the feet where they were put down;
@@ -299,12 +499,19 @@ pub(crate) fn drive_villagers<F: Footing>(
             } else {
                 villager.gait.clone()
             };
-            let old = clip_at(&was, clips, was_gait.as_deref(), settings.clips);
-            let time = if was.doing == Activity::Walk {
-                travelled(clips, &old, was.walked)
-            } else {
-                seconds
-            };
+            let (old, time) = phase_of(&was, life, clips, &villager.reaches, seconds, &settings)
+                .map_or_else(
+                    || {
+                        let old = clip_at(&was, clips, was_gait.as_deref(), settings.clips);
+                        let time = if was.doing == Activity::Walk {
+                            travelled(clips, &old, was.walked)
+                        } else {
+                            seconds
+                        };
+                        (old, time)
+                    },
+                    |phase| (phase.clip, phase.time),
+                );
             leaving = Some(Leaving {
                 clip: old,
                 time,
@@ -453,7 +660,84 @@ pub(crate) fn place_away<F: Footing>(
 
 #[cfg(test)]
 mod tests {
+    use bevy::math::Vec2;
+
     use super::*;
+
+    /// A minute's sit on a bench, `into` seconds in, with a second's turn in and a turn out
+    /// of 0.8 s.
+    fn sitting(into: f32, length: f32) -> Moment {
+        Moment {
+            at: Vec2::ZERO,
+            facing: Vec2::Y,
+            doing: Activity::Sit,
+            seen: true,
+            into,
+            left: length - into,
+            before: Some((Activity::Walk, 30.0)),
+            place: 0,
+            voice: Voice::Alone,
+            walked: 0.0,
+            pace: 0.0,
+            turn_in: 1.0,
+            turn_out: 0.8,
+        }
+    }
+
+    #[test]
+    fn a_stay_opens_and_closes_with_its_clips_played_once_from_the_plans_time() {
+        let down = Once {
+            clip: "sit-down",
+            lasts: 2.0,
+            reach: 1.2,
+        };
+        let up = Once {
+            clip: "get-up",
+            lasts: 2.2,
+            reach: 0.9,
+        };
+        let fade = 0.45;
+        let at = |into: f32| {
+            bracketed(
+                &sitting(into, 60.0),
+                "sit",
+                123.0,
+                (Some(down), Some(up)),
+                fade,
+            )
+            .expect("a minute is long enough for both")
+        };
+        // While they turn in they stand in the first frame of sitting down.
+        let turning = at(0.5);
+        assert_eq!((turning.clip.as_str(), turning.time), ("sit-down", 0.0));
+        assert!(!turning.holding && turning.leaving.is_none());
+        // Then it plays once through, from the plan's time and not the clock's.
+        let sitting_down = at(2.5);
+        assert_eq!(sitting_down.clip, "sit-down");
+        assert!((sitting_down.time - 1.5).abs() < 1e-5);
+        assert!(sitting_down.holding, "past the frame the hands are lowest");
+        // The sit comes in over its last frame.
+        let sat = at(3.2);
+        assert_eq!((sat.clip.as_str(), sat.time), ("sit", 123.0));
+        let leaving = sat.leaving.expect("the sit fades in");
+        assert_eq!(leaving.clip, "sit-down");
+        assert!((leaving.time - 2.0).abs() < 1e-5);
+        assert!((leaving.progress - 0.2 / fade).abs() < 1e-4);
+        assert!(at(30.0).leaving.is_none(), "and then it is only the sit");
+        // Getting up comes in over the sit, and ends as the turn out begins.
+        let rising = at(60.0 - 0.8 - 2.2 + 0.1);
+        assert_eq!(rising.clip, "get-up");
+        assert!((rising.time - 0.1).abs() < 1e-4);
+        assert_eq!(rising.leaving.expect("over the sit").clip, "sit");
+        assert!(rising.holding);
+        let up_now = at(60.0 - 0.5);
+        assert_eq!((up_now.clip.as_str(), up_now.time), ("get-up", 2.2));
+        assert!(!up_now.holding && up_now.leaving.is_none());
+
+        // A stay too short for both and a fade either side has neither.
+        assert!(bracketed(&sitting(1.0, 6.0), "sit", 0.0, (Some(down), Some(up)), fade).is_none());
+        assert!(bracketed(&sitting(1.0, 60.0), "sit", 0.0, (None, None), fade).is_none());
+    }
 
     #[test]
     fn a_walker_stops_for_feet_ahead_and_not_for_feet_beside_or_behind() {

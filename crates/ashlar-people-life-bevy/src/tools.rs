@@ -101,6 +101,9 @@ fn carry_tools(
         let Some((doing, place)) = villager.doing() else {
             continue;
         };
+        if !villager.holding() {
+            continue;
+        }
         if *visibility == Visibility::Hidden {
             continue;
         }

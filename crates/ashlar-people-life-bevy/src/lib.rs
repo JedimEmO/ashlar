@@ -38,7 +38,7 @@ pub use ashlar_people_life as life;
 use ashlar_people_life::{Activity, Life, Voice};
 use bevy::prelude::*;
 pub use doors::OpenDoorsPlugin;
-pub use drive::{LIFE, Villager, clips_for};
+pub use drive::{Bracket, LIFE, Villager, brackets_for, clips_for};
 pub use tools::{CarryToolsPlugin, Grip, in_hands};
 pub use village::{VILLAGE_EXTENSION, VillageAsset, VillageLoadError, VillageLoader};
 
@@ -94,6 +94,10 @@ pub struct LifeSettings {
     /// The clips somebody can be in for what they are doing, the likeliest first. A
     /// villager plays the first they were cooked with, and `idle` when they have none.
     pub clips: fn(Activity, Voice) -> &'static [&'static str],
+    /// The clips played once to open and close a stay at what they are doing, given
+    /// whether the place has a tool for it. A villager without one of them, or whose stay
+    /// is too short for both, has neither.
+    pub brackets: fn(Activity, bool) -> Bracket,
     /// The clip a villager runs in, when they have it.
     pub run: String,
     /// How much faster than their walk somebody goes before they are running.
@@ -119,6 +123,7 @@ impl Default for LifeSettings {
     fn default() -> Self {
         Self {
             clips: clips_for,
+            brackets: brackets_for,
             run: "jog".to_owned(),
             running: 1.25,
             fade: 0.45,

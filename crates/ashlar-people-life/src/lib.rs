@@ -87,6 +87,12 @@ pub struct Moment {
     /// How fast they are going, metres a second, for one who is walking: their pace, or
     /// their hurry.
     pub pace: f32,
+    /// Seconds at the start of a stay they spend turning from the way they walked in to
+    /// the way they stand there. Nothing when they did not walk in, or are walking.
+    pub turn_in: f32,
+    /// Seconds at the end of a stay they spend turning to the way they walk out. Nothing
+    /// when they do not walk out, or are walking.
+    pub turn_out: f32,
 }
 
 /// Why somebody is out of their plan while a detour is open.
@@ -582,6 +588,7 @@ impl Life {
         let before = number
             .checked_sub(1)
             .map(|before| (plan.steps[before].doing(), plan.steps[before].seconds()));
+        let mut turn_in = 0.0;
         let (at, mut facing, doing, place, voice) = match &step.kind {
             StepKind::Go { walk, place, .. } => {
                 // A walk says how fast it is walked by how long it is given.
@@ -603,6 +610,8 @@ impl Life {
                     voice: Voice::Alone,
                     walked,
                     pace,
+                    turn_in: 0.0,
+                    turn_out: 0.0,
                 };
             }
             StepKind::Held {
@@ -636,17 +645,20 @@ impl Life {
                     number.checked_sub(1).map(|before| &plan.steps[before].kind)
                 {
                     let from = walk.heading(walk.length());
-                    let turned = smooth(into / turn_seconds(from, facing));
+                    turn_in = turn_seconds(from, facing);
+                    let turned = smooth(into / turn_in);
                     facing = turn(from, facing, turned);
                 }
                 (at, facing, *doing, *place, voice)
             }
         };
         // They go out facing the way they will.
+        let mut turn_out = 0.0;
         if let Some(StepKind::Go { walk, .. }) = plan.steps.get(number + 1).map(|after| &after.kind)
         {
             let to = walk.heading(0.0);
-            let turned = smooth(1.0 - left / turn_seconds(facing, to));
+            turn_out = turn_seconds(facing, to);
+            let turned = smooth(1.0 - left / turn_out);
             facing = turn(facing, to, turned);
         }
         Moment {
@@ -661,6 +673,8 @@ impl Life {
             voice,
             walked: 0.0,
             pace: 0.0,
+            turn_in,
+            turn_out,
         }
     }
 
