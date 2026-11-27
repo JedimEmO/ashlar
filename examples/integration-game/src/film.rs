@@ -31,8 +31,9 @@
 //! Each frame of the film writes a line into `<dir>/film.txt` with where the camera is,
 //! and one for every person spawned: their name, where their feet are, which way they face, the
 //! clip they are in and how far, the clip they are leaving and how far that has gone,
-//! their level of detail, whether they are posed and whether they are drawn, and where
-//! their ankles and the balls of their feet are, left then right.
+//! their level of detail, whether they are posed and whether they are drawn, how far
+//! their head is turned to look at something, and where their ankles and the balls of
+//! their feet are, left then right.
 
 use std::{fmt::Write as _, io::Write as _, path::PathBuf};
 
@@ -282,7 +283,7 @@ fn log(
         let _ = writeln!(
             lines,
             "{frame} {:.4} {name} feet {:.3} {:.3} {:.3} facing {:.3} {:.3} clip {} {:.3}{leaving} \
-             level {:?} posed {} shown {} soles{soles}",
+             level {:?} posed {} shown {} look {:.3} {:.3} soles{soles}",
             time.elapsed_secs(),
             feet.x,
             feet.y,
@@ -294,6 +295,8 @@ fn log(
             level.copied().unwrap_or_default(),
             posed.is_none_or(|posed| posed.0),
             shown.is_none_or(|shown| shown.get()),
+            animation.look.x,
+            animation.look.y,
         );
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
