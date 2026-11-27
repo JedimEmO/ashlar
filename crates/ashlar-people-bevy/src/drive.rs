@@ -33,6 +33,9 @@ pub const STEP_RATE: f32 = 2.0;
 /// A person moved further than this in a frame was put there, and is not eased up or
 /// down to it, metres.
 const PUT: f32 = 1.0;
+/// Nor is one driven further up or down than this in a frame: no step is so high, and a
+/// driver that did not know the ground and then does moves a person by more, metres.
+const LEAP: f32 = 0.75;
 
 /// What a person's body is doing, in terms the library can animate.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -234,8 +237,8 @@ pub fn head_turn(feet: Vec3, facing: Quat, look: LookAt) -> Vec2 {
 }
 
 /// Puts each driven person where their drive has them, and in its clip. One who was
-/// drawn last frame and stands a stride from it goes up or down to the height they are
-/// driven to at [`STEP_RATE`].
+/// drawn last frame, stands a stride from it and is driven up or down by a step's height
+/// goes up or down to it at [`STEP_RATE`].
 #[allow(
     clippy::needless_pass_by_value,
     reason = "a Bevy system's parameters are its inputs"
@@ -257,7 +260,9 @@ fn apply_drives(
             continue;
         }
         let was = transform.translation;
-        let walked = *visibility != Visibility::Hidden && was.xz().distance(drive.at.xz()) < PUT;
+        let walked = *visibility != Visibility::Hidden
+            && was.xz().distance(drive.at.xz()) < PUT
+            && (was.y - drive.at.y).abs() < LEAP;
         visibility.set_if_neq(Visibility::Inherited);
         transform.translation = drive.at;
         if walked {
@@ -361,6 +366,17 @@ mod tests {
             put,
             Vec3::new(9.0, 2.0, 0.0),
             "one put somewhere is put there"
+        );
+        // A driver that put them at a height it made up, and then at the ground's, moves
+        // them by more than a step where they stand: they are put there, not raised.
+        world.get_mut::<PersonDrive>(person).expect("driven").at = Vec3::new(9.0, 5.3, 0.0);
+        world
+            .run_system_once(apply_drives)
+            .expect("the system runs");
+        let put = world.get::<Transform>(person).expect("placed").translation;
+        assert!(
+            (put.y - 5.3).abs() < 1e-6,
+            "a drive three metres up is not a step"
         );
     }
 
