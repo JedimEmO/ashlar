@@ -157,12 +157,14 @@ The owner raised the file-bytes ceiling for smooth tubes:
 | far pieces | 126 | 138 | 123 | 130 | 136 |
 | materials | 77 | 81 | 81 | 81 | 85 |
 | hull (terrain) bytes | 100,295 | 30,080 | 30,080 | 30,080 | 33,088 |
-| file bytes | 5,151,572 | 5,576,560 | 5,625,829 | 6,296,865 | 6,330,000 |
+| file bytes | 5,151,572 | 5,576,560 | 5,625,829 | 6,296,865 | 6,498,679 |
 
-Three ceilings moved, and only these.
-The file bytes went from 5,651,025 to 6,330,000, 12 % up, with the owner's approval.
-The test that holds each station file, `each_structure_and_room_keeps_to_its_budget_and_cooks_the_same_twice`, lets the exterior have 1,600,000 bytes where it had 1,500,000.
-The terrain bytes went down from 109,203 to 33,088 and the far pieces from 139 to 136, where the hull lost its bezels.
+Four ceilings moved, and only these.
+By hand, with the owner's approval: the file bytes from 5,651,025 to 6,498,679, 15 % up, the most agreed,
+since the smooth hull's 6,296,865 and the usual margin of a tenth would be more;
+and the exterior's own in the test that holds each station file, `each_structure_and_room_keeps_to_its_budget_and_cooks_the_same_twice`, from 1,500,000 bytes to 1,600,000.
+By the repository's ratchet, `just budgets-propose` after the round modules: the terrain bytes down from 109,203 to 33,088 and the far pieces from 139 to 136.
+The smooth hull measures 30,080 and 130 against them, within the margin, and a propose run over it leaves them where they are.
 
 The exterior's file is 1,530,790 bytes where it was 391,278 before this record, with 153 near pieces where it had 108.
 That is 671 kB more than the round modules' file: the smooth tubes, a frame at every rib, the longer shoulders and the linings cut to the curve,

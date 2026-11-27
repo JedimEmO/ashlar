@@ -4,7 +4,7 @@ Status: accepted, 2026-11-22.
 Amended 2026-11-27 by ADR 0032: the station has a crew of eight, the "crew you can meet" this record left out,
 on a day planned from its floorplans; its sections carry five hand tools, and its near chunk 2,951 pieces and 255 loose things.
 Amended 2026-11-27 by ADR 0033: the station is wrapped in round pressure modules made from its plans, with floodlights, a glow for a viewport seen from far off and named shots from a camera outside;
-the hull's bezel rings give way to the viewports' tunnels, and its near chunk is 2,970 pieces in 6,296,865 bytes, under a file-bytes ceiling of 6,330,000. Walking outside stays out of scope.
+the hull's bezel rings give way to the viewports' tunnels, and its near chunk is 2,970 pieces in 6,296,865 bytes, under a file-bytes ceiling of 6,498,679. Walking outside stays out of scope.
 
 ## Context
 
