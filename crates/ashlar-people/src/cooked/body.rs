@@ -12,8 +12,8 @@ pub const BODY_MAGIC: [u8; 4] = *b"APBD";
 /// The version of the layout. A file of another version is refused.
 ///
 /// Up to version 1 a body held its head, its face's shapes and its hair; up to version 2
-/// it had no pieces for further off.
-pub const BODY_VERSION: u32 = 3;
+/// it had no pieces for further off; up to version 3 a clip had no path of its own.
+pub const BODY_VERSION: u32 = 4;
 /// The extension a cooked body is written under.
 pub const BODY_EXTENSION: &str = "body";
 

@@ -37,6 +37,11 @@ pub struct Retarget {
     /// that follows another is placed so its hips start where the other's end. See
     /// [`following`].
     pub shift: Vec3,
+    /// Whether a clip played once travels: its path along the ground, straight ahead from
+    /// its first frame, is taken out of its poses and kept as [`Clip::travel`], as a loop's
+    /// steady travel is taken out and kept as its speed. Setting out from a stand and
+    /// coming to one travel so.
+    pub travels: bool,
 }
 
 /// The point of a take's first frame that becomes the person's own place on the ground.
@@ -77,6 +82,13 @@ pub struct Take {
     /// follows sitting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows: Option<String>,
+    /// The take whose `.npz` this clip is cut from, when it is not the one of its own name:
+    /// a walk's setting out and its stop are cut from the take of the walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Whether the clip, played once, travels along the ground: see [`Retarget::travels`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub travels: bool,
     /// The text the model was given.
     pub prompt: String,
     /// The seed it was given.
@@ -121,6 +133,7 @@ impl From<&Take> for Retarget {
         Self {
             looped: take.looped,
             anchor: take.anchor,
+            travels: take.travels && !take.looped,
             ..Self::looping(take.name.clone()).between(take.window[0], take.window[1])
         }
     }
@@ -137,6 +150,7 @@ impl Retarget {
             loop_blend: 0.15,
             anchor: Anchor::Hips,
             shift: Vec3::ZERO,
+            travels: false,
         }
     }
 
@@ -202,6 +216,10 @@ struct Link {
 
 /// Plays `motion` on `rig` and returns the clip, or `None` when the window holds no frames.
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over a take: its size, what travel is taken out of it, and each pose"
+)]
 pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
     let cut;
     let motion = match how.window {
@@ -239,6 +257,14 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
     };
     let anchor = how.anchor.of(first) + how.shift;
     let origin = Vec3::new(anchor.x, 0.0, anchor.z);
+    // A clip played once that travels has its own path taken out: how far the hips have
+    // gone straight ahead, smoothed over a step either way so a step's rise and fall of
+    // pace stays in the poses as a loop's does.
+    let (path, ahead) = if how.travels {
+        on_its_way(motion)
+    } else {
+        (Vec::new(), Vec3::Z)
+    };
 
     let links = links(rig);
     let corrections: Vec<Quat> = links
@@ -257,7 +283,9 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
         .iter()
         .enumerate()
         .map(|(index, frame)| {
-            let carried = origin + travel * (index as f32 / motion.fps);
+            let carried = origin
+                + travel * (index as f32 / motion.fps)
+                + ahead * path.get(index).copied().unwrap_or(0.0);
             // A point of the take, in our character's space and at our size.
             let place = |point: Vec3| {
                 let moved = (point - carried) * scale;
@@ -302,12 +330,76 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
         .collect();
 
     let frames = resample(&posed, motion.fps, seconds, how);
-    Clip::new(
+    let count = frames.len();
+    let clip = Clip::new(
         how.name.clone(),
         frames,
         travel.length() * scale,
         how.looped,
-    )
+    )?;
+    if path.is_empty() {
+        return Some(clip);
+    }
+    Some(clip.with_travel(at_poses(&path, motion.fps, count, scale)))
+}
+
+/// A take's path, sampled at its own rate, at a clip's `count` poses and at our size.
+fn at_poses(path: &[f32], fps: f32, count: usize, scale: f32) -> Vec<f32> {
+    (0..count)
+        .map(|index| {
+            let at = (index as f32 / FRAMES_PER_SECOND * fps).clamp(0.0, (path.len() - 1) as f32);
+            let lower = at.floor() as usize;
+            let upper = (lower + 1).min(path.len() - 1);
+            (path[lower] + (path[upper] - path[lower]) * at.fract()) * scale
+        })
+        .collect()
+}
+
+/// How far a take's hips have gone along the ground, straight ahead from the first frame
+/// to the last, at each frame, smoothed over a third of a second either way and starting
+/// from nought; and which way is ahead.
+fn on_its_way(motion: &Motion) -> (Vec<f32>, Vec3) {
+    let hips = Joint::Hips as usize;
+    let (Some(first), Some(last)) = (motion.frames.first(), motion.frames.last()) else {
+        return (Vec::new(), Vec3::Z);
+    };
+    let moved = last.positions[hips] - first.positions[hips];
+    let ahead = Vec3::new(moved.x, 0.0, moved.z).normalize_or(Vec3::Z);
+    let raw: Vec<f32> = motion
+        .frames
+        .iter()
+        .map(|frame| (frame.positions[hips] - first.positions[hips]).dot(ahead))
+        .collect();
+    let reach = (motion.fps / 3.0).round().max(1.0) as usize;
+    // Past either end the path goes on at the pace it had there, so a clip that ends
+    // walking is not smoothed back towards where it was.
+    let n = raw.len();
+    let span = reach.min(n - 1).max(1);
+    let pace_in = (raw[span.min(n - 1)] - raw[0]) / span as f32;
+    let pace_out = (raw[n - 1] - raw[n - 1 - span.min(n - 1)]) / span as f32;
+    let padded: Vec<f32> = (0..reach)
+        .rev()
+        .map(|back| raw[0] - pace_in * (back + 1) as f32)
+        .chain(raw.iter().copied())
+        .chain((0..reach).map(|on| raw[n - 1] + pace_out * (on + 1) as f32))
+        .collect();
+    let smooth: Vec<f32> = (0..n)
+        .map(|index| {
+            let window = &padded[index..=index + 2 * reach];
+            window.iter().sum::<f32>() / window.len() as f32
+        })
+        .collect();
+    // From nought, and never back: the body does not step back as it sets out or stops.
+    let start = smooth[0];
+    let mut most = 0.0_f32;
+    let path = smooth
+        .iter()
+        .map(|metres| {
+            most = most.max(metres - start);
+            most
+        })
+        .collect();
+    (path, ahead)
 }
 
 /// Poses at the take's own rate, as a clip's poses a fixed step apart. A loop is closed:

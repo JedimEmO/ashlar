@@ -1,7 +1,8 @@
 //! How far a foot that is down slides over the ground, on the bodies the content step
 //! cooked: in each clip that travels played at its pace, and as the game's driver blends
 //! one clip into another when a walk starts, ends, turns a corner, stops for somebody
-//! and goes on, and changes to a run. Each is measured with the feet free, as the clips
+//! and goes on, and changes to a run; and where a walk has clips of its own for setting
+//! out and stopping, in those as the game plays them. Each is measured with the feet free, as the clips
 //! have them, and held by [`FootLock`].
 //!
 //! ```text
@@ -47,6 +48,7 @@ fn clip_of(clip: &CookedClip) -> Option<Clip> {
         })
         .collect();
     Clip::new(clip.name.clone(), frames, clip.speed, clip.looped)
+        .map(|made| made.with_travel(clip.travel.clone()))
 }
 
 fn ease(x: f32) -> f32 {
@@ -119,11 +121,85 @@ impl Line {
     }
 }
 
-/// Each case for one walk, the stand and the run.
-fn cases(walk: &Played, stand: &Played, run: &Played) -> Vec<(&'static str, Vec<Frame>, f32)> {
+/// Each case for one walk, the stand and the run, and the walk's own clips of setting out
+/// and stopping where it has them.
+fn cases(
+    walk: &Played,
+    stand: &Played,
+    run: &Played,
+    (start, stop): (Option<&Played>, Option<&Played>),
+) -> Vec<(&'static str, Vec<Frame>, f32)> {
     let pace = walk.clip.speed;
     let frames = |seconds: f32| (0..(seconds * RATE) as usize).map(|f| f as f32 / RATE);
     let mut out = Vec::new();
+
+    // Setting out in the walk's own clip, as the game plays it: the stand fades into it
+    // over its first frames, the body goes along its path, and the loop comes in over its
+    // last frame and is walked on at the walk's pace.
+    if let Some(start) = start {
+        let lasts = start.clip.duration;
+        let gone = start.clip.travelled(lasts);
+        let set_out: Vec<Frame> = frames(lasts + 1.5)
+            .map(|t| {
+                if t < lasts {
+                    let (pose, down) = blend(stand.at(t + 3.0), start.at(t), t / FADE);
+                    (Vec3::Z * start.clip.travelled(t), 0.0, pose, down)
+                } else {
+                    let metres = (t - lasts) * pace;
+                    let (pose, down) =
+                        blend(start.at(lasts), walk.at(metres / pace), (t - lasts) / FADE);
+                    (Vec3::Z * (gone + metres), 0.0, pose, down)
+                }
+            })
+            .collect();
+        out.push(("start-clip", set_out, gone + 1.5 * pace));
+        // The clip alone, along its path: whether its path and its feet agree.
+        let alone: Vec<Frame> = frames(lasts)
+            .map(|t| {
+                let (pose, down) = start.at(t);
+                (Vec3::Z * start.clip.travelled(t), 0.0, pose, down)
+            })
+            .collect();
+        out.push(("start-alone", alone, gone));
+    }
+    // Coming to a stand in the walk's own clip: a loop walked to its end, the stop coming
+    // in over its first pose, and the stand over its last.
+    if let Some(stop) = stop {
+        let lasts = stop.clip.duration;
+        let gone = stop.clip.travelled(lasts);
+        let stride = walk.clip.duration * pace;
+        let come: Vec<Frame> = frames(1.0 + lasts + 1.0)
+            .map(|t| {
+                if t < 1.0 {
+                    let metres = stride - pace * (1.0 - t);
+                    let (pose, down) = walk.at(metres / pace);
+                    (Vec3::Z * pace * t, 0.0, pose, down)
+                } else if t < 1.0 + lasts {
+                    let into = t - 1.0;
+                    let (pose, down) =
+                        blend(walk.at(walk.clip.duration), stop.at(into), into / FADE);
+                    (
+                        Vec3::Z * (pace + stop.clip.travelled(into)),
+                        0.0,
+                        pose,
+                        down,
+                    )
+                } else {
+                    let after = t - 1.0 - lasts;
+                    let (pose, down) = blend(stop.at(lasts), stand.at(t + 3.0), after / FADE);
+                    (Vec3::Z * (pace + gone), 0.0, pose, down)
+                }
+            })
+            .collect();
+        out.push(("stop-clip", come, pace + gone));
+        let alone: Vec<Frame> = frames(lasts)
+            .map(|t| {
+                let (pose, down) = stop.at(t);
+                (Vec3::Z * stop.clip.travelled(t), 0.0, pose, down)
+            })
+            .collect();
+        out.push(("stop-alone", alone, gone));
+    }
 
     // Steady, at the walk's own pace: the plan walks a villager at the speed their walk
     // travels, and one catching up at 115% goes as far into the clip for each metre.
@@ -290,7 +366,13 @@ fn main() {
             let Some(walk) = played(gait) else {
                 continue;
             };
-            for (case, frames, metres) in cases(&walk, &stand, &run) {
+            let (start, stop) = (
+                played(&format!("{gait}-start")),
+                played(&format!("{gait}-stop")),
+            );
+            for (case, frames, metres) in
+                cases(&walk, &stand, &run, (start.as_ref(), stop.as_ref()))
+            {
                 if gait == "jog" && case == "into-run" {
                     continue;
                 }

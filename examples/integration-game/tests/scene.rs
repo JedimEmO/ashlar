@@ -55,6 +55,9 @@ fn village() -> Village {
         hurry: 0.0,
         seed,
         routine: guard.clone(),
+        stride: 0.0,
+        setting_out: None,
+        stopping: None,
     };
     let post =
         |at: [f32; 2], facing: [f32; 2]| Spot::new(at, facing, &[Activity::Guard, Activity::Watch]);

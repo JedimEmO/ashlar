@@ -129,7 +129,7 @@ fn low(heights: impl Iterator<Item = f32>, share: f32) -> f32 {
 }
 
 /// Which feet each pose of a clip has down: a foot near the ground and keeping up with
-/// it, as the clip is played travelling at its speed.
+/// it, as the clip is played travelling at its speed, or along its own path.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Contacts {
     frames: Vec<[bool; 2]>,
@@ -154,7 +154,8 @@ impl Contacts {
                 low(feet.iter().map(|feet| feet[side].ball.y), 0.1),
             )
         });
-        let travel = Vec3::Z * clip.speed;
+        let steady = Vec3::Z * clip.speed;
+        let path = clip.travel();
         let frames = (0..count)
             .map(|at| {
                 let (before, after, span) = if clip.looped {
@@ -162,6 +163,11 @@ impl Contacts {
                 } else {
                     let (before, after) = (at.saturating_sub(1), (at + 1).min(count - 1));
                     (before, after, step * (after - before) as f32)
+                };
+                // A clip that travels on a path of its own goes at the pace it has there.
+                let travel = match (path.get(before), path.get(after)) {
+                    (Some(from), Some(to)) if span > 0.0 => Vec3::Z * ((to - from) / span),
+                    _ => steady,
                 };
                 [0, 1].map(|side| {
                     let here = feet[at][side];

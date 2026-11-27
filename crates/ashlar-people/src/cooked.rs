@@ -738,6 +738,9 @@ pub struct CookedClip {
     pub rotations: Vec<[f32; 4]>,
     /// The pelvis's offset in each pose.
     pub pelvis_offsets: Vec<[f32; 3]>,
+    /// For a clip played once that travels, how far along the ground its body has gone at
+    /// each pose, metres straight ahead from the first; empty for any other.
+    pub travel: Vec<f32>,
 }
 
 #[cfg(test)]
@@ -870,6 +873,7 @@ mod tests {
                 bones: 2,
                 rotations: vec![[0.0, 0.0, 0.0, 1.0]; 4],
                 pelvis_offsets: vec![[0.0; 3]; 2],
+                travel: Vec::new(),
             }],
             distant: vec![distant()],
         }

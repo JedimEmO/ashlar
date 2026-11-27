@@ -19,6 +19,7 @@ pub struct Clip {
     /// Whether the last pose leads back into the first.
     pub looped: bool,
     frames: Vec<Pose>,
+    travel: Vec<f32>,
 }
 
 impl Clip {
@@ -47,7 +48,33 @@ impl Clip {
             speed,
             looped,
             frames,
+            travel: Vec::new(),
         })
+    }
+
+    /// The clip with `travel`, how far along the ground it has gone at each of its poses:
+    /// see [`Clip::travel`].
+    #[must_use]
+    pub fn with_travel(mut self, travel: Vec<f32>) -> Self {
+        self.travel = travel;
+        self
+    }
+
+    /// For a clip played once that travels, how far along the ground its body has gone at
+    /// each pose, metres from the first, straight ahead: its path, taken out of its poses
+    /// so the body can be moved along it and the feet agree with the ground however fast
+    /// it goes. Empty for a clip that stays where it is, or that travels at a steady
+    /// [`speed`](Clip::speed).
+    #[must_use]
+    pub fn travel(&self) -> &[f32] {
+        &self.travel
+    }
+
+    /// How far along the ground its body has gone `time` seconds in, by [`Clip::travel`];
+    /// nought for a clip with none.
+    #[must_use]
+    pub fn travelled(&self, time: f32) -> f32 {
+        travelled(&self.travel, time)
     }
 
     /// The stored poses.
@@ -95,6 +122,22 @@ impl Clip {
         };
         self.frames[first].blend(&self.frames[next], at.fract())
     }
+}
+
+/// How far along the ground a path sampled `FRAMES_PER_SECOND` times a second has gone
+/// `time` seconds in, held at its ends; nought for no path.
+#[must_use]
+pub fn travelled(path: &[f32], time: f32) -> f32 {
+    let Some(&last) = path.last() else {
+        return 0.0;
+    };
+    let at = (time * FRAMES_PER_SECOND).clamp(0.0, (path.len() - 1) as f32);
+    let lower = at.floor() as usize;
+    let upper = (lower + 1).min(path.len() - 1);
+    if lower >= path.len() {
+        return last;
+    }
+    path[lower] + (path[upper] - path[lower]) * at.fract()
 }
 
 /// One person's clips, by name.

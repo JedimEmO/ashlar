@@ -5,7 +5,7 @@ use ashlar_people_bevy::{
     Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonRig, PersonSpawned,
     drive::EYES,
 };
-use ashlar_people_life::{Activity, Moment, SAY, Voice};
+use ashlar_people_life::{Activity, Gait, Moment, SAY, Voice};
 use bevy::prelude::*;
 
 use crate::{Footing, LifeClock, LifeSettings, Presence, VillageLife};
@@ -412,6 +412,63 @@ fn phase_of(
     bracketed(moment, stay, seconds, (begin, end), settings.fade)
 }
 
+/// What a walker walking in `gait` is in at `moment`: the clip, how far into it, whether it
+/// travels with them, in which case how far is metres and otherwise seconds, and the clip
+/// it comes in over. A walk whose plan has it set out from a stand or come to one is in
+/// `<gait>-start` or `<gait>-stop` for those, as far as the plan has them into it; between
+/// the two the walk comes in over the end of setting out, and stopping over the loop where
+/// it was when stopping began, which `before` reads back from the plan.
+fn walk_at(
+    moment: &Moment,
+    gait: Option<&str>,
+    clips: &PersonClips,
+    fade: f32,
+    before: impl FnOnce(f32) -> Moment,
+) -> (String, f32, bool, Option<Leaving>) {
+    let Some(gait) = gait else {
+        return ("idle".to_owned(), moment.into, false, None);
+    };
+    let end = |which: &str| {
+        let name = format!("{gait}-{which}");
+        clips
+            .0
+            .get(&name)
+            .filter(|clip| !clip.looped)
+            .map(|clip| (name, clip.duration))
+    };
+    let even = (gait.to_owned(), moment.walked, true, None);
+    match moment.gait {
+        Gait::Even => even,
+        Gait::SettingOut(seconds) => {
+            end("start").map_or(even, |(start, _)| (start, seconds, false, None))
+        }
+        Gait::Striding { metres, since } => {
+            let leaving = since.filter(|since| *since < fade).and_then(|since| {
+                end("start").map(|(start, lasts)| Leaving {
+                    clip: start,
+                    time: lasts,
+                    progress: since / fade,
+                })
+            });
+            (gait.to_owned(), metres, true, leaving)
+        }
+        Gait::Stopping(seconds) => end("stop").map_or(even, |(stop, _)| {
+            let leaving = (seconds < fade).then(|| {
+                let looped = match before(seconds).gait {
+                    Gait::Striding { metres, .. } => metres,
+                    _ => moment.walked,
+                };
+                Leaving {
+                    clip: gait.to_owned(),
+                    time: travelled(clips, gait, looped),
+                    progress: seconds / fade,
+                }
+            });
+            (stop, seconds, false, leaving)
+        }),
+    }
+}
+
 /// How far into the clip `clip` that travels a walker `metres` along it is, seconds, as
 /// the drive plays it.
 fn travelled(clips: &PersonClips, clip: &str, metres: f32) -> f32 {
@@ -576,11 +633,15 @@ pub(crate) fn drive_villagers<F: Footing>(
         } else {
             0.0
         };
-        let (clip, into, mut leaving) = match phase {
-            Some(phase) => (phase.clip, phase.time, phase.leaving),
+        let (clip, into, travels, mut leaving) = match phase {
+            Some(phase) => (phase.clip, phase.time, false, phase.leaving),
+            None if walking => walk_at(&moment, gait.as_deref(), clips, fade, |seconds| {
+                life.moment(index, mine - f64::from(seconds) - 1e-3)
+            }),
             None => (
                 clip_at(&moment, clips, gait.as_deref(), settings.clips),
-                if walking { moment.into } else { seconds },
+                seconds,
+                false,
                 None,
             ),
         };
@@ -603,13 +664,22 @@ pub(crate) fn drive_villagers<F: Footing>(
             let (old, time) = phase_of(&was, had, clips, &villager.reaches, seconds, &settings)
                 .map_or_else(
                     || {
-                        let old = clip_at(&was, clips, was_gait.as_deref(), settings.clips);
-                        let time = if was.doing == Activity::Walk {
-                            travelled(clips, &old, was.walked)
+                        if was.doing == Activity::Walk {
+                            // Where the walk ended, in the stop or in the loop.
+                            let (old, into, travels, _) =
+                                walk_at(&was, was_gait.as_deref(), clips, fade, |_| was);
+                            let time = if travels {
+                                travelled(clips, &old, into)
+                            } else {
+                                into
+                            };
+                            (old, time)
                         } else {
-                            seconds
-                        };
-                        (old, time)
+                            (
+                                clip_at(&was, clips, was_gait.as_deref(), settings.clips),
+                                seconds,
+                            )
+                        }
                     },
                     |phase| (phase.clip, phase.time),
                 );
@@ -635,16 +705,22 @@ pub(crate) fn drive_villagers<F: Footing>(
             }
         }
         let stopped = villager.stopped;
-        let (clip, into, leaving) = if stopped > 0.0 && walking {
+        let (clip, into, travels, leaving) = if stopped > 0.0 && walking {
             // Stopped for somebody: the stand comes in over the walk, and goes out again
             // when the way is clear.
             if blocked || stopped >= 1.0 {
+                let time = if travels {
+                    travelled(clips, &clip, into)
+                } else {
+                    into
+                };
                 (
                     "idle".to_owned(),
                     seconds,
+                    false,
                     (stopped < 1.0).then_some(Leaving {
                         clip,
-                        time: into,
+                        time,
                         progress: stopped,
                     }),
                 )
@@ -652,6 +728,7 @@ pub(crate) fn drive_villagers<F: Footing>(
                 (
                     clip,
                     into,
+                    travels,
                     Some(Leaving {
                         clip: "idle".to_owned(),
                         time: seconds,
@@ -660,15 +737,11 @@ pub(crate) fn drive_villagers<F: Footing>(
                 )
             }
         } else {
-            (clip, into, leaving)
+            (clip, into, travels, leaving)
         };
         // The walk travels with the walker; whatever else they are in plays on its clock.
-        let travels = walking && gait.as_deref() == Some(clip.as_str());
         let motion = if travels {
-            Motion::Travel {
-                clip,
-                metres: moment.walked,
-            }
+            Motion::Travel { clip, metres: into }
         } else {
             Motion::Play { clip, time: into }
         };
@@ -782,6 +855,7 @@ mod tests {
             pace: 0.0,
             turn_in: 1.0,
             turn_out: 0.8,
+            gait: ashlar_people_life::Gait::Even,
             heeds: None,
         }
     }

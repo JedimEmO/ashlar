@@ -1,0 +1,16 @@
+{
+  "name": "walk-start",
+  "looped": false,
+  "window": [
+    0.9,
+    3.95
+  ],
+  "from": "walk",
+  "travels": true,
+  "prompt": "A person is walking.",
+  "seed": 0,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-07-30"
+}

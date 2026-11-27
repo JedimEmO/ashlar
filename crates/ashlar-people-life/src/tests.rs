@@ -36,6 +36,9 @@ fn resident(name: &str, calling: &str, home: u16, work: &[u16], routine: Routine
         hurry: 0.0,
         seed: u64::from(home) * 77 + 5,
         routine,
+        stride: 0.0,
+        setting_out: None,
+        stopping: None,
     }
 }
 
@@ -882,4 +885,106 @@ fn one_tool_is_in_one_pair_of_hands_for_the_whole_of_a_stay() {
             }
         }
     }
+}
+
+/// A clip of setting out that gathers pace from a stand to `pace` over `seconds`, and one
+/// of stopping that loses it.
+fn gathers(pace: f32, seconds: f32) -> (Gather, Gather) {
+    let steps = 60;
+    #[allow(clippy::cast_precision_loss, reason = "a few steps")]
+    let at = |index: usize| index as f32 / steps as f32 * seconds;
+    let start = (0..=steps)
+        .map(|index| pace * at(index) * at(index) / (2.0 * seconds))
+        .collect();
+    let stop = (0..=steps)
+        .map(|index| pace * at(index) - pace * at(index) * at(index) / (2.0 * seconds))
+        .collect();
+    (
+        Gather {
+            seconds,
+            metres: start,
+        },
+        Gather {
+            seconds,
+            metres: stop,
+        },
+    )
+}
+
+#[test]
+fn a_walk_sets_out_and_stops_in_its_clips_and_arrives_when_the_plan_says() {
+    let (start, stop) = gathers(1.2, 2.0);
+    // Forty metres in forty seconds, at a metre a second where the loop goes 1.2.
+    let (walked, gait) = along(0.5, 40.0, 40.0, (Some(&start), Some(&stop)), 1.4);
+    assert_eq!(gait, Gait::SettingOut(0.5));
+    assert!((walked - start.at(0.5)).abs() < 1e-6);
+    let (end, gait) = along(40.0, 40.0, 40.0, (Some(&start), Some(&stop)), 1.4);
+    assert!((end - 40.0).abs() < 1e-4, "it arrives: {end}");
+    assert_eq!(gait, Gait::Stopping(2.0));
+    // The loop ends on a whole number of loops where the stop begins.
+    let (_, gait) = along(38.0 - 1e-4, 40.0, 40.0, (Some(&start), Some(&stop)), 1.4);
+    let Gait::Striding { metres, since } = gait else {
+        panic!("striding before the stop: {gait:?}");
+    };
+    let loops = metres / 1.4;
+    assert!((loops - loops.round()).abs() < 1e-3, "{loops} loops");
+    assert!((since.expect("it set out") - 36.0).abs() < 1e-3);
+    // No jump anywhere, and never back.
+    let mut was = 0.0;
+    let mut t = 0.0;
+    while t <= 40.0 {
+        let (now, _) = along(t, 40.0, 40.0, (Some(&start), Some(&stop)), 1.4);
+        assert!(now >= was - 1e-5, "back at {t}");
+        assert!(
+            now - was < 1.25 * 1.2 / 60.0 + 1e-4,
+            "a jump at {t}: {was} to {now}"
+        );
+        was = now;
+        t += 1.0 / 60.0;
+    }
+    // A walk too short to make the time up in leaves the stop out, then both.
+    let (_, gait) = along(3.0, 6.0, 6.0, (Some(&start), Some(&stop)), 1.4);
+    assert!(
+        matches!(gait, Gait::Striding { .. } | Gait::SettingOut(_)),
+        "{gait:?}"
+    );
+    let (walked, gait) = along(1.0, 2.0, 2.0, (Some(&start), Some(&stop)), 1.4);
+    assert_eq!(gait, Gait::Even);
+    assert!((walked - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_walker_with_clips_of_setting_out_and_stopping_is_where_the_plan_says_at_any_time() {
+    let (start, stop) = gathers(1.2, 2.0);
+    let mut village = hamlet();
+    for resident in &mut village.residents {
+        resident.setting_out = Some(start.clone());
+        resident.stopping = Some(stop.clone());
+        resident.stride = 1.4;
+    }
+    let mut life = Life::new(village).expect("the hamlet is sound");
+    let mut ended = 0;
+    for resident in 0..6 {
+        let plan = life.plan_at(resident, life.time_of(1, 12.0));
+        for (number, step) in plan.steps.iter().enumerate() {
+            let StepKind::Go { walk, .. } = &step.kind else {
+                continue;
+            };
+            // It is where the plan says at both ends, whatever was asked before.
+            let first = life.moment(resident, step.start + 1e-3);
+            let last = life.moment(resident, step.end - 1e-3);
+            assert!(
+                first.at.distance(walk.at(0.0)) < 0.05,
+                "{resident} {number}"
+            );
+            assert!(
+                last.at.distance(walk.at(walk.length())) < 0.05,
+                "{resident} {number}"
+            );
+            if matches!(last.gait, Gait::Stopping(_)) {
+                ended += 1;
+            }
+        }
+    }
+    assert!(ended > 3, "walks come to a stand in their clip: {ended}");
 }

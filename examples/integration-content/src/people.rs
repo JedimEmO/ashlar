@@ -104,6 +104,16 @@ pub const GESTURES: [&str; 8] = [
     "nod", "point", "shrug", "beckon", "bow", "hand-up", "give", "take",
 ];
 
+/// The clips that set out from a stand into a walk and bring one to a stand, each cut from
+/// the take of its walk: a villager is given those of their own walk, and walks without
+/// where there is none. `walk` holds no stop in its take, and `stroll` no start.
+pub const WALK_ENDS: [&str; 4] = [
+    "walk-start",
+    "walk-elegant-start",
+    "walk-elegant-stop",
+    "stroll-stop",
+];
+
 /// The takes of work and of rest, which everybody is given too: anybody can be sent to
 /// the well, and anybody can sit down. The last four are played once, to sit down and
 /// get up and to pick a tool up and put it down.
@@ -176,6 +186,13 @@ impl Villager {
     #[must_use]
     pub fn takes(&self) -> Vec<&'static str> {
         let mut takes = vec![self.gait];
+        takes.extend(WALK_ENDS.into_iter().filter(|end| {
+            [
+                format!("{}-start", self.gait),
+                format!("{}-stop", self.gait),
+            ]
+            .contains(&(*end).to_owned())
+        }));
         if self.gait != RUN {
             takes.push(RUN);
         }
@@ -484,9 +501,11 @@ fn cook_close_ups(
 }
 
 /// Writes the village's file: the hamlet, with every villager walking and running at the
-/// speeds their own takes travel at on their body, read from its cooked file.
+/// speeds their own takes travel at on their body, and setting out and stopping as their
+/// own clips of those go, read from its cooked file.
 fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
     let mut paces = Vec::new();
+    let mut walks = Vec::new();
     for villager in &VILLAGERS {
         let file = assets.join(PEOPLE_DIR).join(body_file(villager.body));
         let bytes = fs::read(&file).with_context(|| file.display().to_string())?;
@@ -499,13 +518,26 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
                 .with_context(|| format!("{} has no clip `{take}`", villager.name))
         };
         paces.push((villager.name, [speed_of(villager.gait)?, speed_of(RUN)?]));
+        // How their walk sets out and stops, where they have clips of it, and how far one
+        // loop of it takes them.
+        let clip = |name: &str| body.clips.iter().find(|clip| clip.name == name);
+        let gather = |end: &str| {
+            clip(&format!("{}-{end}", villager.gait))
+                .filter(|clip| !clip.travel.is_empty())
+                .map(|clip| ashlar_people_life::Gather {
+                    seconds: clip.duration,
+                    metres: clip.travel.clone(),
+                })
+        };
+        let stride = clip(villager.gait).map_or(0.0, |clip| clip.duration * clip.speed);
+        walks.push((villager.name, stride, gather("start"), gather("stop")));
     }
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the settlement is a few hundred metres across"
     )]
     let lamps: Vec<[f32; 2]> = lamps.iter().map(|lamp| lamp.map(|v| v as f32)).collect();
-    let village = crate::village::village(
+    let mut village = crate::village::village(
         |name| {
             paces
                 .iter()
@@ -514,6 +546,15 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
         },
         &lamps,
     );
+    for resident in &mut village.residents {
+        if let Some((_, stride, start, stop)) =
+            walks.iter().find(|(name, ..)| *name == resident.name)
+        {
+            resident.stride = *stride;
+            resident.setting_out.clone_from(start);
+            resident.stopping.clone_from(stop);
+        }
+    }
     // Checked here, so a village that does not hold together stops the step and not the game.
     ashlar_people_life::Life::new(village.clone()).context("the hamlet's village")?;
     let text = ron::ser::to_string_pretty(&village, ron::ser::PrettyConfig::default())
@@ -987,10 +1028,11 @@ fn read_takes(source: &Path) -> Result<Vec<ReadTake>> {
     for name in names {
         let sidecar = fs::read(source.join(format!("motion/{name}.json")))
             .with_context(|| format!("the sidecar of the take `{name}`"))?;
-        let npz = fs::read(source.join(format!("motion/{name}.npz")))
-            .with_context(|| format!("the take `{name}`"))?;
         let take: Take = serde_json::from_slice(&sidecar)
             .with_context(|| format!("the sidecar of the take `{name}`"))?;
+        let cut_from = take.from.as_deref().unwrap_or(name);
+        let npz = fs::read(source.join(format!("motion/{cut_from}.npz")))
+            .with_context(|| format!("the take `{cut_from}`"))?;
         let motion =
             Motion::from_npz(&npz).with_context(|| format!("the take `{name}` did not read"))?;
         let mut hasher = blake3::Hasher::new();
@@ -1160,10 +1202,15 @@ mod tests {
     fn every_take_a_villager_is_given_is_in_the_repository() {
         for villager in &VILLAGERS {
             for take in villager.takes() {
-                for extension in ["npz", "json"] {
-                    let path = Path::new(SOURCE).join(format!("motion/{take}.{extension}"));
-                    assert!(path.exists(), "{} wants {}", villager.name, path.display());
-                }
+                let sidecar = Path::new(SOURCE).join(format!("motion/{take}.json"));
+                let read: Take =
+                    serde_json::from_slice(&fs::read(&sidecar).unwrap_or_else(|_| {
+                        panic!("{} wants {}", villager.name, sidecar.display())
+                    }))
+                    .expect("a sidecar");
+                let cut_from = read.from.as_deref().unwrap_or(take);
+                let path = Path::new(SOURCE).join(format!("motion/{cut_from}.npz"));
+                assert!(path.exists(), "{} wants {}", villager.name, path.display());
             }
         }
     }

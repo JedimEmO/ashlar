@@ -40,7 +40,7 @@ use glam::Vec2;
 pub use plan::{Plan, Step, StepKind};
 use plan::{Planner, day_of, end, scramble};
 pub use village::{
-    Activity, Place, Resident, Routine, Spot, Task, Tool, Village, VillageError, Where,
+    Activity, Gather, Place, Resident, Routine, Spot, Task, Tool, Village, VillageError, Where,
 };
 
 /// The longest a person takes to turn where they stand, seconds: to the way a spot
@@ -110,10 +110,104 @@ pub struct Moment {
     /// Seconds at the end of a stay they spend turning to the way they walk out. Nothing
     /// when they do not walk out, or are walking.
     pub turn_out: f32,
+    /// For one who is walking, which part of the walk they are in and how far into its
+    /// clip: see [`Gait`].
+    pub gait: Gait,
     /// Where on the ground the one they attend to stands, in company: whoever is
     /// speaking, or for the speaker the middle of the others. It goes over to the next
     /// speaker over [`HEED`] when the turn passes.
     pub heeds: Option<Vec2>,
+}
+
+/// Which part of a walk somebody is in, for a resident whose walk has a clip of setting
+/// out from a stand or of coming to one ([`Resident::setting_out`],
+/// [`Resident::stopping`]).
+///
+/// A walk that sets out from a stand opens with the clip of it, the body going as far as
+/// the clip goes; one that ends at a stand closes with the other; and between the two the
+/// walk's own loop is walked at whatever pace makes up the time the two take, so the walker
+/// arrives when the plan says. The loop is as far into its clip as the walker is into the
+/// stretch between, scaled to end on a whole number of loops where the stop begins, so
+/// the stop comes in where the loop is at its first pose. A walk too short to make the
+/// time up in at no more than a quarter over its pace leaves out the stop, then the start,
+/// then both.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Gait {
+    /// Not walking, or walking with neither: as far into the walk's loop as
+    /// [`Moment::walked`].
+    #[default]
+    Even,
+    /// Setting out: seconds into the clip of it.
+    SettingOut(f32),
+    /// Between the two: metres into the walk's loop, and the seconds since setting out
+    /// ended, when the walk set out from a stand with its clip.
+    Striding {
+        /// Metres into the loop.
+        metres: f32,
+        /// Seconds since setting out ended.
+        since: Option<f32>,
+    },
+    /// Coming to a stand: seconds into the clip of it.
+    Stopping(f32),
+}
+
+/// How much faster than their pace somebody walks the stretch between setting out and
+/// stopping, at most, to make up the time the two take.
+const MAKE_UP: f32 = 1.25;
+
+/// How far somebody is along a walk of `length` metres in `seconds`, `into` seconds in,
+/// and which part of it they are in, where it sets out with `start` and stops with `stop`,
+/// and their walk's loop is `stride` metres. See [`Gait`].
+#[must_use]
+pub fn along(
+    into: f32,
+    seconds: f32,
+    length: f32,
+    (start, stop): (Option<&Gather>, Option<&Gather>),
+    stride: f32,
+) -> (f32, Gait) {
+    let even = if seconds > 0.0 {
+        (into / seconds * length).min(length)
+    } else {
+        length
+    };
+    let pace = length / seconds.max(1e-3);
+    // The ends that fit: both, the start alone, the stop alone, or neither.
+    let fits = |start: Option<&Gather>, stop: Option<&Gather>| {
+        let (ts, ds) = start.map_or((0.0, 0.0), |gather| (gather.seconds, gather.length()));
+        let (te, de) = stop.map_or((0.0, 0.0), |gather| (gather.seconds, gather.length()));
+        let (middle_t, middle_l) = (seconds - ts - te, length - ds - de);
+        (middle_t > 0.5 && middle_l > 0.0 && middle_l / middle_t <= pace * MAKE_UP)
+            .then_some((ts, ds, te, de, middle_t, middle_l))
+    };
+    let chosen = [(start, stop), (start, None), (None, stop)]
+        .into_iter()
+        .filter(|(a, b)| a.is_some() || b.is_some())
+        .find_map(|(a, b)| fits(a, b).map(|fit| (a, b, fit)));
+    let Some((start, stop, (ts, ds, te, de, middle_t, middle_l))) = chosen else {
+        return (even, Gait::Even);
+    };
+    if let Some(gather) = start
+        && into < ts
+    {
+        return (gather.at(into), Gait::SettingOut(into));
+    }
+    if let Some(gather) = stop
+        && into >= seconds - te
+    {
+        let t = (into - (seconds - te)).min(te);
+        return (length - de + gather.at(t), Gait::Stopping(t));
+    }
+    let walked = ((into - ts) / middle_t).clamp(0.0, 1.0) * middle_l;
+    // With a stop to come, the loop is scaled to end on a whole number of loops there.
+    let metres = if stop.is_some() && stride > 0.0 {
+        let loops = (middle_l / stride).round().max(1.0);
+        walked * loops * stride / middle_l
+    } else {
+        walked
+    };
+    let since = start.map(|_| into - ts);
+    (ds + walked, Gait::Striding { metres, since })
 }
 
 /// Why somebody is out of their plan while a detour is open.
@@ -673,28 +767,9 @@ impl Life {
         let mut heeds = None;
         let (at, mut facing, doing, place, voice) = match &step.kind {
             StepKind::Go { walk, place, .. } => {
-                // A walk says how fast it is walked by how long it is given.
-                let pace = if step.seconds() > 0.0 {
-                    walk.length() / step.seconds()
-                } else {
-                    self.village.residents[resident].pace
-                };
-                let walked = (into * pace).min(walk.length());
                 return Moment {
-                    at: walk.at(walked),
-                    facing: walk.heading(walked),
-                    doing: Activity::Walk,
-                    seen: true,
-                    into,
-                    left,
                     before,
-                    place: *place,
-                    voice: Voice::Alone,
-                    walked,
-                    pace,
-                    turn_in: 0.0,
-                    turn_out: 0.0,
-                    heeds: None,
+                    ..self.on_the_way(resident, &plan, number, walk, *place, into)
                 };
             }
             StepKind::Held {
@@ -757,7 +832,61 @@ impl Life {
             pace: 0.0,
             turn_in,
             turn_out,
+            gait: Gait::Even,
             heeds,
+        }
+    }
+
+    /// Where `resident` is `into` seconds along `walk`, step `number` of `plan`, on their
+    /// way to the place `bound_for`. A walk says how fast it is walked by how long it is given. One that
+    /// is walked, not hurried, and that sets out from a stand or ends at one, opens and
+    /// closes with the walker's clips of those, as [`along`] says.
+    fn on_the_way(
+        &self,
+        resident: usize,
+        plan: &Plan,
+        number: usize,
+        walk: &Walk,
+        bound_for: u16,
+        into: f32,
+    ) -> Moment {
+        let step = &plan.steps[number];
+        let who = &self.village.residents[resident];
+        let seconds = step.seconds();
+        let pace = if seconds > 0.0 {
+            walk.length() / seconds
+        } else {
+            who.pace
+        };
+        let walking = pace <= who.pace * MAKE_UP;
+        let stands = |at: Option<usize>| {
+            walking
+                && at
+                    .and_then(|at| plan.steps.get(at))
+                    .is_none_or(|next| !matches!(next.kind, StepKind::Go { .. }))
+        };
+        let opening = who
+            .setting_out
+            .as_ref()
+            .filter(|_| stands(number.checked_sub(1)));
+        let closing = who.stopping.as_ref().filter(|_| stands(Some(number + 1)));
+        let (gone, gait) = along(into, seconds, walk.length(), (opening, closing), who.stride);
+        Moment {
+            at: walk.at(gone),
+            facing: walk.heading(gone),
+            doing: Activity::Walk,
+            seen: true,
+            into,
+            left: (seconds - into).max(0.0),
+            before: None,
+            place: bound_for,
+            voice: Voice::Alone,
+            walked: gone,
+            pace,
+            turn_in: 0.0,
+            turn_out: 0.0,
+            gait,
+            heeds: None,
         }
     }
 

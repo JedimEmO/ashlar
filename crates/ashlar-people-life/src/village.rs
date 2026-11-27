@@ -296,6 +296,55 @@ pub struct Resident {
     pub seed: u64,
     /// What their days are made of.
     pub routine: Routine,
+    /// Metres one loop of their walk takes them; nought where it is not known.
+    #[serde(default)]
+    pub stride: f32,
+    /// How their walk sets out from a stand, if they have a clip of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting_out: Option<Gather>,
+    /// How it comes to a stand, if they have a clip of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<Gather>,
+}
+
+/// How a walk sets out from a stand or comes to one: the clip that does it, as far as the
+/// plan needs it, how long it lasts and how far the body goes in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gather {
+    /// Seconds the clip lasts.
+    pub seconds: f32,
+    /// How far the body has gone at even steps through it, metres from the first, which
+    /// is nought, to the last, at `seconds`.
+    pub metres: Vec<f32>,
+}
+
+impl Gather {
+    /// How far it goes in all, metres.
+    #[must_use]
+    pub fn length(&self) -> f32 {
+        self.metres.last().copied().unwrap_or(0.0)
+    }
+
+    /// How far the body has gone `seconds` into it, held at its ends.
+    #[must_use]
+    pub fn at(&self, seconds: f32) -> f32 {
+        let steps = self.metres.len().saturating_sub(1);
+        if steps == 0 || self.seconds <= 0.0 {
+            return self.length();
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few hundred steps"
+        )]
+        let (at, lower) = {
+            let at = (seconds / self.seconds * steps as f32).clamp(0.0, steps as f32);
+            (at, at.floor() as usize)
+        };
+        let upper = (lower + 1).min(steps);
+        self.metres[lower] + (self.metres[upper] - self.metres[lower]) * at.fract()
+    }
 }
 
 /// A village: its places, the ways between them, and its people.

@@ -490,6 +490,10 @@ pub fn village(pace_of: impl Fn(&str) -> [f32; 2], lamps: &[[f32; 2]]) -> Villag
                 },
                 seed: villager.seed,
                 routine: routine(calling),
+                // Their walk's clips, which the content step reads from their cooked body.
+                stride: 0.0,
+                setting_out: None,
+                stopping: None,
             }
         })
         .collect();

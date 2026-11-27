@@ -166,6 +166,7 @@ fn body() -> CookedBody {
             bones: 2,
             rotations: vec![[0.0, 0.0, 0.0, 1.0]; 4],
             pelvis_offsets: vec![[0.0; 3]; 2],
+            travel: Vec::new(),
         }],
         distant: vec![
             far(Shown::Uncovered(rest), true, 0.0, 0, 0.5),

@@ -1,0 +1,17 @@
+{
+  "name": "stroll-stop",
+  "looped": false,
+  "window": [
+    6.5,
+    9.75
+  ],
+  "from": "stroll",
+  "travels": true,
+  "prompt": "A person strolls forward casually.",
+  "seed": 0,
+  "sample": 1,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-25"
+}

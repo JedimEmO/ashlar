@@ -527,6 +527,7 @@ pub fn clip_of(clip: &CookedClip) -> Option<Clip> {
         })
         .collect();
     Clip::new(clip.name.clone(), frames, clip.speed, clip.looped)
+        .map(|made| made.with_travel(clip.travel.clone()))
 }
 
 /// A clip as the file holds it.
@@ -547,6 +548,7 @@ pub fn cooked_clip(clip: &Clip) -> CookedClip {
             .iter()
             .map(|pose| pose.pelvis_offset.to_array())
             .collect(),
+        travel: clip.travel().to_vec(),
     }
 }
 
