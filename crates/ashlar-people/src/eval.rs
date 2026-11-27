@@ -578,6 +578,10 @@ fn generate(
     // 7. Compute smooth welded normals BEFORE repairing UV-seam triangles so normals
     //    stay 100% seamless across neck/back-of-head UV island boundaries.
     let mut normals = compute_smooth_normals(&new_positions, &indices);
+    // The skin as one surface, before the seams are cut: a shape's normals are worked out
+    // over it, as these are, and each vertex cut off a seam is the one it was cut from.
+    let welded = (indices.clone(), new_positions.len(), normals.clone());
+    let mut cut_from: Vec<u32> = (0..new_positions.len() as u32).collect();
 
     // Repair faces that reach across a UV seam (the hm08 neck, jaw and ear seams): give
     // each stray corner its own vertex on the island of the others, so no face draws
@@ -602,6 +606,7 @@ fn generate(
             new_joint_indices.push(new_joint_indices[orig]);
             new_joint_weights.push(new_joint_weights[orig]);
             new_to_old.push(new_to_old[orig]);
+            cut_from.push(cut_from[orig]);
             tri[slot] = dup_idx;
         }
     }
@@ -699,17 +704,20 @@ fn generate(
             }
         }
 
+        // Over the skin as one surface: worked out over the faces left after the seams are
+        // cut, a vertex on a seam has the faces of one side only, and its normal turns by
+        // up to the whole way round under any shape at all, however little it moves it.
         let normal_deltas = if any_hit {
-            let morphed_pos: Vec<Vec3> = new_positions
+            let (welded_indices, welded_count, welded_normals) = &welded;
+            let morphed_pos: Vec<Vec3> = new_positions[..*welded_count]
                 .iter()
                 .zip(&pos_deltas)
                 .map(|(&p, &d)| p + d)
                 .collect();
-            let morphed_normals = compute_smooth_normals(&morphed_pos, &indices);
-            morphed_normals
+            let morphed_normals = compute_smooth_normals(&morphed_pos, welded_indices);
+            cut_from
                 .iter()
-                .zip(&normals)
-                .map(|(&mn, &bn)| mn - bn)
+                .map(|&from| morphed_normals[from as usize] - welded_normals[from as usize])
                 .collect()
         } else {
             vec![Vec3::ZERO; new_positions.len()]
@@ -1610,6 +1618,65 @@ mod tests {
                 "tangent {tangent} lies along the normal"
             );
             assert!((tangent.truncate().length() - 1.0).abs() < 1e-3);
+        }
+    }
+
+    /// The pack the game cooks people from, where it has been made. It is not in the
+    /// repository; without it the tests that need its seams say so and pass.
+    fn canonical_pack() -> Option<BodyPack> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/people/canonical.bodypack");
+        match std::fs::read(path) {
+            Ok(bytes) => Some(crate::decode_body_pack(&bytes).expect("the pack decodes")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("no canonical.bodypack: run `ashlar-people-packer` to make one");
+                None
+            }
+            Err(err) => panic!("reading the pack: {err}"),
+        }
+    }
+
+    #[test]
+    fn a_shape_turns_the_normals_of_a_vertex_cut_off_a_seam_as_it_turns_its_twin() {
+        let Some(pack) = canonical_pack() else {
+            return;
+        };
+        let character = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("bakes");
+        let skin = &character.body_mesh;
+        let mut twins: std::collections::HashMap<[u32; 3], Vec<usize>> =
+            std::collections::HashMap::new();
+        for (vertex, position) in skin.positions.iter().enumerate() {
+            twins
+                .entry(position.to_array().map(f32::to_bits))
+                .or_default()
+                .push(vertex);
+        }
+        let cut: Vec<&Vec<usize>> = twins.values().filter(|twins| twins.len() > 1).collect();
+        assert!(cut.len() > 50, "the skin is cut along its seams");
+        for target in &skin.morph_targets {
+            for twins in &cut {
+                for &a in *twins {
+                    let gap = (target.normal_deltas[a] - target.normal_deltas[twins[0]]).length();
+                    assert!(gap < 1e-5, "{} turns two twins {gap} apart", target.name);
+                }
+            }
+        }
+        // A blink moves nothing below the eyes, so no normal there turns with it.
+        let blink = skin
+            .morph_targets
+            .iter()
+            .find(|target| target.name == "eyeBlinkLeft")
+            .expect("the pack blinks");
+        let eyes = character.eyes.expect("the pack has eyes")[0].center.y;
+        for (vertex, position) in skin.positions.iter().enumerate() {
+            if position.y < eyes - 0.06 {
+                let turned = blink.normal_deltas[vertex].length();
+                assert!(
+                    turned < 1e-5,
+                    "a blink turns a normal at {position} by {turned}"
+                );
+            }
         }
     }
 }

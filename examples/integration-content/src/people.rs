@@ -353,7 +353,14 @@ fn cook_close_ups(
     let key_of = |villager: &Villager| {
         let body = villager.body_of();
         blake3::Hasher::new()
-            .update(format!("{HEAD_VERSION} {:?}", ashlar_people_bake::DISTANT_LEVELS).as_bytes())
+            .update(
+                format!(
+                    "{HEAD_VERSION} {} {:?}",
+                    ashlar_people_bake::COOK_REVISION,
+                    ashlar_people_bake::DISTANT_LEVELS
+                )
+                .as_bytes(),
+            )
             .update(pack_hash.as_bytes())
             .update(
                 format!(
@@ -573,10 +580,11 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
     let detail = PeopleDetail::STREET;
     let takes = read_takes(source)?;
     let pack_hash = blake3::hash(&pack_bytes);
-    // The levels past street detail are in every key, so a change to how far they are cut
-    // down cooks everybody again.
+    // The cook's revision and the levels past street detail are in every key, so a change
+    // to what the cook writes or to how far the levels are cut down cooks everybody again.
     let versions = format!(
-        "{BODY_VERSION} {HEAD_VERSION} {GARMENT_VERSION} {PERSON_VERSION} {:?}",
+        "{BODY_VERSION} {HEAD_VERSION} {GARMENT_VERSION} {PERSON_VERSION} {} {:?}",
+        ashlar_people_bake::COOK_REVISION,
         ashlar_people_bake::DISTANT_LEVELS
     );
 

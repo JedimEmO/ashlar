@@ -564,6 +564,14 @@ fn piece_of(whole: &CookedMesh, triangles: &[[u32; 3]], shapes: bool) -> CookedM
     }
 }
 
+/// The revision of what the cook writes into files whose layout has not changed. A cache
+/// of cooked people keys on it beside the files' versions, so a cook that writes other
+/// shapes or materials into the same layout is cooked again.
+///
+/// Revision 1 turns a shape's normals over the skin as one surface, where they were turned
+/// over it cut along its seams.
+pub const COOK_REVISION: u32 = 1;
+
 /// How far off a part of that name is still worth a draw, in metres, or `None` for a
 /// part that is drawn at any distance.
 ///
