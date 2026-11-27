@@ -151,7 +151,8 @@ pub fn title(villager: &Villager) -> String {
 
 /// The ground a person stands on is the walker's: the terrain, or the floor where there
 /// is one, a doorstep, a porch, a hall. It is known only near the player, and further
-/// off a person is not drawn.
+/// off a person is not drawn. A bench is not a floor: one who gets up from it does not
+/// step up onto its seat or its legs on their way.
 impl Footing for Collisions {
     fn height(&self, at: Vec2, doing: Activity) -> Option<f32> {
         let earth = self.0.ground_at(at.x, at.y)?;
@@ -159,7 +160,12 @@ impl Footing for Collisions {
         if doing == Activity::Sit {
             return Some(earth);
         }
-        Some(self.0.floor_near(at.x, at.y, earth).unwrap_or(earth))
+        let bench = |(instance, _): &(String, String)| instance.contains("bench");
+        Some(
+            self.0
+                .floor_near_but(at.x, at.y, earth, &bench)
+                .unwrap_or(earth),
+        )
     }
 }
 

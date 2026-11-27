@@ -697,7 +697,34 @@ impl CollisionWorld {
             .map(|hit| hit.point.y)
     }
 
+    /// The same, through every element `skip` names by its instance and its own name:
+    /// a floor a person stands on, where a bench is one they do not step up onto.
+    #[must_use]
+    pub fn floor_near_but(
+        &self,
+        x: f32,
+        z: f32,
+        near: f32,
+        skip: &dyn Fn(&(String, String)) -> bool,
+    ) -> Option<f32> {
+        let from = Vec3::new(x, near + 1.2, z);
+        self.cast_through(from, Vec3::NEG_Y, 1.6, false, Some(skip))
+            .map(|hit| hit.point.y)
+    }
+
     fn cast(&self, from: Vec3, direction: Vec3, max: f32, moving: bool) -> Option<RayHit> {
+        self.cast_through(from, direction, max, moving, None)
+    }
+
+    /// A ray, through every element `skip` names.
+    fn cast_through(
+        &self,
+        from: Vec3,
+        direction: Vec3,
+        max: f32,
+        moving: bool,
+        skip: Option<&dyn Fn(&(String, String)) -> bool>,
+    ) -> Option<RayHit> {
         let direction = direction.normalize_or_zero();
         if direction == Vec3::ZERO || max.is_nan() || max <= 0.0 || !from.is_finite() {
             return None;
@@ -733,7 +760,10 @@ impl CollisionWorld {
             }
         };
         for index in self.indices_near(segment) {
-            if let Some(placed) = self.shapes[index].as_ref() {
+            if let Some(placed) = self.shapes[index].as_ref().filter(|placed| {
+                skip.zip(placed.element.as_ref())
+                    .is_none_or(|(skip, element)| !skip(element))
+            }) {
                 meet(
                     &placed.shape,
                     placed.bounds,
