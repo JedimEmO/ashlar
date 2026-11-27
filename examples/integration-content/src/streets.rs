@@ -111,12 +111,19 @@ fn work_take(doing: ashlar_people_life::Activity) -> Option<&'static str> {
 /// as `Clip::far_hand` finds it on a person: the head of a tool for two hands lies past
 /// that hand, in the hands and on the ground alike.
 fn works_right(doing: ashlar_people_life::Activity) -> bool {
+    work_take(doing).is_none_or(works_right_in)
+}
+
+/// Whether the take called `take` works furthest from the chest with the right hand, as
+/// `Clip::far_hand` finds it on a person.
+///
+/// # Panics
+///
+/// When the take is not in the repository.
+pub(crate) fn works_right_in(take: &'static str) -> bool {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
     static READ: OnceLock<Mutex<BTreeMap<&'static str, bool>>> = OnceLock::new();
-    let Some(take) = work_take(doing) else {
-        return true;
-    };
     let mut read = READ
         .get_or_init(Mutex::default)
         .lock()

@@ -14,6 +14,9 @@
 //! the watch's cloak over them; the cloak is cut once for the body they share, and the
 //! game puts it on them in a storm.
 //!
+//! The station's crew are cooked the same way into `station/people`: eight of them on five
+//! bodies, each with a head of their own, in the station's uniforms ([`CREW`], [`STATION`]).
+//!
 //! Making a person needs the body pack, which is built from upstream data by
 //! `ashlar-people-packer pack-anny` and is not in the repository. Without it the step
 //! cooks no people and says so, and the game runs with an empty street.
@@ -139,6 +142,18 @@ pub const WORK: [&str; 13] = [
 /// The take everybody runs in, when it rains.
 pub const RUN: &str = "jog";
 
+/// The takes of a station's work, which the crew are given beside the village's: typing at
+/// a console, working a panel, reading a pad, looking something over above the head,
+/// crouching to a panel in the deck, and tending a rack of plants.
+pub const STATION_WORK: [&str; 6] = [
+    "console",
+    "panel",
+    "read-pad",
+    "inspect-up",
+    "crouch-panel",
+    "tend-rack",
+];
+
 /// Who lives in the settlement. The seeds were picked for a street with some dyed cloth
 /// in it: madder, woad, moss and weld beside the undyed.
 pub const VILLAGERS: [Villager; 11] = [
@@ -154,6 +169,66 @@ pub const VILLAGERS: [Villager; 11] = [
     villager("field-hand", 52, Role::Farmer, "stroll", &[]).on("green-farmer"),
     villager("night-guard", 23, Role::Guard, "walk", &[]).on("road-guard"),
 ];
+
+/// The station's crew: eight people on five bodies, each with a head of their own. The two
+/// officers share a body, as do the engineer and the reactor technician, and the botanist
+/// and the medic. The seeds were picked for a crew of different builds, ages and
+/// colouring, three men and five women.
+pub const CREW: [Villager; 8] = [
+    villager("officer", 5, Role::Officer, "walk", &STATION_WORK),
+    villager(
+        "night-officer",
+        9,
+        Role::Officer,
+        "walk-elegant",
+        &STATION_WORK,
+    )
+    .on("officer"),
+    villager("engineer", 16, Role::Engineer, "walk", &STATION_WORK),
+    villager(
+        "reactor-tech",
+        13,
+        Role::Technician,
+        "stroll",
+        &STATION_WORK,
+    )
+    .on("engineer"),
+    villager(
+        "botanist",
+        12,
+        Role::Botanist,
+        "walk-elegant",
+        &STATION_WORK,
+    ),
+    villager("medic", 12, Role::Medic, "walk", &STATION_WORK).on("botanist"),
+    villager("cook", 14, Role::Cook, "stroll", &STATION_WORK),
+    villager("dock-hand", 2, Role::DockHand, "walk", &STATION_WORK),
+];
+
+/// Whom a cook makes and where it writes them.
+#[derive(Clone, Copy, Debug)]
+pub struct Cast {
+    /// Who.
+    pub villagers: &'static [Villager],
+    /// Where their files go, under the game's assets.
+    pub dir: &'static str,
+    /// Where the copy with block-compressed maps goes.
+    pub bc_dir: &'static str,
+}
+
+/// The settlement's people.
+pub const HAMLET: Cast = Cast {
+    villagers: &VILLAGERS,
+    dir: PEOPLE_DIR,
+    bc_dir: PEOPLE_BC_DIR,
+};
+
+/// The station's crew.
+pub const STATION: Cast = Cast {
+    villagers: &CREW,
+    dir: "station/people",
+    bc_dir: "station/people-bc",
+};
 
 const fn villager(
     name: &'static str,
@@ -222,6 +297,7 @@ impl Villager {
     pub fn body_of(&self) -> &'static Self {
         VILLAGERS
             .iter()
+            .chain(&CREW)
             .find(|villager| villager.name == self.body)
             .unwrap_or_else(|| panic!("no villager is called {}", self.body))
     }
@@ -269,10 +345,10 @@ impl Villager {
     }
 }
 
-/// A body and everybody who has it.
-fn bodies() -> Vec<(&'static Villager, Vec<&'static Villager>)> {
+/// A body and everybody of `cast` who has it.
+fn bodies(cast: &Cast) -> Vec<(&'static Villager, Vec<&'static Villager>)> {
     let mut bodies: Vec<(&Villager, Vec<&Villager>)> = Vec::new();
-    for villager in &VILLAGERS {
+    for villager in cast.villagers {
         let body = villager.body_of();
         if let Some((_, on)) = bodies.iter_mut().find(|(known, _)| known.name == body.name) {
             on.push(villager);
@@ -331,7 +407,7 @@ pub fn cook(
     threads: usize,
     lamps: &[[f64; 2]],
 ) -> Result<CookedPeople> {
-    let mut cooked = cook_files(assets, source, threads)?;
+    let mut cooked = cook_files(&HAMLET, assets, source, threads)?;
     if cooked.skipped.is_none() {
         write_village(assets, lamps)?;
         cook_close_ups(assets, source, threads, &mut cooked)?;
@@ -506,11 +582,21 @@ fn cook_close_ups(
 /// Writes the village's file: the hamlet, with every villager walking and running at the
 /// speeds their own takes travel at on their body, and setting out and stopping as their
 /// own clips of those go, read from its cooked file.
-fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
-    let mut paces = Vec::new();
+/// How each of `cast` walks, read from their cooked body: their walk's and their run's
+/// speed, how far one loop of the walk takes them, and how it sets out and stops where they
+/// have clips of that.
+type Walks = Vec<(
+    &'static str,
+    [f32; 2],
+    f32,
+    Option<ashlar_people_life::Gather>,
+    Option<ashlar_people_life::Gather>,
+)>;
+
+fn walks_of(assets: &Path, cast: &Cast) -> Result<Walks> {
     let mut walks = Vec::new();
-    for villager in &VILLAGERS {
-        let file = assets.join(PEOPLE_DIR).join(body_file(villager.body));
+    for villager in cast.villagers {
+        let file = assets.join(cast.dir).join(body_file(villager.body));
         let bytes = fs::read(&file).with_context(|| file.display().to_string())?;
         let body = CookedBody::from_bytes(&bytes).with_context(|| file.display().to_string())?;
         let speed_of = |take: &str| {
@@ -520,9 +606,7 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
                 .map(|clip| clip.speed)
                 .with_context(|| format!("{} has no clip `{take}`", villager.name))
         };
-        paces.push((villager.name, [speed_of(villager.gait)?, speed_of(RUN)?]));
-        // How their walk sets out and stops, where they have clips of it, and how far one
-        // loop of it takes them.
+        let pace = [speed_of(villager.gait)?, speed_of(RUN)?];
         let clip = |name: &str| body.clips.iter().find(|clip| clip.name == name);
         let gather = |end: &str| {
             clip(&format!("{}-{end}", villager.gait))
@@ -533,8 +617,68 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
                 })
         };
         let stride = clip(villager.gait).map_or(0.0, |clip| clip.duration * clip.speed);
-        walks.push((villager.name, stride, gather("start"), gather("stop")));
+        walks.push((villager.name, pace, stride, gather("start"), gather("stop")));
     }
+    Ok(walks)
+}
+
+/// Puts each resident's walk, as [`walks_of`] read it, into `village`.
+fn walk_residents(village: &mut ashlar_people_life::Village, walks: &Walks) {
+    for resident in &mut village.residents {
+        if let Some((_, _, stride, start, stop)) =
+            walks.iter().find(|(name, ..)| *name == resident.name)
+        {
+            resident.stride = *stride;
+            resident.setting_out.clone_from(start);
+            resident.stopping.clone_from(stop);
+        }
+    }
+}
+
+/// Cooks the station's crew into `assets`, as [`cook`] cooks the hamlet's, and writes the
+/// station's village beside them, its places and ways read from `sections`.
+///
+/// # Errors
+///
+/// As [`cook`], or a village that does not hold together.
+pub fn cook_station(
+    assets: &Path,
+    source: &Path,
+    threads: usize,
+    sections: &[crate::station::Section],
+) -> Result<CookedPeople> {
+    let cooked = cook_files(&STATION, assets, source, threads)?;
+    if cooked.skipped.is_none() {
+        let walks = walks_of(assets, &STATION)?;
+        let mut village = crate::station::village::village(
+            sections,
+            |name| {
+                walks
+                    .iter()
+                    .find(|(known, ..)| *known == name)
+                    .map_or([1.2, 0.0], |(_, pace, ..)| *pace)
+            },
+            |name| {
+                CREW.iter()
+                    .find(|villager| villager.name == name)
+                    .map_or(0, |villager| villager.seed)
+            },
+        )?;
+        walk_residents(&mut village, &walks);
+        ashlar_people_life::Life::new(village.clone()).context("the station's village")?;
+        let text = ron::ser::to_string_pretty(&village, ron::ser::PrettyConfig::default())
+            .context("the village did not write")?;
+        fs::write(assets.join(crate::station::village::VILLAGE_FILE), text)?;
+    }
+    Ok(cooked)
+}
+
+fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
+    let walks = walks_of(assets, &HAMLET)?;
+    let paces: Vec<(&str, [f32; 2])> = walks
+        .iter()
+        .map(|(name, pace, ..)| (*name, *pace))
+        .collect();
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the settlement is a few hundred metres across"
@@ -549,15 +693,7 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
         },
         &lamps,
     );
-    for resident in &mut village.residents {
-        if let Some((_, stride, start, stop)) =
-            walks.iter().find(|(name, ..)| *name == resident.name)
-        {
-            resident.stride = *stride;
-            resident.setting_out.clone_from(start);
-            resident.stopping.clone_from(stop);
-        }
-    }
+    walk_residents(&mut village, &walks);
     // Checked here, so a village that does not hold together stops the step and not the game.
     ashlar_people_life::Life::new(village.clone()).context("the hamlet's village")?;
     let text = ron::ser::to_string_pretty(&village, ron::ser::PrettyConfig::default())
@@ -619,7 +755,7 @@ enum Job<'a> {
     clippy::too_many_lines,
     reason = "one pass over the keys, the cook and the files"
 )]
-fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
+fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
     let pack_path = source.join("canonical.bodypack");
     let Ok(pack_bytes) = fs::read(&pack_path) else {
         return Ok(CookedPeople {
@@ -630,14 +766,14 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
             ..CookedPeople::default()
         });
     };
-    let directory = assets.join(PEOPLE_DIR);
+    let directory = assets.join(cast.dir);
     fs::create_dir_all(&directory)?;
-    let bc_directory = cfg!(feature = "bc").then(|| assets.join(PEOPLE_BC_DIR));
+    let bc_directory = cfg!(feature = "bc").then(|| assets.join(cast.bc_dir));
     if let Some(bc_directory) = &bc_directory {
         fs::create_dir_all(bc_directory)?;
     }
     let detail = PeopleDetail::STREET;
-    let takes = read_takes(source)?;
+    let takes = read_takes(cast, source)?;
     let pack_hash = blake3::hash(&pack_bytes);
     // The cook's revision and the levels past street detail are in every key, so a change
     // to what the cook writes or to how far the levels are cut down cooks everybody again.
@@ -647,7 +783,7 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
         ashlar_people_bake::DISTANT_LEVELS
     );
 
-    let bodies = bodies();
+    let bodies = bodies(cast);
     let body_takes = |on: &[&Villager]| -> Vec<&'static str> {
         let mut names: Vec<&str> = on.iter().flat_map(|villager| villager.takes()).collect();
         names.sort_unstable();
@@ -747,7 +883,7 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
             jobs.push(Job::Body(owner, on.as_slice()));
         }
     }
-    for villager in &VILLAGERS {
+    for villager in cast.villagers {
         let name = head_file(villager.name);
         let key_file = directory.join(format!("{name}.key"));
         if there(&name)
@@ -758,7 +894,7 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
             jobs.push(Job::Head(villager));
         }
     }
-    for villager in &VILLAGERS {
+    for villager in cast.villagers {
         let key_file = directory.join(format!("{}.key", villager.name));
         let kept = fs::read_to_string(&key_file).is_ok_and(|found| found == clothes_key(villager))
             && recipes_of(villager)
@@ -949,7 +1085,7 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
 
     // Every file the recipes name, each counted once, and none that no recipe names.
     let mut named = BTreeSet::new();
-    for villager in &VILLAGERS {
+    for villager in cast.villagers {
         named.extend(recipes_of(villager));
         named.insert(body_file(villager.body));
         named.insert(head_file(villager.name));
@@ -967,7 +1103,7 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
             let stale = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| stale(name, &named));
+                .is_some_and(|name| stale(name, &named, cast));
             if stale {
                 fs::remove_file(&path)?;
             }
@@ -979,7 +1115,7 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
 /// Whether `name` is a file of the people's this step wrote and no recipe names any more:
 /// a body, a head, a garment or a recipe nobody has, or the key of one; or the key of the
 /// clothes of somebody who no longer lives here.
-fn stale(name: &str, named: &BTreeSet<String>) -> bool {
+fn stale(name: &str, named: &BTreeSet<String>, cast: &Cast) -> bool {
     let cooked = [
         BODY_EXTENSION,
         HEAD_EXTENSION,
@@ -996,7 +1132,7 @@ fn stale(name: &str, named: &BTreeSet<String>) -> bool {
         if of_kind(keyed) {
             return !named.contains(keyed);
         }
-        return !VILLAGERS.iter().any(|villager| villager.name == keyed);
+        return !cast.villagers.iter().any(|villager| villager.name == keyed);
     }
     of_kind(name) && !named.contains(name)
 }
@@ -1021,9 +1157,9 @@ fn write_file(
 /// the two files it was read from.
 type ReadTake = (&'static str, Retarget, Motion, blake3::Hash);
 
-/// Reads every take a villager is given, each once.
-fn read_takes(source: &Path) -> Result<Vec<ReadTake>> {
-    let mut names: Vec<&str> = VILLAGERS.iter().flat_map(Villager::takes).collect();
+/// Reads every take a villager of `cast` is given, each once.
+fn read_takes(cast: &Cast, source: &Path) -> Result<Vec<ReadTake>> {
+    let mut names: Vec<&str> = cast.villagers.iter().flat_map(Villager::takes).collect();
     names.sort_unstable();
     names.dedup();
     let mut takes = Vec::new();
@@ -1166,7 +1302,7 @@ mod tests {
                 "a body of their own"
             );
         }
-        let shared: Vec<_> = bodies()
+        let shared: Vec<_> = bodies(&HAMLET)
             .into_iter()
             .filter(|(_, on)| on.len() > 1)
             .map(|(owner, on)| (owner.name, on.iter().map(|v| v.name).collect::<Vec<_>>()))
@@ -1178,7 +1314,7 @@ mod tests {
                 ("green-farmer", vec!["green-farmer", "field-hand"]),
             ]
         );
-        for (_, on) in bodies() {
+        for (_, on) in bodies(&HAMLET).into_iter().chain(bodies(&STATION)) {
             assert!(
                 on.iter()
                     .all(|villager| villager.on_watch() == on[0].on_watch())
@@ -1188,11 +1324,11 @@ mod tests {
 
     #[test]
     fn every_villager_has_a_name_of_their_own_and_a_stand_to_fall_back_on() {
-        let mut names: Vec<&str> = VILLAGERS.iter().map(|v| v.name).collect();
+        let mut names: Vec<&str> = VILLAGERS.iter().chain(&CREW).map(|v| v.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), VILLAGERS.len());
-        for villager in &VILLAGERS {
+        assert_eq!(names.len(), VILLAGERS.len() + CREW.len());
+        for villager in VILLAGERS.iter().chain(&CREW) {
             assert!(
                 villager.takes().contains(&"idle"),
                 "{} cannot stand",
@@ -1203,7 +1339,7 @@ mod tests {
 
     #[test]
     fn every_take_a_villager_is_given_is_in_the_repository() {
-        for villager in &VILLAGERS {
+        for villager in VILLAGERS.iter().chain(&CREW) {
             for take in villager.takes() {
                 let sidecar = Path::new(SOURCE).join(format!("motion/{take}.json"));
                 let read: Take =
@@ -1225,17 +1361,23 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(
-            stale("night-guard.body", &named),
+            stale("night-guard.body", &named, &HAMLET),
             "he moved to his brother's"
         );
-        assert!(stale("night-guard.body.key", &named));
-        assert!(!stale("road-guard.body", &named));
-        assert!(!stale("road-guard.body.key", &named));
-        assert!(!stale("night-guard.head.key", &named));
-        assert!(!stale("night-guard.key", &named), "his clothes' key");
-        assert!(stale("nobody.key", &named));
-        assert!(stale("road-guard.torso.0a1b2c3d.garment", &named));
-        assert!(!stale("hamlet.village.ron", &named), "not a person's");
+        assert!(stale("night-guard.body.key", &named, &HAMLET));
+        assert!(!stale("road-guard.body", &named, &HAMLET));
+        assert!(!stale("road-guard.body.key", &named, &HAMLET));
+        assert!(!stale("night-guard.head.key", &named, &HAMLET));
+        assert!(
+            !stale("night-guard.key", &named, &HAMLET),
+            "his clothes' key"
+        );
+        assert!(stale("nobody.key", &named, &HAMLET));
+        assert!(stale("road-guard.torso.0a1b2c3d.garment", &named, &HAMLET));
+        assert!(
+            !stale("hamlet.village.ron", &named, &HAMLET),
+            "not a person's"
+        );
     }
 
     #[test]

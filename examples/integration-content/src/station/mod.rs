@@ -31,6 +31,8 @@ pub mod exterior;
 pub mod hab;
 pub mod hull;
 pub mod palette;
+pub mod tools;
+pub mod village;
 pub mod works;
 
 /// Where the station's files go, under the game's assets.
@@ -130,7 +132,7 @@ pub fn neighbour_built(id: &str, side: usize) -> Result<bool> {
 }
 
 /// The built sections, west to east, with seals where a neighbour is
-/// missing.
+/// missing, and the crew's tools laid in them.
 ///
 /// # Errors
 ///
@@ -147,6 +149,11 @@ pub fn sections() -> Result<Vec<Section>> {
     if let Some(section) = bridge::build()? {
         out.push(section);
     }
+    // The crew's tools lie where their work is done, which the crew's village says.
+    let (_, _, _, mut places) = village::places(&out)?;
+    village::tool_spots(&mut places)?;
+    let laid = tools::placements(&places, &out)?;
+    tools::lay(&mut out, &laid)?;
     Ok(out)
 }
 
@@ -201,7 +208,9 @@ pub fn disposition(placement: &Placement, meta: &ThingMeta) -> Disposition {
     let _ = meta;
     match placement.family.as_str() {
         "scifi:locker" | "scifi:cargo-case" | "scifi:crate" | "scifi:mug" | "scifi:tray"
-        | "scifi:slate" | "scifi:cartridge" | "scifi:tool" => Disposition::Instanced,
+        | "scifi:slate" | "scifi:cartridge" | "scifi:tool" | "scifi:hand-tool" => {
+            Disposition::Instanced
+        }
         _ => Disposition::Merged,
     }
 }

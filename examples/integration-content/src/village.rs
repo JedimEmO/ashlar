@@ -504,6 +504,7 @@ pub fn village(pace_of: impl Fn(&str) -> [f32; 2], lamps: &[[f32; 2]]) -> Villag
         narrows: NARROWS.to_vec(),
         places,
         residents,
+        keep_right: None,
     }
 }
 

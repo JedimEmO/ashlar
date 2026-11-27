@@ -895,3 +895,131 @@ fn station_jump() {
         high.join("\n")
     );
 }
+
+// -------------------------------------------------------------- the crew
+
+/// A person's half width at the hips and shoulders, metres: how far either side of the
+/// line they walk a wall or a fitting has to be.
+const HALF_WIDTH: f32 = 0.2;
+
+/// Whether a person walking from `a` to `b` meets anything that stands still: rays along
+/// the line at the shin, the hip and the chest, down its middle and at either side.
+fn blocked(world: &CollisionWorld, a: Vec2, b: Vec2) -> Option<(f32, f32)> {
+    let along = b - a;
+    let length = along.length();
+    if length < 1e-3 {
+        return None;
+    }
+    let side = Vec2::new(-along.y, along.x) / length;
+    for height in [0.25, 0.9, 1.45] {
+        for offset in [-HALF_WIDTH, 0.0, HALF_WIDTH] {
+            let from = a + side * offset;
+            let start = Vec3::new(from.x, height, from.y);
+            let direction = Vec3::new(along.x, 0.0, along.y) / length;
+            if let Some(hit) = world.cast_ray(start, direction, length) {
+                return Some((height, hit.distance));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+#[ignore = "cooks the station; run in release with `just slice-check`"]
+fn the_crew_walk_no_way_through_a_wall_or_a_fitting() {
+    use integration_content::station::village;
+    let village = village::village(sections(), |_| [1.2, 2.6], |_| 0).expect("the crew's village");
+    // Every door open but the airlock's inner one: nobody of the crew goes through it.
+    let world = &worlds()[&Doors::Outer];
+    let node = |n: u16| Vec2::from(village.nodes[usize::from(n)]);
+    let mut faults = Vec::new();
+    for (k, at) in village.nodes.iter().enumerate() {
+        if room_at(Vec2::from(*at)).is_none() && !village.narrows.contains(&(k as u16)) {
+            faults.push(format!("node {k} at {at:?} stands in no room"));
+        }
+    }
+    for [a, b] in &village.ways {
+        if let Some((height, at)) = blocked(world, node(*a), node(*b)) {
+            faults.push(format!(
+                "the way {a}-{b} from {} to {} meets something {at:.2} m along at {height} m",
+                node(*a),
+                node(*b)
+            ));
+        }
+    }
+    for place in &village.places {
+        for (k, spot) in place.spots.iter().enumerate() {
+            let at = Vec2::from(spot.at);
+            if room_at(at).is_none() {
+                faults.push(format!("{} spot {k} at {at} stands in no room", place.name));
+            }
+            let by = node(spot.node.unwrap_or(place.node));
+            if let Some((height, along)) = blocked(world, by, at) {
+                faults.push(format!(
+                    "{} spot {k}: the walk from {by} to {at} meets something {along:.2} m along at {height} m",
+                    place.name
+                ));
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[test]
+#[ignore = "cooks the station; run in release with `just slice-check`"]
+fn nobody_of_the_crew_walks_through_a_wall_or_a_fitting_in_a_week() {
+    use ashlar_people_life::{Activity, Life};
+    use integration_content::station::village;
+    let village = village::village(sections(), |_| [1.3, 2.6], |name| name.len() as u64)
+        .expect("the crew's village");
+    let world = &worlds()[&Doors::Outer];
+    let mut life = Life::new(village).expect("the crew's village holds together");
+    let mut faults = Vec::new();
+    for resident in 0..life.village().residents.len() {
+        let name = life.village().residents[resident].name.clone();
+        let start = life.time_of(1, 0.0);
+        let mut last: Option<(Vec2, bool)> = None;
+        // Every half second of a week, where the plan has them, and the line from the
+        // half second before.
+        for step in 0..(7 * 24 * 60 * 2) {
+            let time = start + f64::from(step) * 0.5;
+            let moment = life.moment(resident, time);
+            let at = moment.at;
+            let seen = moment.seen && moment.doing != Activity::Sleep;
+            if let Some((before, was_seen)) = last
+                && seen
+                && was_seen
+                && let Some((height, along)) = blocked(world, before, at)
+            {
+                faults.push(format!(
+                    "{name} at {:.2} h goes from {before} to {at} through something {along:.2} m along at {height} m",
+                    life.hour_at(time)
+                ));
+            }
+            last = Some((at, seen));
+        }
+    }
+    // One fault for each metre of the station where it happens.
+    let mut seen = BTreeSet::new();
+    faults.retain(|fault| {
+        let key: String = fault
+            .split(" goes from [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .map(|at| {
+                at.split(", ")
+                    .filter_map(|v| v.parse::<f32>().ok())
+                    .map(|v| format!("{v:.0}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        seen.insert(key)
+    });
+    assert!(
+        faults.is_empty(),
+        "{} faults:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
+}

@@ -36,8 +36,9 @@
 //! whole step when one stands in none. `--threads N` bakes and cooks on N
 //! threads in place of three, so `--threads 1` cooks one structure at a time.
 //!
-//! `integration-content diary [DAY] [--at HOUR]` prints what the village's people do
-//! on a day, or where each of them is at an hour, from the village's file.
+//! `integration-content diary [DAY] [--at HOUR] [--place station]` prints what the
+//! village's people, or the station's crew, do on a day, or where each of them is at an
+//! hour, from the village's file.
 //!
 //! `integration-content populated` writes nothing into the game's assets: it
 //! prints how full each room and yard is, what `just populated` shows (see
@@ -342,6 +343,19 @@ fn station_step(
         cooked.bound.len(),
         megabytes(cooked.material_bytes)
     );
+    let people_started = Instant::now();
+    let sections = station::sections()?;
+    let people = integration_content::people::cook_station(
+        Path::new(ASSETS),
+        Path::new(integration_content::people::SOURCE),
+        threads,
+        &sections,
+    )?;
+    say_people(
+        &people,
+        integration_content::people::STATION,
+        people_started,
+    );
     println!(
         "station step: {:.1?} ({})",
         started.elapsed(),
@@ -350,15 +364,51 @@ fn station_step(
     Ok(())
 }
 
-/// `integration-content diary [DAY] [--at HOUR]`: what the village's people do on a day,
-/// read from the village's file as the game reads it. With `--at`, where each of them is
-/// at that hour and what they are about.
+/// Says what a cook of people wrote.
+fn say_people(
+    people: &integration_content::people::CookedPeople,
+    cast: integration_content::people::Cast,
+    started: Instant,
+) {
+    match &people.skipped {
+        Some(why) => println!("no people: {why}"),
+        None => println!(
+            "people: {} files written and {} bodies and wardrobes kept under {}, {:.1} MB, {:.1?}",
+            people.written.len(),
+            people.kept,
+            cast.dir,
+            megabytes(people.bytes),
+            started.elapsed()
+        ),
+    }
+    if people.bc_bytes > 0 {
+        println!(
+            "and with BC7 maps under {}, {:.1} MB",
+            cast.bc_dir,
+            megabytes(people.bc_bytes)
+        );
+    }
+}
+
+/// `integration-content diary [DAY] [--at HOUR] [--place station]`: what the village's
+/// people do on a day, read from the village's file as the game reads it. With `--at`,
+/// where each of them is at that hour and what they are about. With `--place station`,
+/// the station's crew.
 fn diary(mut arguments: impl Iterator<Item = String>) -> Result<()> {
     use ashlar_people_life::{Life, Village};
     let mut day = 1_u32;
     let mut at = None;
+    let mut file_name = integration_content::village::VILLAGE_FILE;
     while let Some(argument) = arguments.next() {
-        if argument == "--at" {
+        if argument == "--place" {
+            file_name = match arguments.next().as_deref() {
+                Some("station") => integration_content::station::village::VILLAGE_FILE,
+                Some("settlement") => integration_content::village::VILLAGE_FILE,
+                other => {
+                    bail!("there is no place {other:?}; the places are settlement and station")
+                }
+            };
+        } else if argument == "--at" {
             at = Some(
                 arguments
                     .next()
@@ -369,7 +419,7 @@ fn diary(mut arguments: impl Iterator<Item = String>) -> Result<()> {
             day = argument.parse().context("the day is a number, from 1")?;
         }
     }
-    let file = Path::new(ASSETS).join(integration_content::village::VILLAGE_FILE);
+    let file = Path::new(ASSETS).join(file_name);
     let text = std::fs::read_to_string(&file)
         .with_context(|| format!("{}; run the content step first", file.display()))?;
     let village: Village = ron::from_str(&text).context("the village's file")?;
@@ -408,24 +458,7 @@ fn cook_people(threads: usize, lamps: &[[f64; 2]]) -> Result<()> {
         threads,
         lamps,
     )?;
-    match &people.skipped {
-        Some(why) => println!("no people: {why}"),
-        None => println!(
-            "people: {} files written and {} bodies and wardrobes kept under {}, {:.1} MB, {:.1?}",
-            people.written.len(),
-            people.kept,
-            integration_content::people::PEOPLE_DIR,
-            megabytes(people.bytes),
-            people_started.elapsed()
-        ),
-    }
-    if people.bc_bytes > 0 {
-        println!(
-            "and with BC7 maps under {}, {:.1} MB",
-            integration_content::people::PEOPLE_BC_DIR,
-            megabytes(people.bc_bytes)
-        );
-    }
+    say_people(&people, integration_content::people::HAMLET, people_started);
     if let Some(seconds) = people.close_workshop {
         println!("the workshop for close-ups took {seconds:.1} s to set up");
     }
