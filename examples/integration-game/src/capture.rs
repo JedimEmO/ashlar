@@ -864,6 +864,10 @@ pub enum Mode {
         /// [`ghost_ceiling`] when `None`.
         ceiling: Option<usize>,
     },
+    /// The shot run on at a fixed step once it has settled, with the day and
+    /// the particles running, and every few frames written: see
+    /// [`crate::film`].
+    Film,
 }
 
 /// Frames a camera with a temporal resolve settles for before a still: eight
@@ -1272,6 +1276,9 @@ pub struct Captures {
     came: usize,
     /// A timing's GPU spans, milliseconds a frame, by path.
     spans: BTreeMap<String, Vec<f64>>,
+    /// A film's frames asked for, and how many of them are written.
+    film_asked: usize,
+    film_saved: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Captures {
@@ -1305,6 +1312,8 @@ impl Captures {
             last: None,
             came: 0,
             spans: BTreeMap::new(),
+            film_asked: 0,
+            film_saved: Arc::default(),
         }
     }
 
@@ -1606,6 +1615,9 @@ struct Clocks<'w> {
     time: ResMut<'w, Time<Virtual>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
     people: Option<Res<'w, crate::people::PeopleDrawn>>,
+    film: Option<Res<'w, crate::film::Film>>,
+    filming: Option<ResMut<'w, crate::film::Filming>>,
+    strategy: ResMut<'w, bevy::time::TimeUpdateStrategy>,
 }
 
 /// What a capture rewinds and moves: the frame count, the temporal
@@ -1767,10 +1779,13 @@ fn capture(
         return;
     }
     captures.frames += 1;
+    // A film once started runs on whatever comes into view or loads.
+    let filming = *mode == Mode::Film && captures.measure_from.is_some();
     // A storm part of the way in is held there; the weather would otherwise
-    // go on coming in.
+    // go on coming in. A film lets it.
     if let Some(level) = shot.storm_level
         && (weather.level - level).abs() > 1e-4
+        && !filming
     {
         weather.level = level;
     }
@@ -1778,7 +1793,7 @@ fn capture(
         .iter()
         .all(|player| player.landing.is_none() && player.walker.grounded);
     let compiled = pipelines.0.load(Ordering::Relaxed);
-    if captures.frames > GIVE_UP {
+    if captures.frames > GIVE_UP && !filming {
         let feet: Vec<Vec3> = players.iter().map(|p| p.walker.feet).collect();
         error!(
             "gave up on shot {} after {GIVE_UP} frames: {:?}, standing {standing} at {feet:?}, \
@@ -1788,7 +1803,7 @@ fn capture(
         exit.write(AppExit::error());
         return;
     }
-    if !(loading.ready && standing && compiled) {
+    if !(filming || (loading.ready && standing && compiled)) {
         if captures.measure_from.is_some() {
             // A measurement interrupted: start it again at the shot's hour.
             day.hour = shot.hour;
@@ -1875,6 +1890,16 @@ fn capture(
             time_shot(&mut captures, &mut clocks, (&shot, out, *air, lens));
             return;
         }
+        Mode::Film => {
+            film_shot(
+                &mut commands,
+                &mut captures,
+                (&mut clocks, &mut day, &mut weather),
+                target.as_deref(),
+                &path,
+            );
+            return;
+        }
     }
     captures.taking = true;
     if let Some(player) = players.iter().next() {
@@ -1955,6 +1980,81 @@ fn append(list: &Path, line: &str) {
     {
         let _ = writeln!(file, "{line}");
     }
+}
+
+/// One frame of a settled shot's film; see [`Mode::Film`]. The frames go
+/// beside `path`, into its directory, as `f<frame>.png`.
+fn film_shot(
+    commands: &mut Commands,
+    captures: &mut Captures,
+    (clocks, day, weather): (&mut Clocks, &mut DayCycle, &mut Weather),
+    target: Option<&RenderTo>,
+    path: &Path,
+) {
+    let plan = clocks.film.as_deref().cloned().unwrap_or_default();
+    let dir = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+    let Some(from) = captures.measure_from else {
+        // The first frame after the settle: run the clocks at the film's step.
+        *clocks.strategy = bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f32(plan.step),
+        );
+        if let Some(clock) = clocks.clock.as_mut() {
+            clock.run();
+        }
+        day.running = true;
+        if let Some(storm) = plan.storm {
+            weather.storm = storm;
+        }
+        let _ = std::fs::remove_file(dir.join("film.txt"));
+        captures.measure_from = Some(captures.settled);
+        captures.film_asked = 0;
+        captures.film_saved.store(0, Ordering::Relaxed);
+        if let Some(filming) = clocks.filming.as_mut() {
+            filming.dir = Some(dir);
+            filming.frame = Some(0);
+        }
+        return;
+    };
+    let frame = captures.settled - from - 1;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few thousand frames"
+    )]
+    let frames = (plan.seconds / plan.step).round() as u32;
+    if frame <= frames {
+        // The frame the film's log writes next is the one after this.
+        if let Some(filming) = clocks.filming.as_mut() {
+            filming.frame = Some(frame + 1);
+        }
+        if frame.is_multiple_of(plan.every.max(1)) {
+            let screenshot = target.map_or_else(Screenshot::primary_window, |target| {
+                Screenshot::image(target.0.clone())
+            });
+            let saved = captures.film_saved.clone();
+            commands
+                .spawn(screenshot)
+                .observe(save_to_disk(dir.join(format!("f{frame:05}.png"))))
+                .observe(move |_: On<ScreenshotCaptured>| {
+                    saved.fetch_add(1, Ordering::Relaxed);
+                });
+            captures.film_asked += 1;
+        }
+        return;
+    }
+    if let Some(filming) = clocks.filming.as_mut() {
+        filming.frame = None;
+    }
+    if captures.film_saved.load(Ordering::Relaxed) < captures.film_asked {
+        return;
+    }
+    info!(
+        "film: {} frames of {frames} into {}",
+        captures.film_asked,
+        path.parent()
+            .map_or_else(String::new, |dir| dir.display().to_string())
+    );
+    captures.advance();
 }
 
 /// One frame of a settled shot's flicker check; see [`Mode::Flicker`].

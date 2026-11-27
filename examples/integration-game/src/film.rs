@@ -1,0 +1,305 @@
+//! Films: a shot run on at a fixed step, every few frames written, so what moves can be
+//! looked at frame by frame.
+//!
+//! A still shows where people stand and what clips into what. It cannot show a pop, a
+//! foot that slides or a frame where somebody is drawn in no pose at all: those are
+//! between frames. `--film <dir>` takes the shot a still would, waits for it as a still
+//! does, and then runs the game on at a fixed step of `--film-step` seconds (a sixtieth
+//! by default) with the day running, writing every `--film-every`th frame (6 by default)
+//! for `--film-for` seconds (3 by default) into `<dir>/f<frame>.png`. The frames are the
+//! game's own sequence, so a crossfade, a turn or a change of clothes is filmed as it
+//! plays and not as separate launches held at each time. A scene held with `--scene-at`
+//! plays on from that time when the film starts.
+//!
+//! `--film-storm 1` brings a storm in as the film starts and `--film-storm 0` sends one
+//! away; `--storm-level L` holds the shot's storm that far in until then.
+//!
+//! `--film-dolly VX,VY,VZ` moves the camera at that speed, world metres a second, from
+//! where the shot put it, for a level of detail met at a walking pace.
+//!
+//! `--film-player T,X,Z` puts the player at world `[X, Z]` `T` seconds into the film,
+//! to stand in a walker's way and then step out of it.
+//!
+//! `--film-feet free` leaves everybody's feet where their clips have them, unheld, to
+//! set a film beside the same one with them held.
+//!
+//! `--film-follow NAME@DX,DY,DZ[,LOOK]` keeps the camera at that offset from the
+//! person called `NAME`, in world axes, looking at their feet `LOOK` metres up (0.9 by
+//! default), so the ground moves under them and a foot that slides can be seen against
+//! it.
+//!
+//! Each frame of the film writes a line into `<dir>/film.txt` with where the camera is,
+//! and one for every person spawned: their name, where their feet are, which way they face, the
+//! clip they are in and how far, the clip they are leaving and how far that has gone,
+//! their level of detail, whether they are posed and whether they are drawn, and where
+//! their ankles and the balls of their feet are, left then right.
+
+use std::{fmt::Write as _, io::Write as _, path::PathBuf};
+
+use ashlar_people_bevy::{PersonAnimation, PersonLevel, Posed};
+use bevy::{prelude::*, transform::TransformSystems};
+
+use crate::SliceCamera;
+
+/// What `--film` takes. See the module's documentation.
+#[derive(Resource, Clone, Debug, PartialEq)]
+pub struct Film {
+    /// Seconds filmed.
+    pub seconds: f32,
+    /// Every how many frames one is written.
+    pub every: u32,
+    /// Seconds a frame.
+    pub step: f32,
+    /// Who the camera follows, if anybody.
+    pub follow: Option<Follow>,
+    /// A storm brought in, or sent away, as the film starts.
+    pub storm: Option<bool>,
+    /// How fast the camera moves while the film runs, world metres a second.
+    pub dolly: Option<Vec3>,
+    /// Seconds into the film the player steps to world `[x, z]`, out of a walker's way.
+    pub player: Option<(f32, [f32; 2])>,
+    /// Whether the feet are left where the clips have them, for a film to set beside one
+    /// with them held.
+    pub free_feet: bool,
+}
+
+impl Default for Film {
+    fn default() -> Self {
+        Self {
+            seconds: 3.0,
+            every: 6,
+            step: 1.0 / 60.0,
+            follow: None,
+            storm: None,
+            dolly: None,
+            player: None,
+            free_feet: false,
+        }
+    }
+}
+
+/// A person the camera keeps to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Follow {
+    /// Their name.
+    pub name: String,
+    /// Where the camera is from their feet, world axes, metres.
+    pub offset: Vec3,
+    /// How high above their feet it looks, metres.
+    pub look: f32,
+}
+
+impl Follow {
+    /// `NAME@DX,DY,DZ[,LOOK]`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (name, numbers) = text.split_once('@')?;
+        let numbers: Vec<f32> = numbers
+            .split(',')
+            .map(|v| v.trim().parse().ok())
+            .collect::<Option<_>>()?;
+        let (offset, look) = match numbers.as_slice() {
+            [x, y, z] => (Vec3::new(*x, *y, *z), 0.9),
+            [x, y, z, look] => (Vec3::new(*x, *y, *z), *look),
+            _ => return None,
+        };
+        Some(Self {
+            name: name.to_owned(),
+            offset,
+            look,
+        })
+    }
+}
+
+/// The film being taken: its directory and the frame being run, from 0 on the first frame
+/// run at the fixed step. `None` before it starts and after it ends.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filming {
+    /// Where its frames go.
+    pub dir: Option<PathBuf>,
+    /// The frame it is at.
+    pub frame: Option<u32>,
+}
+
+/// The film's systems: the camera that follows, and the film's log.
+pub fn plugin(app: &mut App) {
+    app.init_resource::<Filming>()
+        .add_systems(Update, (step_aside, free_feet))
+        .add_systems(
+            PostUpdate,
+            (
+                follow.before(TransformSystems::Propagate),
+                log.after(TransformSystems::Propagate),
+            ),
+        );
+}
+
+/// Takes the lock off everybody's feet, for a film with `--film-feet free`.
+fn free_feet(
+    film: Option<Res<Film>>,
+    mut commands: Commands,
+    people: Query<Entity, Added<ashlar_people_bevy::PersonFeet>>,
+) {
+    if film.is_none_or(|film| !film.free_feet) {
+        return;
+    }
+    for person in &people {
+        commands
+            .entity(person)
+            .remove::<ashlar_people_bevy::PersonFeet>();
+    }
+}
+
+/// Puts the player where the film says, when it says.
+fn step_aside(
+    film: Option<Res<Film>>,
+    filming: Res<Filming>,
+    mut players: Query<&mut crate::colliders::Player>,
+) {
+    let (Some(film), Some(frame)) = (film, filming.frame) else {
+        return;
+    };
+    let Some((at, [x, z])) = film.player else {
+        return;
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few thousand frames"
+    )]
+    let when = (at / film.step).round() as u32;
+    if frame != when {
+        return;
+    }
+    for mut player in &mut players {
+        let (yaw, pitch) = (player.walker.yaw, player.walker.pitch);
+        player.place([x, z], yaw, pitch, 0.5);
+    }
+}
+
+/// Keeps the camera at its offset from the person it follows, or moves it by the dolly.
+fn follow(
+    film: Option<Res<Film>>,
+    filming: Res<Filming>,
+    people: Query<(&Name, &Transform), Without<SliceCamera>>,
+    mut cameras: Query<&mut Transform, With<SliceCamera>>,
+    mut from: Local<Option<Transform>>,
+) {
+    let Some(film) = film else {
+        return;
+    };
+    if let Some(dolly) = film.dolly {
+        let Some(frame) = filming.frame else {
+            *from = None;
+            return;
+        };
+        for mut camera in &mut cameras {
+            let start = *from.get_or_insert(*camera);
+            #[expect(clippy::cast_precision_loss, reason = "a few thousand frames")]
+            let moved = dolly * film.step * frame as f32;
+            *camera = Transform {
+                translation: start.translation + moved,
+                ..start
+            };
+        }
+        return;
+    }
+    let Some(follow) = film.follow.as_ref() else {
+        return;
+    };
+    let feet = people
+        .iter()
+        .find(|(name, _)| name.as_str() == follow.name)
+        .map(|(_, transform)| transform.translation);
+    let Some(feet) = feet else {
+        return;
+    };
+    let eye = feet + follow.offset;
+    let target = feet + Vec3::Y * follow.look;
+    for mut camera in &mut cameras {
+        *camera = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+    }
+}
+
+/// A line a person a frame, into `film.txt`.
+#[allow(clippy::type_complexity, reason = "a Bevy query")]
+fn log(
+    filming: Res<Filming>,
+    time: Res<Time>,
+    cameras: Query<&GlobalTransform, With<SliceCamera>>,
+    people: Query<(
+        &Name,
+        &GlobalTransform,
+        Option<&PersonAnimation>,
+        Option<&PersonLevel>,
+        Option<&Posed>,
+        Option<&InheritedVisibility>,
+        Option<&ashlar_people_bevy::AshlarPerson>,
+    )>,
+    joints: Query<&GlobalTransform>,
+) {
+    let (Some(dir), Some(frame)) = (&filming.dir, filming.frame) else {
+        return;
+    };
+    let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
+        return;
+    };
+    let mut lines = format!(
+        "{frame} {:.4} camera {:.3} {:.3} {:.3}\n",
+        time.elapsed_secs(),
+        eye.x,
+        eye.y,
+        eye.z
+    );
+    for (name, place, animation, level, posed, shown, person) in &people {
+        let Some(animation) = animation else {
+            continue;
+        };
+        let feet = place.translation();
+        let (_, rotation, _) = place.to_scale_rotation_translation();
+        let facing = rotation * Vec3::Z;
+        let leaving = animation
+            .leaving
+            .as_ref()
+            .map_or_else(String::new, |leaving| {
+                format!(
+                    " leaving {} {:.3} {:.3}",
+                    leaving.clip, leaving.time, leaving.progress
+                )
+            });
+        // The ankles and the balls of the feet, where the skeleton has them.
+        let bones = ["foot_l", "ball_l", "foot_r", "ball_r"].map(|bone| {
+            person
+                .and_then(|person| person.bone_entities.get(bone))
+                .and_then(|joint| joints.get(*joint).ok())
+                .map_or(Vec3::NAN, GlobalTransform::translation)
+        });
+        let mut soles = String::new();
+        for at in bones {
+            let _ = write!(soles, " {:.4} {:.4} {:.4}", at.x, at.y, at.z);
+        }
+        let _ = writeln!(
+            lines,
+            "{frame} {:.4} {name} feet {:.3} {:.3} {:.3} facing {:.3} {:.3} clip {} {:.3}{leaving} \
+             level {:?} posed {} shown {} soles{soles}",
+            time.elapsed_secs(),
+            feet.x,
+            feet.y,
+            feet.z,
+            facing.x,
+            facing.z,
+            animation.clip.as_deref().unwrap_or("-"),
+            animation.time,
+            level.copied().unwrap_or_default(),
+            posed.is_none_or(|posed| posed.0),
+            shown.is_none_or(|shown| shown.get()),
+        );
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("film.txt"))
+    {
+        let _ = file.write_all(lines.as_bytes());
+    }
+}

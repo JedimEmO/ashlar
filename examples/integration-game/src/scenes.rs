@@ -113,7 +113,7 @@ pub fn plugin(app: &mut App) {
             Update,
             (
                 mark_camera,
-                (call_scene, skip_scene, hold_player)
+                (call_scene, skip_scene, play_on_film, hold_player)
                     .chain()
                     .before(ashlar_people_bevy::DrivePeople::Write),
                 (show_lines, hear, note_close_ups, note_cuts)
@@ -251,6 +251,25 @@ fn skip_scene(
         && let Ok(mut play) = scenes.get_mut(scene)
     {
         play.skip();
+    }
+}
+
+/// A scene held at a time for a film plays on from it when the film starts.
+fn play_on_film(
+    filming: Option<Res<crate::film::Filming>>,
+    playing: Res<Playing>,
+    mut scenes: Query<&mut ScenePlay>,
+) {
+    let Some(filming) = filming else {
+        return;
+    };
+    if !filming.is_changed() || filming.frame != Some(0) {
+        return;
+    }
+    if let Some(mut play) = playing.scene.and_then(|scene| scenes.get_mut(scene).ok())
+        && play.paused()
+    {
+        play.resume();
     }
 }
 

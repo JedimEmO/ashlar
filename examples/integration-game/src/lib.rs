@@ -61,6 +61,7 @@ pub mod capture;
 pub mod colliders;
 pub mod crowd;
 pub mod doors;
+pub mod film;
 pub mod fixtures;
 pub mod hud;
 pub mod landmarks;
@@ -142,6 +143,12 @@ pub struct Options {
     /// `--scene NAME`: a scene played as the game starts, `--scene-at SECONDS` held at
     /// that time, and `--no-close-ups` with everybody's own head.
     pub scene: Option<crate::scenes::SceneAsked>,
+    /// `--film <dir>`: the shot run on at a fixed step once it is ready, every few frames
+    /// written into the directory. See [`film`].
+    pub film: Option<PathBuf>,
+    /// How long it is filmed, how often a frame is written, the step, and who the camera
+    /// follows.
+    pub film_plan: film::Film,
 }
 
 /// Which parts of the lens a run draws: `--lens all` (the default), `--lens
@@ -282,6 +289,8 @@ impl Default for Options {
             levels: None,
             near: None,
             scene: None,
+            film: None,
+            film_plan: film::Film::default(),
         }
     }
 }
@@ -297,6 +306,7 @@ impl Options {
             || self.flicker.is_some()
             || self.time.is_some()
             || self.ghost.is_some()
+            || self.film.is_some()
     }
 
     /// The look the run starts in: [`Options::look`], or `plain` for a
@@ -321,6 +331,8 @@ impl Options {
             }
         } else if self.ghost.is_some() {
             capture::Mode::Ghost { ceiling: None }
+        } else if self.film.is_some() {
+            capture::Mode::Film
         } else if let Some(directory) = &self.time {
             capture::Mode::Time {
                 out: directory.join("time.jsonl"),
@@ -385,7 +397,18 @@ impl Options {
                 })
                 .collect();
         }
-        let measured = self.flicker.as_ref().or(self.time.as_ref());
+        if let Some(directory) = &self.film
+            && self.tour.is_none()
+            && self.shots.is_empty()
+        {
+            // A film of the shot placed by hand, or of the spawn.
+            return vec![(self.placed_shot(), directory.join("film.png"))];
+        }
+        let measured = self
+            .flicker
+            .as_ref()
+            .or(self.time.as_ref())
+            .or(self.film.as_ref());
         if let (Some(directory), None, true, Some(shot)) =
             (measured, &self.tour, self.shots.is_empty(), &self.shot)
         {

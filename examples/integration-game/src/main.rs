@@ -94,6 +94,7 @@ fn options() -> Options {
 
     let mut options = Options::default();
     let mut shot: Option<Shot> = None;
+    let mut film: Option<integration_game::film::Film> = None;
     let mut arguments = std::env::args().skip(1);
     let number = |value: Option<String>| value.and_then(|v| v.parse::<f32>().ok());
     while let Some(argument) = arguments.next() {
@@ -116,6 +117,40 @@ fn options() -> Options {
                 options.flicker_ceiling = arguments.next().and_then(|v| v.parse().ok());
             }
             "--time" => options.time = arguments.next().map(PathBuf::from),
+            "--film" => options.film = arguments.next().map(PathBuf::from),
+            "--film-for" | "--film-every" | "--film-step" | "--film-follow" | "--film-storm"
+            | "--film-dolly" | "--film-player" | "--film-feet" => {
+                let film = film.get_or_insert_with(integration_game::film::Film::default);
+                let value = arguments.next();
+                match argument.as_str() {
+                    "--film-for" => film.seconds = number(value).unwrap_or(film.seconds),
+                    "--film-step" => film.step = number(value).unwrap_or(film.step),
+                    "--film-storm" => film.storm = Some(value.as_deref() == Some("1")),
+                    "--film-feet" => film.free_feet = value.as_deref() == Some("free"),
+                    "--film-dolly" | "--film-player" => {
+                        let v: Vec<f32> = value
+                            .unwrap_or_default()
+                            .split(',')
+                            .filter_map(|v| v.trim().parse().ok())
+                            .collect();
+                        if let [x, y, z] = v.as_slice() {
+                            if argument == "--film-dolly" {
+                                film.dolly = Some(Vec3::new(*x, *y, *z));
+                            } else {
+                                film.player = Some((*x, [*y, *z]));
+                            }
+                        }
+                    }
+                    "--film-every" => {
+                        film.every = value.and_then(|v| v.parse().ok()).unwrap_or(film.every);
+                    }
+                    _ => {
+                        film.follow = value
+                            .as_deref()
+                            .and_then(integration_game::film::Follow::parse);
+                    }
+                }
+            }
             "--crowd" => {
                 options.crowd = arguments.next().and_then(|n| n.parse().ok()).unwrap_or(0);
             }
@@ -219,6 +254,14 @@ fn options() -> Options {
                     shot.storm = storm;
                 }
             }
+            "--storm-level" => {
+                let level = number(arguments.next());
+                custom(&mut shot);
+                if let Some(shot) = shot.as_mut() {
+                    shot.storm_level = level;
+                    shot.storm = level.is_some_and(|level| level >= 0.5);
+                }
+            }
             "--doors" => {
                 let doors = match arguments.next().as_deref() {
                     Some("open") => Some(Doors::Open),
@@ -248,6 +291,9 @@ fn options() -> Options {
         }
     }
     options.shot = shot;
+    if let Some(film) = film {
+        options.film_plan = film;
+    }
     options
 }
 
@@ -669,6 +715,10 @@ fn main() -> AppExit {
     }
     if let Some(scene) = options.scene.clone() {
         app.insert_resource(scene);
+    }
+    if options.film.is_some() {
+        app.insert_resource(options.film_plan.clone())
+            .add_plugins(integration_game::film::plugin);
     }
     if let Some(level) = options.levels {
         app.insert_resource(integration_game::people::only_at(level));
