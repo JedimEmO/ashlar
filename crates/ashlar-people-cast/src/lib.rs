@@ -5,12 +5,18 @@
 //! that suits their age, clothes cut for what they do, dyed from a palette of cloth a
 //! village could own, and a way of walking that follows from their years and their build.
 //!
+//! The roles of [`Role::CREW`] are a station's: they wear a work suit in a department's
+//! colour, with a harness, a coat or a jacket over it by what they do, and come from
+//! anywhere.
+//!
 //! The same seed and role always give the same person.
 
 use ashlar_people::{BeardStyle, CharacterSpec};
 use ashlar_people_anim::Gait;
 use ashlar_people_skin::HairStyle;
-use ashlar_people_wardrobe::{BootPattern, BrimHatPattern, CloakStyle, OutfitPreset, WardrobeSpec};
+use ashlar_people_wardrobe::{
+    BootPattern, BrimHatPattern, CloakStyle, MetalKind, OutfitPreset, WardrobeSpec,
+};
 use serde::{Deserialize, Serialize};
 
 /// What a person does, which decides what they wear and roughly who they are.
@@ -28,10 +34,26 @@ pub enum Role {
     Traveller,
     /// Old enough to be listened to: a robe.
     Elder,
+    /// Has the watch on a station's bridge: a duty jacket over the suit, in command's colour.
+    Officer,
+    /// Keeps a station's machines going: the suit in engineering's colour, a harness and a
+    /// tool belt.
+    Engineer,
+    /// Watches a station's reactor: as the engineer, with work gloves.
+    Technician,
+    /// Grows a station's food: a coat over the suit, in the sciences' colour.
+    Botanist,
+    /// Sees to a station's crew when they are hurt: as the botanist.
+    Medic,
+    /// Feeds a station: the suit in services' colour.
+    Cook,
+    /// Works a station's dock: the suit in services' colour, a harness, a tool belt and
+    /// gloves.
+    DockHand,
 }
 
 impl Role {
-    /// Every role.
+    /// Every role of the village.
     pub const ALL: [Self; 6] = [
         Self::Farmer,
         Self::Villager,
@@ -40,6 +62,62 @@ impl Role {
         Self::Traveller,
         Self::Elder,
     ];
+
+    /// Every role of a station's crew.
+    pub const CREW: [Self; 7] = [
+        Self::Officer,
+        Self::Engineer,
+        Self::Technician,
+        Self::Botanist,
+        Self::Medic,
+        Self::Cook,
+        Self::DockHand,
+    ];
+
+    /// Whether the role is a station's.
+    #[must_use]
+    pub fn is_crew(self) -> bool {
+        Self::CREW.contains(&self)
+    }
+
+    /// The department a crew role belongs to, which is the colour of their yoke, collar and
+    /// cuffs; `None` for a village role.
+    #[must_use]
+    pub const fn department(self) -> Option<Department> {
+        match self {
+            Self::Officer => Some(Department::Command),
+            Self::Engineer | Self::Technician => Some(Department::Engineering),
+            Self::Botanist | Self::Medic => Some(Department::Sciences),
+            Self::Cook | Self::DockHand => Some(Department::Services),
+            _ => None,
+        }
+    }
+}
+
+/// A station's departments, each with one colour, few enough to tell apart at ten metres.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Department {
+    /// The bridge: a cobalt blue.
+    Command,
+    /// The machines: a safety orange.
+    Engineering,
+    /// The growing and the healing: a green.
+    Sciences,
+    /// The galley, the stores and the dock: a yellow.
+    Services,
+}
+
+impl Department {
+    /// The department's colour, linear RGB.
+    #[must_use]
+    pub const fn colour(self) -> [f32; 3] {
+        match self {
+            Self::Command => [0.030, 0.075, 0.250],
+            Self::Engineering => [0.46, 0.105, 0.012],
+            Self::Sciences => [0.022, 0.175, 0.105],
+            Self::Services => [0.44, 0.33, 0.025],
+        }
+    }
 }
 
 /// One person: everything needed to build, dress and move them.
@@ -94,6 +172,9 @@ impl Person {
     /// Makes the person a seed and a role describe.
     #[must_use]
     pub fn cast(seed: u64, role: Role) -> Self {
+        if role.is_crew() {
+            return crew(seed, role);
+        }
         let mut dice = Dice::new(seed, role);
         let mut spec = CharacterSpec::random(seed);
 
@@ -159,6 +240,121 @@ impl Person {
             gait,
         }
     }
+}
+
+/// The suits a station issues: slates and greys.
+const SUITS: [[f32; 3]; 4] = [
+    [0.050, 0.056, 0.064], // slate
+    [0.038, 0.040, 0.045], // charcoal
+    [0.068, 0.070, 0.068], // mid grey
+    [0.046, 0.052, 0.044], // grey-green
+];
+
+/// A coat over the suit: off-whites.
+const COATS: [[f32; 3]; 2] = [[0.62, 0.63, 0.61], [0.55, 0.58, 0.59]];
+
+/// One of a station's crew. A crew comes from anywhere, so the ancestry is drawn evenly,
+/// and their years are a working life's.
+fn crew(seed: u64, role: Role) -> Person {
+    let mut dice = Dice::new(seed, role);
+    let mut spec = CharacterSpec::random(seed);
+    let feminine = spec.phenotype.sex > 0.0;
+    let strength = 0.62 + 0.33 * dice.unit();
+    spec.phenotype.sex = if feminine { strength } else { -strength };
+    spec.phenotype.height_m =
+        (if feminine { 1.65 } else { 1.78 } + 0.16 * dice.spread()).clamp(1.50, 1.96);
+    let (youngest, oldest) = match role {
+        Role::Officer => (34.0, 58.0),
+        Role::Technician | Role::DockHand => (22.0, 45.0),
+        _ => (26.0, 56.0),
+    };
+    spec.phenotype.age = youngest + (oldest - youngest) * dice.unit();
+    spec.phenotype.muscle = match role {
+        Role::DockHand | Role::Engineer | Role::Technician => 0.2 + 0.5 * dice.unit(),
+        _ => -0.15 + 0.5 * dice.unit(),
+    };
+    spec.phenotype.weight = 0.5 * dice.spread();
+    let mix = [dice.unit(), dice.unit(), dice.unit()].map(|v| v * v + 0.02);
+    let total: f32 = mix.iter().sum();
+    spec.phenotype.ancestry = mix.map(|v| v / total);
+    let ancestry = spec.phenotype.ancestry;
+    spec.appearance.melanin =
+        (ancestry[1] * 0.80 + ancestry[2] * 0.38 + ancestry[0] * 0.16 + 0.12 * dice.spread())
+            .clamp(0.06, 0.92);
+    // Nobody here works out of doors.
+    spec.appearance.skin_roughness = (0.42 + 0.004 * (spec.phenotype.age - 20.0)).clamp(0.40, 0.60);
+    spec.appearance.eye_color = EYES[dice.pick(EYES.len())];
+    let darkest = if spec.appearance.melanin > 0.4 {
+        2
+    } else {
+        HAIR.len()
+    };
+    let pigment = HAIR[dice.pick(darkest)];
+    let grey = ((spec.phenotype.age - 42.0) / 26.0).clamp(0.0, 1.0) * (0.4 + 0.6 * dice.unit());
+    spec.appearance.hair_color = mix_colour(pigment, [0.42, 0.41, 0.40], grey);
+    spec.appearance.beard = if feminine {
+        BeardStyle::CleanShaven
+    } else {
+        [
+            BeardStyle::CleanShaven,
+            BeardStyle::CleanShaven,
+            BeardStyle::LightStubble,
+            BeardStyle::HeavyStubble,
+            BeardStyle::ShortBeard,
+        ][dice.pick(5)]
+    };
+    // Kept short or kept up: hair a helmet's ring or a console's lamp does not catch.
+    let hair = if feminine {
+        [
+            HairStyle::LowBun,
+            HairStyle::HighPonytail,
+            HairStyle::SidePartBob,
+            HairStyle::LowBun,
+        ][dice.pick(4)]
+    } else if spec.phenotype.age > 40.0 && dice.unit() < 0.3 {
+        HairStyle::Bald
+    } else {
+        [
+            HairStyle::ShortCrop,
+            HairStyle::ShortCrop,
+            HairStyle::SweptMedium,
+        ][dice.pick(3)]
+    };
+    let preset = match role {
+        Role::Officer => OutfitPreset::CrewDutyJacket,
+        Role::Engineer | Role::Technician | Role::DockHand => OutfitPreset::CrewHarness,
+        Role::Botanist | Role::Medic => OutfitPreset::CrewLabCoat,
+        _ => OutfitPreset::CrewJumpsuit,
+    };
+    let mut wardrobe = preset.build();
+    if let Some(department) = role.department() {
+        wardrobe.trim_color = department.colour();
+    }
+    wardrobe.primary_dye = SUITS[dice.pick(SUITS.len())];
+    if preset == OutfitPreset::CrewLabCoat {
+        wardrobe.cloak_dye = COATS[dice.pick(COATS.len())];
+    }
+    wardrobe.metal = MetalKind::ForgedSteel;
+    wardrobe.wear = match role {
+        Role::Engineer | Role::Technician | Role::DockHand => 0.25 + 0.25 * dice.unit(),
+        _ => 0.06 + 0.12 * dice.unit(),
+    };
+    // Only the engineers and the dock wear gloves; the engineer works bare-handed.
+    if role == Role::Engineer {
+        wardrobe.armor = ashlar_people_wardrobe::ArmorStyle::None;
+    }
+    let gait = gait(&spec, role, seed, &mut dice);
+    Person {
+        role,
+        spec,
+        hair,
+        wardrobe,
+        gait,
+    }
+}
+
+fn mix_colour(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    mix(a, b, t)
 }
 
 /// Skin, eyes, hair colour and beard, which go together and with a person's years.
@@ -233,7 +429,8 @@ fn dress(role: Role, feminine: bool, dice: &mut Dice) -> WardrobeSpec {
         Role::Merchant => OutfitPreset::Scholar,
         Role::Guard => OutfitPreset::Gambeson,
         Role::Traveller => OutfitPreset::Traveler,
-        Role::Elder => OutfitPreset::Robe,
+        // The elder; a crew role is dressed by `crew` and never comes here.
+        _ => OutfitPreset::Robe,
     };
     let mut wardrobe = preset.build();
     // A cloak is a cloth simulation of its own, and a street of them is a slow street.
@@ -351,6 +548,32 @@ mod tests {
                 assert_eq!(Person::cast(seed, role).wardrobe.cloak, CloakStyle::None);
             }
         }
+    }
+
+    #[test]
+    fn a_crew_wears_its_department_and_its_suit() {
+        for seed in 0..40 {
+            for role in Role::CREW {
+                let person = Person::cast(seed, role);
+                assert_eq!(person, Person::cast(seed, role));
+                let body = person.spec.phenotype;
+                assert!((1.50..=1.96).contains(&body.height_m));
+                assert!((22.0..=58.0).contains(&body.age), "age {}", body.age);
+                assert!(body.sex.abs() >= 0.6);
+                assert!((body.ancestry.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+                assert_eq!(
+                    Some(person.wardrobe.trim_color),
+                    role.department().map(Department::colour)
+                );
+                assert_eq!(
+                    person.wardrobe.torso,
+                    ashlar_people_wardrobe::TorsoStyle::Jumpsuit
+                );
+                assert_eq!(person.wardrobe.cloak, CloakStyle::None);
+            }
+        }
+        // The village is cast as it was.
+        assert!(Role::ALL.iter().all(|role| !role.is_crew()));
     }
 
     #[test]

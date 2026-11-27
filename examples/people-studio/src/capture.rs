@@ -73,6 +73,7 @@ impl CaptureRequest {
                 let (seed, role) = cast.split_once(':')?;
                 let role = ashlar_people_cast::Role::ALL
                     .into_iter()
+                    .chain(ashlar_people_cast::Role::CREW)
                     .find(|r| format!("{r:?}").eq_ignore_ascii_case(role))?;
                 Some((seed.parse().ok()?, role))
             }),
