@@ -5,13 +5,11 @@
 //! `+X`, in metres, like a person's own. Its rest pose is a T-pose with every joint's
 //! frame aligned to the world, so a joint's rotation is how far it has turned from rest.
 //!
-//! When present in the `.npz` archive, auxiliary motion-model tracks (`foot_contacts`,
-//! `smooth_root_pos`, `global_root_heading`) are preserved alongside the frames.
+//! The model may also say which feet are down in each frame; when it does, that is kept.
 
 use glam::{Mat3, Quat, Vec3};
 
 use crate::npz::{self, Array, NpzError};
-use crate::rig::Side;
 
 /// Number of joints in a take.
 pub const JOINTS: usize = 27;
@@ -175,27 +173,23 @@ pub struct Frame {
     pub positions: [Vec3; JOINTS],
 }
 
-/// A take: frames at even intervals, plus optional auxiliary model tracks.
+/// A take: frames at even intervals, and the feet the model says are down in each.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Motion {
     /// Frames a second.
     pub fps: f32,
     /// The frames, first to last.
     pub frames: Vec<Frame>,
-    /// Optional ground-truth foot contact flags per frame:
+    /// Which parts of the feet the model says are down in each frame, when it says:
     /// `[left_heel, left_toe, right_heel, right_toe]`.
     pub foot_contacts: Option<Vec<[bool; 4]>>,
-    /// Optional smoothed root positions per frame from the motion model.
-    pub smooth_root_pos: Option<Vec<Vec3>>,
-    /// Optional global root heading unit vectors `[sin, cos]` / `[x, z]` per frame.
-    pub global_root_heading: Option<Vec<[f32; 2]>>,
 }
 
 impl Motion {
     /// Reads a take from the `.npz` archive the model writes.
     ///
-    /// Reads `global_rot_mats`, `posed_joints`, and `fps`, plus optional
-    /// `foot_contacts`, `smooth_root_pos`, and `global_root_heading` tracks when present.
+    /// It reads `global_rot_mats`, `posed_joints`, `fps` and, when there is one,
+    /// `foot_contacts`, and ignores the rest.
     ///
     /// # Errors
     /// Returns [`MotionError`] if the archive or required arrays are missing or malformed.
@@ -256,39 +250,10 @@ impl Motion {
             )
         });
 
-        let smooth_root_pos = arrays.get("smooth_root_pos").and_then(|arr| {
-            let n = shaped(arr, "smooth_root_pos", &[3], "(frames, 3)").ok()?;
-            if n != count {
-                return None;
-            }
-            Some(
-                (0..count)
-                    .map(|f| {
-                        let p = &arr.values[f * 3..f * 3 + 3];
-                        Vec3::new(p[0], p[1], p[2])
-                    })
-                    .collect(),
-            )
-        });
-
-        let global_root_heading = arrays.get("global_root_heading").and_then(|arr| {
-            let n = shaped(arr, "global_root_heading", &[2], "(frames, 2)").ok()?;
-            if n != count {
-                return None;
-            }
-            Some(
-                (0..count)
-                    .map(|f| [arr.values[f * 2], arr.values[f * 2 + 1]])
-                    .collect(),
-            )
-        });
-
         Ok(Self {
             fps,
             frames,
             foot_contacts,
-            smooth_root_pos,
-            global_root_heading,
         })
     }
 
@@ -308,22 +273,7 @@ impl Motion {
             fps: self.fps,
             frames: self.frames[from..=to].to_vec(),
             foot_contacts: self.foot_contacts.as_ref().map(|c| c[from..=to].to_vec()),
-            smooth_root_pos: self.smooth_root_pos.as_ref().map(|p| p[from..=to].to_vec()),
-            global_root_heading: self
-                .global_root_heading
-                .as_ref()
-                .map(|h| h[from..=to].to_vec()),
         }
-    }
-
-    /// Model-reported foot contact for `side` at `frame` (`true` if heel or toe is planted).
-    #[must_use]
-    pub fn foot_contact_at(&self, frame: usize, side: Side) -> Option<bool> {
-        let flags = self.foot_contacts.as_ref()?.get(frame)?;
-        Some(match side {
-            Side::Left => flags[0] || flags[1],
-            Side::Right => flags[2] || flags[3],
-        })
     }
 
     /// Where `joint` sits from its parent in the rest pose, in the take's space.
@@ -414,8 +364,6 @@ pub(crate) mod tests {
             fps: 20.0,
             frames,
             foot_contacts: None,
-            smooth_root_pos: None,
-            global_root_heading: None,
         }
     }
 
@@ -449,27 +397,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn real_walk_npz_ingests_auxiliary_tracks() {
+    fn a_take_keeps_the_feet_its_model_says_are_down() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people/motion");
         let npz = std::fs::read(format!("{dir}/walk.npz")).expect("walk.npz");
         let motion = Motion::from_npz(&npz).expect("parses");
         let contacts = motion.foot_contacts.as_ref().expect("foot_contacts");
         assert_eq!(contacts.len(), motion.frames.len());
-        assert_eq!(
-            motion
-                .smooth_root_pos
-                .as_ref()
-                .expect("smooth_root_pos")
-                .len(),
-            motion.frames.len()
-        );
-        assert_eq!(
-            motion
-                .global_root_heading
-                .as_ref()
-                .expect("global_root_heading")
-                .len(),
-            motion.frames.len()
-        );
     }
 }

@@ -7,13 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-# `bc` writes a block-compressed copy of the maps beside the raw one, and
-# `astc` an ASTC copy for phones. Off by default for the encoders' sake, as in
-# `ashlar-content`; `astc` compiles ARM's astcenc, which is C++.
+# `bc` writes a block-compressed copy of the maps beside the raw one, the
+# buildings' and the people's, and `astc` an ASTC copy of the buildings' maps for
+# phones. Off by default for the encoders' sake, as in `ashlar-content`; `astc`
+# compiles ARM's astcenc, which is C++.
 [features]
 default = []
 bc = ["ashlar-content/bc", "ashlar-people-bake/bc"]
-astc = ["ashlar-content/astc", "ashlar-people-bake/astc"]
+astc = ["ashlar-content/astc"]
 
 # The library is the content step as functions, so a tool or a test can cook
 # the settlement or read its numbers; the binary runs it into the game's

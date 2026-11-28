@@ -6,10 +6,20 @@
 //! region at a time, the head's skin the same, the face's parts and each cut of the hair,
 //! and each garment. The game merges the pieces their outfit shows.
 //!
-//! Each piece welds UV-seam duplicates only when normals and bone weights agree, simplifies
-//! via `meshopt` with border locking, recomputes clean area-weighted smooth normals on the
-//! simplified mesh (eliminating far-LOD spike artifacts), and applies layer-order-aware
-//! radial standoff for outer garments.
+//! A piece is the parts it stands for with their vertices welded where they meet, so a
+//! seam of the maps is no edge to the simplifier, cut down by `meshopt`'s simplifier
+//! within an error in metres, and coloured at each vertex it keeps with what its maps
+//! show there, blurred to the size a vertex stands for at that level. Every vertex it
+//! keeps is one of the vertices it had, so it keeps its joints, their weights and its
+//! normal. A part that hung from a bone is put in the skeleton's bind pose and skinned to
+//! that bone. Vertices are welded only where their skinning agrees, so a collar on one
+//! bone does not tear from a sleeve on another.
+//!
+//! The skin's pieces meet along the borders of the regions, and those vertices do not
+//! move, so the pieces of a person meet without a crack whichever of them are drawn. Each
+//! keeps the normal it had in the whole skin, so neighbouring pieces shade as one surface.
+//! The open borders of every piece are held too: a hem does not draw back from what it
+//! covers.
 
 use std::collections::HashMap;
 
@@ -58,7 +68,8 @@ pub const DISTANT_LEVELS: [DistantLevel; 2] = [
 /// Whether a part has a piece further off. What [`near_only`] stops drawing short of
 /// street detail's end has none: the lashes, the brows, the mouth's inside. Nor have the
 /// hair's cards, which are drawn as they are to the end of the mid level over a shell
-/// that is.
+/// that is. A belt's band, a buckle and a lace have one: cut down, they are a few
+/// triangles, and a belt is a stripe across a person seen from anywhere.
 #[must_use]
 pub fn drawn_far(part: &CookedPart) -> bool {
     !part.name.contains("cards") && near_only(&part.name).is_none_or(|reach| reach >= 20.0)
@@ -75,6 +86,11 @@ struct Vertex {
 }
 
 /// Colours `pieces` of the hair as the cards over it read from afar.
+///
+/// Near, the hair is its cards over a shell on the scalp; further off only the shell is
+/// drawn, and its map is the scalp's under the hair, lighter than the hair. So the hair's
+/// pieces are taken to the mean colour of the cards in `drawn`, the cards' map weighed by
+/// how much of each texel is hair, a channel at a time and by at most a factor of three.
 pub fn hair_as_cards(pieces: &mut [CookedDistant], drawn: &CookedDrawn) {
     let Some(cards) = drawn
         .parts
@@ -87,7 +103,7 @@ pub fn hair_as_cards(pieces: &mut [CookedDistant], drawn: &CookedDrawn) {
     let Some(map) = material
         .base_color_texture
         .and_then(|index| drawn.images.get(index as usize))
-        .filter(|map| map.encoding == MapEncoding::Rgba8 && map.external_path.is_none())
+        .filter(|map| map.encoding == MapEncoding::Rgba8)
     else {
         return;
     };
@@ -146,18 +162,19 @@ pub fn hair_as_cards(pieces: &mut [CookedDistant], drawn: &CookedDrawn) {
     }
 }
 
-/// The pieces of every part of `drawn` that `keep` takes and that is drawn far, excluding
-/// skin, each skinned to `inverse_bindposes`. Parts shown alike are merged into one piece.
+/// The pieces of every part of `drawn` that `keep` takes and that is drawn far, but the
+/// skin, each skinned to the joints whose inverse bind poses are `inverse_bindposes`.
+/// Parts shown alike are one piece.
 ///
-/// `stand_off_layer`: when `Some(layer_order)`, outer layers stand strictly further out than
-/// inner layers (`error * (0.35 + 0.12 * layer_order)` capped cleanly), after recomputing
-/// smooth post-simplification normals so thin coats and collars never spike outward.
+/// With `stand_off`, for clothes, each piece stands off what is under it by half the error
+/// its level allows: cut down, a garment's surface moves that far either way, and where it
+/// moves in, the skin under it shows through.
 #[must_use]
 pub fn part_pieces(
     drawn: &CookedDrawn,
     inverse_bindposes: &[[f32; 16]],
     keep: impl Fn(&CookedPart) -> bool,
-    stand_off_layer: Option<u8>,
+    stand_off: bool,
 ) -> Vec<CookedDistant> {
     let mut pieces = Vec::new();
     for part in &drawn.parts {
@@ -184,13 +201,10 @@ pub fn part_pieces(
                     .next()
                     .map(|(_, mesh)| mesh)
                     .unwrap_or_default();
-                recompute_smooth_normals(&mut mesh);
-                if let Some(layer) = stand_off_layer {
-                    let mult = 0.35 + 0.12 * f32::from(layer.min(6));
-                    let offset = (level.error * mult).min(0.012);
+                if stand_off {
                     for (position, normal) in mesh.positions.iter_mut().zip(&mesh.normals) {
-                        let moved =
-                            Vec3::from_array(*position) + Vec3::from_array(*normal) * offset;
+                        let moved = Vec3::from_array(*position)
+                            + Vec3::from_array(*normal) * (level.error * 0.5);
                         *position = moved.to_array();
                     }
                 }
@@ -206,7 +220,7 @@ pub fn part_pieces(
     grouped(pieces)
 }
 
-/// The pieces of a whole skin, one per region in `keep`: the part of `drawn` that carries
+/// The pieces of a whole skin, one a region of `keep`: the part of `drawn` that carries
 /// the face's shapes, whose triangles are each in the region `regions` names.
 #[must_use]
 pub fn skin_pieces(
@@ -239,10 +253,7 @@ pub fn skin_pieces(
                 ..*vertex
             })
             .collect();
-        let mut cut = simplified(&vertices, &triangles, regions, level);
-        for (_, m) in &mut cut {
-            recompute_smooth_normals(m);
-        }
+        let cut = simplified(&vertices, &triangles, regions, level);
         for region in all_regions().filter(|region| keep.contains(*region)) {
             let mesh = cut
                 .iter()
@@ -266,27 +277,6 @@ pub fn skin_pieces(
         _ => 0,
     });
     pieces
-}
-
-/// Recompute area-weighted smooth vertex normals from simplified triangles so collapsed
-/// corners never retain stale inverted normals that would spike outward under standoff.
-fn recompute_smooth_normals(mesh: &mut CookedMesh) {
-    if mesh.positions.is_empty() || mesh.indices.is_empty() {
-        return;
-    }
-    let mut accum = vec![Vec3::ZERO; mesh.positions.len()];
-    for tri in mesh.indices.as_chunks::<3>().0 {
-        let [a, b, c] = tri.map(|i| Vec3::from_array(mesh.positions[i as usize]));
-        let face_n = (b - a).cross(c - a);
-        for &i in tri {
-            accum[i as usize] += face_n;
-        }
-    }
-    for (dst, sum) in mesh.normals.iter_mut().zip(accum) {
-        if sum.length_squared() > 1e-12 {
-            *dst = sum.normalize().to_array();
-        }
-    }
 }
 
 fn all_regions() -> impl Iterator<Item = BodyRegion> {
@@ -380,7 +370,13 @@ fn vertices_of(
 }
 
 /// The colour of each vertex of `part`: its material's base colour times its map there,
-/// blurred to `blur` metres across on `part`. Linear.
+/// the map read at the level of its mips whose texels are about `blur` metres across on
+/// the part, and times the vertex's own colour where it has one. Linear.
+///
+/// The one material past street detail has no occlusion map, and the sky lights a surface
+/// in its folds as much as on them. So half of what the part's occlusion takes from the
+/// light is taken from the colour instead: its map's red where it has one, and for hair,
+/// which its shader darkens toward the scalp, half that darkening.
 fn blurred(drawn: &CookedDrawn, part: &CookedPart, blur: f32) -> Vec<Vec3> {
     let mesh = &drawn.meshes[part.mesh as usize];
     let cooked = &drawn.materials[part.material as usize];
@@ -394,9 +390,7 @@ fn blurred(drawn: &CookedDrawn, part: &CookedPart, blur: f32) -> Vec<Vec3> {
     let map_of = |texture: Option<u32>| {
         texture
             .and_then(|index| drawn.images.get(index as usize))
-            .filter(|img| {
-                has_uvs && img.encoding == MapEncoding::Rgba8 && img.external_path.is_none()
-            })
+            .filter(|map| has_uvs && map.encoding == MapEncoding::Rgba8)
     };
     let map = map_of(material.base_color_texture);
     let occlusion = map_of(material.occlusion_texture);
@@ -426,10 +420,13 @@ fn blurred(drawn: &CookedDrawn, part: &CookedPart, blur: f32) -> Vec<Vec3> {
         .collect()
 }
 
+/// The level of `map`'s mips for `blur`, or the first when there is no map.
 fn level_of(map: Option<&CookedImage>, mesh: &CookedMesh, transform: Affine2, blur: f32) -> f32 {
     map.map_or(0.0, |map| mip_for(mesh, map, transform, blur))
 }
 
+/// The level of `map`'s mips, with a fraction, whose texels are about `blur` metres
+/// across on `mesh`.
 fn mip_for(mesh: &CookedMesh, map: &CookedImage, transform: Affine2, blur: f32) -> f32 {
     let (mut world, mut uv) = (0.0_f32, 0.0_f32);
     for triangle in mesh.indices.as_chunks::<3>().0 {
@@ -442,11 +439,13 @@ fn mip_for(mesh: &CookedMesh, map: &CookedImage, transform: Affine2, blur: f32) 
     if world <= 0.0 || uv <= 0.0 {
         return 0.0;
     }
+    // Metres a texel of the first level is across.
     let texel = (world / uv).sqrt() / map.width.max(map.height) as f32;
     let top = map.mip_levels.max(1) as f32 - 1.0;
     (blur / texel.max(1e-6)).log2().clamp(0.0, top)
 }
 
+/// `map` at `uv`, filtered between texels and between its levels at `level`, linear.
 fn sample(map: &CookedImage, uv: Vec2, level: f32) -> Vec3 {
     let below = level.floor();
     let between = level - below;
@@ -458,7 +457,7 @@ fn sample(map: &CookedImage, uv: Vec2, level: f32) -> Vec3 {
 }
 
 fn sample_level(map: &CookedImage, uv: Vec2, level: u32) -> Vec3 {
-    if map.encoding != MapEncoding::Rgba8 || map.external_path.is_some() {
+    if map.encoding != MapEncoding::Rgba8 {
         return Vec3::ONE;
     }
     let level = level.min(map.mip_levels.max(1) - 1);
@@ -511,8 +510,8 @@ fn srgb_to_linear(value: f32) -> f32 {
     }
 }
 
-/// `triangles` over `vertices` cut down for `level`: one mesh, or one per region when
-/// `regions` is non-empty.
+/// `triangles` over `vertices` cut down for `level`: one mesh, or one a region when each
+/// triangle's region is in `regions`, with the region.
 fn simplified(
     vertices: &[Vertex],
     triangles: &[[u32; 3]],
@@ -520,6 +519,7 @@ fn simplified(
     level: &DistantLevel,
 ) -> Vec<(Option<BodyRegion>, CookedMesh)> {
     let (welded, of) = weld(vertices);
+    // The regions each welded vertex is in; one in more than one is on a border.
     let mut in_regions = vec![0_u32; welded.len()];
     for (triangle, region) in triangles.iter().zip(regions) {
         for &vertex in triangle {

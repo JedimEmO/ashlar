@@ -74,7 +74,12 @@ impl FacialLandmarks {
     }
 
     /// Derive facial landmarks from [`BodyPack::landmarks`] and [`BodyPack::eyes`]
-    /// on the pack's canonical positions, falling back gracefully for missing entries.
+    /// on the pack's canonical positions.
+    ///
+    /// The eyes set the scale and the eye line. The landmarks `brow_center`,
+    /// `nose_tip`, `lip_seam` and `chin_tip` set their heights where a pack declares
+    /// them; otherwise each is a fixed distance from the eye line, in units of the
+    /// head's scale.
     #[must_use]
     pub fn from_pack(pack: &BodyPack, min_y: f32, height_span: f32) -> Self {
         let mut lm = Self::from_height_bounds(min_y, height_span);
@@ -110,7 +115,9 @@ impl FacialLandmarks {
         if let Some(p) = pack.landmark("nose_tip", pos) {
             lm.nose_y = p.y;
         }
-        if let Some(p) = pack.landmark("mouth_center", pos) {
+        // Not `mouth_center`: a pack that does not declare it gets the centroid of its teeth,
+        // which on the canonical pack sits 3.7 mm above the lips' seam.
+        if let Some(p) = pack.landmark("lip_seam", pos) {
             lm.mouth_y = p.y;
         }
         if let Some(p) = pack.landmark("chin_tip", pos) {
@@ -188,6 +195,15 @@ pub struct SkinBakeOptions {
     /// Composable detail layers (makeup, scars, tattoos) applied in order.
     #[serde(default)]
     pub detail_layers: Vec<SkinDetailLayer>,
+    /// How many threads the bake divides its rows across. A cook that bakes several
+    /// people at once passes its own share; the default is one a core.
+    #[serde(skip, default = "threads_per_core")]
+    pub threads: std::num::NonZeroUsize,
+}
+
+/// One thread a core, or one where the count is unknown.
+fn threads_per_core() -> std::num::NonZeroUsize {
+    std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN)
 }
 
 impl Default for SkinBakeOptions {
@@ -196,6 +212,7 @@ impl Default for SkinBakeOptions {
             age_years: 28.0,
             bald: false,
             detail_layers: Vec::new(),
+            threads: threads_per_core(),
         }
     }
 }
@@ -446,8 +463,7 @@ pub fn generate_skin_textures_cached(
 ) -> SkinTextureSet {
     let opts = SkinBakeOptions {
         age_years,
-        bald: false,
-        detail_layers: Vec::new(),
+        ..SkinBakeOptions::default()
     };
     generate_skin_textures_with_options(cache, appearance, eyes, &opts, seed)
 }
@@ -470,6 +486,17 @@ pub fn generate_skin_textures_with_options(
         orm,
     }
 }
+
+/// The skin normal's slope per unit of height difference across two texels.
+///
+/// It is the same at every map size, because the pores are drawn at a size in texels
+/// and not in metres: below about 1400 px they are under three texels across, and above
+/// it `fine` shrinks them with the map. A two-texel difference over a feature a few
+/// texels wide is the same number at any size, so a fixed strength gives the same tilt
+/// on screen. Scaling it with the map would steepen a 4096 px portrait's pores 2.5
+/// times. The creases and the lip seam are drawn in metres, so they read a little
+/// shallower on a larger map.
+const PORE_NORMAL_STRENGTH: f32 = 0.24;
 
 /// Rasterize biophysical skin directly into linear `f32` [`ashlar_material::bake::Planes`]
 /// for Toksvig roughness-widening mipmaps and KTX2 export.
@@ -542,7 +569,7 @@ pub fn generate_skin_planes_cached(
     // Precompute scalar pore height field for resolution-independent finite-difference normals.
     let mut pore_height = vec![0.0_f32; total];
     // Texels do not depend on each other, so the map is baked in bands of rows, one per core.
-    let band_rows = h.div_ceil(std::thread::available_parallelism().map_or(1, usize::from));
+    let band_rows = h.div_ceil(options.threads.get());
     std::thread::scope(|scope| {
         let bands = base_color
             .chunks_mut(band_rows * w)
@@ -1151,10 +1178,7 @@ pub fn generate_skin_planes_cached(
         }
     });
 
-    // Resolution-independent photographic skin micro-normal strength:
-    // finite differences over 2 texels scale with `resolution` so 512 px and 2048 px
-    // maps produce matching tangent-space slope!
-    let normal_strength = 0.24_f32 * (size as f32 / 1024.0).clamp(0.5, 2.5);
+    let normal_strength = PORE_NORMAL_STRENGTH;
     let mut normals = vec![[0.0_f32, 0.0, 1.0]; total];
     for py in 0..h {
         let ym = py.saturating_sub(1);
@@ -1332,4 +1356,93 @@ pub(crate) fn linear_to_srgb_u8(v: f32) -> u8 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
     (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canonical_pack() -> Option<BodyPack> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/people/canonical.bodypack");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                Some(ashlar_people::decode_body_pack(&bytes).expect("canonical.bodypack decodes"))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                println!("{} is not built; skipped", path.display());
+                None
+            }
+            Err(err) => panic!("reading {}: {err}", path.display()),
+        }
+    }
+
+    /// The canonical pack's lips meet at y = 0.661 on the midline (measured off the
+    /// skin's vertices). The fixed fractions put the seam at 0.6619; the teeth centroid
+    /// the pack calls `mouth_center` is at 0.6656, on the upper lip.
+    #[test]
+    fn canonical_pack_landmarks_match_the_fixed_fractions() {
+        let Some(pack) = canonical_pack() else {
+            return;
+        };
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for q in &pack.mesh.quads {
+            for &vi in q {
+                let y = pack.mesh.positions[vi as usize].y;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        let span = (max_y - min_y).max(0.1);
+        let fixed = FacialLandmarks::from_height_bounds(min_y, span);
+        let packed = FacialLandmarks::from_pack(&pack, min_y, span);
+        println!("fixed  {fixed:?}");
+        println!("packed {packed:?}");
+        for (name, a, b) in [
+            ("eye_y", fixed.eye_y, packed.eye_y),
+            ("eye_x", fixed.eye_x, packed.eye_x),
+            ("eye_z", fixed.eye_z, packed.eye_z),
+            ("brow_y", fixed.brow_y, packed.brow_y),
+            ("nose_y", fixed.nose_y, packed.nose_y),
+            ("mouth_y", fixed.mouth_y, packed.mouth_y),
+            ("chin_y", fixed.chin_y, packed.chin_y),
+        ] {
+            assert!((a - b).abs() < 0.001, "{name}: fixed {a} against pack {b}");
+        }
+        assert!(
+            (packed.mouth_y - 0.661).abs() < 0.0015,
+            "lip seam at {}",
+            packed.mouth_y
+        );
+    }
+
+    /// The pores are drawn a few texels across at every map size, so the normal's tilt
+    /// must not depend on the size either.
+    #[test]
+    fn pore_normals_tilt_the_same_at_every_map_size() {
+        let pack = ashlar_people::build_synthetic_pack();
+        let app = AppearanceSpec::default();
+        let tilt = |size: u32| {
+            let cache = CanonicalSkinCache::build_for_pack(&pack, size);
+            let planes =
+                generate_skin_planes_cached(&cache, &app, None, &SkinBakeOptions::default(), 7);
+            assert_eq!(planes.normal_strength, PORE_NORMAL_STRENGTH);
+            let covered: Vec<f32> = planes
+                .normal
+                .iter()
+                .map(|n| n[0].hypot(n[1]))
+                .filter(|t| *t > 1e-4)
+                .collect();
+            covered.iter().sum::<f32>() / covered.len().max(1) as f32
+        };
+        let reference = tilt(1024);
+        for size in [256, 2048] {
+            let t = tilt(size);
+            println!("mean tilt {size}: {t}, 1024: {reference}");
+            assert!(
+                (t / reference - 1.0).abs() < 0.25,
+                "tilt {size} {t} against 1024 {reference}"
+            );
+        }
+    }
 }

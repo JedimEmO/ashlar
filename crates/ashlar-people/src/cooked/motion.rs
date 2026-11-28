@@ -12,7 +12,7 @@ pub const MOTION_MAGIC: [u8; 12] = [
     0xAB, b'A', b'S', b'H', b'P', b'M', b'O', b'T', 0x0D, 0x0A, 0x1A, 0x0A,
 ];
 /// The version of the motion bank layout.
-pub const MOTION_VERSION: u32 = 1;
+pub const MOTION_VERSION: u32 = 2;
 /// The file extension a cooked motion bank is written under.
 pub const MOTION_EXTENSION: &str = "motion";
 
@@ -68,8 +68,9 @@ impl CookedMotionBank {
     ///
     /// # Errors
     ///
-    /// [`CookedError::Encode`] when encoding fails.
+    /// [`CookedError::Encode`] when encoding fails, or what [`Self::check`] finds wrong.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CookedError> {
+        self.check()?;
         let mut table = BinaryTable::default();
         let manifest = MotionManifest {
             fits: self.fits,

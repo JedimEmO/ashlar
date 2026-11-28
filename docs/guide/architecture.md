@@ -31,15 +31,15 @@ The *game* half loads those files and draws them, and never links the content ha
 | `ashlar-people` | Pure domain: open-schema `.bodypack` v3 (with v2 auto-upgrade), `HeroRig`, split-seam UVs, semantic `BoneRole`s, landmarks, sockets, character evaluation, and cooked `.body`/`.head`/`.garment`/`.motion`/`.person` binary formats (zero Bevy, zero kernel) | both |
 | `ashlar-people-anim` | Pure animation: SMPL/NPZ, BVH and glTF clip importers, shared quantized `MotionBank` (48-bit quats), `PoseStack` / `BoneMask` / `InertialBlend`, terrain-aware foot IK, 2-bone arm IK, twist bones, eye gaze & eyelids (zero Bevy) | both |
 | `ashlar-people-skin` | Procedural skin, iris, sclera, lash/brow/hair/beard synthesis, plus `MaterialSynthCatalog` delegating fabric/leather/metal directly to `ashlar-material` | content |
-| `ashlar-people-wardrobe` | Parametric garments, shoes, hats, gloves (`HandStyle`), cloaks, armour, rigid socket attachments, and unified `OutfitSpec` | content |
+| `ashlar-people-wardrobe` | Parametric garments, shoes, hats, gloves (`HandStyle`), cloaks, armour, and rigid socket attachments | content |
 | `ashlar-people-cast` | Data-driven population casting from RON/JSON `RoleTable`s with stable string-keyed FNV-1a determinism | content |
 | `ashlar-people-gltf` | Compact glTF 2.0 / GLB character exporter with embedded PBR textures, morph targets, and deduplicated materials | content |
 | `ashlar-people-bake` | Pure Bevy-free offline cooker: bakes bodies, heads, garments, shared `.motion` banks, and deduplicated KTX2/BC7/ASTC maps via `ashlar-material` and `CookCache` | content |
 | `ashlar-people-bevy` | Bevy runtime for metahumans: 6 WebGPU-validated WESL shaders (1 UBO), unified `AshlarInteriorLight` indoor bounce, shared `Arc<MotionBank>`, focal-length LOD, TAA-safe crowd posing, `DrivePeople::{Claim, Write, Apply}`; opt-in `preview` feature for studio tools | game |
 | `ashlar-people-nav` | Pure 3D navigation: sparse A\* + $O(1)$ connectivity, wall LOS protection, `BuildingNav` auto-derived from `ashlar::Room` + portals, 2D ORCA crowd avoidance, and `WorldStage` | both |
 | `ashlar-people-life` | Pure daily life planner: open-schema `ActivityId` + `ActivityTable`, pre-indexed `DayIndex`, composable `DetourStack`, and 3D `Spot`/`Moment` | both |
-| `ashlar-people-life-bevy` | Bevy driver bridging `ashlar-people-life` and `PersonDrive` with ORCA crowd steering, `DoorLocked`-aware doors, and generic socket/IK tool carry | game |
-| `ashlar-people-scene` | Pure staged scenes: reusable `Walk` paths, 3D elevation, smooth shot blends, camera occlusion raycasts, walk-and-talk + audio/viseme cues, `Interact`/`Choice` beats | both |
+| `ashlar-people-life-bevy` | Bevy driver bridging `ashlar-people-life` and `PersonDrive` with ORCA crowd steering, doors that open for passers-by, and tools carried at work | game |
+| `ashlar-people-scene` | Pure staged scenes: scripts of beats and shots planned ahead, walks on `ashlar-people-nav`'s `Walk`, marks on upper floors, and shots that blend from one to the next | both |
 | `ashlar-people-scene-bevy` | Bevy scene player: claim acquisition in `DrivePeople::Claim`, playback in `PlayScenes`, close-up head preloading, and priority-arbitrated `SceneView` | game |
 
 Each crate depends only on the ones listed before it here:

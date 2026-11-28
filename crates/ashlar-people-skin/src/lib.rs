@@ -36,21 +36,18 @@ mod lids;
 mod portrait;
 
 pub use eyes::{
-    IRIS_RADIUS_UV, build_eye_meshes, build_eye_meshes_for_skeleton, build_eyebrow_meshes,
-    build_eyebrow_meshes_with_morphs, build_eyelash_meshes, build_fitted_eyelashes,
-    build_tear_meniscus_meshes, generate_eye_planes, generate_eye_texture,
+    IRIS_RADIUS_UV, build_eye_meshes_for_skeleton, build_eyebrow_meshes_with_morphs,
+    build_fitted_eyelashes, build_tear_meniscus_meshes, generate_eye_planes, generate_eye_texture,
     generate_eyebrow_texture, generate_eyelash_texture,
 };
 pub use fabrics::{
-    MaterialGeneratorFn, MaterialSynthCatalog, PbrTextureSet, people_material_library,
-    synthesize_material,
+    FabricError, MaterialGeneratorFn, MaterialSynthCatalog, PbrTextureSet, people_material_library,
 };
 pub use hair::{
-    GroomSpec, HairStyle, HairTextureSet, build_beard_cards_mesh,
-    build_beard_cards_mesh_with_morphs, build_beard_mesh, build_beard_mesh_with_morphs,
-    build_hair_cards_mesh, build_procedural_hair_mesh, generate_beard_card_atlas,
-    generate_beard_card_planes, generate_beard_texture, generate_hair_card_atlas,
-    generate_hair_card_planes, generate_hair_card_texture, generate_hair_textures,
+    GroomSpec, HairStyle, HairTextureSet, build_beard_cards_mesh_with_morphs,
+    build_beard_mesh_with_morphs, build_hair_cards_mesh, build_procedural_hair_mesh,
+    generate_beard_card_atlas, generate_beard_card_planes, generate_beard_texture,
+    generate_hair_card_atlas, generate_hair_card_planes, generate_hair_textures,
 };
 pub use image::{RgbaImage, downsample_rgba, make_planes, planes_to_rgba, texture_set_to_rgba};
 pub use portrait::PortraitMeshes;
@@ -85,6 +82,7 @@ mod tests {
                     angle_rad: 0.4,
                     strength: 0.8,
                 }],
+                ..Default::default()
             },
             1,
         );
@@ -96,7 +94,7 @@ mod tests {
         assert_eq!(eye.data.len(), 128 * 128 * 4);
         // Periodic polar iris must not exhibit a jump across the 9-o'clock (-π/+π) branch cut.
         let mid_y = 64usize;
-        let sample_x = 46usize; // inside iris ring at r ≈ 0.14
+        let sample_x = 56usize; // inside the iris, at r ≈ 0.06
         let above = eye.data[((mid_y - 1) * 128 + sample_x) * 4];
         let below = eye.data[(mid_y * 128 + sample_x) * 4];
         assert!(
@@ -338,42 +336,48 @@ mod tests {
             check_mesh(&format!("hair_cards_mesh({style:?})"), &hcm);
         }
 
-        let bm = build_beard_mesh(
+        let bm = build_beard_mesh_with_morphs(
             spec.appearance.beard,
             &pack.mesh,
             &evaluated.deformed_canonical_positions,
             &evaluated.skeleton,
             &spec.appearance,
             spec.seed,
+            Some(&evaluated.body_mesh),
         )
         .expect("beard_mesh");
         check_mesh("beard_mesh", &bm);
-        let bcm = build_beard_cards_mesh(
+        let bcm = build_beard_cards_mesh_with_morphs(
             spec.appearance.beard,
             &pack.mesh,
             &evaluated.deformed_canonical_positions,
             &evaluated.skeleton,
             &spec.appearance,
             spec.seed,
+            Some(&evaluated.body_mesh),
         )
         .expect("beard_cards_mesh");
         check_mesh("beard_cards_mesh", &bcm);
 
         if let Some(eyes) = evaluated.eyes {
-            check_mesh("eye_mesh", &build_eye_meshes(eyes));
+            check_mesh(
+                "eye_mesh",
+                &build_eye_meshes_for_skeleton(eyes, &evaluated.skeleton),
+            );
             check_mesh(
                 "eyelash_mesh",
-                &build_eyelash_meshes(eyes, &spec.appearance),
+                &build_fitted_eyelashes(eyes, &spec.appearance, &evaluated.body_mesh),
             );
             check_mesh("tear_meniscus_mesh", &build_tear_meniscus_meshes(eyes));
         }
-        let brow = build_eyebrow_meshes(
+        let brow = build_eyebrow_meshes_with_morphs(
             &pack.mesh,
             &evaluated.deformed_canonical_positions,
             &evaluated.skeleton,
             &spec.appearance,
             spec.phenotype.sex,
             spec.seed,
+            Some(&evaluated.body_mesh),
         );
         check_mesh("eyebrow_mesh", &brow);
 

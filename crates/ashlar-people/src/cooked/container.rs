@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
     CookedClip, CookedDistant, CookedDrawn, CookedError, CookedImage, CookedMaterial, CookedMesh,
-    CookedMorph, CookedPart, MapEncoding, Shown,
+    CookedMorph, CookedPart, MapEncoding, PackedQuat, Shown,
 };
 
 /// Upper bound on any decompressed binary payload (256 MiB) to guard against zip bombs.
@@ -53,12 +53,8 @@ pub(crate) struct ImageManifest {
     pub(crate) srgb: bool,
     pub(crate) mip_levels: u32,
     pub(crate) encoding: MapEncoding,
-    /// Relative path to an external `.ktx2` file, or `None` when stored inline in `blob`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) external_path: Option<String>,
-    /// Binary-table record index when `external_path` is `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) blob: Option<u32>,
+    /// The binary-table record holding the texels.
+    pub(crate) blob: u32,
     pub(crate) repeat_u: bool,
     pub(crate) repeat_v: bool,
     pub(crate) filtered: bool,
@@ -130,18 +126,13 @@ impl BinaryTable {
         }
         let mut images = Vec::with_capacity(drawn.images.len());
         for img in &drawn.images {
-            let blob = if img.external_path.is_some() {
-                None
-            } else {
-                Some(self.push_image(&img.data)?)
-            };
+            let blob = self.push_image(&img.data)?;
             images.push(ImageManifest {
                 width: img.width,
                 height: img.height,
                 srgb: img.srgb,
                 mip_levels: img.mip_levels,
                 encoding: img.encoding,
-                external_path: img.external_path.clone(),
                 blob,
                 repeat_u: img.repeat_u,
                 repeat_v: img.repeat_v,
@@ -267,11 +258,7 @@ impl<'a> DecodedTable<'a> {
         }
         let mut images = Vec::with_capacity(manifest.images.len());
         for img in manifest.images {
-            let data = if let Some(blob) = img.blob {
-                self.image(blob, what)?
-            } else {
-                Vec::new()
-            };
+            let data = self.image(img.blob, what)?;
             images.push(CookedImage {
                 width: img.width,
                 height: img.height,
@@ -279,7 +266,6 @@ impl<'a> DecodedTable<'a> {
                 mip_levels: img.mip_levels,
                 encoding: img.encoding,
                 data,
-                external_path: img.external_path,
                 repeat_u: img.repeat_u,
                 repeat_v: img.repeat_v,
                 filtered: img.filtered,
@@ -322,16 +308,17 @@ impl<'a> DecodedTable<'a> {
         let mut out = Vec::with_capacity(manifest.len());
         for item in manifest {
             let payload = self.get(item.blob, KIND_CLIP, what)?;
-            let (rotations, pelvis_offsets, travel) = decode_clip_blob(payload, item.bones, what)?;
+            let tracks = decode_clip_blob(payload, item.bones, what)?;
             out.push(CookedClip {
                 name: item.name,
                 duration: item.duration,
                 speed: item.speed,
                 looped: item.looped,
                 bones: item.bones,
-                rotations,
-                pelvis_offsets,
-                travel,
+                rotations: tracks.rotations,
+                pelvis_offsets: tracks.pelvis_offsets,
+                travel: tracks.travel,
+                contacts: tracks.contacts,
             });
         }
         Ok(out)
@@ -401,6 +388,22 @@ pub(crate) fn open_container<'a, M: DeserializeOwned>(
     let count = cursor.len_u64()?;
     let table_len = cursor.len_u64()?;
     let table_bytes = cursor.take(table_len)?;
+    if cursor.remaining() != 0 {
+        return Err(CookedError::Decode {
+            what,
+            why: format!(
+                "{} trailing bytes after the binary table",
+                cursor.remaining()
+            ),
+        });
+    }
+    // A record is at least five bytes, so a count beyond that is not a table.
+    if count > table_len / 5 {
+        return Err(CookedError::Decode {
+            what,
+            why: format!("{count} records cannot fit in {table_len} bytes"),
+        });
+    }
     let table = DecodedTable::parse(table_bytes, count, what)?;
     Ok((manifest, table))
 }
@@ -419,6 +422,10 @@ fn write_stream<T>(out: &mut Vec<u8>, data: &[T]) -> Result<(), CookedError> {
     Ok(())
 }
 
+/// Most vertex bytes one byte of a `meshopt` vertex stream can stand for: a block of up to
+/// 256 vertices spends at least two bits a byte of a vertex, even when that byte is zero.
+const MESHOPT_VERTEX_BYTES_PER_BYTE: usize = 1024;
+
 fn read_stream<T: Default + Clone>(
     cursor: &mut Cursor<'_>,
     count: usize,
@@ -426,6 +433,17 @@ fn read_stream<T: Default + Clone>(
 ) -> Result<Vec<T>, CookedError> {
     let len = cursor.u32()? as usize;
     let bytes = cursor.take(len)?;
+    // The decoder allocates `count` vertices before it reads a byte, so the count is held
+    // against what the stream could hold first.
+    let wanted = count.saturating_mul(size_of::<T>());
+    if wanted as u64 > MAX_DECODED_BYTES
+        || wanted > (len + 64).saturating_mul(MESHOPT_VERTEX_BYTES_PER_BYTE)
+    {
+        return Err(CookedError::Decode {
+            what,
+            why: format!("{count} vertices cannot be in a stream of {len} bytes"),
+        });
+    }
     meshopt::decode_vertex_buffer(bytes, count).map_err(|err| CookedError::Decode {
         what,
         why: format!("meshopt vertex decode: {err:?}"),
@@ -555,6 +573,14 @@ fn decode_mesh(bytes: &[u8], what: &'static str) -> Result<CookedMesh, CookedErr
     let indices = if icount > 0 {
         let idx_len = cursor.u32()? as usize;
         let idx_bytes = cursor.take(idx_len)?;
+        // The decoder asserts whole triangles and writes three indices a step, and it
+        // spends at least one byte a triangle, so both are checked before it runs.
+        if !icount.is_multiple_of(3) || icount / 3 > idx_len {
+            return Err(CookedError::Decode {
+                what,
+                why: format!("{icount} indices cannot be in a stream of {idx_len} bytes"),
+            });
+        }
         if flags & MESH_WIDE_INDICES == 0 {
             meshopt::decode_index_buffer::<u16>(idx_bytes, icount)
                 .map_err(|err| CookedError::Decode {
@@ -576,13 +602,16 @@ fn decode_mesh(bytes: &[u8], what: &'static str) -> Result<CookedMesh, CookedErr
         Vec::new()
     };
 
-    let mut morphs = Vec::new();
-    if flags & MESH_HAS_MORPHS != 0 {
-        let morph_count = cursor.u32()? as usize;
-        morphs.reserve(morph_count.min(256));
-        for _ in 0..morph_count {
-            morphs.push(decode_sparse_morph(&mut cursor, vcount, what)?);
-        }
+    let morphs = if flags & MESH_HAS_MORPHS != 0 {
+        decode_morphs(&mut cursor, vcount, what)?
+    } else {
+        Vec::new()
+    };
+    if cursor.remaining() != 0 {
+        return Err(CookedError::Decode {
+            what,
+            why: format!("{} trailing bytes in a mesh", cursor.remaining()),
+        });
     }
 
     Ok(CookedMesh {
@@ -598,6 +627,30 @@ fn decode_mesh(bytes: &[u8], what: &'static str) -> Result<CookedMesh, CookedErr
     })
 }
 
+/// Reads a mesh's morphs, each as many deltas as the mesh has vertices.
+fn decode_morphs(
+    cursor: &mut Cursor<'_>,
+    vcount: usize,
+    what: &'static str,
+) -> Result<Vec<CookedMorph>, CookedError> {
+    let morph_count = cursor.u32()? as usize;
+    // Each morph is written whole, a position and a normal a vertex once decoded.
+    let each = vcount.saturating_mul(24) as u64;
+    if morph_count.saturating_mul(12) > cursor.remaining()
+        || (morph_count as u64).saturating_mul(each) > MAX_DECODED_BYTES
+    {
+        return Err(CookedError::Decode {
+            what,
+            why: format!("{morph_count} morphs of {vcount} vertices are too many"),
+        });
+    }
+    let mut morphs = Vec::with_capacity(morph_count);
+    for _ in 0..morph_count {
+        morphs.push(decode_sparse_morph(cursor, vcount, what)?);
+    }
+    Ok(morphs)
+}
+
 /// Quantize a morph target sparsely: only vertices with non-trivial position or normal
 /// deltas are written, using `i16` scaled by per-target peak magnitude.
 fn encode_sparse_morph(out: &mut Vec<u8>, morph: &CookedMorph) -> Result<(), CookedError> {
@@ -607,7 +660,15 @@ fn encode_sparse_morph(out: &mut Vec<u8>, morph: &CookedMorph) -> Result<(), Coo
     out.extend_from_slice(&name_len.to_le_bytes());
     out.extend_from_slice(name_bytes);
 
-    let len = morph.positions.len().min(morph.normals.len());
+    if morph.positions.len() != morph.normals.len() {
+        return Err(CookedError::Encode(format!(
+            "morph `{}` has {} position and {} normal deltas",
+            morph.name,
+            morph.positions.len(),
+            morph.normals.len()
+        )));
+    }
+    let len = morph.positions.len();
     let mut pos_max = 0.0_f32;
     let mut norm_max = 0.0_f32;
     let mut active: Vec<u32> = Vec::new();
@@ -762,77 +823,22 @@ fn decode_image_blob(bytes: &[u8], what: &'static str) -> Result<Vec<u8>, Cooked
 // Clip binary codec (static-track stripping + smallest-three 48-bit quats)
 // ---------------------------------------------------------------------------
 
-const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// Bit of a contact byte for the left foot down.
+const CONTACT_LEFT: u8 = 1 << 0;
+/// Bit of a contact byte for the right foot down.
+const CONTACT_RIGHT: u8 = 1 << 1;
 
-fn norm_quat(q: [f32; 4]) -> Quat {
-    let quat = Quat::from_array(q);
-    if quat.length_squared() > 1e-12 {
-        quat.normalize()
-    } else {
-        Quat::IDENTITY
-    }
-}
-
-/// Pack a unit quaternion into 6 bytes (2-bit largest-component index + 3 × 15-bit signed ints).
-pub(crate) fn pack_quat48(q: [f32; 4]) -> [u8; 6] {
-    let q = norm_quat(q).to_array();
-    let mut largest = 0usize;
-    let mut largest_abs = q[0].abs();
-    for (i, &c) in q.iter().enumerate().skip(1) {
-        if c.abs() > largest_abs {
-            largest_abs = c.abs();
-            largest = i;
-        }
-    }
-    let sign = if q[largest] < 0.0 { -1.0_f32 } else { 1.0_f32 };
-    let mut comps = [0u16; 3];
-    let mut dst = 0usize;
-    for (i, &c) in q.iter().enumerate() {
-        if i == largest {
-            continue;
-        }
-        // Component is in [-1/sqrt(2), +1/sqrt(2)] -> quantize to 15-bit signed [-16383..=16383].
-        let norm = ((c * sign) / INV_SQRT_2).clamp(-1.0, 1.0);
-        let q15 = (norm * 16_383.0).round() as i32;
-        comps[dst] = (q15 + 16_384).clamp(0, 32_767) as u16;
-        dst += 1;
-    }
-    let packed: u64 = ((largest as u64) << 45)
-        | (u64::from(comps[0]) << 30)
-        | (u64::from(comps[1]) << 15)
-        | u64::from(comps[2]);
-    let b = packed.to_le_bytes();
-    [b[0], b[1], b[2], b[3], b[4], b[5]]
-}
-
-/// Unpack a 6-byte smallest-three quaternion back to `[x, y, z, w]`.
-pub(crate) fn unpack_quat48(bytes: [u8; 6]) -> [f32; 4] {
-    let packed = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], 0, 0,
-    ]);
-    let largest = ((packed >> 45) & 0x3) as usize;
-    let c0 = (((packed >> 30) & 0x7FFF) as i32 - 16_384) as f32 / 16_383.0 * INV_SQRT_2;
-    let c1 = (((packed >> 15) & 0x7FFF) as i32 - 16_384) as f32 / 16_383.0 * INV_SQRT_2;
-    let c2 = ((packed & 0x7FFF) as i32 - 16_384) as f32 / 16_383.0 * INV_SQRT_2;
-    let kept = [c0, c1, c2];
-    let missing = (1.0 - (c0 * c0 + c1 * c1 + c2 * c2)).max(0.0).sqrt();
-    let mut out = [0.0_f32; 4];
-    let mut src = 0usize;
-    for (i, slot) in out.iter_mut().enumerate() {
-        if i == largest {
-            *slot = missing;
-        } else {
-            *slot = kept[src];
-            src += 1;
-        }
-    }
-    norm_quat(out).to_array()
-}
-
+/// Writes a clip: frame, travel and contact counts, then each bone's track, the pelvis
+/// offsets, the travel and the contacts.
+///
+/// A bone is written once when every frame packs to the same [`PackedQuat`] code, so a
+/// track is static only when it moves less than the codec can show, about `1e-4` rad
+/// (0.006°) at most, judged over every frame; a slow sway of a hundredth of a degree is
+/// kept.
 fn encode_clip_blob(clip: &CookedClip) -> Result<Vec<u8>, CookedError> {
     let bones = usize::from(clip.bones);
     let frames = clip.pelvis_offsets.len();
-    if bones > 0 && clip.rotations.len() != frames * bones {
+    if clip.rotations.len() != frames * bones {
         return Err(CookedError::Encode(format!(
             "clip `{}` rotation count {} does not match {} frames × {} bones",
             clip.name,
@@ -841,29 +847,39 @@ fn encode_clip_blob(clip: &CookedClip) -> Result<Vec<u8>, CookedError> {
             bones
         )));
     }
-    let mut out = Vec::with_capacity(16 + frames * 12 + bones * 7);
-    out.extend_from_slice(&(frames as u32).to_le_bytes());
-    out.extend_from_slice(&(clip.travel.len() as u32).to_le_bytes());
+    if !clip.contacts.is_empty() && clip.contacts.len() != frames {
+        return Err(CookedError::Encode(format!(
+            "clip `{}` has {} contact flags for {} frames",
+            clip.name,
+            clip.contacts.len(),
+            frames
+        )));
+    }
+    let count = |len: usize| {
+        u32::try_from(len).map_err(|_| CookedError::Encode("clip count exceeds u32".into()))
+    };
+    let mut out = Vec::with_capacity(16 + frames * 16 + bones * 7);
+    out.extend_from_slice(&count(frames)?.to_le_bytes());
+    out.extend_from_slice(&count(clip.travel.len())?.to_le_bytes());
+    out.extend_from_slice(&count(clip.contacts.len())?.to_le_bytes());
 
-    // Static-track stripping: store constant bones once instead of per frame.
+    let mut track = Vec::with_capacity(frames);
     for bone in 0..bones {
-        if frames == 0 {
-            out.push(1);
-            out.extend_from_slice(&pack_quat48([0.0, 0.0, 0.0, 1.0]));
-            continue;
-        }
-        let first = norm_quat(clip.rotations[bone]);
-        let is_static = (1..frames).all(|f| {
-            let q = norm_quat(clip.rotations[f * bones + bone]);
-            first.dot(q).abs() >= 0.999_999
-        });
-        if is_static {
-            out.push(1);
-            out.extend_from_slice(&pack_quat48(clip.rotations[bone]));
-        } else {
-            out.push(0);
-            for f in 0..frames {
-                out.extend_from_slice(&pack_quat48(clip.rotations[f * bones + bone]));
+        track.clear();
+        track.extend(
+            (0..frames)
+                .map(|f| PackedQuat::encode(Quat::from_array(clip.rotations[f * bones + bone]))),
+        );
+        match track.first() {
+            Some(first) if track.iter().any(|code| code != first) => {
+                out.push(0);
+                for code in &track {
+                    out.extend_from_slice(&code.0);
+                }
+            }
+            first => {
+                out.push(1);
+                out.extend_from_slice(&first.copied().unwrap_or(PackedQuat::IDENTITY).0);
             }
         }
     }
@@ -876,58 +892,112 @@ fn encode_clip_blob(clip: &CookedClip) -> Result<Vec<u8>, CookedError> {
     for &t in &clip.travel {
         out.extend_from_slice(&t.to_le_bytes());
     }
+    for &[left, right] in &clip.contacts {
+        out.push(if left { CONTACT_LEFT } else { 0 } | if right { CONTACT_RIGHT } else { 0 });
+    }
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
+/// A clip's tracks as [`decode_clip_blob`] reads them.
+struct ClipTracks {
+    rotations: Vec<[f32; 4]>,
+    pelvis_offsets: Vec<[f32; 3]>,
+    travel: Vec<f32>,
+    contacts: Vec<[bool; 2]>,
+}
+
 fn decode_clip_blob(
     bytes: &[u8],
     bones_u16: u16,
     what: &'static str,
-) -> Result<(Vec<[f32; 4]>, Vec<[f32; 3]>, Vec<f32>), CookedError> {
+) -> Result<ClipTracks, CookedError> {
     let mut cursor = Cursor::new(bytes, what);
     let frames = cursor.u32()? as usize;
     let travel_len = cursor.u32()? as usize;
+    let contacts_len = cursor.u32()? as usize;
     let bones = usize::from(bones_u16);
+    let bad = |why: String| CookedError::Decode { what, why };
 
+    // Every count is held against the bytes that are left before anything is allocated:
+    // each frame has a pelvis offset of twelve bytes, each bone at least seven.
+    let fixed = frames
+        .checked_mul(12)
+        .and_then(|n| n.checked_add(travel_len.checked_mul(4)?))
+        .and_then(|n| n.checked_add(contacts_len))
+        .and_then(|n| n.checked_add(bones.checked_mul(7)?))
+        .ok_or_else(|| bad("clip counts overflow".into()))?;
+    if fixed > cursor.remaining() {
+        return Err(bad(format!(
+            "clip of {frames} frames and {bones} bones needs {fixed} bytes, {} are left",
+            cursor.remaining()
+        )));
+    }
+    if (travel_len != 0 && travel_len != frames) || (contacts_len != 0 && contacts_len != frames) {
+        return Err(bad(format!(
+            "clip of {frames} frames has {travel_len} travel and {contacts_len} contact entries"
+        )));
+    }
     let total_rots = frames
         .checked_mul(bones)
-        .ok_or_else(|| CookedError::Decode {
-            what,
-            why: "clip rotation count overflow".into(),
+        .filter(|&n| (n as u64).saturating_mul(16) <= MAX_DECODED_BYTES)
+        .ok_or_else(|| {
+            bad(format!(
+                "clip of {frames} frames by {bones} bones is too large"
+            ))
         })?;
+
     let mut rotations = vec![[0.0, 0.0, 0.0, 1.0]; total_rots];
+    let code = |cursor: &mut Cursor<'_>| -> Result<[f32; 4], CookedError> {
+        let raw = cursor.take(6)?;
+        let mut bytes = [0u8; 6];
+        bytes.copy_from_slice(raw);
+        Ok(PackedQuat(bytes).decode().to_array())
+    };
     for bone in 0..bones {
-        let is_static = cursor.u8()?;
-        if is_static == 1 {
-            let raw = cursor.take(6)?;
-            let q = unpack_quat48([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]]);
-            for f in 0..frames {
-                rotations[f * bones + bone] = q;
+        match cursor.u8()? {
+            1 => {
+                let q = code(&mut cursor)?;
+                for f in 0..frames {
+                    rotations[f * bones + bone] = q;
+                }
             }
-        } else if is_static == 0 {
-            for f in 0..frames {
-                let raw = cursor.take(6)?;
-                rotations[f * bones + bone] =
-                    unpack_quat48([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]]);
+            0 => {
+                for f in 0..frames {
+                    rotations[f * bones + bone] = code(&mut cursor)?;
+                }
             }
-        } else {
-            return Err(CookedError::Decode {
-                what,
-                why: format!("invalid clip track flag {is_static}"),
-            });
+            flag => return Err(bad(format!("invalid clip track flag {flag}"))),
         }
     }
 
-    let mut pelvis_offsets = Vec::with_capacity(frames.min(65_536));
+    let mut pelvis_offsets = Vec::with_capacity(frames);
     for _ in 0..frames {
         pelvis_offsets.push([cursor.f32()?, cursor.f32()?, cursor.f32()?]);
     }
-    let mut travel = Vec::with_capacity(travel_len.min(65_536));
+    let mut travel = Vec::with_capacity(travel_len);
     for _ in 0..travel_len {
         travel.push(cursor.f32()?);
     }
-    Ok((rotations, pelvis_offsets, travel))
+    let mut contacts = Vec::with_capacity(contacts_len);
+    for _ in 0..contacts_len {
+        let flags = cursor.u8()?;
+        if flags & !(CONTACT_LEFT | CONTACT_RIGHT) != 0 {
+            return Err(bad(format!("invalid contact flags {flags:#x}")));
+        }
+        contacts.push([flags & CONTACT_LEFT != 0, flags & CONTACT_RIGHT != 0]);
+    }
+    if cursor.remaining() != 0 {
+        return Err(bad(format!(
+            "{} trailing bytes in clip",
+            cursor.remaining()
+        )));
+    }
+    Ok(ClipTracks {
+        rotations,
+        pelvis_offsets,
+        travel,
+        contacts,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,4 +1100,119 @@ pub(crate) fn check_part_morphs(part: &CookedPart, mesh: &CookedMesh) -> Result<
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mesh() -> CookedMesh {
+        CookedMesh {
+            positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+            ..CookedMesh::default()
+        }
+    }
+
+    fn with_u32(mut bytes: Vec<u8>, at: usize, value: u32) -> Vec<u8> {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_mesh_record_with_counts_its_bytes_cannot_hold_is_refused_before_decoding() {
+        let bytes = encode_mesh(&mesh()).expect("it encodes");
+        decode_mesh(&bytes, "body").expect("the record as written reads");
+        // An index count that is not whole triangles would trip the decoder's assert.
+        for icount in [4, 5, 1] {
+            let bent = with_u32(bytes.clone(), 4, icount);
+            assert!(decode_mesh(&bent, "body").is_err(), "{icount} indices");
+        }
+        // Counts far past what the record holds are refused, not allocated.
+        let huge = with_u32(bytes.clone(), 0, u32::MAX);
+        assert!(decode_mesh(&huge, "body").is_err());
+        let many = with_u32(bytes.clone(), 4, 3 * 1_000_000);
+        assert!(decode_mesh(&many, "body").is_err());
+        let mut longer = bytes;
+        longer.push(0);
+        assert!(decode_mesh(&longer, "body").is_err(), "a trailing byte");
+    }
+
+    #[test]
+    fn a_morph_count_past_the_record_is_refused() {
+        let mut mesh = mesh();
+        mesh.morphs.push(CookedMorph {
+            name: "a".into(),
+            positions: vec![[0.0, 0.1, 0.0]; 3],
+            normals: vec![[0.0; 3]; 3],
+        });
+        let bytes = encode_mesh(&mesh).expect("it encodes");
+        decode_mesh(&bytes, "body").expect("the record as written reads");
+        // The morph count sits right after the index stream; find it as the only `1u32`
+        // after which the morph's name follows.
+        let at = bytes
+            .windows(9)
+            .position(|w| w == [1, 0, 0, 0, 1, 0, 0, 0, b'a'])
+            .expect("the morph count");
+        let bent = with_u32(bytes, at, u32::MAX);
+        assert!(decode_mesh(&bent, "body").is_err());
+    }
+
+    #[test]
+    fn a_clip_record_with_counts_its_bytes_cannot_hold_is_refused() {
+        let clip = CookedClip {
+            name: "idle".into(),
+            duration: 1.0 / 30.0,
+            speed: 0.0,
+            looped: true,
+            bones: 2,
+            rotations: vec![[0.0, 0.0, 0.0, 1.0]; 4],
+            pelvis_offsets: vec![[0.0; 3]; 2],
+            travel: Vec::new(),
+            contacts: vec![[true, false]; 2],
+        };
+        let bytes = encode_clip_blob(&clip).expect("it encodes");
+        decode_clip_blob(&bytes, 2, "motion").expect("the record as written reads");
+        for (at, value) in [(0, u32::MAX), (0, 3), (4, 1), (8, u32::MAX), (8, 1)] {
+            let bent = with_u32(bytes.clone(), at, value);
+            assert!(
+                decode_clip_blob(&bent, 2, "motion").is_err(),
+                "{value} at {at}"
+            );
+        }
+        assert!(
+            decode_clip_blob(&bytes, u16::MAX, "motion").is_err(),
+            "more bones than bytes"
+        );
+        let mut flags = bytes.clone();
+        *flags.last_mut().expect("a contact byte") = 0x04;
+        assert!(
+            decode_clip_blob(&flags, 2, "motion").is_err(),
+            "unknown contact bits"
+        );
+        let mut longer = bytes;
+        longer.push(0);
+        assert!(
+            decode_clip_blob(&longer, 2, "motion").is_err(),
+            "a trailing byte"
+        );
+    }
+
+    #[test]
+    fn a_table_count_past_its_bytes_is_refused() {
+        let mut table = BinaryTable::default();
+        table.push_mesh(&mesh()).expect("it encodes");
+        let bytes = write_container(b"ABCDEFGHIJKL", 1, &(), &table).expect("it writes");
+        let ((), read): ((), _) =
+            open_container(&bytes, b"ABCDEFGHIJKL", 1, "body").expect("it reads");
+        read.mesh(0, "body").expect("its mesh");
+        let manifest_end = bytes.len() - table.records.len() - 16;
+        let mut bent = bytes.clone();
+        bent[manifest_end..manifest_end + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(open_container::<()>(&bent, b"ABCDEFGHIJKL", 1, "body").is_err());
+        let mut longer = bytes;
+        longer.push(0);
+        assert!(open_container::<()>(&longer, b"ABCDEFGHIJKL", 1, "body").is_err());
+    }
 }

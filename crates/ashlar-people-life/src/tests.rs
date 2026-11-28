@@ -548,6 +548,18 @@ fn a_day_reads_as_a_diary_and_roundtrips_ron() {
 }
 
 #[test]
+#[ignore = "prints a day of everybody's, to read"]
+fn print_a_day() {
+    let mut life = life();
+    for resident in 0..life.village().residents.len() {
+        println!("== {}", life.village().residents[resident].name);
+        for line in life.diary(resident, life.time_of(2, 12.0)) {
+            println!("  {line}");
+        }
+    }
+}
+
+#[test]
 fn a_village_that_does_not_hold_together_is_refused() {
     let mut cut = hamlet();
     cut.ways.retain(|way| *way != [2, 6]);
@@ -566,6 +578,39 @@ fn a_village_that_does_not_hold_together_is_refused() {
         Life::new(nowhere).err(),
         Some(VillageError::Empty("the well".to_owned()))
     );
+
+    // Every activity a village names is one its table defines.
+    let unknown = |village: Village| match Life::new(village).err() {
+        Some(VillageError::Activity { activity, .. }) => Some(activity.0),
+        _ => None,
+    };
+    let mut misspelt = hamlet();
+    misspelt.residents[0].routine.tasks[1].doing = ActivityId::from("hoeing");
+    assert_eq!(unknown(misspelt), Some("hoeing".to_owned()));
+    let mut odd_spot = hamlet();
+    odd_spot.places[4].spots[1]
+        .doing
+        .push(ActivityId::from("fish"));
+    assert_eq!(unknown(odd_spot), Some("fish".to_owned()));
+    let mut odd_tool = hamlet();
+    odd_tool.places[6].tools.push(Tool {
+        doing: ActivityId::from("dig"),
+        thing: "spade".to_owned(),
+        spot: None,
+        grip: [0.0; 3],
+        both_hands: true,
+        socket: None,
+    });
+    assert_eq!(unknown(odd_tool), Some("dig".to_owned()));
+    let mut odd_indoors = hamlet();
+    odd_indoors.indoor_activity = Some(ActivityId::from("knit"));
+    assert_eq!(unknown(odd_indoors), Some("knit".to_owned()));
+    // The core five need no definition.
+    let mut bare = hamlet();
+    bare.activities
+        .0
+        .retain(|id, _| !id.is(ActivityId::SLEEP) && !id.is(ActivityId::IDLE));
+    assert!(Life::new(bare).is_ok());
 
     let mut lost = hamlet();
     lost.residents[2].work = vec![40];
@@ -663,6 +708,334 @@ fn detour_stack_composes_storm_and_scene_without_deadlock() {
 }
 
 #[test]
+fn one_sent_home_walks_there_stays_in_and_walks_back_into_their_day() {
+    let mut life = life();
+    let farmer = 0;
+    // Somewhere in the morning the farmer is at work in the field, in plain sight.
+    let start = life.time_of(2, 8.0);
+    let sent = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == "hoe" && moment.into > 5.0 && moment.left > 5.0
+        })
+        .expect("a farmer hoes in the morning");
+    life.send_home(farmer, sent);
+    assert!(life.sent_home(farmer));
+    let home = life.village().residents[farmer].home;
+    assert_eq!(
+        life.then(farmer, sent),
+        Some(home),
+        "home is where they go next"
+    );
+    // They walk home without a jump, and are indoors when they get there.
+    let pace = life.village().residents[farmer].pace;
+    let mut before = life.moment(farmer, sent);
+    let mut time = sent;
+    let called = sent + 400.0;
+    while time < called {
+        time += 0.25;
+        let now = life.moment(farmer, time);
+        assert!(
+            now.at.distance(before.at) <= pace * 0.25 * 1.05 + 1e-3,
+            "a jump on the way home"
+        );
+        before = now;
+    }
+    assert_eq!(
+        (before.place, before.seen),
+        (home, false),
+        "home and indoors"
+    );
+    assert_eq!(before.doing, "housework");
+
+    // Called back, they walk out to what their plan has them at, and from then on they
+    // are exactly where their plan says.
+    life.call_back(farmer, called);
+    assert!(!life.sent_home(farmer));
+    let mut untouched = self::life();
+    let mut agreed = None;
+    while time < called + 3000.0 {
+        time += 0.25;
+        let now = life.moment(farmer, time);
+        assert!(
+            now.at.distance(before.at) <= pace * 0.25 * 1.05 + 1e-3,
+            "a jump on the way back at {}",
+            clock(life.hour_at(time))
+        );
+        let planned = untouched.moment(farmer, time);
+        if agreed.is_none() && now.at == planned.at && now.doing == planned.doing && now.seen {
+            agreed = Some(time);
+        }
+        if let Some(since) = agreed
+            && time > since + f64::from(TURN)
+        {
+            assert_eq!(now.at, planned.at, "back in their day, they stay in it");
+            assert_eq!(now.doing, planned.doing);
+        }
+        before = now;
+    }
+    assert!(agreed.is_some(), "they got back into their day");
+}
+
+#[test]
+fn one_sent_home_while_walking_finishes_the_walk_and_one_at_home_stays() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 5.0);
+    let walking = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing.is(ActivityId::WALK) && moment.left > 4.0
+        })
+        .expect("a farmer walks to work");
+    let heading_for = life.moment(farmer, walking).place;
+    life.send_home(farmer, walking);
+    let next = life.moment(farmer, walking + 2.0);
+    assert_eq!(
+        (next.doing.as_str(), next.place),
+        (ActivityId::WALK, heading_for)
+    );
+
+    // Asleep at night, being sent home changes nothing, and nor does being called back.
+    let elder = 4;
+    let night = life.time_of(2, 2.0);
+    let asleep = life.moment(elder, night);
+    life.send_home(elder, night);
+    assert_eq!(life.moment(elder, night + 1.0).at, asleep.at);
+    life.call_back(elder, night + 50.0);
+    let later = life.moment(elder, night + 60.0);
+    assert_eq!((later.at, later.seen), (asleep.at, false));
+}
+
+#[test]
+fn one_sent_home_while_walking_turns_for_home_where_the_walk_ends() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 5.0);
+    let walking = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing.is(ActivityId::WALK) && moment.left > 4.0
+        })
+        .expect("a farmer walks to work");
+    life.send_home(farmer, walking);
+    // From the walk they were on to the one home, they never turn more than a sixth of a
+    // turn in a thirtieth of a second, and they stand while they turn.
+    let mut before = life.moment(farmer, walking);
+    let mut stood = false;
+    for step in 1..(120 * 30) {
+        let now = life.moment(farmer, walking + f64::from(step) / 30.0);
+        if !now.seen {
+            break;
+        }
+        let turned = before.facing.angle_to(now.facing).abs();
+        assert!(
+            turned < 1.05 / 6.0,
+            "turned {turned:.2} rad in a frame, {:?}",
+            now.doing
+        );
+        stood |= now.doing.is(ActivityId::IDLE);
+        before = now;
+    }
+    assert!(stood, "they stood to turn for home");
+}
+
+#[test]
+fn one_who_can_hurry_runs_home_and_walks_back_out() {
+    let mut village = hamlet();
+    let farmer = 0;
+    let pace = village.residents[farmer].pace;
+    village.residents[farmer].hurry = 3.0;
+    let mut life = Life::new(village).expect("the hamlet is sound");
+    let start = life.time_of(2, 8.0);
+    let sent = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == "hoe" && moment.into > 5.0 && moment.left > 5.0
+        })
+        .expect("a farmer hoes in the morning");
+    life.send_home(farmer, sent);
+    // On the way home they go at their hurry, and no faster.
+    let mut before = life.moment(farmer, sent);
+    let mut ran = false;
+    let mut time = sent;
+    while before.seen {
+        time += 0.25;
+        let now = life.moment(farmer, time);
+        assert!(now.at.distance(before.at) <= 3.0 * 0.25 * 1.05 + 1e-3);
+        if now.doing.is(ActivityId::WALK) {
+            assert!((now.pace - 3.0).abs() < 1e-3, "{}", now.pace);
+            ran = true;
+        }
+        before = now;
+    }
+    assert!(ran, "they went home");
+    // Called back, they walk.
+    life.call_back(farmer, time + 30.0);
+    let out = (0..4000)
+        .map(|second| time + 30.0 + f64::from(second))
+        .map(|time| life.moment(farmer, time))
+        .find(|moment| moment.doing.is(ActivityId::WALK))
+        .expect("they come out again");
+    assert!((out.pace - pace).abs() < 1e-3, "{}", out.pace);
+}
+
+/// Walks `resident` on from `time` to `until` a quarter second at a time, and holds that
+/// they never jump or turn faster than a person can; then, if `plan` is given, that once
+/// they agree with it they stay with it. Returns the moment at `until` and when they
+/// first agreed.
+fn walk_on(
+    life: &mut Life,
+    resident: usize,
+    (time, until): (f64, f64),
+    mut plan: Option<&mut Life>,
+) -> (Moment, Option<f64>) {
+    let pace = life.village().residents[resident].pace;
+    let mut before = life.moment(resident, time);
+    let mut agreed = None;
+    let mut time = time;
+    while time < until {
+        time += 0.25;
+        let now = life.moment(resident, time);
+        assert!(
+            now.at.distance(before.at) <= pace * 0.25 * 1.05 + 1e-3,
+            "a jump at {}: {before:?} then {now:?}",
+            clock(life.hour_at(time))
+        );
+        if now.seen && before.seen {
+            let turned = before.facing.angle_to(now.facing).abs();
+            assert!(
+                turned < 1.3,
+                "a turn of {turned} rad at {}",
+                clock(life.hour_at(time))
+            );
+        }
+        if let Some(plan) = plan.as_deref_mut() {
+            let planned = plan.moment(resident, time);
+            if agreed.is_none() && now.at == planned.at && now.doing == planned.doing && now.seen {
+                agreed = Some(time);
+            }
+            if let Some(since) = agreed
+                && time > since + f64::from(TURN)
+            {
+                assert_eq!(now.at, planned.at, "back in their day, they stay in it");
+                assert_eq!(now.doing, planned.doing);
+            }
+        }
+        before = now;
+    }
+    (before, agreed)
+}
+
+#[test]
+fn one_taken_stays_where_they_stood_and_given_back_walks_into_their_day() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 8.0);
+    let taken = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == "hoe" && moment.into > 5.0 && moment.left > 5.0
+        })
+        .expect("a farmer hoes in the morning");
+    let was = life.moment(farmer, taken);
+    life.take(farmer, taken);
+    assert!(life.taken(farmer) && !life.sent_home(farmer));
+    // Held, they are where they were and as they were, whatever the clock does.
+    for later in [0.0, 1.0, 60.0, 5000.0] {
+        let held = life.moment(farmer, taken + later);
+        assert_eq!((held.at, held.facing), (was.at, was.facing));
+        assert_eq!((held.doing.as_str(), held.seen), ("hoe", true));
+    }
+    // Neither a storm nor its passing moves one who is held.
+    life.send_home(farmer, taken + 10.0);
+    life.call_back(farmer, taken + 20.0);
+    assert!(life.taken(farmer));
+
+    // Given back, they walk without a jump to what their plan has them at, and from then
+    // on are exactly where it says.
+    let given = taken + 600.0;
+    life.give_back(farmer, given, None);
+    assert!(!life.taken(farmer));
+    walk_on(&mut life, farmer, (taken, given), None);
+    let mut untouched = self::life();
+    let (_, agreed) = walk_on(
+        &mut life,
+        farmer,
+        (given, given + 3000.0),
+        Some(&mut untouched),
+    );
+    assert!(agreed.is_some(), "they got back into their day");
+}
+
+#[test]
+fn one_taken_while_walking_stands_and_one_put_elsewhere_walks_back_from_there() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 5.0);
+    let walking = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing.is(ActivityId::WALK) && moment.into > 3.0 && moment.left > 4.0
+        })
+        .expect("a farmer walks to work");
+    let was = life.moment(farmer, walking);
+    let a_little_before = life.moment(farmer, walking - 1.0);
+    life.take(farmer, walking);
+    // Up to the moment they were taken they went as they were going.
+    let then = life.moment(farmer, walking - 1.0);
+    assert!(then.at.distance(a_little_before.at) < 1e-4);
+    assert!(then.doing.is(ActivityId::WALK));
+    let held = life.moment(farmer, walking + 30.0);
+    assert_eq!((held.at, held.facing), (was.at, was.facing));
+    assert_eq!(
+        held.doing,
+        ActivityId::idle(),
+        "one held from a walk stands"
+    );
+
+    // Something in play walked them eight metres off and turned them round.
+    let given = walking + 120.0;
+    let put = was.at + Vec2::new(6.0, 5.3);
+    let facing = -was.facing;
+    life.give_back(farmer, given, Some((put, facing)));
+    let back = life.moment(farmer, given);
+    assert_eq!((back.at, back.facing), (put, facing));
+    assert!(back.seen);
+    let mut untouched = self::life();
+    let (_, agreed) = walk_on(
+        &mut life,
+        farmer,
+        (given, given + 3000.0),
+        Some(&mut untouched),
+    );
+    assert!(agreed.is_some(), "they got back into their day");
+}
+
+#[test]
+fn one_taken_while_asleep_is_given_back_indoors_and_stays_in() {
+    let mut life = life();
+    let elder = 4;
+    let night = life.time_of(2, 2.0);
+    let asleep = life.moment(elder, night);
+    life.take(elder, night);
+    life.give_back(elder, night + 50.0, None);
+    let later = life.moment(elder, night + 60.0);
+    assert_eq!((later.at, later.seen), (asleep.at, false));
+    let mut untouched = self::life();
+    assert_eq!(
+        life.moment(elder, night + 600.0),
+        untouched.moment(elder, night + 600.0)
+    );
+}
+
+#[test]
 fn one_tool_is_in_one_pair_of_hands_for_the_whole_of_a_stay() {
     let mut village = hamlet();
     village.places[6].tools.push(Tool {
@@ -727,6 +1100,82 @@ fn one_tool_is_in_one_pair_of_hands_for_the_whole_of_a_stay() {
     }
 }
 
+#[test]
+fn a_tool_does_not_change_hands_at_midnight() {
+    let mut village = hamlet();
+    // A second spot at the east post, and a lantern there for whoever stands guard.
+    let post = 8;
+    village.places[post]
+        .spots
+        .push(spot([60.0, -1.5], [1.0, 0.0], &["guard", "watch"]));
+    village.places[post].tools.push(Tool {
+        doing: ActivityId::from("guard"),
+        thing: "lantern".to_owned(),
+        spot: None,
+        grip: [0.0, 0.1, 0.0],
+        both_hands: false,
+        socket: None,
+    });
+    // Two watchmen from one house: the first stands guard from about 22:45 for fifty
+    // minutes, the second from about 23:10 for seventy, over midnight.
+    let watch = |from: f32, minutes: f32| Routine {
+        wake: 21.0,
+        bed: 6.0,
+        tasks: vec![Task::new("guard", Where::Work, [from, from + 0.1], [minutes, minutes]).must()],
+    };
+    village.residents.push(resident(
+        "first watch",
+        "watchman",
+        2,
+        &[8],
+        watch(22.5, 50.0),
+    ));
+    village.residents.push(resident(
+        "second watch",
+        "watchman",
+        2,
+        &[8],
+        watch(22.9, 70.0),
+    ));
+    let second = village.residents.len() - 1;
+    let first = second - 1;
+    let mut life = Life::new(village).expect("the hamlet is sound");
+    let guarding = |life: &mut Life, resident: usize, day: u32| {
+        let plan = life.plan_at(resident, life.time_of(day, 23.0));
+        plan.steps
+            .iter()
+            .find(|step| step.doing_str() == "guard")
+            .map(|step| (step.start, step.end))
+            .expect("they stand guard")
+    };
+    for day in 1..=3 {
+        let midnight = life.time_of(day + 1, 0.0);
+        let (a, b) = (
+            guarding(&mut life, first, day),
+            guarding(&mut life, second, day),
+        );
+        assert!(a.0 < b.0 && b.0 < a.1, "the two overlap: {a:?} {b:?}");
+        assert!(a.1 < midnight && b.1 > midnight, "{a:?} {b:?} {midnight}");
+        // The first has it from first to last, the second never, before midnight or after.
+        for time in [a.0 + 1.0, a.1 - 1.0] {
+            assert!(life.takes_tool(first, time));
+        }
+        for time in [b.0 + 1.0, midnight - 1.0, midnight + 1.0, b.1 - 1.0] {
+            assert!(
+                !life.takes_tool(second, time),
+                "the lantern goes to the second watch at {}",
+                clock(life.hour_at(time))
+            );
+        }
+        // Asked in the other order, after midnight first, it is the same.
+        let mut fresh = Life::new(life.village().clone()).expect("the hamlet is sound");
+        assert!(!fresh.takes_tool(second, midnight + 1.0));
+        assert!(!fresh.takes_tool(second, midnight - 1.0));
+    }
+}
+
+/// A clip of setting out that gathers pace from a stand to `pace` over `seconds`, and one
+/// of stopping that loses it.
 fn gathers(pace: f32, seconds: f32) -> (Gather, Gather) {
     let steps = 60;
     #[allow(clippy::cast_precision_loss, reason = "a few steps")]
@@ -763,6 +1212,64 @@ fn a_walk_sets_out_and_stops_in_its_clips_and_arrives_when_the_plan_says() {
         panic!("striding before the stop: {gait:?}");
     };
     let loops = metres / 1.4;
-    assert!((loops - loops.round()).abs() < 1e-3);
+    assert!((loops - loops.round()).abs() < 1e-3, "{loops} loops");
     assert!((since.expect("it set out") - 36.0).abs() < 1e-3);
+    // No jump anywhere, and never back.
+    let mut was = 0.0;
+    let mut t = 0.0;
+    while t <= 40.0 {
+        let (now, _) = along(t, 40.0, 40.0, (Some(&start), Some(&stop)), 1.4);
+        assert!(now >= was - 1e-5, "back at {t}");
+        assert!(
+            now - was < 1.25 * 1.2 / 60.0 + 1e-4,
+            "a jump at {t}: {was} to {now}"
+        );
+        was = now;
+        t += 1.0 / 60.0;
+    }
+    // A walk too short to make the time up in leaves the stop out, then both.
+    let (_, gait) = along(3.0, 6.0, 6.0, (Some(&start), Some(&stop)), 1.4);
+    assert!(
+        matches!(gait, Gait::Striding { .. } | Gait::SettingOut(_)),
+        "{gait:?}"
+    );
+    let (walked, gait) = along(1.0, 2.0, 2.0, (Some(&start), Some(&stop)), 1.4);
+    assert_eq!(gait, Gait::Even);
+    assert!((walked - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_walker_with_clips_of_setting_out_and_stopping_is_where_the_plan_says_at_any_time() {
+    let (start, stop) = gathers(1.2, 2.0);
+    let mut village = hamlet();
+    for resident in &mut village.residents {
+        resident.setting_out = Some(start.clone());
+        resident.stopping = Some(stop.clone());
+        resident.stride = 1.4;
+    }
+    let mut life = Life::new(village).expect("the hamlet is sound");
+    let mut ended = 0;
+    for resident in 0..6 {
+        let plan = life.plan_at(resident, life.time_of(1, 12.0));
+        for (number, step) in plan.steps.iter().enumerate() {
+            let StepKind::Go { walk, .. } = &step.kind else {
+                continue;
+            };
+            // It is where the plan says at both ends, whatever was asked before.
+            let first = life.moment(resident, step.start + 1e-3);
+            let last = life.moment(resident, step.end - 1e-3);
+            assert!(
+                first.at.distance(walk.at(0.0)) < 0.05,
+                "{resident} {number}"
+            );
+            assert!(
+                last.at.distance(walk.at(walk.length())) < 0.05,
+                "{resident} {number}"
+            );
+            if matches!(last.gait, Gait::Stopping(_)) {
+                ended += 1;
+            }
+        }
+    }
+    assert!(ended > 3, "walks come to a stand in their clip: {ended}");
 }

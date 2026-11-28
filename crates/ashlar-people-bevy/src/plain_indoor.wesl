@@ -1,5 +1,6 @@
-// A person's plain part (buckle, boot, or far merged mesh) drawn as Bevy's standard
-// material with `AshlarInteriorLight` room bounce and LOD visibility range dither.
+// A person's plain part, a buckle, a boot or a far person's merged mesh, drawn as Bevy's
+// standard material draws it in the forward pass, with the light that has gone round the
+// room they stand in added as the walls round them receive it.
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
@@ -13,7 +14,9 @@ import bevy_pbr::render::{
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
 struct IndoorUniform {
-    // xyz = room bounce (`AshlarInteriorLight`), linear cd/m², w = unused
+    // xyz = the light that has gone round the room the person stands in, as the walls
+    // round them receive it, in linear cd/m²: on the diffuse albedo, under the same
+    // occlusion. Zero adds nothing. w = unused.
     indoor: vec4<f32>,
 }
 

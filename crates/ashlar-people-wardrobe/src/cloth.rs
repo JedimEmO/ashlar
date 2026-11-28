@@ -1,4 +1,4 @@
-//! Pure-Rust XPBD / Verlet cloth simulation for flowing cloaks, capes, tunic
+//! Pure-Rust position-based Verlet cloth simulation for flowing cloaks, capes, tunic
 //! skirts, waist tabards, and hanging fabric panels.
 //!
 //! Designed to run both offline (for deterministic look-dev draping & glTF
@@ -105,7 +105,7 @@ pub struct DistanceConstraint {
     pub b: u32,
     /// Target rest distance in metres.
     pub rest_len: f32,
-    /// Solver compliance stiffness in `(0, 1]`.
+    /// Share of the error each projection removes, in `(0, 1]`.
     pub stiffness: f32,
 }
 
@@ -121,12 +121,6 @@ pub struct WorldCapsule {
 }
 
 impl WorldCapsule {
-    /// Project `point` outside this capsule plus `margin`, returning the pushed position.
-    #[inline]
-    pub fn push_outside(&self, point: Vec3, margin: f32) -> Vec3 {
-        self.project(point, margin, point, 0.)
-    }
-
     fn closest(&self, point: Vec3) -> Vec3 {
         let seg = self.end - self.start;
         let len_sq = seg.length_squared();
@@ -195,9 +189,10 @@ impl ClothSimData {
         let mut pins = pin_weights;
         pins.resize(v_count, 1.0);
 
-        // Weld coincident UV-seam vertices (within 0.1 mm) so constraints and
-        // positions remain continuous across seam duplicates.
-        let mut pos_leader: HashMap<[i32; 3], u32> = HashMap::with_capacity(v_count);
+        // Weld the two sides of each UV seam: vertices within 0.1 mm of each other with the
+        // same normal and different UVs. Coincident vertices with the same UV are a cut the
+        // garment left open on purpose (a vent), and ones facing apart are two layers.
+        let mut cells: HashMap<[i32; 3], Vec<u32>> = HashMap::with_capacity(v_count);
         let mut leader_of: Vec<u32> = Vec::with_capacity(v_count);
         let mut seam_pairs: Vec<(u32, u32)> = Vec::new();
         for (i, &p) in mesh.positions.iter().enumerate() {
@@ -206,7 +201,15 @@ impl ClothSimData {
                 (p.y * 10_000.0).round() as i32,
                 (p.z * 10_000.0).round() as i32,
             ];
-            let leader = *pos_leader.entry(key).or_insert(i as u32);
+            let cell = cells.entry(key).or_default();
+            let twin = cell
+                .iter()
+                .copied()
+                .find(|&other| is_uv_seam_twin(mesh, other as usize, i));
+            let leader = twin.unwrap_or(i as u32);
+            if twin.is_none() {
+                cell.push(i as u32);
+            }
             leader_of.push(leader);
             if leader != i as u32 {
                 // Keep seam twins at the stronger pin weight so neither drifts.
@@ -304,6 +307,39 @@ impl ClothSimData {
             out[i] = acc;
         }
     }
+}
+
+/// Whether vertex `b` is the other side of a UV seam through vertex `a`.
+fn is_uv_seam_twin(mesh: &BakedMesh, a: usize, b: usize) -> bool {
+    let (Some(ua), Some(ub)) = (mesh.uvs.get(a), mesh.uvs.get(b)) else {
+        return false;
+    };
+    let facing = match (mesh.normals.get(a), mesh.normals.get(b)) {
+        (Some(na), Some(nb)) => na.dot(*nb) > 0.9,
+        _ => true,
+    };
+    facing && ua.distance(*ub) > 1e-4
+}
+
+/// One Gauss-Seidel step of a distance constraint: each end moves `stiffness` of the way
+/// to the rest length, shared by inverse mass.
+#[allow(clippy::similar_names)]
+fn project_distance(
+    pa: Vec3,
+    pb: Vec3,
+    inv_ma: f32,
+    inv_mb: f32,
+    c: &DistanceConstraint,
+) -> (Vec3, Vec3) {
+    let w_sum = inv_ma + inv_mb;
+    let delta = pb - pa;
+    let dist = delta.length();
+    if w_sum <= 1e-6 || dist <= 1e-6 {
+        return (pa, pb);
+    }
+    let diff = (dist - c.rest_len) / dist;
+    let corr = delta * (diff * c.stiffness / w_sum);
+    (pa + corr * inv_ma, pb - corr * inv_mb)
 }
 
 /// Mutable per-instance runtime state for a simulated cloth mesh.
@@ -448,10 +484,7 @@ impl ClothSimState {
                 *pos += vel + (grav + wind_acc) * sub_dt2;
             }
 
-            // 2. True XPBD compliance distance + bending constraint projection (2 passes).
-            //    Compliance `alpha = ((1 - stiffness) / stiffness)^2 * ref_scale` makes
-            //    stiffness physically independent of substep duration `sub_dt`.
-            let ref_dt2 = reference_dt * reference_dt;
+            // 2. Gauss-Seidel distance + bending constraint projection (2 passes).
             for _ in 0..2 {
                 for c in &data.constraints {
                     let ia = c.a as usize;
@@ -462,20 +495,10 @@ impl ClothSimState {
                     if w_sum <= 1e-6 {
                         continue;
                     }
-                    let pa = self.positions[ia];
-                    let pb = self.positions[ib];
-                    let delta = pb - pa;
-                    let dist = delta.length();
-                    if dist <= 1e-6 {
-                        continue;
-                    }
-                    let s = c.stiffness.clamp(0.01, 1.0);
-                    let compliance = ((1.0 - s) / s) * ref_dt2;
-                    let alpha_tilde = compliance / sub_dt2.max(1e-10);
-                    let lambda = (dist - c.rest_len) / (w_sum + alpha_tilde);
-                    let corr = delta * (lambda / dist);
-                    self.positions[ia] = pa + corr * inv_ma;
-                    self.positions[ib] = pb - corr * inv_mb;
+                    let (pa, pb) =
+                        project_distance(self.positions[ia], self.positions[ib], inv_ma, inv_mb, c);
+                    self.positions[ia] = pa;
+                    self.positions[ib] = pb;
                 }
             }
 
@@ -669,4 +692,84 @@ pub fn rest_pose_capsules(colliders: &[ashlar_people::BodyCollider]) -> Vec<Worl
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ashlar_people::{MaterialBinding, PbrFallback};
+    use glam::{Vec2, Vec4};
+
+    #[test]
+    fn a_projection_removes_the_stiffness_share_of_the_error() {
+        let c = DistanceConstraint {
+            a: 0,
+            b: 1,
+            rest_len: 1.0,
+            stiffness: ClothSimParams::default().bend_stiffness,
+        };
+        let (pa, pb) = project_distance(Vec3::ZERO, Vec3::new(1.1, 0.0, 0.0), 1.0, 1.0, &c);
+        let moved = c.stiffness * 0.1 / 2.0;
+        assert!((pa.x - moved).abs() < 1e-6, "a moved {}", pa.x);
+        assert!((1.1 - pb.x - moved).abs() < 1e-6, "b moved {}", 1.1 - pb.x);
+    }
+
+    /// Two triangles side by side whose shared edge is duplicated: the duplicates have the
+    /// same positions, and the UV and normal the case asks for.
+    fn split_strip(second_uv: Vec2, second_normal: Vec3) -> BakedMesh {
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        let first = Vec2::new(1.0, 0.0);
+        BakedMesh {
+            name: "strip".into(),
+            normals: vec![
+                Vec3::Z,
+                Vec3::Z,
+                Vec3::Z,
+                second_normal,
+                second_normal,
+                Vec3::Z,
+            ],
+            tangents: vec![Vec4::X; 6],
+            uvs: vec![
+                first,
+                first + Vec2::Y,
+                Vec2::ZERO,
+                second_uv,
+                second_uv + Vec2::Y,
+                Vec2::ONE,
+            ],
+            indices: vec![0, 1, 2, 3, 5, 4],
+            joint_indices: vec![[0; 4]; 6],
+            joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; 6],
+            morph_targets: Vec::new(),
+            material: MaterialBinding::new("cloth:linen", PbrFallback::default()),
+            positions,
+        }
+    }
+
+    #[test]
+    fn only_uv_seams_are_welded() {
+        let free = vec![0.0; 6];
+        let params = ClothSimParams::default();
+        let seam = ClothSimData::from_mesh(&split_strip(Vec2::ZERO, Vec3::Z), free.clone(), params);
+        assert_eq!(seam.seam_pairs, vec![(0, 3), (1, 4)]);
+        let vent = ClothSimData::from_mesh(
+            &split_strip(Vec2::new(1.0, 0.0), Vec3::Z),
+            free.clone(),
+            params,
+        );
+        assert!(vent.seam_pairs.is_empty(), "a cut with one UV stays open");
+        let layers = ClothSimData::from_mesh(&split_strip(Vec2::ZERO, -Vec3::Z), free, params);
+        assert!(
+            layers.seam_pairs.is_empty(),
+            "two layers facing apart stay apart"
+        );
+    }
 }

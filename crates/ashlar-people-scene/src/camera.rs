@@ -1,5 +1,7 @@
-//! Where a shot puts the camera, from where the people in it stand, with smooth shot
-//! blending and wall occlusion pullback.
+//! Where a shot puts the camera, from where the people in it stand.
+//!
+//! The scene does not own a camera. It works out a [`View`] each moment, and the game, or
+//! the Bevy side's opt-in camera, puts its camera there.
 
 use std::collections::BTreeMap;
 
@@ -27,7 +29,8 @@ pub struct View {
 }
 
 impl View {
-    /// Smoothly interpolates `self` toward `other` by `share` in `[0, 1]`.
+    /// `share` of the way from this view to `other`, `0` to `1`: where a shot that blends
+    /// in is between the last and itself. The shot and its time are `other`'s.
     #[must_use]
     pub fn lerp(self, other: Self, share: f32) -> Self {
         let s = share.clamp(0.0, 1.0);
@@ -41,7 +44,8 @@ impl View {
     }
 }
 
-/// How far below a person's eyes a shot of them is centred, metres.
+/// How far below a person's eyes a shot of them is centred, metres: the frame sits a
+/// little low so the head has room above it.
 const CENTRE: f32 = 0.08;
 
 /// The [`View`] `shot` gives with people where `poses` has them, feet and facing by role,
@@ -74,6 +78,7 @@ pub(crate) fn frame(
         Frame::CloseUp { on, side, distance } => {
             let (_, facing, _) = poses.get(on.as_str())?;
             let head = eyes(on)?;
+            // Turning anticlockwise in `[x, z]` turns from `+Z` to `-X`, a person's right.
             let towards = Vec2::from_angle(-side.to_radians()).rotate(*facing);
             (
                 head + flat(towards) * *distance,
@@ -85,6 +90,8 @@ pub(crate) fn frame(
             let across = Vec2::new(other.x - one.x, other.z - one.z);
             let apart = across.length();
             let along = across.normalize_or(Vec2::X);
+            // A person faces `+Z` and their left is `+X`: left of the line from `a` to
+            // `b` is the line turned a quarter anticlockwise seen from above.
             let left = Vec2::new(along.y, -along.x);
             let out = match side {
                 Side::Left => left,
@@ -93,12 +100,15 @@ pub(crate) fn frame(
             let middle = (one + other) * 0.5 - Vec3::Y * (CENTRE + 0.25);
             let wide = (fov * 0.5).tan() * aspect.max(0.3);
             let distance = ((apart * 0.5 + 1.0) / wide).max(2.2);
+            // A little round towards `a`'s side of the middle, so the two do not stand
+            // flat to the lens.
             let off = turn(out, -along, 0.12);
             (middle + flat(off) * distance + Vec3::Y * 0.1, middle)
         }
         Frame::OverShoulder { of, onto, side } => {
             let (over, face) = (eyes(of)?, eyes(onto)?);
             let ahead = Vec2::new(face.x - over.x, face.z - over.z).normalize_or(Vec2::Y);
+            // Their right is `-X` when they face `+Z`.
             let right = Vec2::new(-ahead.y, ahead.x);
             let aside = match side {
                 Side::Right => right,

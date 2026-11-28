@@ -32,9 +32,7 @@ use bevy::{
     },
     pbr::ExtendedMaterial,
     prelude::*,
-    render::render_resource::{
-        AstcBlock, AstcChannel, Extent3d, Face, TextureDimension, TextureFormat,
-    },
+    render::render_resource::{Extent3d, Face, TextureDimension, TextureFormat},
 };
 
 use crate::{
@@ -369,7 +367,7 @@ impl AssetLoader for BodyLoader {
         let feet = BodyFeet::of(&body.bones, &clips).map(Arc::new);
         Ok(BodyAsset {
             feet,
-            parts: drawables(body.drawn, context)?,
+            parts: drawables(body.drawn, context),
             bones: body.bones,
             sockets: body.sockets,
             inverse_bindposes,
@@ -421,7 +419,7 @@ impl AssetLoader for HeadLoader {
             && let Some(tex_idx) = material.base.base_color_texture
             && let Some(image) = skin.images.get(tex_idx as usize)
         {
-            Some(load_image(image, "skin-map", context)?)
+            Some(load_image(image, "skin-map", context))
         } else {
             None
         };
@@ -439,7 +437,7 @@ impl AssetLoader for HeadLoader {
         Ok(HeadAsset {
             fits: head.fits,
             morph_names: head.morph_names,
-            parts: drawables(head.drawn.only(|part| !is_skin(part)), context)?,
+            parts: drawables(head.drawn.only(|part| !is_skin(part)), context),
             skin: skin
                 .parts
                 .into_iter()
@@ -478,7 +476,7 @@ impl AssetLoader for GarmentLoader {
         reader.read_to_end(&mut bytes).await?;
         let garment = CookedGarment::from_bytes(&bytes)?;
         Ok(GarmentAsset {
-            parts: drawables(garment.drawn, context)?,
+            parts: drawables(garment.drawn, context),
             slot: garment.slot,
             fits: garment.fits,
             covers: garment.covers,
@@ -492,27 +490,16 @@ impl AssetLoader for GarmentLoader {
     }
 }
 
-fn load_image(
-    image: &CookedImage,
-    label: &str,
-    context: &mut LoadContext<'_>,
-) -> Result<Handle<Image>, PersonLoadError> {
-    if let Some(rel) = &image.external_path {
-        let path = context.path().resolve_embed_str(rel)?;
-        return Ok(context.load(path));
-    }
-    Ok(context.add_labeled_asset(label.to_owned(), image_of(image)))
+fn load_image(image: &CookedImage, label: &str, context: &mut LoadContext<'_>) -> Handle<Image> {
+    context.add_labeled_asset(label.to_owned(), image_of(image))
 }
 
 /// The parts of `drawn`, each with its mesh and material added to the load as labelled
-/// assets (`image3`, `material1`, `mesh0`) or loaded via external `.ktx2` references.
-fn drawables(
-    drawn: CookedDrawn,
-    context: &mut LoadContext<'_>,
-) -> Result<Vec<Drawable>, PersonLoadError> {
+/// assets (`image3`, `material1`, `mesh0`).
+fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable> {
     let mut images = Vec::with_capacity(drawn.images.len());
     for (index, image) in drawn.images.iter().enumerate() {
-        images.push(load_image(image, &format!("image{index}"), context)?);
+        images.push(load_image(image, &format!("image{index}"), context));
     }
     let materials: Vec<AnyMaterial> = drawn
         .materials
@@ -533,7 +520,7 @@ fn drawables(
             )
         })
         .collect();
-    Ok(drawn
+    drawn
         .parts
         .into_iter()
         .map(|part| {
@@ -551,7 +538,7 @@ fn drawables(
                 part,
             }
         })
-        .collect())
+        .collect()
 }
 
 /// How many triangles a cooked mesh has.
@@ -593,47 +580,20 @@ pub fn clip_of(clip: &CookedClip) -> Option<Clip> {
             pelvis_offset: Vec3::from_array(*offset),
         })
         .collect();
-    Clip::new(clip.name.clone(), frames, clip.speed, clip.looped)
-        .map(|made| made.with_travel(clip.travel.clone()))
+    Clip::new(clip.name.clone(), frames, clip.speed, clip.looped).map(|made| {
+        made.with_travel(clip.travel.clone())
+            .with_contacts(clip.contacts.clone())
+    })
 }
 
-/// A clip as the file holds it.
-#[must_use]
-pub fn cooked_clip(clip: &Clip) -> CookedClip {
-    let frames = clip.frames();
-    CookedClip {
-        name: clip.name.clone(),
-        duration: clip.duration,
-        speed: clip.speed,
-        looped: clip.looped,
-        bones: u16::try_from(frames.first().map_or(0, |pose| pose.rotations.len())).unwrap_or(0),
-        rotations: frames
-            .iter()
-            .flat_map(|pose| pose.rotations.iter().map(Quat::to_array))
-            .collect(),
-        pelvis_offsets: frames
-            .iter()
-            .map(|pose| pose.pelvis_offset.to_array())
-            .collect(),
-        travel: clip.travel().to_vec(),
-    }
-}
-
-fn image_of(cooked: &CookedImage) -> Image {
+/// A cooked map as a Bevy image, with its levels and its sampler.
+pub(crate) fn image_of(cooked: &CookedImage) -> Image {
     let format = match (cooked.encoding, cooked.srgb) {
         (MapEncoding::Rgba8, true) => TextureFormat::Rgba8UnormSrgb,
         (MapEncoding::Rgba8, false) => TextureFormat::Rgba8Unorm,
         (MapEncoding::Bc7, true) => TextureFormat::Bc7RgbaUnormSrgb,
         (MapEncoding::Bc7, false) => TextureFormat::Bc7RgbaUnorm,
         (MapEncoding::Bc5, _) => TextureFormat::Bc5RgUnorm,
-        (MapEncoding::Astc4x4, true) => TextureFormat::Astc {
-            block: AstcBlock::B4x4,
-            channel: AstcChannel::UnormSrgb,
-        },
-        (MapEncoding::Astc4x4, false) => TextureFormat::Astc {
-            block: AstcBlock::B4x4,
-            channel: AstcChannel::Unorm,
-        },
     };
     // `Image::new` wants the first level alone and checks its length; the levels after
     // it go in with the count.
@@ -679,7 +639,8 @@ fn image_of(cooked: &CookedImage) -> Image {
     image
 }
 
-fn mesh_of(cooked: &CookedMesh) -> Mesh {
+/// A cooked mesh as a Bevy mesh, with its skinning and its shapes where it has them.
+pub(crate) fn mesh_of(cooked: &CookedMesh) -> Mesh {
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
@@ -795,43 +756,51 @@ pub fn standard_of(cooked: &CookedStandard, images: &[Handle<Image>]) -> Standar
     }
 }
 
+/// A cooked material as Bevy's: the standard material, under the extension its kind names.
+pub(crate) enum MaterialValue {
+    Standard(StandardMaterial),
+    Skin(SkinMaterial),
+    Hair(HairMaterial),
+    Eye(EyeMaterial),
+    Cloth(ClothMaterial),
+}
+
+/// `cooked` as Bevy's material, with its maps looked up in `images`.
+pub(crate) fn material_value(cooked: &CookedMaterial, images: &[Handle<Image>]) -> MaterialValue {
+    let base = standard_of(&cooked.base, images);
+    match cooked.kind {
+        MaterialKind::Standard => MaterialValue::Standard(base),
+        MaterialKind::Skin { params } => MaterialValue::Skin(ExtendedMaterial {
+            base,
+            extension: SkinExtension::new(Vec4::from_array(params)),
+        }),
+        MaterialKind::Hair { params, tint } => MaterialValue::Hair(ExtendedMaterial {
+            base,
+            extension: HairExtension::new(Vec4::from_array(params), Vec4::from_array(tint)),
+        }),
+        MaterialKind::Eye { params } => MaterialValue::Eye(ExtendedMaterial {
+            base,
+            extension: EyeExtension::new(Vec4::from_array(params)),
+        }),
+        MaterialKind::Cloth { params } => MaterialValue::Cloth(ExtendedMaterial {
+            base,
+            extension: ClothExtension::new(Vec4::from_array(params)),
+        }),
+    }
+}
+
 fn material_of(
     cooked: &CookedMaterial,
     images: &[Handle<Image>],
     label: &str,
     context: &mut LoadContext<'_>,
 ) -> AnyMaterial {
-    let base = standard_of(&cooked.base, images);
     let label = label.to_owned();
-    match cooked.kind {
-        MaterialKind::Standard => AnyMaterial::Standard(context.add_labeled_asset(label, base)),
-        MaterialKind::Skin { params } => AnyMaterial::Skin(context.add_labeled_asset(
-            label,
-            ExtendedMaterial {
-                base,
-                extension: SkinExtension::new(Vec4::from_array(params)),
-            },
-        )),
-        MaterialKind::Hair { params, tint } => AnyMaterial::Hair(context.add_labeled_asset(
-            label,
-            ExtendedMaterial {
-                base,
-                extension: HairExtension::new(Vec4::from_array(params), Vec4::from_array(tint)),
-            },
-        )),
-        MaterialKind::Eye { params } => AnyMaterial::Eye(context.add_labeled_asset(
-            label,
-            ExtendedMaterial {
-                base,
-                extension: EyeExtension::new(Vec4::from_array(params)),
-            },
-        )),
-        MaterialKind::Cloth { params } => AnyMaterial::Cloth(context.add_labeled_asset(
-            label,
-            ExtendedMaterial {
-                base,
-                extension: ClothExtension::new(Vec4::from_array(params)),
-            },
-        )),
+    match material_value(cooked, images) {
+        MaterialValue::Standard(m) => AnyMaterial::Standard(context.add_labeled_asset(label, m)),
+        MaterialValue::Skin(m) => AnyMaterial::Skin(context.add_labeled_asset(label, m)),
+        MaterialValue::Hair(m) => AnyMaterial::Hair(context.add_labeled_asset(label, m)),
+        MaterialValue::Eye(m) => AnyMaterial::Eye(context.add_labeled_asset(label, m)),
+        MaterialValue::Cloth(m) => AnyMaterial::Cloth(context.add_labeled_asset(label, m)),
     }
 }

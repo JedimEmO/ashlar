@@ -237,7 +237,8 @@ pub enum RigProfile {
     /// Standard gameplay humanoid skeleton (Mixamo / VRM compatible).
     #[default]
     GameStandard,
-    /// Hero skeleton adding arm/leg twist bones, jaw, eye, and eyelid joints.
+    /// The skeleton with a twist bone on each upper arm, forearm, thigh and calf, and an
+    /// eye bone on each side, where the pack has none.
     HeroRig,
 }
 

@@ -164,8 +164,6 @@ mod tests {
             fps,
             frames,
             foot_contacts: None,
-            smooth_root_pos: None,
-            global_root_heading: None,
         }
     }
 

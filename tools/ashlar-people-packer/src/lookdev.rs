@@ -472,11 +472,14 @@ pub fn render_review_view(
         let index = bindings
             .iter()
             .position(|(key, resolution)| key == &mesh.material && *resolution == size)
-            .unwrap_or_else(|| {
-                eq_textures.push(mat_catalog.synthesize(&mesh.material, size));
-                bindings.push((mesh.material.clone(), size));
-                bindings.len() - 1
-            });
+            .map_or_else(
+                || -> Result<usize> {
+                    eq_textures.push(mat_catalog.synthesize(&mesh.material, size)?);
+                    bindings.push((mesh.material.clone(), size));
+                    Ok(bindings.len() - 1)
+                },
+                Ok,
+            )?;
         let scale = Vec2::from_array(eq_textures[index].uv_scale);
         for uv in &mut mesh.uvs {
             *uv *= scale;

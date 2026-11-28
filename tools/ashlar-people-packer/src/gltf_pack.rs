@@ -1509,6 +1509,7 @@ mod tests {
             rotations: vec![[0.0, 0.0, 0.0, 1.0]; frames * bone_count],
             pelvis_offsets: vec![[0.0, 0.0, 0.0]; frames],
             travel: Vec::new(),
+            contacts: Vec::new(),
         };
         let cooked_bank = CookedMotionBank {
             fits: reloaded_body.fit(),

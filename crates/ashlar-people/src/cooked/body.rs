@@ -20,7 +20,7 @@ pub const BODY_MAGIC: [u8; 12] = [
 ///
 /// Version 5 moves to the unified Ashlar RON-manifest + `meshopt` binary-table container
 /// with strengthened envelope-aware `fit()` hashing and compressed clips.
-pub const BODY_VERSION: u32 = 5;
+pub const BODY_VERSION: u32 = 6;
 /// The extension a cooked body is written under.
 pub const BODY_EXTENSION: &str = "body";
 
@@ -192,8 +192,9 @@ impl CookedBody {
     ///
     /// # Errors
     ///
-    /// [`CookedError::Encode`] when the body does not encode.
+    /// [`CookedError::Encode`] when the body does not encode, or what [`Self::check`] finds wrong.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CookedError> {
+        self.check()?;
         let mut table = BinaryTable::default();
         let manifest = BodyManifest {
             bones: self.bones.clone(),

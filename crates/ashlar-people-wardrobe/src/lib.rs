@@ -1,4 +1,4 @@
-//! First-order equipment, tailored clothing, sculpted armour, XPBD cloth
+//! First-order equipment, tailored clothing, sculpted armour, position-based cloth
 //! simulation, and weapon attachment assembly for ashlar's people.
 //!
 //! Built around an Ashlar-style extensible wardrobe registry:
@@ -8,7 +8,7 @@
 //!   character's deformed silhouette (tunics, gambesons, doublets, trousers,
 //!   boots, belts, sculpted multi-lame plate/brigandine/leather armour, and
 //!   draped cloaks/skirts/tabards).
-//! - [`ClothSimData`] & [`ClothSimState`] — pure-Rust XPBD cloth solver with
+//! - [`ClothSimData`] & [`ClothSimState`] — pure-Rust position-based cloth solver with
 //!   bone-attached multi-capsule colliders ([`ClothBoneCollider`]).
 //! - [`ConformingGarment`], [`RigidPlateArmor`], and [`SocketAttachment`] —
 //!   barycentric garment wrapping, rigid landmark-box plate fitting, and
@@ -66,9 +66,8 @@ pub use sandal::build_sandals;
 pub use tailor::{BodyProfile, BootPattern, CapePattern, CloakCut, TailoredOutput, TrouserPattern};
 pub use wardrobe::{
     ArmorStyle, BeltStyle, CloakStyle, EquipmentBuildContext, EquipmentPartBuilder,
-    EquipmentRegistry, EquipmentSlot, FittingSurfaces, FootwearStyle, GarmentSlotSpec, HandStyle,
-    LegStyle, MetalKind, OutfitPreset, OutfitSpec, TorsoStyle, WardrobeError, WardrobeSpec,
-    WornSlot, assemble_outfit, assemble_wardrobe,
+    EquipmentRegistry, EquipmentSlot, FittingSurfaces, FootwearStyle, HandStyle, LegStyle,
+    MetalKind, OutfitPreset, TorsoStyle, WardrobeError, WardrobeSpec, WornSlot, assemble_wardrobe,
 };
 
 use ashlar_people::{
@@ -132,7 +131,7 @@ pub struct EquippedCharacter {
     pub equipment_slots: Vec<Option<EquipmentSlot>>,
     /// What each slot of the wardrobe put on, inner slots first.
     pub worn: Vec<WornSlot>,
-    /// Live XPBD cloth simulation metadata for draped cloaks, skirts, and tabards
+    /// Live position-based cloth simulation metadata for draped cloaks, skirts, and tabards
     /// (each entry matches a mesh in `skinned_equipment` by `mesh_name`).
     pub simulated_cloth: Vec<ClothSimData>,
     /// Anatomically measured bone-attached cloth collision capsules (oval torso,
@@ -903,20 +902,45 @@ mod tests {
         ));
     }
 
+    /// Every wardrobe saved in the repository still reads and names registered recipes.
     #[test]
-    fn hands_slot_stacks_with_armor_and_outfit_spec_round_trips() {
+    fn saved_portrait_wardrobes_deserialize() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/people/portraits");
+        let mut read = 0;
+        for entry in std::fs::read_dir(&dir).expect("portraits directory") {
+            let path = entry.expect("entry").path();
+            if !path.to_string_lossy().ends_with("-wardrobe.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("readable");
+            let wardrobe: WardrobeSpec = serde_json::from_str(&text)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            assemble_wardrobe(
+                &build_synthetic_pack(),
+                &CharacterSpec::default(),
+                &wardrobe,
+                &EquipmentLoadout::default(),
+            )
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            read += 1;
+        }
+        assert!(read >= 3, "found {read} saved wardrobes");
+    }
+
+    #[test]
+    fn hands_slot_stacks_with_armor_and_an_emptied_slot_is_cleared() {
         let pack = build_synthetic_pack();
         let spec = CharacterSpec::default();
-        let mut outfit = OutfitSpec::from_preset(OutfitPreset::Paladin);
-        outfit.slots.insert(
-            EquipmentSlot::Hands,
-            GarmentSlotSpec::new("hands:training_gloves"),
-        );
-        // Remove cloak via OutfitSpec and verify lowering clears it even though base has one.
-        outfit.slots.remove(&EquipmentSlot::Cloak);
+        let mut wardrobe = OutfitPreset::Paladin.build();
+        wardrobe.hands = HandStyle::TrainingGloves;
+        // An empty key clears the slot even though the preset has a cloak.
+        wardrobe
+            .custom_slots
+            .insert(EquipmentSlot::Cloak, String::new());
 
-        let equipped =
-            assemble_outfit(&pack, &spec, &outfit, &EquipmentLoadout::default()).expect("outfit");
+        let equipped = assemble_wardrobe(&pack, &spec, &wardrobe, &EquipmentLoadout::default())
+            .expect("wardrobe");
         assert!(
             equipped
                 .skinned_equipment
@@ -936,7 +960,7 @@ mod tests {
                 .skinned_equipment
                 .iter()
                 .any(|m| m.name.contains("cloak")),
-            "removing Cloak from OutfitSpec must clear the base cloak"
+            "an empty Cloak key must clear the preset's cloak"
         );
 
         // Verify custom_slots clearing footwear updates covered_by & leg tucking consistently.
@@ -970,7 +994,7 @@ mod tests {
                     0.85,
                     0.1,
                 );
-                tailor::build_simulated_cloak(
+                tailor::build_cloak_over_surface(
                     "custom_guild_cloak",
                     ctx.profile,
                     tailor::CloakCut::HalfCape,
@@ -978,6 +1002,8 @@ mod tests {
                     false,
                     mat,
                     ctx.wardrobe.metal.material_binding(None, 0.1),
+                    tailor::CapePattern::for_cut(tailor::CloakCut::HalfCape),
+                    None,
                 )
             }
         }

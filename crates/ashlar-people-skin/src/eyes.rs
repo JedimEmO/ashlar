@@ -15,10 +15,17 @@ use crate::{
     skin_tex::{hash2, linear_to_srgb_u8, value_noise_2d},
 };
 
-/// Iris radius in the eye texture's UV space (`sqrt(phi_iris / PI) * 0.495 ≈ 0.20`),
-/// dedicating ~6× more texel area to the iris than linear polar mapping while
-/// smoothly covering the entire sclera to the rear pole.
-pub const IRIS_RADIUS_UV: f32 = 0.20;
+/// Iris radius in the eye texture's UV space: 11.7 mm across on a 24 mm eyeball.
+///
+/// The eyeball's UV is linear polar about the front of the eye: the radius from
+/// `(0.5, 0.5)` is `0.495 * phi / PI`, where `phi` is the angle from the front.
+pub const IRIS_RADIUS_UV: f32 = 0.082;
+
+/// Pupil radius in the eye texture's UV space.
+const PUPIL_RADIUS_UV: f32 = 0.026;
+
+/// UV radius of the eyeball's rear pole.
+const UV_REAR: f32 = 0.495;
 
 /// Seamless periodic 2D value noise in `angle` (integer period `ang_period` around `TAU`)
 /// and smooth along `radial`, eliminating the `atan2` `-π/+π` branch-cut seam.
@@ -72,10 +79,8 @@ pub fn generate_eye_planes(appearance: &AppearanceSpec, size: u32) -> Planes {
     let limbus_col = iris_base * 0.14;
 
     let iris_r = IRIS_RADIUS_UV;
-    let pupil_r = IRIS_RADIUS_UV * (0.026 / 0.082);
-    let pupil_feather = pupil_r * 0.17;
-    // Scale ratio from legacy linear polar radius (0.082) to packed sqrt polar radius (0.20).
-    let uv_scale = IRIS_RADIUS_UV / 0.082;
+    let pupil_r = PUPIL_RADIUS_UV;
+    let pupil_feather = 0.0045;
 
     for py in 0..h {
         let v = (py as f32 + 0.5) / (h as f32);
@@ -115,16 +120,15 @@ pub fn generate_eye_planes(appearance: &AppearanceSpec, size: u32) -> Planes {
                 let limbus = ((t - 0.68) / 0.32).clamp(0.0, 1.0).powf(1.8);
                 c.lerp(limbus_col, limbus * 0.92)
             } else {
-                let t_sclera = ((r - iris_r) / (0.28)).clamp(0.0, 1.0);
-                let limbus_fade =
-                    (1.0 - ((r - iris_r) / (0.011 * uv_scale)).clamp(0.0, 1.0)).powi(2);
+                let t_sclera = ((r - iris_r) / 0.19).clamp(0.0, 1.0);
+                let limbus_fade = (1.0 - ((r - iris_r) / 0.011).clamp(0.0, 1.0)).powi(2);
                 let sclera_white = Vec3::new(0.58, 0.55, 0.52);
                 let corner_pink = Vec3::new(0.54, 0.28, 0.27);
                 let mut c = sclera_white.lerp(corner_pink, t_sclera * t_sclera * 0.58);
 
                 let h_band = (du.abs() / (r + 1e-4)).powi(2);
-                let vein_a = (periodic_polar_noise(angle, r, 96, 36.0, 7) - 0.5).abs();
-                let vein_b = (periodic_polar_noise(angle, r, 192, 60.0, 9) - 0.5).abs();
+                let vein_a = (periodic_polar_noise(angle, r, 100, 54.0, 7) - 0.5).abs();
+                let vein_b = (periodic_polar_noise(angle, r, 214, 88.0, 9) - 0.5).abs();
                 let vein = ((1.0 - (vein_a * 26.0).min(1.0)).powi(3) * 0.65
                     + (1.0 - (vein_b * 30.0).min(1.0)).powi(3) * 0.35)
                     * t_sclera
@@ -134,16 +138,11 @@ pub fn generate_eye_planes(appearance: &AppearanceSpec, size: u32) -> Planes {
                 c.lerp(limbus_col * 1.15, limbus_fade * 0.54)
             };
 
-            // Upper-eyelid & lash cast shadow across the front hemisphere, mapped via linear polar `r_lin`.
-            let r_lin = (r / 0.495).powi(2) * 0.495;
-            let u_off_lin = if r > 1e-5 { du * (r_lin / r) } else { 0.0 };
-            let v_off_lin = if r > 1e-5 { dv * (r_lin / r) } else { 0.0 };
-            let v_lin = 0.5 + v_off_lin;
-            let lid_arch_y = 0.455 + (u_off_lin * u_off_lin) * 1.8;
-            let upper_shadow = ((lid_arch_y - v_lin) / 0.092).clamp(0.0, 1.0);
+            // The upper lid and lashes shade the top of the eyeball, the lower lid its foot.
+            let lid_arch_y = 0.455 + (du * du) * 1.8;
+            let upper_shadow = ((lid_arch_y - v) / 0.092).clamp(0.0, 1.0);
             let upper_ao = 1.0 - upper_shadow * upper_shadow * 0.72;
-            let lower_shadow =
-                ((v_lin - (0.548 - u_off_lin * u_off_lin * 1.4)) / 0.08).clamp(0.0, 1.0);
+            let lower_shadow = ((v - (0.548 - du * du * 1.4)) / 0.08).clamp(0.0, 1.0);
             let lower_ao = 1.0 - lower_shadow * lower_shadow * 0.30;
             let col = col * upper_ao * lower_ao;
 
@@ -175,12 +174,6 @@ pub fn generate_eye_texture(appearance: &AppearanceSpec, size: u32) -> RgbaImage
         is_srgb: true,
         data: encoded.base_color.mips[0].clone(),
     }
-}
-
-/// Build the inner sclera/concave-iris mesh for both left and right eyes,
-/// skinned to `eye.bone` (`head` on legacy rigs).
-pub fn build_eye_meshes(eyes: [EyeAnchor; 2]) -> BakedMesh {
-    build_eye_meshes_with_bones(eyes, [eyes[0].bone, eyes[1].bone])
 }
 
 /// Build the eyeball meshes using dedicated `EyeLeft` / `EyeRight` skeleton bones
@@ -267,8 +260,6 @@ fn append_eyeball_mesh(
     let base = positions.len() as u32;
 
     // Polar UV sphere aligned along +Z (phi=0 at front iris center, phi=PI at rear pole).
-    // Sqrt radial projection packs ~6× more texel area into the front iris while
-    // mapping the sclera smoothly all the way to the rear pole without clamping.
     for r in 0..=rings {
         let vf = (r as f32) / (rings as f32);
         let phi = vf * PI;
@@ -281,7 +272,8 @@ fn append_eyeball_mesh(
             1.0
         };
         let rad = eye.radius * 1.00 * cornea_bulge;
-        let uv_r = vf.sqrt() * 0.495;
+        // Linear polar: a UV distance is the same angle on the eye everywhere.
+        let uv_r = (phi / PI) * UV_REAR;
 
         for s in 0..=segs {
             let theta = ((s as f32) / (segs as f32)) * TAU;
@@ -356,13 +348,6 @@ pub fn generate_eyelash_texture(appearance: &AppearanceSpec, size: u32) -> RgbaI
         is_srgb: true,
         data,
     }
-}
-
-/// Build curved 3D upper-eyelash ribbons for both eyes with matching
-/// `eyeBlinkLeft` and `eyeBlinkRight` morph targets so lashes blink with the eyelids.
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-pub fn build_eyelash_meshes(eyes: [EyeAnchor; 2], appearance: &AppearanceSpec) -> BakedMesh {
-    eyelash_strips(eyes, appearance, None)
 }
 
 /// Fit lashes to the evaluated skin in bind pose. Roots follow the upper and lower
@@ -752,33 +737,6 @@ pub fn generate_eyebrow_texture(appearance: &AppearanceSpec, size: u32) -> RgbaI
     }
 }
 
-/// Build 2-layer overlapping 3D curved eyebrow hair-card strips conforming directly
-/// to the character's deformed brow ridge surface (automatically adapts to `brow_ridge`,
-/// `sex`, `eye_size`, and head proportions!).
-#[allow(
-    clippy::too_many_lines,
-    clippy::similar_names,
-    clippy::many_single_char_names
-)]
-pub fn build_eyebrow_meshes(
-    canonical: &CanonicalMesh,
-    deformed_positions: &[Vec3],
-    skeleton: &FittedSkeleton,
-    appearance: &AppearanceSpec,
-    sex: f32,
-    seed: u64,
-) -> BakedMesh {
-    build_eyebrow_meshes_with_morphs(
-        canonical,
-        deformed_positions,
-        skeleton,
-        appearance,
-        sex,
-        seed,
-        None,
-    )
-}
-
 /// Build 2-layer eyebrow meshes and transfer facial brow morph targets from `body_mesh`
 /// when supplied, so eyebrows move in sync with `browDown*`, `browInnerUp`, and `browOuterUp*`.
 #[allow(
@@ -1068,4 +1026,71 @@ pub(crate) fn transfer_nearest_morphs(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The angle from the front of the eye at which the eyeball's UV reaches `uv_radius`,
+    /// read off the mesh's own vertices along one meridian.
+    fn angle_at_uv_radius(mesh: &BakedMesh, center: Vec3, uv_radius: f32) -> f32 {
+        let mut samples: Vec<(f32, f32)> = mesh
+            .positions
+            .iter()
+            .zip(&mesh.uvs)
+            .filter(|(p, _)| (**p - center).x.abs() < 1e-6 && (**p - center).y >= 0.0)
+            .map(|(p, uv)| {
+                let d = (*p - center).normalize();
+                (uv.distance(Vec2::splat(0.5)), d.z.clamp(-1.0, 1.0).acos())
+            })
+            .collect();
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        samples.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
+        let k = samples
+            .windows(2)
+            .position(|w| w[0].0 <= uv_radius && uv_radius <= w[1].0)
+            .expect("radius inside the mesh");
+        let ((r0, a0), (r1, a1)) = (samples[k], samples[k + 1]);
+        a0 + (a1 - a0) * (uv_radius - r0) / (r1 - r0)
+    }
+
+    /// At 8da77b5 the eyeball's UV was linear polar to 0.495 at the rear pole, with the
+    /// pupil at 0.026 and the iris at 0.082: 9.45 and 29.8 degrees from the front.
+    #[test]
+    fn the_pupil_and_iris_cover_the_angles_they_did() {
+        let center = Vec3::new(0.03, 1.6, 0.1);
+        let eye = EyeAnchor {
+            center,
+            radius: 0.012,
+            bone: 0,
+        };
+        let mesh = build_eye_meshes_with_bones([eye, eye], [0, 0]);
+        let pupil = angle_at_uv_radius(&mesh, center, PUPIL_RADIUS_UV).to_degrees();
+        let iris = angle_at_uv_radius(&mesh, center, IRIS_RADIUS_UV).to_degrees();
+        assert!(
+            (pupil - 0.026 / 0.495 * 180.0).abs() < 0.05,
+            "pupil at {pupil} degrees"
+        );
+        assert!(
+            (iris - 0.082 / 0.495 * 180.0).abs() < 0.05,
+            "iris at {iris} degrees"
+        );
+
+        // The texture draws them there: a black pupil, a coloured iris, a white sclera.
+        let planes = generate_eye_planes(&AppearanceSpec::default(), 512);
+        let at = |r: f32| {
+            let x = ((0.5 + r) * 512.0) as usize;
+            let [red, green, blue] = planes.base_color[256 * 512 + x];
+            (red + green + blue) / 3.0
+        };
+        assert!(at(0.015) < 0.01, "pupil {}", at(0.015));
+        assert!(at(0.05) > 0.02, "iris {}", at(0.05));
+        assert!(
+            at(0.12) > at(0.06) * 2.0,
+            "sclera {} against iris {}",
+            at(0.12),
+            at(0.06)
+        );
+    }
 }

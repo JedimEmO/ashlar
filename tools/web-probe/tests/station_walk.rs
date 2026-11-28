@@ -265,6 +265,51 @@ fn the_game_and_the_content_agree_on_the_station() {
     assert_eq!(lost, Vec::<&str>::new(), "shots standing in no room");
 }
 
+/// Whatever one of the crew does, it is in the station's table, and the last clip the
+/// game would put them in is one every one of them is cooked with.
+#[test]
+fn whatever_the_crew_do_falls_back_on_a_clip_they_all_have() {
+    use ashlar_people_life::Voice;
+    use integration_content::station::village;
+    let village = village::village(sections(), |_| [1.2, 2.6], |_| 0).expect("the crew's village");
+    let settings = integration_game::people::settings();
+    let mut doings: Vec<(&str, &ashlar_people_life::ActivityId)> = Vec::new();
+    for resident in &village.residents {
+        doings.extend(
+            resident
+                .routine
+                .tasks
+                .iter()
+                .map(|task| (resident.name.as_str(), &task.doing)),
+        );
+    }
+    for place in &village.places {
+        doings.extend(
+            place
+                .spots
+                .iter()
+                .flat_map(|spot| spot.doing.iter().map(|doing| (place.name.as_str(), doing))),
+        );
+    }
+    for (who, doing) in doings {
+        if doing.is(ashlar_people_life::ActivityId::SLEEP) {
+            continue;
+        }
+        assert!(
+            village.activities.get(doing).is_some(),
+            "{who} names `{doing}`, which the station's table does not define"
+        );
+        for voice in [Voice::Alone, Voice::Speaking, Voice::Listening] {
+            let clips = settings.clips_for(&village.activities, doing, voice);
+            let last = clips.last().expect("never empty").as_str();
+            assert!(
+                integration_content::people::STANDING.contains(&last),
+                "{who}: `{doing}` falls back on `{last}`, which nobody is cooked with"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_still_from_outside_stands_clear_of_the_station() {
     // Every still from outside has its feet in a room and its camera well

@@ -24,6 +24,7 @@
 use std::{
     collections::BTreeSet,
     fs,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
 };
 
@@ -43,7 +44,16 @@ use ashlar_people_bake::{
 };
 use ashlar_people_wardrobe::{CloakStyle, MetalKind, WardrobeSpec};
 
-use crate::cast_tables::{Role, cast_person};
+use crate::{
+    cast_tables::{Role, cast_person},
+    on_cook_threads,
+};
+
+/// How many people cook at once on a budget of `threads`: one a thread, and each of
+/// their bakes on the thread it runs on, so the cook never runs more than the budget.
+fn budget(threads: usize) -> NonZeroUsize {
+    NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN)
+}
 
 /// Where the people's files go, under the game's assets.
 pub const PEOPLE_DIR: &str = "people";
@@ -509,7 +519,11 @@ fn cook_close_ups(
     if !jobs.is_empty() {
         let started = std::time::Instant::now();
         let pack = decode_body_pack(&pack_bytes).context("the body pack did not decode")?;
-        let workshop = PeopleWorkshop::new(pack, detail).keeping_shapes(&shapes);
+        // Each bake takes one thread: the step's budget is spent on people cooked side by
+        // side, never on a bake fanning out inside one of them.
+        let workshop = PeopleWorkshop::new(pack, detail)
+            .with_threads(NonZeroUsize::MIN)
+            .keeping_shapes(&shapes);
         cooked.close_workshop = Some(started.elapsed().as_secs_f32());
         let cook_one = |villager: &'static Villager| -> Result<(File, f32)> {
             let started = std::time::Instant::now();
@@ -529,20 +543,11 @@ fn cook_close_ups(
                 started.elapsed().as_secs_f32(),
             ))
         };
-        let mut done: Vec<Option<Result<(File, f32)>>> = jobs.iter().map(|_| None).collect();
-        let per_thread = jobs.len().div_ceil(threads.max(1));
-        std::thread::scope(|scope| {
-            for (jobs, slots) in jobs.chunks(per_thread).zip(done.chunks_mut(per_thread)) {
-                let cook_one = &cook_one;
-                scope.spawn(move || {
-                    for (job, slot) in jobs.iter().zip(slots) {
-                        *slot = Some(cook_one(job));
-                    }
-                });
-            }
-        });
+        let done = on_cook_threads("close-up-cook", &jobs, budget(threads), |villager| {
+            cook_one(villager)
+        })?;
         for (villager, done) in jobs.iter().zip(done) {
-            let (file, took) = done.context("a cooking thread stopped early")??;
+            let (file, took) = done?;
             fs::write(directory.join(&file.0), &file.1)?;
             if let (Some(bc_directory), Some(bc)) = (&bc_directory, &file.2) {
                 fs::write(bc_directory.join(&file.0), bc)?;
@@ -917,7 +922,9 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
 
     if !jobs.is_empty() {
         let pack = decode_body_pack(&pack_bytes).context("the body pack did not decode")?;
-        let workshop = PeopleWorkshop::new(pack, detail);
+        // Each bake takes one thread: the step's budget is spent on people cooked side by
+        // side, never on a bake fanning out inside one of them.
+        let workshop = PeopleWorkshop::new(pack, detail).with_threads(NonZeroUsize::MIN);
         let cook_one = |job: Job| -> Result<Cooked> {
             match job {
                 Job::Body(owner, on) => {
@@ -1024,23 +1031,12 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
                 }
             }
         };
-        let mut cooked: Vec<Option<Result<Cooked>>> = jobs.iter().map(|_| None).collect();
-        let per_thread = jobs.len().div_ceil(threads.max(1));
-        std::thread::scope(|scope| {
-            for (jobs, slots) in jobs.chunks(per_thread).zip(cooked.chunks_mut(per_thread)) {
-                let cook_one = &cook_one;
-                scope.spawn(move || {
-                    for (job, slot) in jobs.iter().zip(slots) {
-                        *slot = Some(cook_one(*job));
-                    }
-                });
-            }
-        });
+        let cooked = on_cook_threads("people-cook", &jobs, budget(threads), |job| cook_one(*job))?;
         let mut fits_of = std::collections::BTreeMap::new();
         let mut clothes = Vec::new();
         let mut heads = Vec::new();
         for cooked in cooked {
-            match cooked.context("a cooking thread stopped early")?? {
+            match cooked? {
                 Cooked::Body { owner, fit, file } => {
                     write_file(&directory, bc_directory.as_deref(), &file, &mut result)?;
                     let key = bodies
@@ -1231,7 +1227,7 @@ fn read_takes(cast: &Cast, source: &Path) -> Result<Vec<ReadTake>> {
 /// The body's file with BC7 maps, in a build that has the encoder.
 #[cfg(feature = "bc")]
 fn block_compressed_body(body: &CookedBody) -> Result<Option<Vec<u8>>> {
-    let drawn = ashlar_people_bake::block_compressed(&body.drawn);
+    let drawn = ashlar_people_bake::block_compressed(&body.drawn, NonZeroUsize::MIN)?;
     Ok(Some(
         CookedBody {
             drawn,
@@ -1244,7 +1240,7 @@ fn block_compressed_body(body: &CookedBody) -> Result<Option<Vec<u8>>> {
 /// The head's file with BC7 maps, in a build that has the encoder.
 #[cfg(feature = "bc")]
 fn block_compressed_head(head: &CookedHead) -> Result<Option<Vec<u8>>> {
-    let drawn = ashlar_people_bake::block_compressed(&head.drawn);
+    let drawn = ashlar_people_bake::block_compressed(&head.drawn, NonZeroUsize::MIN)?;
     Ok(Some(
         CookedHead {
             drawn,
@@ -1257,7 +1253,7 @@ fn block_compressed_head(head: &CookedHead) -> Result<Option<Vec<u8>>> {
 /// The garment's file with BC7 maps, in a build that has the encoder.
 #[cfg(feature = "bc")]
 fn block_compressed_garment(garment: &CookedGarment) -> Result<Option<Vec<u8>>> {
-    let drawn = ashlar_people_bake::block_compressed(&garment.drawn);
+    let drawn = ashlar_people_bake::block_compressed(&garment.drawn, NonZeroUsize::MIN)?;
     Ok(Some(
         CookedGarment {
             drawn,

@@ -234,10 +234,7 @@ pub struct Villager {
     run: Option<String>,
     behind: f32,
     stopped: f32,
-    /// Smooth lateral crowd-avoidance displacement relative to the scheduled path, metres.
-    avoid_offset: Vec2,
-    /// Last smoothed planar velocity, used as input to ORCA local steering.
-    avoid_vel: Vec2,
+    steer: Steer,
     taken: bool,
     handed: Option<(String, f32, f32)>,
     last: Option<(String, f32)>,
@@ -261,8 +258,7 @@ impl Villager {
             run: None,
             behind: 0.0,
             stopped: 0.0,
-            avoid_offset: Vec2::ZERO,
-            avoid_vel: Vec2::ZERO,
+            steer: Steer::NONE,
             taken: false,
             handed: None,
             last: None,
@@ -496,10 +492,119 @@ fn in_the_way(at: Vec2, heading: Vec2, feet: Vec3, settings: &LifeSettings) -> b
     Vec2::new(feet.x, feet.z).distance(ahead) < settings.way_clear
 }
 
-/// Snapshot of nearby villagers for local ORCA crowd steering.
+/// Two people further apart than this up or down, metres, are on different storeys and
+/// do not steer round one another.
+const STOREY_APART: f32 = 1.2;
+
+/// How fast an offset or a turn crowd steering gave somebody goes back to nothing once
+/// they are not steering: a share of e to the minus this, each second.
+const EASE_BACK: f32 = 3.0;
+
+/// How far crowd steering has taken a walker off their planned line, which way it has
+/// turned them from the plan's facing, and how fast it had them going.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Steer {
+    offset: Vec2,
+    turn: f32,
+    velocity: Vec2,
+}
+
+/// Where steering puts somebody this frame, and how far forward it let a walker go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Steered {
+    at: Vec2,
+    facing: Vec2,
+    progress: Option<f32>,
+}
+
+impl Steer {
+    const NONE: Self = Self {
+        offset: Vec2::ZERO,
+        turn: 0.0,
+        velocity: Vec2::ZERO,
+    };
+
+    /// One frame of `dt` seconds. A walker given `neighbours` steers round them and is
+    /// kept within [`LifeSettings::avoid_most`] of their line; anybody else keeps what
+    /// steering gave them and loses it by degrees, so nobody jumps back onto their plan
+    /// when a walk ends or the day stops.
+    pub(crate) fn step(
+        &mut self,
+        moment: &Moment,
+        neighbours: Option<&[CrowdAgent]>,
+        facing_now: Vec2,
+        dt: f32,
+        settings: &LifeSettings,
+    ) -> Steered {
+        let planned = moment.facing.normalize_or(Vec2::X);
+        let Some(neighbours) = neighbours else {
+            let decay = (-dt * EASE_BACK).exp();
+            self.offset *= decay;
+            self.turn *= decay;
+            self.velocity = Vec2::ZERO;
+            return Steered {
+                at: moment.at + self.offset,
+                facing: Vec2::from_angle(self.turn).rotate(planned),
+                progress: None,
+            };
+        };
+        let me = CrowdAgent::walker(
+            moment.at + self.offset,
+            self.velocity,
+            settings.avoid_radius,
+        );
+        let wanted = planned * moment.pace - self.offset * 1.5;
+        let safe = avoid_velocity(me, wanted, neighbours, &settings.avoidance);
+        self.velocity = safe;
+        let forward = safe.dot(planned);
+        let lateral = safe - planned * forward;
+        self.offset = (self.offset + lateral * dt).clamp_length_max(settings.avoid_most);
+        let facing = if safe.length_squared() > 0.09 {
+            let current = facing_now.normalize_or(planned);
+            let most = 4.0 * dt;
+            let step = current.angle_to(safe.normalize()).clamp(-most, most);
+            Vec2::from_angle(step).rotate(current)
+        } else {
+            Vec2::from_angle(self.turn * (-dt * EASE_BACK).exp()).rotate(planned)
+        };
+        self.turn = planned.angle_to(facing);
+        Steered {
+            at: moment.at + self.offset,
+            facing,
+            progress: Some(forward),
+        }
+    }
+}
+
+/// Gathers into `out` everybody in `agents` but `me` and every one of `feet` that stands
+/// on the storey of `level`: the ones a walker there steers round.
+fn neighbours(
+    agents: &[(usize, f32, CrowdAgent)],
+    (me, level): (usize, f32),
+    feet: &[Vec3],
+    radius: f32,
+    out: &mut Vec<CrowdAgent>,
+) {
+    let near = |y: f32| (y - level).abs() < STOREY_APART;
+    out.clear();
+    out.extend(
+        agents
+            .iter()
+            .filter(|(other, y, _)| *other != me && near(*y))
+            .map(|(_, _, agent)| *agent),
+    );
+    out.extend(
+        feet.iter()
+            .filter(|feet| near(feet.y))
+            .map(|feet| CrowdAgent::stander(feet.xz(), radius * 1.15)),
+    );
+}
+
+/// Snapshot of nearby villagers for local ORCA crowd steering: who, how high they stand,
+/// and how they move.
 #[derive(Default)]
 pub(crate) struct CrowdScratch {
-    agents: Vec<(usize, CrowdAgent)>,
+    agents: Vec<(usize, f32, CrowdAgent)>,
     neighbors: Vec<CrowdAgent>,
 }
 
@@ -546,12 +651,13 @@ pub(crate) fn drive_villagers<F: Footing>(
     if settings.avoid_radius > 0.0 {
         for (villager, _, _, drive) in &people {
             if drive.seen {
-                let stationary = villager.avoid_vel.length_squared() < 0.02;
+                let stationary = villager.steer.velocity.length_squared() < 0.02;
                 crowd.agents.push((
                     villager.index,
+                    drive.at.y,
                     CrowdAgent {
                         position: drive.at.xz(),
-                        velocity: villager.avoid_vel,
+                        velocity: villager.steer.velocity,
                         radius: settings.avoid_radius,
                         stationary,
                     },
@@ -570,8 +676,7 @@ pub(crate) fn drive_villagers<F: Footing>(
                 villager.doing = None;
                 villager.last = None;
                 villager.grasp = 0.0;
-                villager.avoid_offset = Vec2::ZERO;
-                villager.avoid_vel = Vec2::ZERO;
+                villager.steer = Steer::NONE;
             }
             continue;
         }
@@ -590,55 +695,38 @@ pub(crate) fn drive_villagers<F: Footing>(
         let moment = life.moment(index, mine);
         let walking = moment.doing.is(ActivityId::WALK);
 
-        // Local ORCA steering around other walkers and stationary presence (player), with
-        // graceful hard-stop fallback if completely boxed in.
-        let mut steered_at = moment.at;
-        let mut steered_facing = moment.facing;
-        let blocked = if walking && day.running && settings.avoid_radius > 0.0 && dt > 0.0 {
-            let cur_pos = moment.at + villager.avoid_offset;
-            let pref_vel = moment.facing * moment.pace - villager.avoid_offset * 1.5;
-            crowd.neighbors.clear();
-            for &(other_idx, agent) in &crowd.agents {
-                if other_idx != index {
-                    crowd.neighbors.push(agent);
-                }
-            }
-            for &feet in &presence.feet {
-                crowd
-                    .neighbors
-                    .push(CrowdAgent::stander(feet.xz(), settings.avoid_radius * 1.15));
-            }
-            let me = CrowdAgent::walker(cur_pos, villager.avoid_vel, settings.avoid_radius);
-            let safe_vel = avoid_velocity(me, pref_vel, &crowd.neighbors, &settings.avoidance);
-            villager.avoid_vel = safe_vel;
-            let forward_progress = safe_vel.dot(moment.facing);
-            let lateral = safe_vel - moment.facing * forward_progress;
-            villager.avoid_offset = (villager.avoid_offset + lateral * dt)
-                .clamp_length_max(settings.avoid_radius * 2.5);
-            steered_at = moment.at + villager.avoid_offset;
-            if safe_vel.length_squared() > 0.09 {
-                let desired = safe_vel.normalize();
-                let current = drive.facing.normalize_or(moment.facing);
-                let max_turn = 4.0 * dt;
-                let step_angle = current.angle_to(desired).clamp(-max_turn, max_turn);
-                steered_facing = Vec2::from_angle(step_angle).rotate(current);
-            }
-            // Only hard-stop if ORCA cannot make meaningful forward progress AND someone is
-            // directly in front.
-            forward_progress < moment.pace * 0.25
-                && presence
-                    .feet
-                    .iter()
-                    .any(|feet| in_the_way(steered_at, moment.facing, *feet, &settings))
-        } else {
-            let decay = (-dt * 3.0).exp();
-            villager.avoid_offset *= decay;
-            villager.avoid_vel = Vec2::ZERO;
-            walking
-                && presence
-                    .feet
-                    .iter()
-                    .any(|feet| in_the_way(moment.at, moment.facing, *feet, &settings))
+        // Local ORCA steering round other walkers and the feet in `presence` on the same
+        // storey, with a stop for feet straight ahead when it cannot get past.
+        let level = moment.y.unwrap_or(drive.at.y);
+        let near = |y: f32| (y - level).abs() < STOREY_APART;
+        let steering = walking && day.running && settings.avoid_radius > 0.0 && dt > 0.0;
+        if steering {
+            neighbours(
+                &crowd.agents,
+                (index, level),
+                &presence.feet,
+                settings.avoid_radius,
+                &mut crowd.neighbors,
+            );
+        }
+        let steered = villager.steer.step(
+            &moment,
+            steering.then_some(crowd.neighbors.as_slice()),
+            drive.facing,
+            dt,
+            &settings,
+        );
+        let (steered_at, steered_facing) = (steered.at, steered.facing);
+        let ahead = |at: Vec2| {
+            presence
+                .feet
+                .iter()
+                .filter(|feet| near(feet.y))
+                .any(|feet| in_the_way(at, moment.facing, *feet, &settings))
+        };
+        let blocked = match steered.progress {
+            Some(progress) => progress < moment.pace * 0.25 && ahead(steered_at),
+            None => walking && ahead(moment.at),
         };
 
         if blocked {
@@ -668,6 +756,7 @@ pub(crate) fn drive_villagers<F: Footing>(
             villager.doing = None;
             villager.last = None;
             villager.grasp = 0.0;
+            villager.steer = Steer::NONE;
             continue;
         };
         let doing = (!walking).then(|| (moment.doing.clone(), moment.place));
@@ -881,7 +970,7 @@ pub(crate) fn drive_villagers<F: Footing>(
         }
         drive.leaving = leaving;
 
-        // Reuse `moment` directly — zero redundant `life.moment()` recomputation!
+        // What they are about, in words, from the moment already read.
         let about = life.about_moment(&moment);
         if villager.about != about {
             villager.about = about;
@@ -1005,6 +1094,23 @@ mod tests {
         assert_eq!((up_now.clip.as_str(), up_now.time), ("get-up", 2.2));
         assert!(up_now.grasp == 0.0 && up_now.leaving.is_none());
 
+        // A stay too short for both and a fade either side has neither.
+        assert!(
+            bracketed(
+                &sitting(1.0, 6.0),
+                "sit",
+                0.0,
+                (Some(&down), Some(&up)),
+                fade
+            )
+            .is_none()
+        );
+        assert!(bracketed(&sitting(1.0, 60.0), "sit", 0.0, (None, None), fade).is_none());
+    }
+
+    #[test]
+    fn a_tool_comes_into_the_hands_and_goes_back_down_over_the_grasp() {
+        let fade = 0.45;
         let lift = Once {
             clip: "put-down".to_owned(),
             lasts: 3.0,
@@ -1028,18 +1134,160 @@ mod tests {
         let closing = working(1.0 + 1.4 + GRASP * 0.5);
         assert!((closing.grasp - 0.5).abs() < 1e-3);
         assert!((working(1.0 + 1.4 + GRASP).grasp - 1.0).abs() < 1e-6);
-
+        let swept = working(1.0 + 3.1);
+        assert_eq!(swept.clip, "sweep");
+        let over = swept.leaving.expect("the sweep fades in");
         assert!(
-            bracketed(
-                &sitting(1.0, 6.0),
-                "sit",
-                0.0,
-                (Some(&down), Some(&up)),
-                fade
-            )
-            .is_none()
+            over.time.abs() < 1e-6,
+            "over its first frame, its last shown"
         );
-        assert!(bracketed(&sitting(1.0, 60.0), "sit", 0.0, (None, None), fade).is_none());
+        // Played forwards to put it down, the tool goes back over the `GRASP` before the
+        // hand is lowest and lies where it lay from then.
+        let set = Once {
+            backwards: false,
+            ..lift.clone()
+        };
+        let ending = |into: f32| {
+            bracketed(
+                &sitting(into, 60.0),
+                "sweep",
+                123.0,
+                (None, Some(&set)),
+                fade,
+            )
+            .expect("long enough")
+        };
+        let from = 60.0 - 0.8 - 3.0;
+        assert!((ending(from + 1.6 - GRASP).grasp - 1.0).abs() < 1e-6);
+        assert!((ending(from + 1.6 - GRASP * 0.5).grasp - 0.5).abs() < 1e-3);
+        assert_eq!(ending(from + 1.6 + 0.01).grasp, 0.0);
+    }
+
+    /// Somebody walking east at 1.2 m/s, at `at`.
+    fn walking(at: Vec2) -> Moment {
+        Moment {
+            doing: ActivityId::walk(),
+            before: None,
+            pace: 1.2,
+            turn_in: 0.0,
+            turn_out: 0.0,
+            facing: Vec2::X,
+            at,
+            ..sitting(0.0, 10.0)
+        }
+    }
+
+    #[test]
+    fn a_walker_steered_aside_keeps_it_when_the_walk_ends_and_eases_back() {
+        let settings = LifeSettings::default();
+        let dt = 1.0 / 60.0;
+        // Somebody stands just to the side of the line, a couple of metres on.
+        let stander = [CrowdAgent::stander(Vec2::new(2.0, 0.1), 0.4)];
+        let mut steer = Steer::NONE;
+        let mut facing = Vec2::X;
+        let (mut last, mut most) = (Vec2::ZERO, 0.0_f32);
+        for frame in 0..100 {
+            #[allow(clippy::cast_precision_loss, reason = "a few frames")]
+            let on = Vec2::new(frame as f32 * 1.2 * dt, 0.0);
+            let steered = steer.step(&walking(on), Some(&stander), facing, dt, &settings);
+            let aside = steered.at.distance(on);
+            assert!(
+                aside <= settings.avoid_most + 1e-5,
+                "{aside} m off the line, more than {}",
+                settings.avoid_most
+            );
+            most = most.max(aside);
+            facing = steered.facing;
+            last = steered.at;
+        }
+        assert!(most > 0.05, "they stepped aside: {most}");
+        // The walk ends where they are on it, and they stand: from the frame the stay
+        // begins they go back onto their spot by degrees, not at once.
+        let line = Vec2::new(99.0 * 1.2 * dt, 0.0);
+        assert!(last.distance(line) > 0.05, "still aside as the walk ends");
+        let standing = Moment {
+            doing: ActivityId::idle(),
+            pace: 0.0,
+            ..walking(line)
+        };
+        let first = steer.step(&standing, None, facing, dt, &settings);
+        assert!(
+            first.at.distance(last) < 0.02,
+            "a jump of {} m as the walk ends",
+            first.at.distance(last)
+        );
+        assert!(first.facing.angle_to(facing).abs() < 0.1);
+        let mut was = first;
+        for _ in 0..240 {
+            let now = steer.step(&standing, None, was.facing, dt, &settings);
+            assert!(now.at.distance(was.at) < 0.02);
+            assert!(now.facing.angle_to(was.facing).abs() < 0.1);
+            was = now;
+        }
+        assert!(was.at.distance(line) < 0.01, "back on the spot");
+        assert!(was.facing.angle_to(Vec2::X).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_walker_steers_round_people_on_their_storey_and_not_round_those_above() {
+        let agent = |x: f32| CrowdAgent::stander(Vec2::new(x, 0.0), 0.36);
+        let agents = [
+            (0, 0.0, agent(1.0)),
+            (1, 0.4, agent(2.0)),
+            (2, 3.2, agent(3.0)),
+            (3, -3.0, agent(4.0)),
+        ];
+        let feet = [Vec3::new(5.0, 0.1, 0.0), Vec3::new(6.0, 3.1, 0.0)];
+        let mut out = Vec::new();
+        neighbours(&agents, (0, 0.0), &feet, 0.36, &mut out);
+        let xs: Vec<f32> = out.iter().map(|agent| agent.position.x).collect();
+        assert_eq!(xs, [2.0, 5.0]);
+        // Up on the next storey, it is the other way about.
+        neighbours(&agents, (1, 3.0), &feet, 0.36, &mut out);
+        let xs: Vec<f32> = out.iter().map(|agent| agent.position.x).collect();
+        assert_eq!(xs, [3.0, 6.0]);
+    }
+
+    #[test]
+    fn everything_a_villager_does_has_a_clip_to_fall_back_on_that_everybody_has() {
+        use ashlar_people_life::ActivityDef;
+        let everybody = [
+            "idle",
+            "talk",
+            "listen",
+            "look",
+            "arms-crossed",
+            "hands-on-hips",
+            "wave",
+        ];
+        let mut table = ActivityTable::core();
+        // Done in company with no clips of its own, done alone with no clips, and done
+        // with clips that end on one everybody has.
+        table.define("chat", ActivityDef::new("talking").together());
+        table.define("muse", ActivityDef::new("musing"));
+        table.define(
+            "hoe",
+            ActivityDef::new("hoeing").clips(&["hoe", "hands-on-hips"]),
+        );
+        let doings: Vec<ActivityId> = table
+            .0
+            .keys()
+            .cloned()
+            .chain([ActivityId::from("not in the table")])
+            .collect();
+        for doing in &doings {
+            for voice in [Voice::Alone, Voice::Speaking, Voice::Listening] {
+                let clips = clips_for_table(&table, doing, voice);
+                let last = clips.last().expect("never empty");
+                assert!(everybody.contains(&last.as_str()), "{doing} ends on {last}");
+            }
+        }
+        let chat = ActivityId::from("chat");
+        assert_eq!(clips_for_table(&table, &chat, Voice::Speaking)[0], "talk");
+        assert_eq!(
+            clips_for_table(&table, &chat, Voice::Listening)[0],
+            "listen"
+        );
     }
 
     #[test]

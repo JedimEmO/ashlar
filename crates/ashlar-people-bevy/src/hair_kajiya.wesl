@@ -1,6 +1,7 @@
 // Hair: an anisotropic highlight across the strands, darker roots, cut-out cards.
 //
-// Uses a single packed UBO (`HairUniform`) and NaN-safe Wyman-McGuire hashed alpha testing.
+// The highlight comes from Bevy's anisotropic specular, so it follows every light,
+// its shadow and the environment map. The strand runs along the V axis of the card.
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
@@ -18,7 +19,9 @@ struct HairUniform {
     params: vec4<f32>,
     // rgb = linear hair pigment, w = 1 for soft hashed edges, 0 for a hard cutoff
     tint: vec4<f32>,
-    // xyz = room bounce (`AshlarInteriorLight`), linear cd/m², w = unused
+    // xyz = the light that has gone round the room the person stands in, as the walls
+    // round them receive it, in linear cd/m²: on the diffuse albedo, under the same
+    // occlusion. Zero adds nothing. w = unused.
     indoor: vec4<f32>,
 }
 
@@ -30,7 +33,8 @@ fn hash22(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-// NaN-safe hashed alpha testing (Wyman and McGuire 2017). Keep in step with `hair_prepass.wesl`.
+// Hashed alpha testing (Wyman and McGuire 2017). Keep in step with `hair_prepass.wesl`,
+// which has to cut out the same texels.
 fn hashed_threshold(uv: vec2<f32>, frame: u32) -> f32 {
     let coord = uv * 4096.0;
     let rate = max(length(dpdx(coord)), length(dpdy(coord)));
@@ -49,6 +53,8 @@ fn hashed_threshold(uv: vec2<f32>, frame: u32) -> f32 {
     let mid = (x - 0.5 * m) / one_minus_m;
     let high = 1.0 - (1.0 - x) * (1.0 - x) / denom;
     let t = select(select(select(high, mid, x < 1.0 - m), low, x < m), x, m < 1e-5);
+    // Each frame shifts the threshold by the golden ratio, so over a few frames a
+    // texel is kept in proportion to its alpha and the resolve reads as translucent.
     let shifted = fract(t + f32(frame % 64u) * 0.61803399);
     return clamp(shifted, 0.02, 1.0);
 }
@@ -72,7 +78,9 @@ fn fragment(
     // Opaque hair shells never set a mask and are left whole.
     let masked = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS)
         == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK;
-    // Take screen-space derivatives in uniform control flow before branching.
+    // The hash measures how fast the coordinate changes across the pixel. A browser
+    // takes such a derivative only outside a branch, so it is taken here for every
+    // fragment and used by the masked ones.
     let hashed = hashed_threshold(vertex_output.uv, globals.frame_count);
     if masked {
         let soft = hair.tint.w > 0.5;
@@ -90,7 +98,8 @@ fn fragment(
     let along_raw = cross(n, across) * in.world_tangent.w;
     let along = normalize(select(vec3<f32>(0.0, -1.0, 0.0), along_raw, dot(along_raw, along_raw) > 1e-6));
 
-    // Each strand sits at a slightly different angle, breaking the highlight into glints.
+    // Each strand sits at a slightly different angle, which breaks the highlight
+    // into glints instead of one plastic band.
     let u = in.uv.x;
     let jitter = (sin(u * 310.0) * 0.5 + sin(u * 733.0 + 1.7) * 0.3 + sin(u * 127.0 + in.uv.y * 3.1) * 0.2)
         * hair.params.y;
@@ -114,7 +123,8 @@ fn fragment(
         lit.a,
     );
 
-    // Back-scattering through thin outer strands.
+    // Light from behind passes through the thin outer strands. Its strength follows
+    // the light on the surface, recovered from the lit colour.
     let pigment = max(hair.tint.rgb, vec3<f32>(0.01));
     let albedo = max(pbr_input.material.base_color.rgb, vec3<f32>(0.01));
     let ndv = clamp(dot(n, pbr_input.V), 0.0, 1.0);

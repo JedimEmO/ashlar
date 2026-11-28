@@ -1,4 +1,4 @@
-//! One pose of a skeleton, and the analytic solvers that build it.
+//! One pose of a skeleton, and the solvers that build it.
 
 use glam::{Quat, Vec3};
 
@@ -7,12 +7,14 @@ use crate::rig::{Rig, Side};
 /// A pose: one rotation per bone relative to its bind pose, and how far the pelvis has
 /// moved from where the bind pose holds it.
 ///
-/// Each entry `rotations[bone]` is the local delta applied after the bone's rest rotation
-/// (`tf.rotation = rest.rotation * pose.rotations[bone]`). When rest rotations are identity
-/// (the MakeHuman/HM08 default), `rotations[bone]` is directly the local rotation.
-#[derive(Clone, Debug, PartialEq)]
+/// A rotation here turns a bone after its rest rotation, in the bone's own frame: an
+/// engine applies `rest.rotation * pose.rotations[bone]`. Where bones rest with identity
+/// rotations, as the `MakeHuman` skeleton does, that is the whole local rotation. The pelvis
+/// offset is in the frame of the pelvis's parent, which never rotates, so it is in
+/// character space.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pose {
-    /// Rotation delta of each bone relative to its bind pose in local bone space.
+    /// Rotation of each bone from its rest, in its own frame.
     pub rotations: Vec<Quat>,
     /// Translation of the pelvis away from its bind position, in character space.
     pub pelvis_offset: Vec3,
@@ -38,19 +40,18 @@ impl Pose {
         self.pelvis_offset = other.pelvis_offset;
     }
 
-    /// Character-space rotation delta of `bone` relative to its bind orientation.
-    ///
-    /// For any vector `v` attached to `bone` in character bind space, its posed
-    /// direction is `pose.world(rig, bone) * v`.
+    /// How far a bone has turned from its bind pose, in character space: a direction `v`
+    /// on the bone in the bind pose points along `pose.world(rig, bone) * v` in this pose.
     #[must_use]
     pub fn world(&self, rig: &Rig, bone: usize) -> Quat {
-        // Compute full posed world rotation R_posed = prod(local_bind_i * delta_i),
-        // then convert to bind-relative character delta: R_posed * R_bind_world^-1.
+        // The bone's posed frame is every rest rotation and turn from the root down to it;
+        // taking its bind frame off leaves the turn.
         let posed = self.world_posed_frame(rig, bone);
         (posed * rig.bind_world_rotation(bone).inverse()).normalize()
     }
 
-    /// Full posed frame orientation of `bone` in character space (`prod(bind_local * delta)`).
+    /// The posed frame of `bone` in character space: each rest rotation and turn from the
+    /// root down to it.
     fn world_posed_frame(&self, rig: &Rig, bone: usize) -> Quat {
         let local = rig.bind_local_rotation(bone) * self.rotations[bone];
         match rig.parent(bone) {
@@ -77,13 +78,11 @@ impl Pose {
         }
     }
 
-    /// Sets a bone's character-space delta rotation (`world` maps bind-pose directions
-    /// to posed character-space directions). Its ancestors must already be posed.
+    /// Sets how far a bone has turned from its bind pose in character space, as
+    /// [`Pose::world`] gives it. Its ancestors must already be posed.
     pub fn set_world(&mut self, rig: &Rig, bone: usize, world: Quat) {
-        // Desired posed world frame = world * bind_world_rot(bone).
-        // Parent posed world frame = parent_world_delta * bind_world_rot(parent).
-        // Since local = bind_local_rot(bone) * delta = bind_world(parent)^-1 * bind_world(bone) * delta,
-        // delta = bind_world(bone)^-1 * parent_world_delta^-1 * world * bind_world(bone).
+        // The turn relative to the parent's, in character space, is taken into the bone's
+        // own bind frame: `rotation = bind⁻¹ · parent⁻¹ · world · bind`.
         let parent_delta = rig
             .parent(bone)
             .map_or(Quat::IDENTITY, |parent| self.world(rig, parent));
@@ -106,8 +105,9 @@ impl Pose {
         self.set_world(rig, bone, world);
     }
 
-    /// Points a bone along `target` while aligning its bind-pose forward vector (`bend_ref`)
-    /// toward `bend_dir` (orthogonal to `target`), preventing unwanted twist pops on IK chains.
+    /// Points a bone along `target`, then turns it about its length so that `bend_ref`, a
+    /// direction on the bone in the bind pose, faces `bend_dir`: the bone of a limb solved
+    /// afresh each frame keeps its twist instead of taking whatever the shortest turn gives.
     fn aim_with_pole(
         &mut self,
         rig: &Rig,
@@ -124,7 +124,7 @@ impl Pose {
         let target = target.normalize_or(carried);
         let base_world = Quat::from_rotation_arc(carried, target) * parent;
 
-        // Align the carried reference normal with the desired bend plane normal.
+        // The turn about the bone that brings its reference round to the bend.
         let ref_perp = (base_world * bend_ref).reject_from_normalized(target);
         let want_perp = bend_dir.reject_from_normalized(target);
         let twist = if ref_perp.length_squared() > 1e-6 && want_perp.length_squared() > 1e-6 {
@@ -140,14 +140,13 @@ impl Pose {
         self.set_world(rig, bone, world);
     }
 
-    /// Places a foot using analytic 2-bone leg IK.
+    /// Places a foot. `ankle` is where the ankle joint goes and `foot` is the rotation of
+    /// the foot from flat on the ground, both in character space. `toes` is the same for
+    /// the front of the foot. The knee bends towards `pole`, or the way the pelvis faces
+    /// when `pole` lies along the leg.
     ///
-    /// `ankle` is where the ankle joint goes and `foot` is the character-space delta
-    /// rotation of the foot; `toes` is the same for the ball of the foot. The knee bends
-    /// towards `pole` (automatically falling back to pelvis forward when degenerate).
-    ///
-    /// Targets beyond max reach are smoothly clamped, thigh twist is aligned to the knee
-    /// plane, and the calf aims strictly to the clamped ankle so leg lengths never skew.
+    /// A target beyond the leg's reach is pulled in until the leg is almost straight. The
+    /// thigh is turned so the knee points the way it bends.
     pub fn place_foot(
         &mut self,
         rig: &Rig,
@@ -177,11 +176,10 @@ impl Pose {
         }
     }
 
-    /// Analytic 2-bone Arm IK: reaches the wrist on `side` toward `wrist_target` in character
-    /// space, bending the elbow toward `elbow_pole`, optionally setting `hand_rotation`,
-    /// blended smoothly by `weight` (`0..=1`).
-    ///
-    /// Useful for reaching door handles, tools, consoles, props, and handshakes.
+    /// Reaches the wrist on `side` towards `wrist_target` in character space, the elbow
+    /// bending towards `elbow_pole`, and turns the hand to `hand_rotation` when it is
+    /// given, by `weight` from the pose as it was (0) to the reach (1). A target beyond the
+    /// arm's reach is pulled in until the arm is almost straight.
     pub fn reach_hand(
         &mut self,
         rig: &Rig,
@@ -233,7 +231,7 @@ impl Pose {
         }
     }
 
-    /// Blends towards `other` by `t`, bone by bone, returning a new [`Pose`].
+    /// Blends towards `other` by `t`, bone by bone.
     #[must_use]
     pub fn blend(&self, other: &Self, t: f32) -> Self {
         let mut out = Self {
@@ -259,7 +257,9 @@ impl Pose {
 /// keeps the hinge from snapping straight and back.
 const MAX_REACH: f32 = 0.995;
 
-/// Solves a 2-bone hinge, returning `(middle_joint, clamped_end)`.
+/// Where the middle joint of a two-bone limb goes, given its root, its end and the lengths
+/// of its two bones, and where the end goes once pulled within reach. The joint bends
+/// towards `pole`, or `fallback_pole` when `pole` lies along the limb.
 fn hinge_clamped(
     root: Vec3,
     end: Vec3,
@@ -272,7 +272,9 @@ fn hinge_clamped(
     let shortest = (upper - lower).abs() + 1e-4;
     let span = end - root;
     let raw_dist = span.length();
-    let distance = raw_dist.clamp(shortest, reach);
+    // `max` then `min`, not `clamp`: a limb with one bone next to nothing has `shortest`
+    // past `reach`, which `Rig::new` refuses and which must still not panic here.
+    let distance = raw_dist.max(shortest).min(reach).max(1e-6);
     let along = span.normalize_or(Vec3::NEG_Y);
     let clamped_end = root + along * distance;
     let to_joint = (upper * upper - lower * lower + distance * distance) / (2.0 * distance);

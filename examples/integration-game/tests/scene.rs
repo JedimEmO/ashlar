@@ -336,3 +336,131 @@ fn all_shipped_scene_scripts_parse_and_pass_validation() {
             .unwrap_or_else(|e| panic!("{name} failed check(): {e}"));
     }
 }
+
+/// The station's bridge as `integration-content`'s `station/bridge.rs` lays it out: the
+/// room's walls, the chart table's footprint, and the helm the horseshoe of consoles and
+/// the helm seats stand round, out to the consoles' backs.
+mod bridge {
+    pub const WEST: f32 = 28.6;
+    pub const EAST: f32 = 38.0;
+    pub const HALF: f32 = 5.0;
+    /// The chart table's middle, and its half extents along `x` and `z`.
+    pub const CHART: [f32; 2] = [31.8, 0.0];
+    pub const CHART_HALF: [f32; 2] = [0.7, 0.45];
+    /// The helm, and how far out from it the consoles' backs reach.
+    pub const HELM: [f32; 2] = [34.0, 0.0];
+    pub const HORSESHOE: f32 = 2.4 + 0.3;
+}
+
+/// Whether `[x, z]` is within `margin` of the chart table's footprint.
+fn at_the_table([x, z]: [f32; 2], margin: f32) -> bool {
+    let [cx, cz] = bridge::CHART;
+    let [hx, hz] = bridge::CHART_HALF;
+    (x - cx).abs() < hx + margin && (z - cz).abs() < hz + margin
+}
+
+/// Whether `[x, z]` is inside the bridge's walls by at least `margin`.
+fn on_the_bridge([x, z]: [f32; 2], margin: f32) -> bool {
+    x > bridge::WEST + margin && x < bridge::EAST - margin && z.abs() < bridge::HALF - margin
+}
+
+fn apart(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// The bridge's scene, played through with everybody cast standing at their entrance:
+/// nobody walks through the chart table or into the horseshoe round the helm, and every
+/// shot's camera stands on the bridge, clear of the table and of everybody in it.
+#[test]
+fn the_bridge_scene_keeps_its_people_and_its_camera_clear_of_the_bridge_fittings() {
+    use ashlar_people_scene_bevy::scene::{
+        Actor, ClipFacts, Motion, OpenStage, Staged, Start,
+        glam::{Vec2, Vec3},
+    };
+    let script = Script::from_ron(include_str!(
+        "../../integration-content/scenes/bridge_watch.scene.ron"
+    ))
+    .expect("the bridge's scene parses");
+    let facts = |speed: f32, looped: bool| ClipFacts {
+        duration: 1.5,
+        speed,
+        looped,
+    };
+    let mut clips = std::collections::BTreeMap::new();
+    for name in ["stand", "attend", "talk-quiet", "idle"] {
+        clips.insert(name.to_owned(), facts(0.0, true));
+    }
+    for name in ["hand-up", "nod"] {
+        clips.insert(name.to_owned(), facts(0.0, false));
+    }
+    clips.insert("walk".to_owned(), facts(PACE, true));
+    let cast: std::collections::BTreeMap<String, Actor> = script
+        .roles
+        .iter()
+        .map(|role| {
+            let mark = script.marks[role.enter.as_deref().expect("every role enters")];
+            let start = Start {
+                at: Vec3::new(mark.at[0], 0.0, mark.at[1]),
+                facing: Vec2::Y,
+                seen: false,
+                motion: Motion::Rest,
+                look: None,
+            };
+            let actor = Actor {
+                start,
+                gait: Some("walk".to_owned()),
+                clips: clips.clone(),
+                eyes: 1.6,
+            };
+            (role.name.clone(), actor)
+        })
+        .collect();
+    let staged = Staged::plan(
+        &script,
+        &cast,
+        &std::collections::BTreeMap::new(),
+        &OpenStage,
+    )
+    .expect("the bridge's scene plans");
+    assert!(staged.length() > 10.0, "{}", staged.length());
+    let mut t = 0.0;
+    while t <= staged.length() {
+        let moment = staged.moment(t, &OpenStage, 16.0 / 9.0);
+        let feet: Vec<(String, [f32; 2])> = moment
+            .actors
+            .iter()
+            .map(|(role, state)| (role.clone(), [state.at.x, state.at.z]))
+            .collect();
+        for (role, at) in &feet {
+            assert!(on_the_bridge(*at, 0.25), "{role} at {at:?} at {t:.2} s");
+            assert!(
+                !at_the_table(*at, 0.2),
+                "{role} in the chart table at {t:.2} s"
+            );
+            assert!(
+                apart(*at, bridge::HELM) > bridge::HORSESHOE,
+                "{role} in the horseshoe at {at:?} at {t:.2} s"
+            );
+        }
+        let view = moment.camera.expect("every moment has a shot");
+        let eye = [view.eye.x, view.eye.z];
+        assert!(
+            on_the_bridge(eye, 0.3),
+            "shot {} at {eye:?} at {t:.2} s",
+            view.shot
+        );
+        assert!(
+            !at_the_table(eye, 0.1) || view.eye.y > 1.2,
+            "shot {} in the chart table at {t:.2} s",
+            view.shot
+        );
+        for (role, at) in &feet {
+            assert!(
+                apart(eye, *at) > 0.45,
+                "shot {} at {eye:?} is in {role} at {t:.2} s",
+                view.shot
+            );
+        }
+        t += 1.0 / 60.0;
+    }
+}

@@ -187,9 +187,8 @@ opt-level = 3
 
 # The people crates are the same argument again: skin bakes and fabric
 # synthesis are per-texel loops over 1024 to 4096 px maps, the body is
-# subdivided and garments fitted per vertex, and cooking runs Toksvig mip
-# chains and meshopt compression on the CPU (using an explicit 16 MiB stack
-# thread in `ashlar-people-bake` so deep debug frames cannot overflow).
+# subdivided and garments fitted per vertex, and cooking filters mip chains
+# and simplifies meshes on the CPU.
 [profile.dev.package.ashlar-people]
 opt-level = 3
 

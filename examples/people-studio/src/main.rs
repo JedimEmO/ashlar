@@ -24,28 +24,28 @@ mod ui;
 
 use std::{
     fs, io,
+    num::NonZeroUsize,
     path::Path,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, mpsc},
 };
 
 use ashlar_people::{
-    BakedMesh, BodyPack, CharacterSpec, LodLevel, build_synthetic_pack, decode_body_pack,
+    BodyPack, CharacterSpec, LodLevel, build_synthetic_pack, cooked::CookedDrawn, decode_body_pack,
 };
+use ashlar_people_bake::{PeopleDetail, PeopleWorkshop};
 use ashlar_people_bevy::{
-    AshlarPeopleWorkshopPlugin, CharacterMaterialStores, CharacterRenderAssets, ClothMaterial,
-    ClothWind, ExpressionPreset, EyeMaterial, HairMaterial, PersonAnimation, SkinMaterial,
-    StudioEnvironmentMap, spawn_equipped_character_styled,
+    AshlarPeoplePreviewPlugin, CharacterMaterialStores, ClothMaterial, ClothWind, ExpressionPreset,
+    EyeMaterial, HairMaterial, PersonAnimation, SkinMaterial, StudioEnvironmentMap,
+    spawn_preview_person,
 };
 use ashlar_people_cast::RoleTable;
 use ashlar_people_gltf::{ExportExtras, export_glb_with_catalog};
 use ashlar_people_skin::{
-    CanonicalSkinCache, HairStyle, HairTextureSet, MaterialSynthCatalog, PortraitMeshes, RgbaImage,
-    SkinTextureSet, generate_beard_card_atlas, generate_beard_texture, generate_eye_texture,
-    generate_eyebrow_texture, generate_eyelash_texture, generate_hair_card_atlas,
-    generate_hair_textures, generate_skin_textures_cached,
+    HairStyle, PortraitMeshes, generate_eye_texture, generate_hair_textures,
+    generate_skin_textures_cached,
 };
 use ashlar_people_wardrobe::{
-    EquipmentLoadout, EquipmentRegistry, EquippedCharacter, OutfitPreset, WardrobeSpec, starter,
+    EquipmentLoadout, EquippedCharacter, OutfitPreset, WardrobeSpec, starter,
 };
 use bevy::{
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
@@ -150,10 +150,7 @@ impl WindMode {
 #[derive(Resource)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ViewerState {
-    pack: Arc<BodyPack>,
-    skin_cache: Arc<CanonicalSkinCache>,
-    equipment_registry: Arc<EquipmentRegistry>,
-    material_catalog: MaterialSynthCatalog,
+    workshop: Arc<PeopleWorkshop>,
     role_table: RoleTable,
     seed: u64,
     pub(crate) spec: CharacterSpec,
@@ -167,26 +164,93 @@ pub(crate) struct ViewerState {
     pub(crate) anim_mode: AnimMode,
     pub(crate) expression: ExpressionPreset,
     current_root: Option<Entity>,
-    current_equipped: Option<EquippedCharacter>,
-    current_skin_tex: Option<SkinTextureSet>,
-    current_eye_tex: Option<RgbaImage>,
-    current_hair_tex: Option<HairTextureSet>,
-    current_extra_meshes: Vec<BakedMesh>,
+    /// The person on show, and the hair they were drawn with.
+    current_equipped: Option<(EquippedCharacter, HairStyle)>,
     status_line: String,
 }
 
-/// CPU-only baked payload built off the main thread so slider edits never stall UI frames.
+/// A person made and drawn off the main thread, so slider edits never stall UI frames.
 struct BakedStudioPayload {
     equipped: EquippedCharacter,
-    skin_tex: SkinTextureSet,
-    eye_tex: RgbaImage,
-    lash_tex: RgbaImage,
-    brow_tex: RgbaImage,
-    hair_tex: HairTextureSet,
-    beard_tex: HairTextureSet,
-    hair_card_tex: HairTextureSet,
-    beard_card_tex: HairTextureSet,
-    portrait: PortraitMeshes,
+    hair: HairStyle,
+    drawn: CookedDrawn,
+}
+
+/// What a bake is asked to make.
+struct BakeJob {
+    spec: CharacterSpec,
+    hair: HairStyle,
+    wardrobe: WardrobeSpec,
+    loadout: EquipmentLoadout,
+}
+
+type BakeResult = (u64, Result<BakedStudioPayload, String>);
+
+/// The one thread that bakes the studio's person, and the newest bake it is asked for.
+///
+/// A job waits in one slot and a newer job replaces it, so however fast the sliders move
+/// one bake runs at a time and a superseded one that has not started never does.
+struct BakeWorker {
+    next: Arc<(Mutex<Option<(u64, BakeJob)>>, Condvar)>,
+    done: Mutex<mpsc::Receiver<BakeResult>>,
+}
+
+impl BakeWorker {
+    fn start(workshop: Arc<PeopleWorkshop>) -> Self {
+        let next: Arc<(Mutex<Option<(u64, BakeJob)>>, Condvar)> = Arc::default();
+        let (tx, done) = mpsc::channel();
+        let slot = Arc::clone(&next);
+        let spawned = std::thread::Builder::new()
+            .name("studio-bake".into())
+            .spawn(move || {
+                loop {
+                    let (lock, ready) = &*slot;
+                    let Ok(mut waiting) = lock.lock() else {
+                        return;
+                    };
+                    while waiting.is_none() {
+                        let Ok(woken) = ready.wait(waiting) else {
+                            return;
+                        };
+                        waiting = woken;
+                    }
+                    let Some((generation, job)) = waiting.take() else {
+                        continue;
+                    };
+                    drop(waiting);
+                    // A bake that panics is reported, and the thread lives for the next.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        bake_studio_payload(&workshop, &job)
+                    }))
+                    .unwrap_or_else(|_| Err("the bake panicked".to_owned()));
+                    if tx.send((generation, result)).is_err() {
+                        return;
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            warn!("the studio's bake thread did not start: {err}");
+        }
+        Self {
+            next,
+            done: Mutex::new(done),
+        }
+    }
+
+    /// Asks for `job`, in place of any job still waiting.
+    fn ask(&self, generation: u64, job: BakeJob) {
+        let (lock, ready) = &*self.next;
+        if let Ok(mut waiting) = lock.lock() {
+            *waiting = Some((generation, job));
+            ready.notify_one();
+        }
+    }
+
+    /// The newest result finished since the last look, if any.
+    fn newest(&self) -> Option<BakeResult> {
+        let done = self.done.lock().ok()?;
+        done.try_iter().last()
+    }
 }
 
 /// Debounce and background bake state for interactive studio edits.
@@ -194,13 +258,10 @@ struct BakedStudioPayload {
 struct PendingRebuild {
     /// Time remaining before launching a debounced background bake.
     debounce_secs: Option<f32>,
-    /// Generation counter so superseded background bakes are discarded cleanly.
+    /// The generation of the newest bake asked for; a result of an older one is dropped.
     generation: u64,
-    /// In-flight background bake worker channel (`Mutex` makes `Resource: Sync`).
-    in_flight: Option<(
-        u64,
-        Mutex<mpsc::Receiver<Result<BakedStudioPayload, String>>>,
-    )>,
+    /// The bake thread, started with the first background bake.
+    worker: Option<BakeWorker>,
 }
 
 /// Bundled Bevy asset stores for spawning characters without hitting Bevy's 16-param system limit.
@@ -288,9 +349,9 @@ impl OrbitCamera {
     }
 }
 
-/// Edge length of the baked skin maps. The face covers a sixth of the atlas, so a
-/// portrait needs the large map to resolve pores, brows and lips.
-const SKIN_MAP_SIZE: u32 = 4096;
+/// How many threads a bake of the studio's person may take. The studio is a window to
+/// keep responsive while it bakes, on a machine that may be doing other things.
+const BAKE_THREADS: NonZeroUsize = NonZeroUsize::new(4).expect("four is not zero");
 
 #[derive(Resource, Default)]
 pub(crate) struct PendingUiActions(pub(crate) Vec<UiAction>);
@@ -333,7 +394,7 @@ fn main() {
         }));
     }
     app.insert_resource(cli)
-        .add_plugins(AshlarPeopleWorkshopPlugin::default())
+        .add_plugins(AshlarPeoplePreviewPlugin)
         .init_resource::<PendingUiActions>()
         .init_resource::<PendingRebuild>()
         .add_observer(on_ui_click)
@@ -455,10 +516,10 @@ fn setup_scene(
     studio_env: Res<StudioEnvironmentMap>,
 ) {
     let (pack, load_msg) = load_best_pack(cli.pack.as_deref());
-    let skin_cache = Arc::new(CanonicalSkinCache::build(&pack.mesh, SKIN_MAP_SIZE));
-    let pack = Arc::new(pack);
-    let equipment_registry = Arc::new(EquipmentRegistry::with_builtins());
-    let material_catalog = MaterialSynthCatalog::with_builtins();
+    // Portrait detail: a 4096 skin map, the face covering a sixth of it, resolves pores,
+    // brows and lips in a close-up.
+    let workshop =
+        Arc::new(PeopleWorkshop::new(pack, PeopleDetail::PORTRAIT).with_threads(BAKE_THREADS));
     let role_table = load_role_table(cli.cast_table.as_deref());
     let (spec, initial_hair) = HeroPreset::Warden.build();
     let initial_wardrobe = OutfitPreset::Traveler.build();
@@ -500,10 +561,7 @@ fn setup_scene(
     spawn_creator_ui(&mut commands, CreatorTab::Gear);
 
     let mut state = ViewerState {
-        pack,
-        skin_cache,
-        equipment_registry,
-        material_catalog,
+        workshop,
         role_table,
         seed: spec.seed,
         spec,
@@ -518,10 +576,6 @@ fn setup_scene(
         expression: ExpressionPreset::NaturalBlink,
         current_root: None,
         current_equipped: None,
-        current_skin_tex: None,
-        current_eye_tex: None,
-        current_hair_tex: None,
-        current_extra_meshes: Vec::new(),
         status_line: load_msg,
     };
     let mut stores = CharacterMaterialStores {
@@ -557,49 +611,30 @@ fn apply_camera_preset(preset: CameraPreset, height_m: f32, cams: &mut Query<&mu
     }
 }
 
+fn bake_job(state: &ViewerState) -> BakeJob {
+    BakeJob {
+        spec: state.spec.clone(),
+        hair: state.hair_style,
+        wardrobe: state.wardrobe.clone(),
+        loadout: build_extra_loadout(state),
+    }
+}
+
+/// The person `job` asks for, dressed and drawn as the cook draws them.
 fn bake_studio_payload(
-    pack: &BodyPack,
-    skin_cache: &CanonicalSkinCache,
-    registry: &EquipmentRegistry,
-    spec: &CharacterSpec,
-    hair_style: HairStyle,
-    wardrobe: &WardrobeSpec,
-    extra_loadout: &EquipmentLoadout,
+    workshop: &PeopleWorkshop,
+    job: &BakeJob,
 ) -> Result<BakedStudioPayload, String> {
-    let equipped = registry
-        .assemble_wardrobe(pack, spec, wardrobe, extra_loadout)
+    let equipped = workshop
+        .dress_with(&job.spec, &job.wardrobe, &job.loadout)
         .map_err(|err| err.to_string())?;
-    let skin_tex = generate_skin_textures_cached(
-        skin_cache,
-        &spec.appearance,
-        equipped.character.eyes,
-        spec.phenotype.age,
-        spec.seed,
-    );
-    let eye_tex = generate_eye_texture(&spec.appearance, 1024);
-    let lash_tex = generate_eyelash_texture(&spec.appearance, 512);
-    let brow_tex = generate_eyebrow_texture(&spec.appearance, 512);
-    let hair_tex = generate_hair_textures(&spec.appearance, 512);
-    let beard_tex = generate_beard_texture(&spec.appearance, 512);
-    let hair_card_tex = generate_hair_card_atlas(&spec.appearance, 1024);
-    let beard_card_tex = generate_beard_card_atlas(&spec.appearance, 1024);
-    let portrait = PortraitMeshes::build(
-        &equipped.character,
-        &pack.mesh,
-        hair_style,
-        equipped.hair_clip_mode,
-    );
+    let drawn = workshop
+        .drawn_whole(&equipped, job.hair)
+        .map_err(|err| err.to_string())?;
     Ok(BakedStudioPayload {
         equipped,
-        skin_tex,
-        eye_tex,
-        lash_tex,
-        brow_tex,
-        hair_tex,
-        beard_tex,
-        hair_card_tex,
-        beard_card_tex,
-        portrait,
+        hair: job.hair,
+        drawn,
     })
 }
 
@@ -614,48 +649,10 @@ fn apply_baked_payload(
     }
     let BakedStudioPayload {
         equipped,
-        skin_tex,
-        eye_tex,
-        lash_tex,
-        brow_tex,
-        hair_tex,
-        beard_tex,
-        hair_card_tex,
-        beard_card_tex,
-        portrait,
+        hair,
+        drawn,
     } = payload;
-
-    let render_assets = CharacterRenderAssets {
-        skin_textures: Some(&skin_tex),
-        soft_hair_edges: true,
-        simulate_cloth: true,
-        garment_map_size: 1024,
-        standard_materials_only: false,
-        eye_texture: Some(&eye_tex),
-        eye_mesh: portrait.eyes.as_ref(),
-        eyelash_texture: Some(&lash_tex),
-        eyelash_mesh: portrait.lashes.as_ref(),
-        tear_meniscus_mesh: portrait.tears.as_ref(),
-        eyebrow_texture: Some(&brow_tex),
-        eyebrow_mesh: Some(&portrait.brows),
-        hair_textures: Some(&hair_tex),
-        hair_mesh: portrait.hair.as_ref(),
-        hair_card_textures: Some(&hair_card_tex),
-        hair_cards_mesh: portrait.hair_cards.as_ref(),
-        beard_textures: Some(&beard_tex),
-        beard_mesh: portrait.beard.as_ref(),
-        beard_card_textures: Some(&beard_card_tex),
-        beard_cards_mesh: portrait.beard_cards.as_ref(),
-        material_catalog: Some(&state.material_catalog),
-    };
-
-    let spawned = spawn_equipped_character_styled(
-        commands,
-        stores,
-        &equipped,
-        &render_assets,
-        Transform::IDENTITY,
-    );
+    let spawned = spawn_preview_person(commands, stores, &equipped, &drawn, Transform::IDENTITY);
     commands.entity(spawned.root).insert(PersonAnimation {
         playing: state.anim_mode != AnimMode::Paused,
         clip: (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned()),
@@ -664,13 +661,8 @@ fn apply_baked_payload(
         look: Vec2::ZERO,
         expression: state.expression,
     });
-
     state.current_root = Some(spawned.root);
-    state.current_equipped = Some(equipped);
-    state.current_skin_tex = Some(skin_tex);
-    state.current_eye_tex = Some(eye_tex);
-    state.current_hair_tex = Some(hair_tex);
-    state.current_extra_meshes = portrait.into_meshes();
+    state.current_equipped = Some((equipped, hair));
 }
 
 fn rebuild_character(
@@ -678,16 +670,7 @@ fn rebuild_character(
     commands: &mut Commands,
     stores: &mut CharacterMaterialStores<'_>,
 ) {
-    let extra_loadout = build_extra_loadout(state);
-    match bake_studio_payload(
-        &state.pack,
-        &state.skin_cache,
-        &state.equipment_registry,
-        &state.spec,
-        state.hair_style,
-        &state.wardrobe,
-        &extra_loadout,
-    ) {
+    match bake_studio_payload(&state.workshop, &bake_job(state)) {
         Ok(payload) => apply_baked_payload(state, commands, stores, payload),
         Err(err) => {
             state.status_line = format!("Build error: {err}");
@@ -697,28 +680,10 @@ fn rebuild_character(
 
 fn launch_background_rebuild(state: &ViewerState, pending: &mut PendingRebuild) {
     pending.generation = pending.generation.wrapping_add(1);
-    let generation = pending.generation;
-    let pack = Arc::clone(&state.pack);
-    let skin_cache = Arc::clone(&state.skin_cache);
-    let registry = Arc::clone(&state.equipment_registry);
-    let spec = state.spec.clone();
-    let hair_style = state.hair_style;
-    let wardrobe = state.wardrobe.clone();
-    let extra_loadout = build_extra_loadout(state);
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = bake_studio_payload(
-            &pack,
-            &skin_cache,
-            &registry,
-            &spec,
-            hair_style,
-            &wardrobe,
-            &extra_loadout,
-        );
-        let _ = tx.send(result);
-    });
-    pending.in_flight = Some((generation, Mutex::new(rx)));
+    let worker = pending
+        .worker
+        .get_or_insert_with(|| BakeWorker::start(Arc::clone(&state.workshop)));
+    worker.ask(pending.generation, bake_job(state));
 }
 
 fn poll_background_rebuild(
@@ -735,52 +700,54 @@ fn poll_background_rebuild(
             launch_background_rebuild(&state, &mut pending);
         }
     }
-
-    let recv = {
-        let Some((generation, rx)) = pending.in_flight.as_ref() else {
-            return;
-        };
-        let generation = *generation;
-        let Ok(guard) = rx.lock() else {
-            pending.in_flight = None;
-            return;
-        };
-        (generation, guard.try_recv())
+    let Some((generation, result)) = pending.worker.as_ref().and_then(BakeWorker::newest) else {
+        return;
     };
-    match recv {
-        (generation, Ok(result)) => {
-            pending.in_flight = None;
-            if generation != pending.generation {
-                return;
-            }
-            match result {
-                Ok(payload) => {
-                    let mut mat_stores = stores.as_material_stores();
-                    apply_baked_payload(&mut state, &mut commands, &mut mat_stores, payload);
-                }
-                Err(err) => {
-                    state.status_line = format!("Build error: {err}");
-                }
-            }
+    if generation != pending.generation {
+        return;
+    }
+    match result {
+        Ok(payload) => {
+            let mut mat_stores = stores.as_material_stores();
+            apply_baked_payload(&mut state, &mut commands, &mut mat_stores, payload);
         }
-        (_, Err(mpsc::TryRecvError::Empty)) => {}
-        (_, Err(mpsc::TryRecvError::Disconnected)) => {
-            pending.in_flight = None;
+        Err(err) => {
+            state.status_line = format!("Build error: {err}");
         }
     }
 }
 
 fn export_current_glb(state: &mut ViewerState) {
-    let Some(equipped) = &state.current_equipped else {
+    let Some((equipped, hair)) = &state.current_equipped else {
         return;
     };
+    let workshop = &state.workshop;
+    let spec = &equipped.character.spec;
+    let look = &spec.appearance;
+    let detail = workshop.detail();
+    let skin = generate_skin_textures_cached(
+        workshop.skin_cache(),
+        look,
+        equipped.character.eyes,
+        spec.phenotype.age,
+        spec.seed,
+    );
+    let eye = generate_eye_texture(look, detail.eye);
+    let hair_maps = generate_hair_textures(look, detail.hair);
+    let portrait = PortraitMeshes::build(
+        &equipped.character,
+        &workshop.pack().mesh,
+        *hair,
+        equipped.hair_clip_mode,
+    );
+    let extra_meshes = portrait.into_meshes();
     let extras = ExportExtras {
-        skin_textures: state.current_skin_tex.as_ref(),
-        eye_texture: state.current_eye_tex.as_ref(),
-        hair_texture: state.current_hair_tex.as_ref().map(|h| &h.albedo),
-        extra_skinned_meshes: &state.current_extra_meshes,
+        skin_textures: Some(&skin),
+        eye_texture: Some(&eye),
+        hair_texture: Some(&hair_maps.albedo),
+        extra_skinned_meshes: &extra_meshes,
     };
-    match export_glb_with_catalog(equipped, &extras, &state.material_catalog) {
+    match export_glb_with_catalog(equipped, &extras, workshop.fabrics()) {
         Ok(bytes) => {
             let _ = fs::create_dir_all("out");
             match fs::write("out/character.glb", &bytes) {
@@ -1164,11 +1131,11 @@ fn update_hud(
     let body_tris = state
         .current_equipped
         .as_ref()
-        .map_or(0, |e| e.character.body_mesh.indices.len() / 3);
+        .map_or(0, |(e, _)| e.character.body_mesh.indices.len() / 3);
     let morph_count = state
         .current_equipped
         .as_ref()
-        .map_or(0, |e| e.character.body_mesh.morph_targets.len());
+        .map_or(0, |(e, _)| e.character.body_mesh.morph_targets.len());
     let lod_label = if state.spec.lod == LodLevel::Lod0Hero {
         "Hero mesh"
     } else {

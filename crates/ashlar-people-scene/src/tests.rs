@@ -641,18 +641,8 @@ fn script_check_rejects_invalid_durations_camera_targets_and_duplicate_points() 
     assert!(neg_say.check().is_err());
 }
 
-struct OccludingStage {
-    hit_t: f32,
-}
-
-impl Stage for OccludingStage {
-    fn raycast_occlusion(&self, _from: Vec3, _to: Vec3) -> Option<f32> {
-        Some(self.hit_t)
-    }
-}
-
 #[test]
-fn multi_storey_level_walk_smooth_shot_blend_occlusion_and_walk_talk() {
+fn a_walk_reaches_a_mark_on_an_upper_floor_shots_blend_and_a_face_never_jumps() {
     let script = Script::from_ron(
         r#"(
             roles: [(name: "a")],
@@ -666,10 +656,8 @@ fn multi_storey_level_walk_smooth_shot_blend_occlusion_and_walk_talk() {
                     Expression(Some(Grin)),
                     Wait(For(0.1)),
                     Expression(None),
-                    Say(line: "Follow me upstairs.", for: 2.5, audio: "vo/follow.ogg", concurrent: true),
                     Walk(to: "upper"),
-                    Interact(prop: "console_1", socket: "hand_grip_r", for: 0.5),
-                    Choice(id: "reply", prompt: "Ready?", options: ["Yes", "Not yet"]),
+                    Say(line: "Up here.", for: 1.5),
                 ],
             },
             camera: [
@@ -684,7 +672,7 @@ fn multi_storey_level_walk_smooth_shot_blend_occlusion_and_walk_talk() {
     cast.insert("a".to_owned(), actor(Vec3::ZERO, Vec2::X, Motion::Rest));
     let staged = Staged::plan(&script, &cast, &BTreeMap::new(), &OpenStage).expect("plans");
 
-    // 1. Expression cleared at t=0.1 (before face_fade=0.4 completed) never pops upward!
+    // An expression cleared before it has faded in fades out from where it got to.
     let smile_at = |t: f32| {
         staged.moment(t, &OpenStage, 1.6).actors["a"]
             .face
@@ -696,58 +684,29 @@ fn multi_storey_level_walk_smooth_shot_blend_occlusion_and_walk_talk() {
     let s_after = smile_at(0.12);
     assert!(
         s_after <= s_before + 1e-4,
-        "expression popped upward on clear: {s_before} -> {s_after}"
+        "the face jumped as the expression cleared: {s_before} -> {s_after}"
     );
-    assert!(smile_at(0.6) < 1e-4, "expression faded completely to zero");
+    assert!(smile_at(0.6) < 1e-4, "the expression fades out");
 
-    // 2. Walk+talk ran concurrently AND reached upper elevation y=3.0 on OpenStage (Ground::Level).
+    // On level ground the walk climbs to the mark's height, and the line is said there.
     let end = staged.moment(staged.length(), &OpenStage, 1.6);
     assert!(
         (end.actors["a"].at.y - 3.0).abs() < 1e-3,
         "got {}",
         end.actors["a"].at
     );
-    let talking_while_walking = staged.moment(1.0, &OpenStage, 1.6);
-    assert!(matches!(
-        talking_while_walking.actors["a"].motion,
-        Motion::Travel { .. }
-    ));
-    assert!(staged.said(1.0).next().is_some());
+    let walking = staged.moment(1.0, &OpenStage, 1.6);
+    assert!(matches!(walking.actors["a"].motion, Motion::Travel { .. }));
+    assert!(staged.said(1.0).next().is_none());
+    assert!(staged.said(staged.length() - 0.5).next().is_some());
 
-    // 3. Smooth shot blend interpolates eye between cam0 (x=0) and cam1 (x=6).
+    // The second shot comes in from the first over its blend.
     let blended = staged.moment(1.3, &OpenStage, 1.6).camera.expect("camera");
     assert!(
         blended.eye.x > 1.0 && blended.eye.x < 5.0,
-        "expected blended eye x between 0 and 6, got {}",
+        "expected the eye between x 0 and 6, got {}",
         blended.eye
     );
-
-    // 4. Occlusion pulls camera forward when stage reports a wall at t=0.5.
-    let clear = staged.moment(2.0, &OpenStage, 1.6).camera.expect("camera");
-    let blocked = staged
-        .moment(2.0, &OccludingStage { hit_t: 0.5 }, 1.6)
-        .camera
-        .expect("camera");
-    assert!(
-        blocked.eye.distance(blocked.target) < clear.eye.distance(clear.target) * 0.6,
-        "camera did not pull forward on occlusion"
-    );
-
-    // 5. Audio, Interact, and Choice cues emitted.
-    let all_cues: Vec<&Cue> = staged.cues(-1.0, staged.length()).map(|(_, c)| c).collect();
-    assert!(all_cues.iter().any(|c| matches!(
-        c,
-        Cue::Line {
-            audio: Some(a),
-            ..
-        } if a == "vo/follow.ogg"
-    )));
-    assert!(all_cues.iter().any(|c| matches!(
-        c,
-        Cue::Interact { prop, .. } if prop == "console_1"
-    )));
-    assert!(all_cues.iter().any(|c| matches!(
-        c,
-        Cue::Choice { id, options, .. } if id == "reply" && options.len() == 2
-    )));
+    let cut = staged.moment(1.7, &OpenStage, 1.6).camera.expect("camera");
+    assert!((cut.eye.x - 6.0).abs() < 1e-3, "{}", cut.eye);
 }

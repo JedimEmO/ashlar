@@ -435,6 +435,12 @@ fn the_game_and_the_content_agree_on_their_people() {
     let settings = integration_game::people::settings();
     for resident in &village.residents {
         for task in &resident.routine.tasks {
+            assert!(
+                village.activities.get(&task.doing).is_some(),
+                "`{}` does `{}`, which the hamlet's table does not define",
+                resident.name,
+                task.doing
+            );
             for voice in [
                 ashlar_people_life::Voice::Alone,
                 ashlar_people_life::Voice::Speaking,

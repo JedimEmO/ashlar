@@ -46,6 +46,9 @@ pub enum GltfExportError {
     /// Failed to serialize glTF JSON chunk.
     #[error("failed to serialize glTF JSON: {0}")]
     Json(String),
+    /// An equipment material did not bake.
+    #[error(transparent)]
+    Material(#[from] ashlar_people_skin::FabricError),
 }
 
 type TextureIndex = json::Index<json::Texture>;
@@ -558,7 +561,7 @@ pub fn export_glb_with_catalog(
             equipment_indices.push(index);
             continue;
         }
-        let set = catalog.synthesize(binding, resolution);
+        let set = catalog.synthesize(binding, resolution)?;
         let wrap_s = Valid(json::texture::WrappingMode::Repeat);
         let wrap_t = Valid(if binding.repeats_v() {
             json::texture::WrappingMode::Repeat

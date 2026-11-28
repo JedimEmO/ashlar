@@ -66,16 +66,6 @@ impl Default for BootPattern {
     }
 }
 
-/// Fit the field boot cut with optional metal greaves.
-pub fn build_footwear(
-    profile: &BodyProfile<'_>,
-    armored_greaves: bool,
-    leather_mat: MaterialBinding,
-    metal_mat: Option<MaterialBinding>,
-) -> TailoredOutput {
-    BootPattern::field().build(profile, armored_greaves, leather_mat, metal_mat)
-}
-
 impl BootPattern {
     /// Fit both boots, including the soles and optional articulated greaves.
     #[allow(clippy::too_many_lines, clippy::similar_names)]

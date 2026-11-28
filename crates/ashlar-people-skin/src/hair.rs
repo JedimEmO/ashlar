@@ -313,11 +313,6 @@ pub fn generate_beard_texture(appearance: &AppearanceSpec, size: u32) -> HairTex
     }
 }
 
-/// Convenience helper returning only the hair albedo texture.
-pub fn generate_hair_card_texture(appearance: &AppearanceSpec, size: u32) -> RgbaImage {
-    generate_hair_textures(appearance, size).albedo
-}
-
 /// Sub-clump parameters for one atlas column in [`rasterize_strand_card_atlas`].
 #[derive(Clone, Copy)]
 struct CardColSpec {
@@ -2329,28 +2324,6 @@ fn eval_beard_sdf(c: Vec3, mouth_y: f32, chin_y: f32, head_scale: f32) -> f32 {
     d_top.min(d_bot).min(d_side).min(d_back).min(d_lip)
 }
 
-/// Build a soft, subtle feathered beard root-shadow foundation strictly in the dense
-/// chin/jaw core (so cheek fade is owned 100% by stubble + multi-strand 3D beard cards).
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-pub fn build_beard_mesh(
-    beard: BeardStyle,
-    canonical: &CanonicalMesh,
-    deformed_positions: &[Vec3],
-    skeleton: &FittedSkeleton,
-    appearance: &AppearanceSpec,
-    seed: u64,
-) -> Option<BakedMesh> {
-    build_beard_mesh_with_morphs(
-        beard,
-        canonical,
-        deformed_positions,
-        skeleton,
-        appearance,
-        seed,
-        None,
-    )
-}
-
 /// Build the feathered beard root-shadow mesh and transfer jaw/mouth facial morph
 /// targets from `body_mesh` so the beard tracks speech and expressions.
 #[allow(clippy::too_many_lines, clippy::similar_names)]
@@ -2533,29 +2506,6 @@ pub fn build_beard_mesh_with_morphs(
             },
         ),
     })
-}
-
-/// Build layered, directional 3D beard & mustache hair-card tufts with **Normal Transfer**
-/// (`78%` smooth deformed face normal + `22%` tuft normal — eliminates pebbled caviar/scale
-/// lighting dots so the entire beard shades smoothly like cohesive natural human facial hair!).
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-pub fn build_beard_cards_mesh(
-    beard: BeardStyle,
-    canonical: &CanonicalMesh,
-    deformed_positions: &[Vec3],
-    skeleton: &FittedSkeleton,
-    appearance: &AppearanceSpec,
-    seed: u64,
-) -> Option<BakedMesh> {
-    build_beard_cards_mesh_with_morphs(
-        beard,
-        canonical,
-        deformed_positions,
-        skeleton,
-        appearance,
-        seed,
-        None,
-    )
 }
 
 /// Build layered directional 3D beard & mustache hair-card tufts and transfer

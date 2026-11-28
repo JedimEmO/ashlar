@@ -16,7 +16,7 @@ use ashlar_people::{
 };
 use glam::{FloatExt, Vec2, Vec3};
 
-pub use crate::footwear::{BootPattern, build_footwear};
+pub use crate::footwear::BootPattern;
 
 use crate::cloth::{ClothBoneCollider, ClothSimData, ClothSimParams};
 
@@ -640,24 +640,6 @@ impl Default for TrouserPattern {
     }
 }
 
-/// Build tailored wool trousers or fuller riding breeches with smooth knee/thigh
-/// ease, rolled waistband/cuffs, and clean per-leg cylindrical UVs.
-#[allow(clippy::too_many_lines)]
-pub fn build_tailored_trousers(
-    name: &str,
-    profile: &BodyProfile<'_>,
-    breeches_ease: bool,
-    tucked_in_boots: bool,
-    material: MaterialBinding,
-) -> BakedMesh {
-    let cut = if breeches_ease {
-        TrouserPattern::breeches()
-    } else {
-        TrouserPattern::straight()
-    };
-    cut.build(name, profile, tucked_in_boots, material)
-}
-
 impl TrouserPattern {
     /// Fit a pair of trousers to the current body and gather the lower leg when wearing boots.
     #[allow(clippy::too_many_lines)]
@@ -788,55 +770,6 @@ impl TrouserPattern {
         );
         mesh
     }
-}
-
-/// Build a thick 3D contoured leather waist belt, forged metallic front buckle,
-/// and optional physically simulated hanging waist tabard / war-sash!
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-pub fn build_leather_belt(
-    profile: &BodyProfile<'_>,
-    under_clearance: f32,
-    with_tabard: bool,
-    leather_mat: MaterialBinding,
-    buckle_mat: MaterialBinding,
-    tabard_mat: Option<MaterialBinding>,
-) -> TailoredOutput {
-    build_belt_over_surface(
-        profile,
-        None,
-        under_clearance,
-        with_tabard,
-        leather_mat,
-        buckle_mat,
-        tabard_mat,
-    )
-}
-
-/// Fit the strap, buckle and top of the hanging tabard around a finished waist surface.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::similar_names
-)]
-pub fn build_belt_over_surface(
-    profile: &BodyProfile<'_>,
-    support: Option<&BakedMesh>,
-    under_clearance: f32,
-    with_tabard: bool,
-    leather_mat: MaterialBinding,
-    buckle_mat: MaterialBinding,
-    tabard_mat: Option<MaterialBinding>,
-) -> TailoredOutput {
-    build_belt_panels(
-        profile,
-        support,
-        under_clearance,
-        with_tabard,
-        true,
-        leather_mat,
-        buckle_mat,
-        tabard_mat,
-    )
 }
 
 #[allow(
@@ -1049,7 +982,7 @@ pub(crate) fn build_belt_panels(
     out
 }
 
-/// Build a hanging front & back embroidered cloth waist tabard driven by live XPBD cloth sim.
+/// Build a hanging front & back embroidered cloth waist tabard driven by live position-based cloth sim.
 #[allow(clippy::similar_names)]
 fn build_simulated_tabard(
     profile: &BodyProfile<'_>,
@@ -1155,7 +1088,7 @@ fn build_simulated_tabard(
     (mesh, cloth)
 }
 
-/// Cloak silhouette archetype for [`build_simulated_cloak`].
+/// Cloak silhouette archetype.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloakCut {
     /// Sweeping full-shoulder ranger cloak hanging to mid-calf with metallic clasp.
@@ -1205,31 +1138,6 @@ impl Default for CapePattern {
     fn default() -> Self {
         Self::for_cut(CloakCut::Ranger)
     }
-}
-
-/// Build a physically simulated RPG cloak/cape with a sculpted pinned shoulder
-/// yoke, metallic front clasp, and high-resolution billowing cloth canopy!
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-pub fn build_simulated_cloak(
-    name: &str,
-    profile: &BodyProfile<'_>,
-    cut: CloakCut,
-    armor_clearance: f32,
-    has_shoulder_armor: bool,
-    cloak_mat: MaterialBinding,
-    clasp_mat: MaterialBinding,
-) -> TailoredOutput {
-    build_cloak_over_surface(
-        name,
-        profile,
-        cut,
-        armor_clearance,
-        has_shoulder_armor,
-        cloak_mat,
-        clasp_mat,
-        CapePattern::for_cut(cut),
-        None,
-    )
 }
 
 #[allow(
@@ -1533,7 +1441,7 @@ pub(crate) fn build_cloak_over_surface(
     out
 }
 
-/// Sculpted armour archetype for [`build_sculpted_armor`].
+/// Sculpted armour archetype.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmorArchetype {
     /// Full medieval knight plate: contoured breastplate with sternum keel, 3 waist
@@ -1543,32 +1451,6 @@ pub enum ArmorArchetype {
     Brigandine,
     /// Asymmetric rugged ranger leather cuirass + single dark-iron shoulder guard + bracers.
     RangerLeather,
-}
-
-/// Build sculpted anatomical armour fitted directly to the character's measured
-/// body profile + under-clothing clearance (bound rigidly per segment so steel
-/// never rubber-stretches!).
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-pub fn build_sculpted_armor(
-    profile: &BodyProfile<'_>,
-    archetype: ArmorArchetype,
-    under_clearance: f32,
-    metal_mat: MaterialBinding,
-    leather_mat: MaterialBinding,
-    brigandine_mat: MaterialBinding,
-) -> TailoredOutput {
-    build_armor_over_surface(
-        profile,
-        archetype,
-        under_clearance,
-        metal_mat,
-        leather_mat,
-        brigandine_mat,
-        archetype.pauldrons(),
-        None,
-        crate::FauldPattern::default(),
-        None,
-    )
 }
 
 impl ArmorArchetype {

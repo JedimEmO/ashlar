@@ -15,9 +15,9 @@ mod village;
 pub use ashlar_people_life as life;
 use ashlar_people_life::{ActivityId, ActivityTable, Life, Voice, nav};
 use bevy::prelude::*;
-pub use doors::{DoorLocked, OpenDoorsPlugin};
+pub use doors::OpenDoorsPlugin;
 pub use drive::{Bracket, GRASP, LIFE, Played, Villager, brackets_for_table, clips_for_table};
-pub use tools::{CarryToolsPlugin, Grip, ToolReachTarget, in_hands, on_the_way};
+pub use tools::{CarryToolsPlugin, Grip, REACH_EASE, in_hands, on_the_way, reach_weight};
 pub use village::{VILLAGE_EXTENSION, VillageAsset, VillageLoadError, VillageLoader};
 
 /// System set containing [`LifePlugin`]'s systems inside
@@ -112,6 +112,10 @@ pub struct LifeSettings {
     pub way_ahead: f32,
     /// Personal radius used for local ORCA crowd steering, metres (`0.0` disables steering).
     pub avoid_radius: f32,
+    /// The furthest crowd steering takes a walker to the side of their planned line,
+    /// metres. The plan's ways say nothing of how wide a lane is, so this is kept well
+    /// inside the room the station's corridors give either side of a walker's line.
+    pub avoid_most: f32,
     /// ORCA crowd avoidance parameters.
     pub avoidance: nav::AvoidanceConfig,
     /// How much faster than their pace a walker who is behind their day walks.
@@ -152,6 +156,7 @@ impl Default for LifeSettings {
             way_clear: 0.85,
             way_ahead: 0.7,
             avoid_radius: 0.36,
+            avoid_most: 0.25,
             avoidance: nav::AvoidanceConfig::default(),
             hurry: 0.15,
             cut_short: 3.0,

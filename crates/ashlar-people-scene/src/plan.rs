@@ -17,7 +17,7 @@ use crate::{
 /// Why a scene could not be planned.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum StageError {
-    /// The script names something it does not have, or fails validation.
+    /// The script names something it does not have, or has a number it cannot play.
     #[error(transparent)]
     Script(#[from] ScriptError),
     /// A role that is not optional has nobody cast in it.
@@ -39,7 +39,7 @@ pub enum Cue {
         /// Its name.
         name: String,
     },
-    /// A line begins: who says it, what it is, for how long, and optional audio asset id.
+    /// A line begins: who says it, what it is and for how long.
     Line {
         /// Who says it.
         role: String,
@@ -47,28 +47,6 @@ pub enum Cue {
         line: String,
         /// Seconds it takes.
         lasts: f32,
-        /// Optional voiceover audio clip id/path.
-        audio: Option<String>,
-    },
-    /// A role interacts with a world prop or socket.
-    Interact {
-        /// Who interacts.
-        role: String,
-        /// Prop identifier.
-        prop: String,
-        /// Optional socket name.
-        socket: Option<String>,
-    },
-    /// A branching dialogue / player choice hook.
-    Choice {
-        /// Choice identifier.
-        id: String,
-        /// Role presenting or associated with the choice.
-        role: String,
-        /// Prompt string.
-        prompt: String,
-        /// Choice options.
-        options: Vec<String>,
     },
     /// A role reaches a point of their track.
     Point {
@@ -99,7 +77,8 @@ pub struct ActorState {
     pub at: Vec3,
     /// Which way they face, world `[x, z]`.
     pub facing: Vec2,
-    /// Whether they are seen.
+    /// Whether they are seen: as the script shows or hides them, and never on ground the
+    /// stage does not know yet.
     pub seen: bool,
     /// What their body is doing.
     pub motion: Motion,
@@ -120,6 +99,8 @@ pub struct Moment {
     pub camera: Option<View>,
 }
 
+/// A clip as it runs: its name, the time it was at at a moment, and how fast it runs on,
+/// seconds or metres a second.
 #[derive(Clone, Debug, PartialEq)]
 struct Run {
     clip: String,
@@ -157,8 +138,7 @@ impl Run {
     }
 }
 
-/// How a stretch of a track moves the person, tracking 3D elevation smoothly across walks
-/// and multi-storey marks.
+/// How a stretch of a track moves the person.
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
     Stand {
@@ -179,6 +159,7 @@ enum Kind {
     },
 }
 
+/// A stretch of a track, from `start` to `end`, in one clip.
 #[derive(Clone, Debug, PartialEq)]
 struct Segment {
     start: f32,
@@ -218,22 +199,28 @@ impl Segment {
     }
 }
 
+/// Where a look is going.
 #[derive(Clone, Debug, PartialEq)]
 enum LookTo {
+    /// The look the person had when the scene started.
     Start(Gaze),
+    /// Straight ahead, and then nothing.
     Ahead,
+    /// Something.
     At(Target),
 }
 
+/// A line a role says: when it starts, how long it lasts, the seed its mouth moves by and
+/// its words.
 #[derive(Clone, Debug, PartialEq)]
 struct SpokenLine {
     start: f32,
     lasts: f32,
     seed: u64,
     text: String,
-    visemes: Vec<(f32, String, f32)>,
 }
 
+/// A role's track, planned.
 #[derive(Clone, Debug, PartialEq)]
 struct Track {
     segments: Vec<Segment>,
@@ -267,8 +254,9 @@ impl Track {
     }
 }
 
-/// A planned camera shot. Preserves `origin_start` and `origin_end` across splits caused by
-/// optional role loss so camera `Move` progress never snaps back to zero.
+/// A shot, planned: when it starts and ends, and how it frames. A shot cut in two where a
+/// role is lost keeps the start and end it was planned with in `origin_start` and
+/// `origin_end`, so its move goes on from where it was.
 #[derive(Clone, Debug, PartialEq)]
 struct Planned {
     start: f32,
@@ -280,6 +268,12 @@ struct Planned {
 }
 
 /// A scene planned from its script and its cast.
+///
+/// The plan is a function of the script, the people cast, how each stood when it began,
+/// the game's [`Stage`] and the roles lost during it, and of nothing else. So
+/// [`Staged::moment`] can be asked for any time in any order: a still at twelve seconds
+/// is the same each time, and skipping to the end puts everybody where the script leaves
+/// them.
 #[derive(Clone, Debug)]
 pub struct Staged {
     settings: Settings,
@@ -291,6 +285,7 @@ pub struct Staged {
     warnings: Vec<String>,
 }
 
+/// One track being planned.
 struct Cursor<'a> {
     name: String,
     beats: &'a [Beat],
@@ -306,12 +301,14 @@ struct Cursor<'a> {
     done: bool,
 }
 
+/// What a track's clip is to be for a stretch.
 enum Want<'a> {
     Stand,
     Clip { clip: &'a str, restart: bool },
     Travel { clip: &'a str, speed: f32 },
 }
 
+/// A person's walk speed when their clip does not say, metres a second.
 const WALK: f32 = 1.3;
 
 impl Cursor<'_> {
@@ -320,6 +317,7 @@ impl Cursor<'_> {
             .is_some_and(|actor| actor.clips.contains_key(clip))
     }
 
+    /// Adds a stretch of `seconds` moving as `kind` in the clip `want` asks for.
     fn push(&mut self, kind: Kind, seconds: f32, want: &Want<'_>, fade: f32) {
         let t = self.t;
         let run = match *want {
@@ -381,6 +379,7 @@ impl Cursor<'_> {
         self.facing = facing;
     }
 
+    /// Turns where they stand to `to`, if it is any way round from where they face.
     fn turn_to(&mut self, to: Vec2, fade: f32) {
         if self.facing.angle_to(to).abs() < 0.02 {
             return;
@@ -402,11 +401,13 @@ impl Cursor<'_> {
 
 impl Staged {
     /// Plans `script` with `cast`, each role's person by the role's name, on `stage`.
+    /// `lost` has the roles something stronger took during the scene, and when: their
+    /// tracks end there, and whatever waited for them goes on.
     ///
     /// # Errors
     ///
-    /// Returns [`StageError`] if script validation fails, a required role is uncast, or tracks
-    /// deadlock waiting on one another.
+    /// A [`StageError`] when the script names what it does not have or a number it cannot
+    /// play, a role that is not optional has nobody, or the tracks wait for each other.
     #[allow(
         clippy::too_many_lines,
         reason = "one pass over every track's beats, in the order of their clocks"
@@ -497,6 +498,7 @@ impl Staged {
                     }),
                 };
                 let mut look = start.look.map(LookTo::Start);
+                // Where the track first goes, for whether they are near enough to walk.
                 let first = beats.iter().find_map(|beat| match beat {
                     Beat::Walk { to, .. } => mark_at(to),
                     Beat::Place { at } => mark_at(at),
@@ -527,6 +529,7 @@ impl Staged {
             cursors.push(cursor);
         }
 
+        // The camera's track: the shots in order, each from where the last ended.
         let mut shots: Vec<Planned> = Vec::new();
         let mut camera_t = 0.0_f32;
         let mut camera_next = 0;
@@ -539,6 +542,8 @@ impl Staged {
 
         loop {
             let mut progressed = false;
+            // The tracks furthest behind go first, so a turn to face somebody finds them
+            // where they are at that time.
             let mut turns: Vec<usize> = (0..cursors.len()).filter(|&i| !cursors[i].done).collect();
             turns.sort_by(|&a, &b| cursors[a].t.total_cmp(&cursors[b].t).then(a.cmp(&b)));
             for i in turns {
@@ -560,6 +565,7 @@ impl Staged {
                     continue;
                 };
                 let t = cursors[i].t;
+                // What other tracks say about this moment, worked out before this one moves.
                 let waited = match beat {
                     Beat::Wait(until) => resolve(until, t, &cursors),
                     _ => Some(t),
@@ -594,6 +600,7 @@ impl Staged {
                 cursor.next += 1;
                 progressed = true;
             }
+            // The camera moves on as far as it can.
             while let Some(shot) = script.camera.get(camera_next) {
                 let Some(end) = resolve(&shot.lasts, camera_t, &cursors) else {
                     break;
@@ -630,26 +637,19 @@ impl Staged {
             }
         }
 
+        // Each track ends standing, as long as anybody wants to read it.
         let mut length = camera_t;
         let mut tracks = BTreeMap::new();
         for mut cursor in cursors {
             if cursor.actor.is_none() {
                 continue;
             }
-            // Account for concurrent spoken lines that may outlast the last blocking beat.
-            let line_end = cursor
-                .track
-                .lines
-                .iter()
-                .map(|l| l.start + l.lasts)
-                .fold(0.0_f32, f32::max);
-            let natural_end = cursor.t.max(line_end);
             let end = cursor
                 .track
                 .lost
-                .map_or(natural_end, |lost| natural_end.min(lost));
+                .map_or(cursor.t, |lost| cursor.t.min(lost));
             length = length.max(end);
-            cursor.track.end = natural_end;
+            cursor.track.end = cursor.t;
             cursor.push(
                 Kind::Stand {
                     at: cursor.at,
@@ -665,6 +665,8 @@ impl Staged {
             track.end = track.end.max(length);
         }
 
+        // A shot framed on somebody who is not there frames as the shot before it did, or
+        // failing one the shot after.
         let absent = |role: &str, t: f32| {
             tracks
                 .get(role)
@@ -708,7 +710,7 @@ impl Staged {
                 shots.push(Planned {
                     start: planned.start,
                     end: planned.end,
-                    // Preserve original timing of the chosen shot so `Move` does not snap!
+                    // The shot it frames as keeps its own timing, so its move goes on.
                     origin_start: source.origin_start,
                     origin_end: source.origin_end,
                     index: planned.index,
@@ -729,13 +731,15 @@ impl Staged {
         })
     }
 
-    /// Seconds from the start to the end of the scene.
+    /// Seconds from the start to the end of the scene: the last beat of any track or the
+    /// end of the last shot.
     #[must_use]
     pub const fn length(&self) -> f32 {
         self.length
     }
 
-    /// Warnings generated while making do with missing clips.
+    /// What the plan had to make do with: a clip somebody does not have, a turn to face
+    /// the camera.
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -752,7 +756,8 @@ impl Staged {
         self.tracks.get(role)?.points.get(point).copied()
     }
 
-    /// The lines being said at `t`: who says each and what it is.
+    /// The lines being said at `t`: who says each and what it is, in the order of the
+    /// roles' names.
     pub fn said(&self, t: f32) -> impl Iterator<Item = (&str, &str)> {
         self.tracks.iter().flat_map(move |(role, track)| {
             track
@@ -778,8 +783,8 @@ impl Staged {
             .map(|planned| (planned.start, planned.end, planned.index))
     }
 
-    /// The scene at `t` seconds: every role and the camera (including smooth shot blends
-    /// and occlusion pullback).
+    /// The scene at `t` seconds: every role and the camera, for a screen `aspect` wide
+    /// to its height.
     #[must_use]
     #[allow(
         clippy::too_many_lines,
@@ -787,6 +792,8 @@ impl Staged {
     )]
     pub fn moment(&self, t: f32, stage: &dyn Stage, aspect: f32) -> Moment {
         let t = t.max(0.0);
+        // Where each is and which way they face, before anything that looks at them, and
+        // whether the ground they stand on is known: nobody is shown on ground that is not.
         let mut unknown = BTreeSet::new();
         let poses: BTreeMap<&str, (Vec3, Vec2, f32)> = self
             .tracks
@@ -822,7 +829,7 @@ impl Staged {
                 Vec3::new(mark.at[0], base_y + lift, mark.at[1])
             })
         };
-        let view = self.view(t, &poses, &mark_point, stage, aspect);
+        let view = self.view(t, &poses, &mark_point, aspect);
         let point_of = |look: &LookTo, own: (Vec3, Vec2, f32)| -> Vec3 {
             let ahead = own.0 + Vec3::new(own.1.x, 0.0, own.1.y) * 4.0 + Vec3::Y * own.2;
             match look {
@@ -848,6 +855,7 @@ impl Staged {
                     progress: progress.max(0.0),
                 })
             });
+            // The look: the one it is going to, coming in over the one it was at.
             let now = track
                 .looks
                 .iter()
@@ -889,8 +897,9 @@ impl Staged {
         }
     }
 
-    /// Evaluates expression weights sequentially up to `t` so rapid expression changes or
-    /// `Expression(None)` fade-outs never pop upward, then overlays spoken mouth/viseme shapes.
+    /// The weights of the face's shapes `track` has on at `t`. Each change of expression
+    /// fades in from the weights the face had when it began, so one that comes before the
+    /// last has finished fading never jumps; a line being said moves the mouth over them.
     fn face(&self, track: &Track, t: f32) -> Vec<(String, f32)> {
         let fade = self.settings.face_fade.max(1e-3);
         let weights_of = |expression: &Option<Expression>| -> BTreeMap<String, f32> {
@@ -903,8 +912,7 @@ impl Staged {
             map
         };
 
-        // Fold transitions in order up to `t` so each transition blends smoothly from the
-        // exact weights achieved at the moment it began (no upward pop on early clear!).
+        // Each change in turn, from the weights the face had when it began.
         let mut current: BTreeMap<String, f32> = BTreeMap::new();
         for i in 0..track.faces.len() {
             let (since, ref target_expr) = track.faces[i];
@@ -940,15 +948,8 @@ impl Staged {
 
         for line in &track.lines {
             if t > line.start && t < line.start + line.lasts {
-                let into = t - line.start;
-                if line.visemes.is_empty() {
-                    for (name, weight) in face::mouth(line.seed, into, line.lasts) {
-                        *current.entry(name).or_default() += weight;
-                    }
-                } else {
-                    for (name, weight) in sample_visemes(&line.visemes, into) {
-                        *current.entry(name).or_default() += weight;
-                    }
+                for (name, weight) in face::mouth(line.seed, t - line.start, line.lasts) {
+                    *current.entry(name).or_default() += weight;
                 }
             }
         }
@@ -959,12 +960,12 @@ impl Staged {
             .collect()
     }
 
+    /// The camera at `t`, framed on where people are.
     fn view(
         &self,
         t: f32,
         poses: &BTreeMap<&str, (Vec3, Vec2, f32)>,
         mark_point: &dyn Fn(&str, f32) -> Option<Vec3>,
-        stage: &dyn Stage,
         aspect: f32,
     ) -> Option<View> {
         let at = self
@@ -1002,49 +1003,11 @@ impl Staged {
             }
         }
 
-        // Camera wall-occlusion pullback so walls/pillars never block a dialogue frame.
-        if let Some(hit_t) = stage.raycast_occlusion(view.target, view.eye)
-            && hit_t > 0.0
-            && hit_t < 1.0
-        {
-            let dist = view.target.distance(view.eye);
-            let margin_t = if dist > 0.3 { 0.15 / dist } else { 0.05 };
-            let pull_t = (hit_t - margin_t).clamp(0.15, 1.0);
-            view.eye = view.target.lerp(view.eye, pull_t);
-        }
-
         Some(view)
     }
 }
 
-/// Samples authored viseme keyframes `(time, shape_name, weight)` at `into` seconds using
-/// piecewise linear interpolation per shape.
-fn sample_visemes(keys: &[(f32, String, f32)], into: f32) -> Vec<(String, f32)> {
-    let mut by_shape: BTreeMap<&str, Vec<(f32, f32)>> = BTreeMap::new();
-    for (t, name, w) in keys {
-        by_shape.entry(name.as_str()).or_default().push((*t, *w));
-    }
-    let mut out = Vec::new();
-    for (name, mut track) in by_shape {
-        track.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let pos = track.partition_point(|&(t, _)| t <= into);
-        let weight = if pos == 0 {
-            0.0
-        } else if pos >= track.len() {
-            track.last().map_or(0.0, |&(_, w)| w)
-        } else {
-            let (t0, w0) = track[pos - 1];
-            let (t1, w1) = track[pos];
-            let span = (t1 - t0).max(1e-5);
-            w0 + (w1 - w0) * ((into - t0) / span).clamp(0.0, 1.0)
-        };
-        if weight > 1e-4 {
-            out.push((name.to_owned(), weight.clamp(0.0, 1.0)));
-        }
-    }
-    out
-}
-
+/// Where a track has its person at `t`, at or before where it has got to.
 fn pose_of(cursor: &Cursor<'_>, t: f32) -> (Vec3, Vec2) {
     if t >= cursor.t || cursor.track.segments.is_empty() {
         (cursor.at, cursor.facing)
@@ -1053,6 +1016,9 @@ fn pose_of(cursor: &Cursor<'_>, t: f32) -> (Vec3, Vec2) {
     }
 }
 
+/// How far a track has its person where they are: as far as it has got, or, while it
+/// waits for another to reach a point, as far as that other has got, since the point
+/// comes no earlier.
 fn still_until(cursors: &[Cursor<'_>], at: usize) -> f32 {
     let cursor = &cursors[at];
     if let Some(Beat::Wait(Until::Reached(role, point))) = cursor.beats.get(cursor.next)
@@ -1066,6 +1032,8 @@ fn still_until(cursors: &[Cursor<'_>], at: usize) -> f32 {
     cursor.t
 }
 
+/// When something that lasts `until` from `t` ends, if the other tracks have got far
+/// enough to say.
 fn resolve(until: &Until, t: f32, cursors: &[Cursor<'_>]) -> Option<f32> {
     match until {
         Until::For(seconds) => Some(t + seconds.max(0.0)),
@@ -1090,6 +1058,8 @@ fn resolve(until: &Until, t: f32, cursors: &[Cursor<'_>]) -> Option<f32> {
     }
 }
 
+/// Plays one beat of a track: `until` is when a wait ends and `faced` where a turn to
+/// face something turns to.
 #[allow(clippy::too_many_lines, reason = "one arm a beat")]
 fn step(
     cursor: &mut Cursor<'_>,
@@ -1143,6 +1113,7 @@ fn step(
                     .map_or(WALK, |facts| facts.speed.max(0.1));
                 let heading = walk.heading(0.0);
                 let travelling = cursor.run.as_ref().is_some_and(|run| run.travels);
+                // Standing, they turn before they set off; walking, they turn as they go.
                 if !travelling && cursor.facing.angle_to(heading).abs() > 0.6 {
                     cursor.turn_to(heading, fade);
                 }
@@ -1210,21 +1181,23 @@ fn step(
                 }
             }
         }
-        Beat::Say {
-            line,
-            lasts,
-            clip,
-            audio,
-            visemes,
-            concurrent,
-        } => {
+        Beat::Say { line, lasts, clip } => {
+            let clip = clip.as_deref().unwrap_or(&settings.talk);
+            let want = if cursor.has(clip) {
+                Want::Clip {
+                    clip,
+                    restart: false,
+                }
+            } else {
+                warnings.push(format!("`{name}` has no clip `{clip}` to talk in"));
+                Want::Stand
+            };
             cue(
                 t,
                 Cue::Line {
-                    role: name.clone(),
+                    role: name,
                     line: line.clone(),
                     lasts: *lasts,
-                    audio: audio.clone(),
                 },
             );
             cursor.track.lines.push(SpokenLine {
@@ -1232,81 +1205,12 @@ fn step(
                 lasts: *lasts,
                 seed: face::seed_of(line),
                 text: line.clone(),
-                visemes: visemes.clone(),
             });
-            if !*concurrent {
-                let clip = clip.as_deref().unwrap_or(&settings.talk);
-                let want = if cursor.has(clip) {
-                    Want::Clip {
-                        clip,
-                        restart: false,
-                    }
-                } else {
-                    warnings.push(format!("`{name}` has no clip `{clip}` to talk in"));
-                    Want::Stand
-                };
-                let kind = Kind::Stand {
-                    at: cursor.at,
-                    facing: cursor.facing,
-                };
-                cursor.push(kind, *lasts, &want, fade);
-            }
-        }
-        Beat::Interact {
-            prop,
-            socket,
-            clip,
-            lasts,
-        } => {
-            cue(
-                t,
-                Cue::Interact {
-                    role: name.clone(),
-                    prop: prop.clone(),
-                    socket: socket.clone(),
-                },
-            );
             let kind = Kind::Stand {
                 at: cursor.at,
                 facing: cursor.facing,
             };
-            if let Some(clip) = clip {
-                let facts = cursor
-                    .actor
-                    .and_then(|actor| actor.clips.get(clip))
-                    .copied();
-                if let Some(facts) = facts {
-                    let seconds = lasts.unwrap_or(facts.duration);
-                    let restart = lasts.is_none() || !facts.looped;
-                    cursor.push(kind, seconds, &Want::Clip { clip, restart }, fade);
-                } else {
-                    warnings.push(format!("`{name}` has no clip `{clip}`"));
-                    if let Some(seconds) = lasts
-                        && *seconds > 0.0
-                    {
-                        cursor.push(kind, *seconds, &Want::Stand, fade);
-                    }
-                }
-            } else if let Some(seconds) = lasts
-                && *seconds > 0.0
-            {
-                cursor.push(kind, *seconds, &Want::Stand, fade);
-            }
-        }
-        Beat::Choice {
-            id,
-            prompt,
-            options,
-        } => {
-            cue(
-                t,
-                Cue::Choice {
-                    id: id.clone(),
-                    role: name,
-                    prompt: prompt.clone(),
-                    options: options.clone(),
-                },
-            );
+            cursor.push(kind, *lasts, &want, fade);
         }
         Beat::Stand(clip) => {
             if cursor.has(clip) {
@@ -1363,6 +1267,8 @@ pub fn facing_of(degrees: f32) -> Vec2 {
     Vec2::new(sin, cos)
 }
 
+/// How long a turn from one heading to another takes: longer the further round it is,
+/// and [`TURN`] for a turn right about.
 pub(crate) fn turn_seconds(from: Vec2, to: Vec2) -> f32 {
     0.4 + (TURN - 0.4) * from.angle_to(to).abs() / std::f32::consts::PI
 }
@@ -1372,6 +1278,7 @@ pub(crate) fn smooth(share: f32) -> f32 {
     share * share * (3.0 - 2.0 * share)
 }
 
+/// `from` turned towards `to` by `share` of the angle between them, the short way round.
 pub(crate) fn turn(from: Vec2, to: Vec2, share: f32) -> Vec2 {
     let angle = from.angle_to(to);
     Vec2::from_angle(angle * share).rotate(from)

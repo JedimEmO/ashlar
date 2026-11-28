@@ -85,8 +85,9 @@ impl CookedHead {
     ///
     /// # Errors
     ///
-    /// [`CookedError::Encode`] when the head does not encode.
+    /// [`CookedError::Encode`] when the head does not encode, or what [`Self::check`] finds wrong.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CookedError> {
+        self.check()?;
         let mut table = BinaryTable::default();
         let manifest = HeadManifest {
             fits: self.fits,

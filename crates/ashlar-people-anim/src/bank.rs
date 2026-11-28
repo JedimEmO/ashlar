@@ -1,95 +1,23 @@
-//! Shared, compressed [`MotionBank`] with static-track stripping and smallest-three
-//! 48-bit quaternion packing.
+//! A shared, compressed [`MotionBank`]: clips held as 48-bit rotations, with each bone that
+//! does not move stored once.
 //!
-//! Instead of allocating one `Vec<Quat>` per frame per person (hundreds of MB and
-//! hundreds of thousands of heap allocations for a crowd), a [`MotionBank`] is immutable,
-//! `Arc`-shareable across an entire crowd on compatible rigs, strips constant tracks
-//! (~55–65% of bones like fingers, jaw, eyes, and stationary joints), packs animated
-//! rotations into 6 bytes each (0.0001 rad accuracy), and samples directly into a
-//! caller-provided [`Pose`] buffer with **zero per-frame heap allocations**.
+//! A [`Clip`] holds a full rotation for every bone of every pose. A bank holds a clip as
+//! [`PackedQuat`] codes, the same codes a cooked `.motion` file stores, so a clip read
+//! from a file and one compressed from a live [`ClipSet`] hold the same values. A bone
+//! whose every pose packs to the same code is stored once: it moves less than the codec
+//! can show, about `1e-4` rad (0.006°) at most. A bank is immutable, so one `Arc` serves a
+//! crowd, and [`CompressedClip::sample_into`] fills a caller's [`Pose`] without allocating.
 
 use std::collections::BTreeMap;
 
-use ashlar_people::cooked::{CookedClip, CookedMotionBank};
+use ashlar_people::cooked::{CookedClip, CookedMotionBank, PackedQuat};
 use glam::{Quat, Vec3};
 
-use crate::clip::{Clip, ClipSet, FRAMES_PER_SECOND, travelled};
+use crate::clip::{
+    Clip, ClipSet, FRAMES_PER_SECOND, far_hand_of, lowest_hand_over, reaches_over, travelled,
+};
 use crate::pose::Pose;
 use crate::rig::{Rig, Side};
-
-/// Cosine threshold above which a bone track is treated as constant (~0.15 deg tolerance).
-const STATIC_DOT_THRESHOLD: f32 = 0.999_996;
-/// Scale for smallest-three 15-bit signed quantization: components lie in `[-1/sqrt(2), +1/sqrt(2)]`.
-const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-const QUANT_MAX: f32 = 16383.0;
-
-/// Smallest-three 48-bit packed unit quaternion.
-///
-/// Word 0 packs `(largest_idx: 2 bits) | (c0_u14: 14 bits)`? Even cleaner and more
-/// accurate: store `largest_idx` across the top 2 bits of the 3 words (1 bit in w0, 1 bit
-/// in w1) or use signed 15-bit per component:
-/// - `w0`: bits `15..14` = `largest_idx` (0..=3), bits `13..0` = `q0` (14-bit signed, ±0.00009 rad!)
-/// - `w1`: 16-bit signed `q1`
-/// - `w2`: 16-bit signed `q2`
-///
-/// Maximum angular error across all unit quaternions is `< 0.0002` rad (~0.01°).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PackedQuat([u16; 3]);
-
-impl PackedQuat {
-    #[inline]
-    fn encode(q: Quat) -> Self {
-        let q = q.normalize();
-        let arr = [q.x, q.y, q.z, q.w];
-        let mut largest = 0usize;
-        let mut best_abs = arr[0].abs();
-        for (i, &v) in arr.iter().enumerate().skip(1) {
-            if v.abs() > best_abs {
-                best_abs = v.abs();
-                largest = i;
-            }
-        }
-        // Flip sign so the omitted largest component is strictly positive.
-        let sign = if arr[largest] < 0.0 { -1.0 } else { 1.0 };
-        let mut rem = [0.0_f32; 3];
-        let mut k = 0;
-        for (i, &v) in arr.iter().enumerate() {
-            if i != largest {
-                rem[k] = (v * sign / INV_SQRT_2).clamp(-1.0, 1.0);
-                k += 1;
-            }
-        }
-        // c0: 14-bit signed offset binary in [0, 16383] (center 8191.5)
-        let q0 = ((rem[0] * 0.5 + 0.5) * QUANT_MAX)
-            .round()
-            .clamp(0.0, QUANT_MAX) as u16;
-        let q1 = ((rem[1] * 0.5 + 0.5) * 65535.0).round().clamp(0.0, 65535.0) as u16;
-        let q2 = ((rem[2] * 0.5 + 0.5) * 65535.0).round().clamp(0.0, 65535.0) as u16;
-        let w0 = ((largest as u16) << 14) | (q0 & 0x3FFF);
-        Self([w0, q1, q2])
-    }
-
-    #[inline]
-    fn decode(self) -> Quat {
-        let largest = usize::from(self.0[0] >> 14);
-        let q0 = (f32::from(self.0[0] & 0x3FFF) / QUANT_MAX * 2.0 - 1.0) * INV_SQRT_2;
-        let q1 = (f32::from(self.0[1]) / 65535.0 * 2.0 - 1.0) * INV_SQRT_2;
-        let q2 = (f32::from(self.0[2]) / 65535.0 * 2.0 - 1.0) * INV_SQRT_2;
-        let w = (1.0 - (q0 * q0 + q1 * q1 + q2 * q2)).max(0.0).sqrt();
-        let rem = [q0, q1, q2];
-        let mut arr = [0.0_f32; 4];
-        let mut k = 0;
-        for (i, slot) in arr.iter_mut().enumerate() {
-            if i == largest {
-                *slot = w;
-            } else {
-                *slot = rem[k];
-                k += 1;
-            }
-        }
-        Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]).normalize()
-    }
-}
 
 /// One compressed animation clip inside a [`MotionBank`].
 #[derive(Clone, Debug)]
@@ -106,130 +34,142 @@ pub struct CompressedClip {
     pub frame_count: usize,
     /// Total bone count.
     pub bone_count: usize,
-    /// Base (first-frame / constant) rotation for every bone.
+    /// Each bone's rotation where it does not move, and its first frame's where it does,
+    /// decoded from its code.
     static_rotations: Vec<Quat>,
-    /// Indices of bones whose rotation varies across frames.
+    /// Bones whose rotation varies across frames.
     animated_bones: Vec<u16>,
-    /// Row-major packed rotations: `[frame * animated_bones.len() + anim_slot]`.
+    /// Their codes, frame by frame: `[frame * animated_bones.len() + slot]`.
     animated_frames: Vec<PackedQuat>,
     /// Pelvis offset per frame.
     pelvis_offsets: Vec<Vec3>,
-    /// Optional cumulative ground travel per frame (one-shot travelling clips).
+    /// Cumulative ground travel per frame, for a one-shot that travels; empty otherwise.
     travel: Vec<f32>,
-    /// Optional `[left, right]` foot contact flags per frame.
+    /// The take's `[left, right]` foot contacts per frame, when it reported them.
     contacts: Option<Vec<[bool; 2]>>,
 }
 
+/// What a clip is, for [`CompressedClip::pack`], whatever holds it.
+struct Source<'a> {
+    name: &'a str,
+    duration: f32,
+    speed: f32,
+    looped: bool,
+    frames: usize,
+    bones: usize,
+    travel: &'a [f32],
+    contacts: Option<&'a [[bool; 2]]>,
+}
+
 impl CompressedClip {
-    /// Compresses a [`Clip`] by stripping static bone tracks and 48-bit packing animated tracks.
+    /// Packs a clip whose bone `bone` in frame `frame` turns by `rotation(frame, bone)`.
+    fn pack(
+        source: &Source<'_>,
+        rotation: impl Fn(usize, usize) -> Quat,
+        pelvis_offsets: Vec<Vec3>,
+    ) -> Self {
+        let (frames, bones) = (source.frames, source.bones);
+        let mut codes = Vec::with_capacity(frames * bones);
+        for frame in 0..frames {
+            for bone in 0..bones {
+                codes.push(PackedQuat::encode(rotation(frame, bone)));
+            }
+        }
+        let code = |frame: usize, bone: usize| codes[frame * bones + bone];
+        let static_rotations = (0..bones)
+            .map(|bone| {
+                if frames == 0 {
+                    Quat::IDENTITY
+                } else {
+                    code(0, bone).decode()
+                }
+            })
+            .collect();
+        let animated_bones: Vec<u16> = (0..bones)
+            .filter(|&bone| (1..frames).any(|frame| code(frame, bone) != code(0, bone)))
+            .map(|bone| bone as u16)
+            .collect();
+        let mut animated_frames = Vec::with_capacity(frames * animated_bones.len());
+        for frame in 0..frames {
+            for &bone in &animated_bones {
+                animated_frames.push(code(frame, usize::from(bone)));
+            }
+        }
+        Self {
+            name: source.name.to_owned(),
+            duration: source.duration,
+            speed: source.speed,
+            looped: source.looped,
+            frame_count: frames,
+            bone_count: bones,
+            static_rotations,
+            animated_bones,
+            animated_frames,
+            pelvis_offsets,
+            travel: source.travel.to_vec(),
+            contacts: source
+                .contacts
+                .filter(|contacts| contacts.len() == frames)
+                .map(<[[bool; 2]]>::to_vec),
+        }
+    }
+
+    /// Compresses a [`Clip`].
     #[must_use]
     pub fn from_clip(clip: &Clip) -> Self {
         let frames = clip.frames();
-        let frame_count = frames.len();
-        let bone_count = clip.bone_count();
-        let static_rotations: Vec<Quat> = if let Some(first) = frames.first() {
-            first.rotations.clone()
-        } else {
-            Vec::new()
-        };
-
-        let mut animated_bones = Vec::new();
-        for bone in 0..bone_count {
-            let base = static_rotations[bone];
-            let varies = frames
-                .iter()
-                .skip(1)
-                .any(|f| f.rotations[bone].dot(base).abs() < STATIC_DOT_THRESHOLD);
-            if varies {
-                animated_bones.push(bone as u16);
-            }
-        }
-
-        let mut animated_frames = Vec::with_capacity(frame_count * animated_bones.len());
-        for frame in frames {
-            for &bone in &animated_bones {
-                animated_frames.push(PackedQuat::encode(frame.rotations[usize::from(bone)]));
-            }
-        }
-        let pelvis_offsets = frames.iter().map(|f| f.pelvis_offset).collect();
-
-        Self {
-            name: clip.name.clone(),
+        let source = Source {
+            name: &clip.name,
             duration: clip.duration,
             speed: clip.speed,
             looped: clip.looped,
-            frame_count,
-            bone_count,
-            static_rotations,
-            animated_bones,
-            animated_frames,
-            pelvis_offsets,
-            travel: clip.travel().to_vec(),
-            contacts: clip.contacts().map(<[[bool; 2]]>::to_vec),
-        }
+            frames: frames.len(),
+            bones: clip.bone_count(),
+            travel: clip.travel(),
+            contacts: clip.contacts(),
+        };
+        Self::pack(
+            &source,
+            |frame, bone| frames[frame].rotations[bone],
+            frames.iter().map(|f| f.pelvis_offset).collect(),
+        )
     }
 
-    /// Compresses directly from a cooked [`CookedClip`].
+    /// Compresses a [`CookedClip`], or returns `None` for one with no bones or no frames,
+    /// or whose rotations do not fill its frames.
     #[must_use]
     pub fn from_cooked(cooked: &CookedClip) -> Option<Self> {
-        let bone_count = usize::from(cooked.bones);
-        if bone_count == 0 || cooked.pelvis_offsets.is_empty() {
+        let bones = usize::from(cooked.bones);
+        let frames = cooked.pelvis_offsets.len();
+        if bones == 0 || frames == 0 || cooked.rotations.len() != frames * bones {
             return None;
         }
-        let frame_count = cooked.pelvis_offsets.len();
-        if cooked.rotations.len() != frame_count * bone_count {
-            return None;
-        }
-        let static_rotations: Vec<Quat> = (0..bone_count)
-            .map(|b| Quat::from_array(cooked.rotations[b]).normalize())
-            .collect();
-        let mut animated_bones = Vec::new();
-        for bone in 0..bone_count {
-            let base = static_rotations[bone];
-            let varies = (1..frame_count).any(|f| {
-                let q = Quat::from_array(cooked.rotations[f * bone_count + bone]).normalize();
-                q.dot(base).abs() < STATIC_DOT_THRESHOLD
-            });
-            if varies {
-                animated_bones.push(bone as u16);
-            }
-        }
-        let mut animated_frames = Vec::with_capacity(frame_count * animated_bones.len());
-        for f in 0..frame_count {
-            let base_idx = f * bone_count;
-            for &bone in &animated_bones {
-                let q = Quat::from_array(cooked.rotations[base_idx + usize::from(bone)]);
-                animated_frames.push(PackedQuat::encode(q));
-            }
-        }
-        let pelvis_offsets = cooked
-            .pelvis_offsets
-            .iter()
-            .copied()
-            .map(Vec3::from_array)
-            .collect();
-        let steps = if cooked.looped {
-            frame_count
-        } else {
-            frame_count.saturating_sub(1)
-        };
-        Some(Self {
-            name: cooked.name.clone(),
+        // As `Clip::new` counts it: a loop's last pose is one step short of its first.
+        let steps = if cooked.looped { frames } else { frames - 1 };
+        let source = Source {
+            name: &cooked.name,
             duration: steps.max(1) as f32 / FRAMES_PER_SECOND,
             speed: cooked.speed,
             looped: cooked.looped,
-            frame_count,
-            bone_count,
-            static_rotations,
-            animated_bones,
-            animated_frames,
-            pelvis_offsets,
-            travel: cooked.travel.clone(),
-            contacts: None,
-        })
+            frames,
+            bones,
+            travel: &cooked.travel,
+            contacts: (!cooked.contacts.is_empty()).then_some(cooked.contacts.as_slice()),
+        };
+        Some(Self::pack(
+            &source,
+            |frame, bone| Quat::from_array(cooked.rotations[frame * bones + bone]),
+            cooked
+                .pelvis_offsets
+                .iter()
+                .copied()
+                .map(Vec3::from_array)
+                .collect(),
+        ))
     }
 
-    /// Expands back to a [`CookedClip`] for serialization into a `.motion` or `.body` file.
+    /// Expands back to a [`CookedClip`] for a `.motion` or `.body` file. Its rotations are
+    /// the decoded codes, so writing it packs each to the code it came from.
     #[must_use]
     pub fn to_cooked(&self) -> CookedClip {
         let mut rotations = Vec::with_capacity(self.frame_count * self.bone_count);
@@ -241,9 +181,7 @@ impl CompressedClip {
             for (&bone, &packed) in self.animated_bones.iter().zip(row) {
                 scratch[usize::from(bone)] = packed.decode();
             }
-            for q in &scratch {
-                rotations.push(q.to_array());
-            }
+            rotations.extend(scratch.iter().map(Quat::to_array));
         }
         CookedClip {
             name: self.name.clone(),
@@ -254,11 +192,12 @@ impl CompressedClip {
             rotations,
             pelvis_offsets: self.pelvis_offsets.iter().map(Vec3::to_array).collect(),
             travel: self.travel.clone(),
+            contacts: self.contacts.clone().unwrap_or_default(),
         }
     }
 
-    /// Samples this clip at `time` seconds directly into `out` with **zero heap allocations**
-    /// once `out.rotations` has capacity `>= self.bone_count`.
+    /// Samples this clip at `time` seconds into `out`, without allocating once
+    /// `out.rotations` has room for [`Self::bone_count`] bones.
     pub fn sample_into(&self, time: f32, out: &mut Pose) {
         out.rotations.clear();
         out.rotations.extend_from_slice(&self.static_rotations);
@@ -304,80 +243,41 @@ impl CompressedClip {
         &self.travel
     }
 
-    /// Seconds into the clip at which a hand comes nearest the ground.
+    /// Fills `out` with frame `frame`'s pose.
+    fn frame_into(&self, frame: usize, out: &mut Pose) {
+        self.sample_into(frame as f32 / FRAMES_PER_SECOND, out);
+    }
+
+    /// Seconds into the clip at which a hand comes nearest the ground, as
+    /// [`Clip::lowest_hand`] says.
     #[must_use]
     pub fn lowest_hand(&self, rig: &Rig) -> f32 {
-        let mut scratch = Pose::bind(rig);
-        let mut best_idx = 0usize;
-        let mut best_y = f32::MAX;
-        for f in 0..self.frame_count {
-            self.sample_into(f as f32 / FRAMES_PER_SECOND, &mut scratch);
-            let y = Side::BOTH
-                .into_iter()
-                .map(|side| scratch.position(rig, rig.arm(side).end).y)
-                .fold(f32::MAX, f32::min);
-            if y < best_y {
-                best_y = y;
-                best_idx = f;
-            }
-        }
-        best_idx as f32 / FRAMES_PER_SECOND
+        lowest_hand_over(rig, self.frame_count, |frame, out| {
+            self.frame_into(frame, out);
+        })
     }
 
-    /// Motion-weighted reach distance from chest for `[left, right]` hands.
+    /// How far each hand is from the chest over the clip, as [`Clip::reaches`] says.
     #[must_use]
     pub fn reaches(&self, rig: &Rig) -> [f32; 2] {
-        let chest = rig.spine.last().copied().unwrap_or(rig.pelvis);
-        let mut scratch = Pose::bind(rig);
-        let hands: Vec<[Vec3; 2]> = (0..self.frame_count)
-            .map(|f| {
-                self.sample_into(f as f32 / FRAMES_PER_SECOND, &mut scratch);
-                let at = scratch.position(rig, chest);
-                Side::BOTH.map(|side| scratch.position(rig, rig.arm(side).end) - at)
-            })
-            .collect();
-        let count = hands.len();
-        let mut sums = [0.0_f32; 2];
-        let mut weights = 0.0_f32;
-        for index in 0..count {
-            let next = if self.looped {
-                (index + 1) % count
-            } else {
-                (index + 1).min(count - 1)
-            };
-            let moved =
-                hands[index][0].distance(hands[next][0]) + hands[index][1].distance(hands[next][1]);
-            for side in 0..2 {
-                sums[side] += moved * hands[index][side].length();
-            }
-            weights += moved;
-        }
-        if weights <= f32::EPSILON {
-            let all = count.max(1) as f32;
-            return [0, 1]
-                .map(|side| hands.iter().map(|hand| hand[side].length()).sum::<f32>() / all);
-        }
-        sums.map(|sum| sum / weights)
+        reaches_over(rig, self.frame_count, self.looped, |frame, out| {
+            self.frame_into(frame, out);
+        })
     }
 
-    /// Hand further from the chest where the clip works.
+    /// The hand further from the chest where the clip works, as [`Clip::far_hand`] says.
     #[must_use]
     pub fn far_hand(&self, rig: &Rig) -> Side {
-        let [left, right] = self.reaches(rig);
-        if right >= left {
-            Side::Right
-        } else {
-            Side::Left
-        }
+        far_hand_of(self.reaches(rig))
     }
 
-    /// Optional ground-truth `[left, right]` foot contact flags per frame.
+    /// The take's `[left, right]` foot contacts per frame, when it reported them.
     #[must_use]
     pub fn contacts(&self) -> Option<&[[bool; 2]]> {
         self.contacts.as_deref()
     }
 
-    /// Number of bones kept as animated tracks vs total bones.
+    /// Number of bones kept as animated tracks.
     #[must_use]
     pub fn animated_track_count(&self) -> usize {
         self.animated_bones.len()
@@ -499,65 +399,148 @@ mod tests {
     use ashlar_people::{BodyRegionMask, CharacterSpec, build_synthetic_pack, generate_character};
 
     use super::*;
+    use crate::feet::Contacts;
     use crate::retarget::{Retarget, retarget};
-    use crate::rig::Rig;
 
-    #[test]
-    fn smallest_three_quaternion_packing_is_accurate_within_a_hundredth_of_a_degree() {
-        let samples = [
-            Quat::IDENTITY,
-            Quat::from_rotation_x(0.73),
-            Quat::from_rotation_y(-2.14),
-            Quat::from_rotation_z(std::f32::consts::PI),
-            Quat::from_euler(glam::EulerRot::YXZ, 1.2, -0.8, 2.5),
-            Quat::from_xyzw(-0.5, 0.5, -0.5, 0.5).normalize(),
-        ];
-        for q in samples {
-            let unpacked = PackedQuat::encode(q).decode();
-            let err = q.angle_between(unpacked);
-            assert!(err < 0.0005, "quat error {err} rad too large for {q:?}");
-        }
+    /// The angle between two rotations, radians, without the loss `acos` has near nought.
+    fn apart(a: Quat, b: Quat) -> f32 {
+        let d = a.inverse() * b;
+        2.0 * glam::Vec3::new(d.x, d.y, d.z).length().atan2(d.w.abs())
     }
 
-    #[test]
-    fn motion_bank_strips_static_tracks_and_compresses_walk_over_60_percent() {
+    /// The most a rotation moves through the codec, radians.
+    const CODEC_ERROR: f32 = 1.2e-4;
+
+    fn rig() -> Rig {
         let mut pack = build_synthetic_pack();
         ashlar_people::ensure_hero_rig(&mut pack);
         let person = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
             .expect("synthetic character");
-        let rig = Rig::new(&person.skeleton).expect("rig");
+        Rig::new(&person.skeleton).expect("rig")
+    }
+
+    fn walk(rig: &Rig) -> Clip {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people/motion");
         let npz = std::fs::read(format!("{dir}/walk.npz")).expect("walk.npz");
         let motion = crate::Motion::from_npz(&npz).expect("motion");
-        let clip = retarget(&motion, &rig, &Retarget::looping("walk")).expect("clip");
+        retarget(&motion, rig, &Retarget::looping("walk")).expect("clip")
+    }
 
+    #[test]
+    fn a_walk_compresses_and_plays_back_within_the_codecs_error() {
+        let rig = rig();
+        let clip = walk(&rig);
         let mut set = ClipSet::default();
         set.insert(clip.clone());
         let bank = MotionBank::from_clip_set(&set);
         let ratio = bank.compression_ratio();
-        assert!(
-            ratio < 0.40,
-            "expected >60% compression on real walk clip, got ratio {ratio:.3}"
-        );
+        assert!(ratio < 0.40, "compressed to {ratio:.3} of its size");
         assert!(
             bank.get("walk").expect("walk").animated_track_count() < rig.len(),
-            "static jaw/eye/root tracks must be stripped"
+            "bones that do not move, the eyes and the fingers, are stored once"
         );
 
         let mut scratch = Pose::bind(&rig);
-        let mut max_err = 0.0_f32;
-        for step in 0..20 {
-            let t = step as f32 * 0.07;
+        let mut worst = 0.0_f32;
+        for step in 0..40 {
+            let t = step as f32 * 0.037;
             let orig = clip.sample(t);
             assert!(bank.sample_into("walk", t, &mut scratch));
             for (a, b) in orig.rotations.iter().zip(&scratch.rotations) {
-                max_err = max_err.max(a.angle_between(*b));
+                worst = worst.max(apart(*a, *b));
             }
-            assert!(orig.pelvis_offset.distance(scratch.pelvis_offset) < 1e-4);
+            assert!(orig.pelvis_offset.distance(scratch.pelvis_offset) < 1e-6);
         }
+        assert!(worst < CODEC_ERROR, "worst rotation error {worst} rad");
+    }
+
+    /// A clip of `frames` poses in which one bone sways by `amplitude` radians about `X`.
+    fn sway(rig: &Rig, bone: usize, amplitude: f32, frames: usize) -> Clip {
+        let poses = (0..frames)
+            .map(|f| {
+                let mut pose = Pose::bind(rig);
+                let t = f as f32 / frames as f32 * std::f32::consts::TAU;
+                pose.rotations[bone] = Quat::from_rotation_x(amplitude * t.sin());
+                pose
+            })
+            .collect();
+        Clip::new("idle", poses, 0.0, true).expect("poses")
+    }
+
+    #[test]
+    fn a_breath_of_a_few_hundredths_of_a_degree_is_kept() {
+        let rig = rig();
+        let chest = *rig.spine.last().expect("a spine");
+        // A twentieth of a degree each way, slower than a breath over four seconds; a
+        // threshold of 0.32° judged against the first frame flattened it.
+        for amplitude in [0.05_f32.to_radians(), 0.02_f32.to_radians()] {
+            let clip = sway(&rig, chest, amplitude, 120);
+            let packed = CompressedClip::from_clip(&clip);
+            assert_eq!(packed.animated_track_count(), 1, "the chest is kept moving");
+            let mut pose = Pose::bind(&rig);
+            let mut most = 0.0_f32;
+            for f in 0..120 {
+                let t = f as f32 / FRAMES_PER_SECOND;
+                packed.sample_into(t, &mut pose);
+                let want = clip.sample(t).rotations[chest];
+                assert!(apart(pose.rotations[chest], want) < CODEC_ERROR);
+                most = most.max(apart(pose.rotations[chest], Quat::IDENTITY));
+            }
+            assert!(most > amplitude * 0.9, "it sways {most} of {amplitude} rad");
+        }
+        // A drift that never moves far from where it was the frame before still counts
+        // against the whole clip.
+        let poses = (0..300)
+            .map(|f| {
+                let mut pose = Pose::bind(&rig);
+                pose.rotations[chest] = Quat::from_rotation_z(f as f32 * 2e-6);
+                pose
+            })
+            .collect();
+        let drift =
+            CompressedClip::from_clip(&Clip::new("drift", poses, 0.0, false).expect("poses"));
+        assert_eq!(drift.animated_track_count(), 1, "a slow drift is kept");
+    }
+
+    #[test]
+    fn a_clip_read_from_a_motion_file_is_the_clip_compressed_live() {
+        let rig = rig();
+        let clip = walk(&rig);
         assert!(
-            max_err < 0.002,
-            "max rotation reconstruction error {max_err} rad"
+            clip.contacts().is_some(),
+            "the walk's take reports its feet"
+        );
+        let live = CompressedClip::from_clip(&clip);
+        let file = CookedMotionBank {
+            fits: 0,
+            bones: (0..rig.len()).map(|b| rig.name(b).to_owned()).collect(),
+            clips: vec![live.to_cooked()],
+        };
+        let bytes = file.to_bytes().expect("it encodes");
+        let read =
+            MotionBank::from_cooked(&CookedMotionBank::from_bytes(&bytes).expect("it decodes"));
+        let cooked = read.get("walk").expect("walk");
+        assert_eq!(
+            cooked.contacts(),
+            live.contacts(),
+            "the take's feet survive cooking"
+        );
+        assert_eq!(cooked.animated_track_count(), live.animated_track_count());
+        let (mut a, mut b) = (Pose::bind(&rig), Pose::bind(&rig));
+        for f in 0..live.frame_count {
+            let t = f as f32 / FRAMES_PER_SECOND;
+            live.sample_into(t, &mut a);
+            cooked.sample_into(t, &mut b);
+            assert_eq!(a, b, "frame {f}");
+        }
+        assert_eq!(
+            Contacts::of_compressed(&rig, cooked),
+            Contacts::of_compressed(&rig, &live),
+            "the feet lock on the same frames"
+        );
+        assert_eq!(
+            Contacts::of_compressed(&rig, &live),
+            Contacts::of(&rig, &clip)
         );
     }
 }

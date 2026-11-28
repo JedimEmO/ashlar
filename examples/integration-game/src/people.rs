@@ -21,8 +21,9 @@
 
 use ashlar_bevy::prelude::{AshlarBuilding, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleLevels, PersonAsset, PersonDrive,
-    PersonFailed, PersonFile, PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
+    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleGroundPlugin,
+    PeopleInteriorLightShare, PeopleLevels, PersonAsset, PersonDrive, PersonFailed, PersonFile,
+    PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings, nav,
 };
 use ashlar_people_life_bevy::{
     CarryToolsPlugin, Footing, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin, Presence,
@@ -213,6 +214,32 @@ impl Footing for Collisions {
     }
 }
 
+/// The ground a person's foot stands on, for their feet: the floor near the height they
+/// stand at, a step, a doorstep, the deck, or the terrain with its slope. A bench is not a
+/// floor here either, and a table over a foot is not met: the floor is looked for from a
+/// little over a step above where the person stands.
+impl nav::WorldStage for Collisions {
+    fn ground_3d(&self, at: Vec3) -> nav::GroundQuery {
+        let bench = |(instance, _): &(String, String)| instance.contains("bench");
+        let Some(floor) = self.0.floor_near_but(at.x, at.z, at.y - 0.85, &bench) else {
+            return nav::GroundQuery::Level;
+        };
+        let earth = |x: f32, z: f32| self.0.ground_at(x, z);
+        let normal = match earth(at.x, at.z) {
+            Some(ground) if (ground - floor).abs() < 0.01 => {
+                const D: f32 = 0.05;
+                let across =
+                    |a: Option<f32>, b: Option<f32>| a.unwrap_or(ground) - b.unwrap_or(ground);
+                let dx = across(earth(at.x + D, at.z), earth(at.x - D, at.z));
+                let dz = across(earth(at.x, at.z + D), earth(at.x, at.z - D));
+                Vec3::new(-dx, 2.0 * D, -dz).normalize_or(Vec3::Y)
+            }
+            _ => Vec3::Y,
+        };
+        nav::GroundQuery::Sample(nav::GroundSample::sloped(floor, normal))
+    }
+}
+
 /// The floor of a place with no ground under it, at `at`: the deck, or the top of what is
 /// laid on it there, a grating, within a few centimetres of it; `None` where nothing of the
 /// place has come in under the feet yet.
@@ -235,6 +262,16 @@ fn passed_through(id: &str) -> bool {
     !id.contains("door-airlock-")
 }
 
+/// How much of the rooms' bounce the place's people take. Everybody on the station is
+/// indoors, in the light its rooms' walls have. The settlement's people are out of doors,
+/// where the sky's ambient lights them, and indoors out of sight, so they take none.
+fn interior_share(place: Place) -> PeopleInteriorLightShare {
+    match place {
+        Place::Station => PeopleInteriorLightShare(1.0),
+        Place::Settlement => PeopleInteriorLightShare(0.0),
+    }
+}
+
 /// Adds the place's people.
 pub fn plugin(app: &mut App) {
     if !app.world().contains_resource::<PresenceSettings>() {
@@ -248,9 +285,10 @@ pub fn plugin(app: &mut App) {
     app.insert_resource(Files::of(place));
     // Staged scenes work on both the settlement and the orbital station.
     app.add_plugins(crate::scenes::plugin);
-    // `AshlarPeoplePlugin` reads `AshlarInteriorLight` directly for station indoor bounce.
+    app.insert_resource(interior_share(place));
     app.add_plugins((
         AshlarPeoplePlugin,
+        PeopleGroundPlugin::<Collisions>::default(),
         LifePlugin::<Collisions>::new(settings()),
         OpenDoorsPlugin {
             passes: passed_through,
@@ -868,5 +906,17 @@ mod tests {
             "The smallholder is hoeing at the field. The well next."
         );
         assert_eq!(title(&villager), "Smallholder");
+    }
+
+    #[test]
+    fn only_the_stations_people_take_the_rooms_bounce() {
+        assert_eq!(
+            interior_share(Place::Station),
+            PeopleInteriorLightShare(1.0)
+        );
+        assert_eq!(
+            interior_share(Place::Settlement),
+            PeopleInteriorLightShare(0.0)
+        );
     }
 }

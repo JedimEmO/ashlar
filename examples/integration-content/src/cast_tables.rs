@@ -70,15 +70,6 @@ impl Department {
             Self::Services => [0.44, 0.33, 0.025],
         }
     }
-
-    const fn key(self) -> &'static str {
-        match self {
-            Self::Command => "command",
-            Self::Engineering => "engineering",
-            Self::Sciences => "sciences",
-            Self::Services => "services",
-        }
-    }
 }
 
 /// Roles used by the hamlet and station vertical slices.
@@ -228,7 +219,6 @@ pub fn station_role_table() -> RoleTable {
         };
         table.insert(RoleProfile {
             id: RoleId::from(role.key()),
-            department: role.department().map(|d| d.key().to_owned()),
             sex: SexPolicy::Any,
             female_height_m: 1.65,
             male_height_m: 1.78,
@@ -244,6 +234,8 @@ pub fn station_role_table() -> RoleTable {
             bald_age: 40.0,
             bald_chance: 0.3,
             beards_masculine: crew_beards.clone(),
+            dark_hair_melanin: 0.40,
+            greying: [0.4, 1.0],
             outfit: OutfitRule {
                 presets: vec![preset],
                 disable_cloak: true,
@@ -358,7 +350,6 @@ fn hamlet_profile(role: Role) -> RoleProfile {
     };
     RoleProfile {
         id: RoleId::from(role.key()),
-        department: None,
         sex,
         female_height_m: 1.64,
         male_height_m: 1.77,
@@ -399,12 +390,15 @@ fn hamlet_profile(role: Role) -> RoleProfile {
             BeardStyle::ShortBeard,
             BeardStyle::ShortBeard,
         ],
+        dark_hair_melanin: 0.45,
+        greying: [0.5, 1.0],
         outfit: hamlet_outfit(role),
         stoop_bias: if role == Role::Farmer { 0.03 } else { 0.0 },
     }
 }
 
-/// Data-driven [`ActivityTable`] for the medieval hamlet.
+/// The hamlet's [`ActivityTable`]: what each activity reads as, and the clips it is played
+/// in, the likeliest first. Every list ends on a clip every villager is cooked with.
 #[must_use]
 pub fn hamlet_activities() -> ActivityTable {
     let mut t = ActivityTable::core();
@@ -414,134 +408,143 @@ pub fn hamlet_activities() -> ActivityTable {
         "chat",
         ActivityDef::new("talking")
             .together()
-            .clips(&["idle", "look"])
-            .voice_clips(&["talk", "idle"], &["listen", "idle"]),
+            .clips(&["look", "idle"])
+            .voice_clips(&["talk"], &["listen"]),
     );
     t.define(
         "watch",
-        ActivityDef::new("looking about").clips(&["look", "hands-on-hips", "idle"]),
+        ActivityDef::new("looking about").clips(&["look", "idle"]),
     );
     t.define(
         "rest",
-        ActivityDef::new("taking a rest").clips(&["hands-on-hips", "idle"]),
+        ActivityDef::new("taking a rest").clips(&["arms-crossed", "idle"]),
     );
     t.define(
         "draw_water",
-        ActivityDef::new("drawing water").clips(&["draw-water", "idle"]),
+        ActivityDef::new("drawing water").clips(&["draw-water", "hands-on-hips"]),
     );
-    t.define("hoe", ActivityDef::new("hoeing").clips(&["hoe", "idle"]));
-    t.define("weed", ActivityDef::new("weeding").clips(&["weed", "idle"]));
+    t.define(
+        "hoe",
+        ActivityDef::new("hoeing").clips(&["hoe", "hands-on-hips"]),
+    );
+    t.define("weed", ActivityDef::new("weeding").clips(&["weed", "look"]));
     t.define(
         "sweep",
-        ActivityDef::new("sweeping").clips(&["sweep", "idle"]),
+        ActivityDef::new("sweeping").clips(&["sweep", "look"]),
     );
     t.define(
         "chop",
-        ActivityDef::new("splitting wood").clips(&["chop", "idle"]),
+        ActivityDef::new("splitting wood").clips(&["chop", "hands-on-hips"]),
     );
     t.define(
         "hammer",
-        ActivityDef::new("mending wood").clips(&["hammer", "idle"]),
+        ActivityDef::new("hammering").clips(&["hammer", "hands-on-hips"]),
     );
     t.define(
         "sell",
         ActivityDef::new("keeping the stall")
             .together()
-            .clips(&["hands-on-hips", "look", "idle"])
-            .voice_clips(&["talk", "idle"], &["listen", "idle"]),
+            .clips(&["hands-on-hips", "idle"])
+            .voice_clips(&["talk"], &["listen"]),
     );
     t.define(
         "browse",
         ActivityDef::new("looking over the stall")
             .together()
             .clips(&["look", "idle"])
-            .voice_clips(&["talk", "idle"], &["listen", "idle"]),
+            .voice_clips(&["talk"], &["listen"]),
     );
     t.define(
         "guard",
-        ActivityDef::new("on watch").clips(&["arms-crossed", "look", "idle"]),
+        ActivityDef::new("on watch").clips(&["arms-crossed", "idle"]),
     );
     t.define(
         "sit",
-        ActivityDef::new("sitting").clips(&["sit", "idle"]).bracket(
-            Some(PlayedClip::forwards("sit-down")),
-            Some(PlayedClip::forwards("get-up")),
-        ),
+        ActivityDef::new("sitting")
+            .clips(&["sit", "arms-crossed", "idle"])
+            .bracket(
+                Some(PlayedClip::forwards("sit-down")),
+                Some(PlayedClip::forwards("get-up")),
+            ),
     );
     t.define(
         "stretch",
-        ActivityDef::new("stretching").clips(&["stretch", "idle"]),
+        ActivityDef::new("stretching").clips(&["stretch", "hands-on-hips"]),
     );
     t.define(
         "tend_lamp",
-        ActivityDef::new("seeing to the lamp").clips(&["tend-lamp", "idle"]),
+        ActivityDef::new("seeing to the lamp").clips(&["tend-lamp", "look"]),
     );
     t
 }
 
-/// Data-driven [`ActivityTable`] for the orbital station crew.
+/// The station's [`ActivityTable`], read and played as the hamlet's is.
 #[must_use]
 pub fn station_activities() -> ActivityTable {
     let mut t = ActivityTable::core();
-    t.define("housework", ActivityDef::new("in quarters").unseen());
+    t.define("housework", ActivityDef::new("about the house").unseen());
     t.define(
         "dine",
         ActivityDef::new("at a meal")
             .together()
-            .clips(&["idle", "stand"])
-            .voice_clips(&["talk", "idle"], &["listen", "idle"]),
+            .clips(&["attend", "idle"])
+            .voice_clips(&["talk", "idle"], &["listen", "attend", "idle"]),
     );
     t.define(
         "chat",
         ActivityDef::new("talking")
             .together()
-            .clips(&["idle", "look"])
-            .voice_clips(&["talk", "idle"], &["listen", "idle"]),
+            .clips(&["look", "idle"])
+            .voice_clips(&["talk"], &["listen"]),
     );
     t.define(
         "watch",
-        ActivityDef::new("looking out").clips(&["look", "hands-on-hips", "idle"]),
+        ActivityDef::new("looking about").clips(&["look", "idle"]),
     );
     t.define(
         "rest",
-        ActivityDef::new("off watch").clips(&["hands-on-hips", "idle"]),
+        ActivityDef::new("taking a rest").clips(&["arms-crossed", "idle"]),
     );
     t.define(
         "guard",
-        ActivityDef::new("on watch").clips(&["arms-crossed", "look", "idle"]),
+        ActivityDef::new("on watch").clips(&["arms-crossed", "idle"]),
     );
     t.define(
         "operate",
-        ActivityDef::new("at the console").clips(&["console", "idle"]),
+        ActivityDef::new("at the controls").clips(&["console", "look", "idle"]),
     );
     t.define(
         "adjust",
-        ActivityDef::new("working the panel").clips(&["panel", "idle"]),
+        ActivityDef::new("working a panel").clips(&["panel", "console", "idle"]),
+    );
+    t.define(
+        "cook",
+        ActivityDef::new("cooking").clips(&["panel", "console", "idle"]),
     );
     t.define(
         "read",
-        ActivityDef::new("checking the manifest").clips(&["read-pad", "idle"]),
+        ActivityDef::new("reading").clips(&["read-pad", "attend", "idle"]),
     );
     t.define(
         "inspect",
-        ActivityDef::new("inspecting the bay").clips(&["inspect-up", "look", "idle"]),
+        ActivityDef::new("looking things over").clips(&["inspect-up", "look", "idle"]),
     );
     t.define(
         "mend",
-        ActivityDef::new("servicing the equipment").clips(&["crouch-panel", "panel", "idle"]),
+        ActivityDef::new("mending").clips(&["crouch-panel", "hammer", "idle"]),
     );
     t.define(
         "tend",
-        ActivityDef::new("tending the plants").clips(&["tend-rack", "idle"]),
+        ActivityDef::new("tending the plants").clips(&["tend-rack", "weed", "idle"]),
     );
     t
 }
 
-/// Daily routines for the hamlet residents (moved out of `ashlar-people-life`).
+/// The hamlet's residents' days.
 pub mod hamlet_routines {
     use super::{Routine, Task, Where};
 
-    /// Smallholder / farmhand routine.
+    /// Up before the sun, on the land until the evening, and on the green after.
     #[must_use]
     pub fn farmer() -> Routine {
         Routine {
@@ -566,31 +569,28 @@ pub mod hamlet_routines {
         }
     }
 
-    /// Woodcutter / wright routine.
+    /// Mends what the village breaks: a morning at the bench, an afternoon about the houses.
     #[must_use]
     pub fn wright() -> Routine {
         Routine {
-            wake: 5.5,
-            bed: 21.25,
+            wake: 6.0,
+            bed: 21.5,
             tasks: vec![
-                Task::new("draw_water", Where::Anywhere, [5.5, 8.5], [20.0, 35.0])
-                    .weight(5.0)
+                Task::new("draw_water", Where::Anywhere, [6.0, 8.0], [20.0, 35.0])
+                    .weight(4.0)
                     .times(1),
-                Task::new("chop", Where::Work, [6.0, 11.5], [75.0, 150.0]).weight(6.0),
-                Task::new("hammer", Where::Work, [7.0, 17.0], [60.0, 120.0]).weight(4.0),
-                Task::new("stretch", Where::Work, [8.0, 17.0], [6.0, 10.0]).weight(0.8),
-                Task::new("eat", Where::Home, [11.5, 13.0], [40.0, 70.0]).must(),
-                Task::new("chop", Where::Work, [13.0, 17.0], [60.0, 130.0]).weight(4.0),
-                Task::new("browse", Where::Anywhere, [14.0, 17.5], [25.0, 50.0])
-                    .weight(2.0)
-                    .times(1),
-                Task::new("chat", Where::Anywhere, [17.0, 20.0], [60.0, 150.0]).weight(5.0),
+                Task::new("hammer", Where::Work, [6.5, 12.0], [80.0, 160.0]).weight(6.0),
+                Task::new("chop", Where::Work, [7.0, 17.0], [60.0, 110.0]).weight(3.0),
+                Task::new("eat", Where::Home, [12.0, 13.5], [40.0, 70.0]).must(),
+                Task::new("hammer", Where::Work, [13.0, 17.5], [80.0, 160.0]).weight(5.0),
+                Task::new("stretch", Where::Work, [8.0, 17.0], [6.0, 10.0]).weight(0.6),
+                Task::new("chat", Where::Anywhere, [17.0, 21.0], [60.0, 150.0]).weight(5.0),
                 Task::new("eat", Where::Home, [18.5, 20.5], [40.0, 70.0]).must(),
             ],
         }
     }
 
-    /// Villager / weaver / baker / clerk routine.
+    /// The house first, then errands, and a good deal of the day in talk.
     #[must_use]
     pub fn villager() -> Routine {
         Routine {
@@ -621,7 +621,7 @@ pub mod hamlet_routines {
         }
     }
 
-    /// Stallkeeper / merchant routine.
+    /// Sets out a stall in the morning and keeps it until the light goes.
     #[must_use]
     pub fn merchant() -> Routine {
         Routine {
@@ -641,7 +641,8 @@ pub mod hamlet_routines {
         }
     }
 
-    /// Day watchman routine, including dawn and dusk lamp rounds.
+    /// Stands the posts by day, with a look in at the green between them, and sees to
+    /// the lamps at either end of it.
     #[must_use]
     pub fn guard() -> Routine {
         Routine {
@@ -661,22 +662,25 @@ pub mod hamlet_routines {
         }
     }
 
-    /// Night watchman routine (sleeps by day, stands the road by night).
+    /// Sleeps by day and stands watch from dusk to first light, with a meal at midnight.
     #[must_use]
     pub fn night_watch() -> Routine {
         Routine {
-            wake: 16.5,
-            bed: 8.0,
+            wake: 17.5,
+            bed: 7.0,
             tasks: vec![
-                Task::new("eat", Where::Home, [16.75, 17.25], [30.0, 50.0]).must(),
-                Task::new("guard", Where::Work, [17.5, 7.0], [120.0, 240.0]).weight(10.0),
-                Task::new("watch", Where::Anywhere, [17.5, 7.0], [20.0, 40.0]).weight(3.0),
-                Task::new("eat", Where::Home, [6.75, 7.5], [30.0, 50.0]).must(),
+                Task::new("eat", Where::Home, [18.0, 19.0], [40.0, 70.0]).must(),
+                Task::new("chat", Where::Anywhere, [19.0, 21.0], [60.0, 120.0])
+                    .weight(2.0)
+                    .times(1),
+                Task::new("guard", Where::Work, [19.0, 6.0], [100.0, 200.0]).weight(10.0),
+                Task::new("watch", Where::Anywhere, [19.0, 6.0], [20.0, 40.0]).weight(4.0),
+                Task::new("eat", Where::Home, [0.0, 1.0], [40.0, 70.0]).must(),
             ],
         }
     }
 
-    /// Village elder routine.
+    /// Up late, out to a seat in the sun, and home early.
     #[must_use]
     pub fn elder() -> Routine {
         Routine {
@@ -698,7 +702,8 @@ pub mod hamlet_routines {
         }
     }
 
-    /// Passing traveller routine (arrives in the morning, departs by evening).
+    /// Comes in off the road in the morning, sees the place, and is gone by evening.
+    /// Their home is the road out.
     #[must_use]
     pub fn traveller() -> Routine {
         Routine {
@@ -717,5 +722,75 @@ pub mod hamlet_routines {
                 Task::new("rest", Where::Anywhere, [9.0, 17.5], [30.0, 60.0]).weight(2.0),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ashlar_people_wardrobe::{CloakStyle, TorsoStyle};
+
+    use super::*;
+
+    #[test]
+    fn a_hamlet_role_is_recognisable_by_its_clothes_and_years() {
+        for seed in 0..50 {
+            assert!(cast_person(seed, Role::Elder).spec.phenotype.age >= 58.0);
+            assert!(cast_person(seed, Role::Villager).spec.phenotype.sex > 0.0);
+            assert!(cast_person(seed, Role::Guard).spec.phenotype.sex < 0.0);
+            for role in Role::HAMLET {
+                let person = cast_person(seed, role);
+                assert_eq!(person, cast_person(seed, role));
+                let body = person.spec.phenotype;
+                assert!((1.50..=1.96).contains(&body.height_m));
+                assert!((19.0..=78.0).contains(&body.age), "age {}", body.age);
+                assert!(body.sex.abs() >= 0.6);
+                assert_eq!(person.wardrobe.cloak, CloakStyle::None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_crew_wears_its_department_and_its_suit() {
+        for seed in 0..40 {
+            for role in Role::CREW {
+                let person = cast_person(seed, role);
+                let body = person.spec.phenotype;
+                assert!((1.50..=1.96).contains(&body.height_m));
+                assert!((22.0..=58.0).contains(&body.age), "age {}", body.age);
+                assert!(body.sex.abs() >= 0.6);
+                assert!((body.ancestry.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+                assert_eq!(
+                    Some(person.wardrobe.trim_color),
+                    role.department().map(Department::colour)
+                );
+                assert_eq!(person.wardrobe.torso, TorsoStyle::Jumpsuit, "{role:?}");
+                assert_eq!(person.wardrobe.cloak, CloakStyle::None);
+            }
+        }
+    }
+
+    /// Every list of clips either table plays an activity in ends on a clip every person
+    /// is cooked with, and the station defines every activity its people do.
+    #[test]
+    fn every_activity_falls_back_on_a_clip_everybody_has() {
+        for table in [hamlet_activities(), station_activities()] {
+            for (id, def) in &table.0 {
+                for clips in [&def.clips, &def.speak_clips, &def.listen_clips] {
+                    if let Some(last) = clips.last() {
+                        assert!(
+                            crate::people::STANDING.contains(&last.as_str()),
+                            "`{id}` falls back on `{last}`"
+                        );
+                    }
+                }
+                assert!(!def.phrase.is_empty(), "`{id}` reads as nothing");
+            }
+        }
+        assert_eq!(
+            station_activities()
+                .get(&"cook".into())
+                .map(|def| def.phrase.as_str()),
+            Some("cooking")
+        );
     }
 }

@@ -2,19 +2,28 @@
 // over the chart table to the night watch officer while the engineer reports reactor status.
 //
 // Marks are station deck [x, z] at y = 0.0; facings are degrees around +Y (0 = +Z, 90 = +X).
+// The bridge runs from its west wall at x 28.6 to 38.0 and z -5 to 5, the doorway in the
+// west wall 1.6 m wide about z 0. The chart table stands at (31.8, 0.0), 1.4 m along x and
+// 0.9 m across, and the horseshoe of consoles round the helm at (34.0, 0.0) east of it. The
+// walks are straight, so every mark stands west of the table, and a role further than
+// `within` from its first mark comes on at its entrance rather than walking through the
+// table or the consoles.
 (
     roles: [
         (name: "day", enter: Some("chart"), within: 3.0),
-        (name: "night", enter: Some("entry"), within: 10.0),
-        (name: "engineer", optional: true, enter: Some("port"), within: 10.0),
+        (name: "night", enter: Some("entry"), within: 3.0),
+        (name: "engineer", optional: true, enter: Some("port"), within: 3.0),
     ],
     marks: {
-        "chart": (at: (31.6, 0.0), y: Some(0.0), facing: Some(90.0)),
+        // Where the crew's village has the officer of the watch stand, at the table's west end.
+        "chart": (at: (30.8, 0.0), y: Some(0.0), facing: Some(90.0)),
         "relief": (at: (30.8, 0.9), y: Some(0.0)),
-        "entry": (at: (28.2, 0.0), y: Some(0.0)),
+        // Just inside the doorway, out of the first shot.
+        "entry": (at: (29.0, 0.0), y: Some(0.0)),
         "port": (at: (30.6, -1.2), y: Some(0.0)),
         "off": (at: (29.2, -0.5), y: Some(0.0)),
-        "cam_wide": (at: (28.4, -1.6), y: Some(0.0)),
+        // The south-west corner, clear of the west wall and the cabinet on it.
+        "cam_wide": (at: (29.2, -1.9), y: Some(0.0)),
     },
     tracks: {
         "day": [
@@ -68,11 +77,16 @@
         ],
     },
     settings: (stand: "stand"),
+    // The two-shots stand east of the chart table and look west over it at the officers;
+    // the over-the-shoulder stands south of it, and the close-up on the engineer is from
+    // their right, away from the officer of the day beside them. A blend moves the camera
+    // in a straight line, so the two shots that change sides of the table cut instead: a
+    // blend would carry the lens through the engineer, then through the officer of the day.
     camera: [
         (frame: Fixed(from: "cam_wide", lift: 1.65, look: Role("day")), fov: 44.0, lasts: Reached("day", "greeting")),
-        (frame: TwoShot(a: "day", b: "night", side: Right), fov: 36.0, blend: 0.45, lasts: Reached("day", "briefed")),
+        (frame: TwoShot(a: "day", b: "night", side: Left), fov: 36.0, lasts: Reached("day", "briefed")),
         (frame: OverShoulder(of: "day", onto: "night", side: Left), fov: 34.0, blend: 0.35, lasts: Reached("night", "ack")),
-        (frame: CloseUp(on: "engineer", side: 18.0, distance: 1.0), fov: 28.0, blend: 0.35, lasts: Reached("engineer", "reported"), move: Push(0.10)),
-        (frame: TwoShot(a: "night", b: "day", side: Left), fov: 36.0, blend: 0.4, lasts: Reached("night", "posted")),
+        (frame: CloseUp(on: "engineer", side: -30.0, distance: 0.8), fov: 28.0, blend: 0.35, lasts: Reached("engineer", "reported"), move: Push(0.10)),
+        (frame: TwoShot(a: "night", b: "day", side: Right), fov: 36.0, lasts: Reached("night", "posted")),
     ],
 )

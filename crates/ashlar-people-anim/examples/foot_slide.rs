@@ -47,8 +47,10 @@ fn clip_of(clip: &CookedClip) -> Option<Clip> {
             pelvis_offset: Vec3::from_array(*offset),
         })
         .collect();
-    Clip::new(clip.name.clone(), frames, clip.speed, clip.looped)
-        .map(|made| made.with_travel(clip.travel.clone()))
+    Clip::new(clip.name.clone(), frames, clip.speed, clip.looped).map(|made| {
+        made.with_travel(clip.travel.clone())
+            .with_contacts(clip.contacts.clone())
+    })
 }
 
 fn ease(x: f32) -> f32 {

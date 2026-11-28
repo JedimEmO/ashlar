@@ -1,14 +1,46 @@
 //! The Bevy adapter for ashlar's people: what a game links to draw, dress and animate them.
 //!
-//! - [`SkinMaterial`] (`skin_sss.wesl`): single-pass PBR + pre-integrated subsurface wrap scatter,
-//!   dual-lobe specular and close-up pores.
+//! A person reaches a game as cooked files: a `.person` recipe naming a `.body`, a
+//! `.head` and the `.garment` files they wear. Put a [`PersonFile`] on an entity and
+//! [`AshlarPeoplePlugin`] spawns the person under it when the files have loaded: a
+//! skeleton, skinned parts, and materials over Bevy's standard one. What they wear is
+//! their [`Outfit`], which a game can change at any time; the [`dress`] module has how.
+//! People on one body share its meshes, maps and materials, each with a head of their
+//! own, and a garment worn by several is held once.
+//!
+//! - [`SkinMaterial`] (`skin_sss.wesl`): diffuse lit once from the detailed normal and once
+//!   from a smoothed one and mixed per channel, so red light softens the most and blue keeps
+//!   the detail; a two-lobe specular; close-up pores on the specular; vellus sheen at grazing
+//!   angles.
 //! - [`HairMaterial`] (`hair_kajiya.wesl` + `hair_prepass.wesl`): anisotropic strand highlight,
-//!   darker roots, NaN-safe hashed alpha cutout, and LOD dithering.
-//! - [`EyeMaterial`] (`eye_wet.wesl`): corneal refraction parallax under a wet clearcoat with
-//!   outdoor + indoor catchlights.
+//!   darker roots, light through the outer strands, and hashed cut-out cards, cut the same
+//!   way in the prepass.
+//! - [`EyeMaterial`] (`eye_wet.wesl`): corneal refraction parallax under a wet clearcoat, the
+//!   lids' shade on the eyeball, and a softbox catchlight for the key light.
 //! - [`ClothMaterial`] (`cloth_sheen.wesl`): grazing fibre sheen for garments.
-//! - Unified with `ashlar-bevy`'s [`AshlarInteriorLight`] (zero per-frame full-store scans)
-//!   and compressed `Arc`-shared [`MotionBank`](anim::MotionBank) clips (zero spawn/frame mallocs).
+//! - People take the share of `ashlar-bevy`'s [`AshlarInteriorLight`] room bounce that
+//!   [`PeopleInteriorLightShare`] gives them.
+//!
+//! Every material is lit by Bevy's own PBR lighting, so a person answers to any light,
+//! shadow, environment map and exposure the scene uses.
+//!
+//! [`PersonAnimation`] names the clip a person is in and the time into it. A body's clips
+//! are compressed into a [`MotionBank`](anim::MotionBank) that everybody on the body
+//! shares. At street detail the feet a clip has down are held where they were put down,
+//! on level ground or on the game's through a [`PeopleGroundPlugin`], and the eyes and
+//! the head turn to a look. The crate that makes people, `ashlar-people-bake`, is not a
+//! dependency of this one.
+//!
+//! What a person does is somebody else's to decide. A driver writes a [`PersonDrive`]
+//! on the person's root each frame, and [`DrivePlugin`] puts them there and in that
+//! clip; [`Claims`] says which driver has them, and a [`PersonReach`] puts a hand
+//! somewhere. The [`drive`] module has the whole of it.
+//!
+//! A person costs what their size on screen deserves. Past street detail they are one
+//! mesh merged from the pieces their outfit shows, posed less often, and out of the
+//! camera's view they are not posed; the [`levels`] module has how. A world can hold many
+//! more people than are spawned: a [`PersonNear`] is spawned only while near the camera,
+//! and holds nothing while away; the [`presence`] module has how.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -32,15 +64,17 @@ mod skins;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Unified room bounce lighting resource from `ashlar-bevy`.
+/// The rooms' bounce light from `ashlar-bevy`; people take [`PeopleInteriorLightShare`] of it.
 pub use ashlar_bevy::prelude::AshlarInteriorLight;
 /// Where on a person a thing is held or hung: a hand's grip, a hip, the back.
 pub use ashlar_people::SocketId;
 /// Rigs, poses and clips, for a game that plays them on a spawned person.
 pub use ashlar_people_anim as anim;
+/// The ground and the ways of a world, for a game that holds people's feet on its ground
+/// with [`PeopleGroundPlugin`].
+pub use ashlar_people_nav as nav;
 use bevy::{
     asset::embedded_asset,
-    ecs::entity::EntityHashMap,
     light::NotShadowCaster,
     mesh::morph::MeshMorphWeights,
     pbr::{ExtendedMaterial, MaterialExtension},
@@ -51,27 +85,29 @@ use bevy::{
 pub use cooked::{
     BodyAsset, BodyFeet, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader,
     MotionBankAsset, MotionBankLoader, PeopleStores, PersonAsset, PersonLoadError, PersonLoader,
-    clip_of, cooked_clip, standard_of,
+    clip_of, standard_of,
 };
 pub use distant::DistantMaterial;
 pub use dress::{
     CloseUp, DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead,
     PersonMotionBank, PersonPart, PersonSpawned,
 };
-pub use drive::{Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, head_turn};
+pub use drive::{
+    Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, PersonReach, Reach,
+    head_turn,
+};
+pub use indoor::PeopleInteriorLightShare;
 pub use levels::{
     LevelDistances, LevelPeople, LevelsPlugin, PartLevels, PeopleLevels, PeopleView, PersonLevel,
-    PersonLevelHold, Posed,
+    Posed,
 };
 pub use presence::{PersonNear, PresencePeople, PresencePlugin, PresenceSettings};
 #[cfg(feature = "preview")]
 pub use preview::{
-    AshlarPeoplePreviewPlugin, AshlarPeopleWorkshopPlugin, CUTOUT_ALPHA, CharacterClothRig,
-    CharacterMaterialStores, CharacterRenderAssets, ClothWind, STUDIO_FILL_DIRECTION,
-    STUDIO_KEY_DIRECTION, STUDIO_RIM_DIRECTION, SimulatedCloth, SpawnedCharacter,
-    StudioEnvironmentMap, TextureWrap, attachment_mesh_to_bevy, baked_mesh_to_bevy,
-    baked_mesh_to_bevy_unskinned, filtered_sampler, generate_studio_hdr_cubemap,
-    material_binding_to_standard, spawn_equipped_character_styled,
+    AshlarPeoplePreviewPlugin, CharacterClothRig, CharacterMaterialStores, ClothWind,
+    STUDIO_FILL_DIRECTION, STUDIO_KEY_DIRECTION, STUDIO_RIM_DIRECTION, SimulatedCloth,
+    SpawnedCharacter, StudioEnvironmentMap, baked_mesh_to_bevy_unskinned,
+    generate_studio_hdr_cubemap, spawn_preview_person,
 };
 
 /// Extended PBR material pairing Bevy's [`StandardMaterial`] with our single-pass WESL skin shader.
@@ -82,7 +118,8 @@ pub type HairMaterial = ExtendedMaterial<StandardMaterial, HairExtension>;
 pub type EyeMaterial = ExtendedMaterial<StandardMaterial, EyeExtension>;
 /// Extended PBR material pairing Bevy's [`StandardMaterial`] with our WESL cloth sheen shader.
 pub type ClothMaterial = ExtendedMaterial<StandardMaterial, ClothExtension>;
-/// Plain person part drawn with [`AshlarInteriorLight`] room bounce.
+/// A plain part of a person, a buckle, a boot, or a far person's merged mesh, drawn as the
+/// standard material draws it with the rooms' bounce on it.
 pub type IndoorMaterial = ExtendedMaterial<StandardMaterial, IndoorExtension>;
 
 /// Packed single-UBO uniform for [`SkinExtension`].
@@ -90,7 +127,8 @@ pub type IndoorMaterial = ExtendedMaterial<StandardMaterial, IndoorExtension>;
 pub struct SkinUniform {
     /// `(melanin, scatter, vellus_sheen, pore_relief)`, each in `0..=1`.
     pub params: Vec4,
-    /// Room bounce (`AshlarInteriorLight`), linear RGB in `xyz`, cd/m².
+    /// The rooms' bounce times [`PeopleInteriorLightShare`], linear RGB in `xyz`, cd/m².
+    /// Zero adds nothing.
     pub indoor: Vec4,
 }
 
@@ -128,7 +166,8 @@ pub struct HairUniform {
     pub params: Vec4,
     /// Linear hair pigment in `rgb`; `w` is 1 for soft hashed edges, 0 for hard cutoff.
     pub tint: Vec4,
-    /// Room bounce (`AshlarInteriorLight`), linear RGB in `xyz`, cd/m².
+    /// The rooms' bounce times [`PeopleInteriorLightShare`], linear RGB in `xyz`, cd/m².
+    /// Zero adds nothing.
     pub indoor: Vec4,
 }
 
@@ -167,9 +206,10 @@ impl MaterialExtension for HairExtension {
 /// Packed single-UBO uniform for [`EyeExtension`].
 #[derive(ShaderType, Reflect, Debug, Clone, Copy, Default, PartialEq)]
 pub struct EyeUniform {
-    /// `(refraction_depth, iris_radius_uv, unused, unused)`.
+    /// `(refraction_depth, iris_radius_uv, unused, unused)`, both in the eye texture's UV.
     pub params: Vec4,
-    /// Room bounce (`AshlarInteriorLight`), linear RGB in `xyz`, cd/m².
+    /// The rooms' bounce times [`PeopleInteriorLightShare`], linear RGB in `xyz`, cd/m².
+    /// Zero adds nothing.
     pub indoor: Vec4,
 }
 
@@ -205,7 +245,8 @@ impl MaterialExtension for EyeExtension {
 pub struct ClothUniform {
     /// `(sheen_strength, unused, unused, unused)`.
     pub params: Vec4,
-    /// Room bounce (`AshlarInteriorLight`), linear RGB in `xyz`, cd/m².
+    /// The rooms' bounce times [`PeopleInteriorLightShare`], linear RGB in `xyz`, cd/m².
+    /// Zero adds nothing.
     pub indoor: Vec4,
 }
 
@@ -239,11 +280,12 @@ impl MaterialExtension for ClothExtension {
 /// Packed single-UBO uniform for [`IndoorExtension`].
 #[derive(ShaderType, Reflect, Debug, Clone, Copy, Default, PartialEq)]
 pub struct IndoorUniform {
-    /// Room bounce (`AshlarInteriorLight`), linear RGB in `xyz`, cd/m².
+    /// The rooms' bounce times [`PeopleInteriorLightShare`], linear RGB in `xyz`, cd/m².
+    /// Zero adds nothing.
     pub indoor: Vec4,
 }
 
-/// Extension carrying [`AshlarInteriorLight`] room bounce for plain parts (1 UBO).
+/// The [`IndoorMaterial`]'s extension: the rooms' bounce, and nothing else (1 UBO).
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 pub struct IndoorExtension {
     /// Packed room-bounce uniform block.
@@ -292,15 +334,70 @@ impl Plugin for AshlarPeoplePlugin {
     }
 }
 
-/// Poses each spawned person from their [`PersonAnimation`] in [`AnimatePeople`].
+/// Poses each spawned person from their [`PersonAnimation`] in [`AnimatePeople`], on level
+/// ground unless a [`PeopleGroundPlugin`] gives them the game's.
 #[derive(Default)]
 pub struct AnimatePlugin;
 
 impl Plugin for AnimatePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, animate_people.in_set(AnimatePeople));
+        app.add_systems(
+            Update,
+            animate_people::<LevelGround>
+                .in_set(AnimatePeople)
+                .run_if(not(resource_exists::<GroundOfPeople>)),
+        );
     }
 }
+
+/// Holds the feet of people at street detail on the ground of the game's resource `G`.
+///
+/// Each frame the feet a clip has down are asked of `G`'s
+/// [`ground_3d`](nav::WorldStage::ground_3d), at the height of the person's root, and
+/// stood on what it answers: a foot over a step is lifted onto it, and over lower ground
+/// the pelvis is let down so the foot reaches it. The root stays where the driver put it.
+/// Ground more than [`FOOT_GROUND`] above or below the root is taken to be something
+/// else, a wall's top or a drop, and the foot stays level with the root there, as it does
+/// where `G` answers that it is level or does not know. Without this plugin, or before
+/// `G` is inserted, every foot stands level with the root.
+///
+/// Add it beside [`AshlarPeoplePlugin`] or [`AnimatePlugin`], once.
+pub struct PeopleGroundPlugin<G>(std::marker::PhantomData<fn() -> G>);
+
+impl<G> Default for PeopleGroundPlugin<G> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<G: nav::WorldStage + Resource> Plugin for PeopleGroundPlugin<G> {
+    fn build(&self, app: &mut App) {
+        assert!(
+            !app.world().contains_resource::<GroundOfPeople>(),
+            "people stand on one ground: a second PeopleGroundPlugin was added"
+        );
+        app.insert_resource(GroundOfPeople).add_systems(
+            Update,
+            animate_people::<G>
+                .in_set(AnimatePeople)
+                .run_if(resource_exists::<GroundOfPeople>),
+        );
+    }
+}
+
+/// How far above or below a person's root the ground under a foot may be and still be
+/// stood on, metres: a stair's rise and more, short of a bench's seat.
+pub const FOOT_GROUND: f32 = 0.3;
+
+/// Says a [`PeopleGroundPlugin`] poses people, in place of [`AnimatePlugin`]'s level ground.
+#[derive(Resource)]
+struct GroundOfPeople;
+
+/// Level ground everywhere: the ground [`AnimatePlugin`] poses people on. Never inserted.
+#[derive(Resource)]
+struct LevelGround;
+
+impl nav::WorldStage for LevelGround {}
 
 /// Curated full-face `ARKit` expression presets for testing facial morph targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -359,33 +456,47 @@ pub struct AshlarPerson {
     /// Mapping from canonical [`SocketId`] → Bevy socket anchor [`Entity`].
     pub socket_entities: BTreeMap<SocketId, Entity>,
     /// The skin that carries the face's shapes, the head's, with its [`MeshMorphWeights`].
+    /// On a person spawned with no head it is the root, which has none.
     pub body_entity: Entity,
     /// Optional 3D eyelash [`Entity`] whose `eyeBlinkLeft/Right` morphs sync with the body.
     pub eyelash_entity: Option<Entity>,
     /// Ordered runtime morph target names (e.g. `ARKit` expression names).
     pub morph_names: Vec<String>,
-    /// The head's other parts that carry the face's shapes (teeth, tongue, brows, beard).
+    /// The head's other parts that carry the face's shapes, each with the names of its
+    /// shapes in order: the lower teeth and the tongue, which drop with `jawOpen`, the
+    /// brows and the beard. Each shape is given the weight the skin's of the same name has.
     pub shaped_parts: Vec<(Entity, Vec<String>)>,
 }
 
 /// Procedural idle/breathing/blinking/clip animation component.
 #[derive(Component, Debug)]
+#[require(PoseMemory)]
 pub struct PersonAnimation {
     /// Whether animation playback is active.
     pub playing: bool,
-    /// Name of the clip to play from the person's [`PersonClips`].
+    /// Name of the clip to play from the person's [`PersonClips`]. `None`, or a name the
+    /// person has no clip for, stands at rest with breath and blinks.
     pub clip: Option<String>,
     /// Accumulated animation phase in seconds.
     pub time: f32,
-    /// The clip being left, while changing from one to another.
+    /// The clip being left, while the person changes from one to another.
     pub leaving: Option<Leaving>,
-    /// Target look angles `(yaw_left, pitch_down)` in radians.
+    /// How far the head is turned from where the clip has it, to look at something:
+    /// to the person's left and downward, in radians. The neck takes two fifths of it, and
+    /// the eyes, which turn first, make up what the head has not turned yet.
     pub look: Vec2,
     /// Active full-face `ARKit` expression preset.
     pub expression: ExpressionPreset,
 }
 
-/// Weights of a person's face's shapes by name, laid over their [`ExpressionPreset`].
+/// Weights of a person's face's shapes by name, laid over their [`ExpressionPreset`], on
+/// the person's root.
+///
+/// Each weight is added to what the preset gives that shape, blinks included, and held
+/// to 1. A driver that has a face of its own in mind, a scene's expression or a mouth
+/// that moves with a line, writes it here each frame. Only the shapes the person's head
+/// was cooked with move: at street detail that is the two that blink. Past street detail
+/// no shape moves.
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 pub struct PersonFace(pub Vec<(String, f32)>);
 
@@ -406,7 +517,7 @@ impl PersonFace {
 pub struct Leaving {
     /// Its name in the person's [`PersonClips`].
     pub clip: String,
-    /// The time into it, in seconds.
+    /// The time into it, in seconds. It is the caller's to move on.
     pub time: f32,
     /// How far the change has gone: 0 is all the old clip, 1 all the new.
     pub progress: f32,
@@ -425,7 +536,8 @@ impl Default for PersonAnimation {
     }
 }
 
-/// Rest local transform stored on every spawned bone.
+/// Rest local transform stored on every spawned bone so procedural animation
+/// layers cleanly over any auto-fitted character proportions.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct BoneRestPose {
     /// Canonical bone name.
@@ -434,7 +546,7 @@ pub struct BoneRestPose {
     pub translation: Vec3,
     /// Rest rotation relative to parent bone.
     pub rotation: Quat,
-    /// Index of the bone in the person's skeleton.
+    /// Index of the bone in the person's skeleton, which is its index in a pose.
     pub index: usize,
     /// The bone's rotation when the person stands at rest.
     pub relaxed: Quat,
@@ -442,17 +554,22 @@ pub struct BoneRestPose {
     pub relaxed_offset: Vec3,
 }
 
-/// On a person not posed since they were spawned or last hidden.
+/// On a person not posed since they were spawned or last hidden: they are posed the
+/// first frame they are drawn, whatever their level of detail says, so nobody is drawn
+/// in their bones' rest or in a pose from before they were hidden.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Unposed;
 
 /// The measured skeleton of a spawned person, on the person's root entity.
+///
+/// A game retargets motion against it with [`anim::retarget`] and puts the clips in a
+/// [`PersonClips`] beside it. Feet held on the ground and hands put somewhere by a
+/// [`PersonReach`] need it.
 #[derive(Component, Clone, Debug)]
 pub struct PersonRig(pub anim::Rig);
 
-/// The compressed, `Arc`-shared clips a spawned person can play, on the person's root entity.
-///
-/// Cloning across 1,000 crowd members is a single atomic refcount bump (zero heap allocations).
+/// The clips a spawned person can play, on the person's root entity: compressed, and
+/// shared through an `Arc` by everybody on one body, so a clone is a count and no copy.
 #[derive(Component, Clone, Debug, Default)]
 pub struct PersonClips(pub Arc<anim::MotionBank>);
 
@@ -464,10 +581,16 @@ impl PersonClips {
     }
 }
 
-/// Which feet each of a person's clips has down, and the lock that holds them.
+/// Which feet each of a person's clips has down, and the lock that holds a foot that is
+/// down where it was put down, on the person's root beside their [`PersonRig`].
+///
+/// A spawned person whose body has a skeleton to measure is given one. At street detail
+/// each frame their pose is held to the ground by it: see [`anim::FootLock`] and
+/// [`PeopleGroundPlugin`]. A clip it has no contacts for, one a game put in their
+/// [`PersonClips`] itself, is played with the feet where the clip has them.
 #[derive(Component, Clone, Debug)]
 pub struct PersonFeet {
-    /// Each clip's feet, by clip name, shared across every person on the body.
+    /// Each clip's feet, by the clip's name: the body's, shared by everybody on it.
     pub contacts: Arc<BTreeMap<String, anim::Contacts>>,
     /// The feet held this frame.
     pub lock: anim::FootLock,
@@ -483,19 +606,24 @@ impl PersonFeet {
         }
     }
 
-    /// How far down each foot is in `clip` at `time`, or `None` for an unknown clip.
+    /// How far down each foot is in `clip` at `time`, or `None` for a clip it does not
+    /// know.
     #[must_use]
     pub fn down(&self, clip: &str, time: f32) -> Option<[f32; 2]> {
         self.contacts.get(clip).map(|contacts| contacts.at(time))
     }
 }
 
-/// On a person's root: only the body, hair volume and major garments cast shadows.
+/// On a person's root: only the body, the hair's volume and the garments cast shadows.
 ///
-/// Works for both initial body/head parts AND garments or close-up heads added dynamically later.
+/// Lashes, brows, eyes, teeth, hair cards, buttons, buckles and laces are then left out
+/// of every shadow pass. At a few metres their shadows cannot be told from none, and
+/// they are most of a person's draws and, with the hair cards, a third of the triangles.
+/// A garment or a close-up head put on later is held to the same.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct ThinShadows;
 
+/// The parts of a person whose shadows [`ThinShadows`] drops, by a word in their name.
 const SHADOWLESS: [&str; 13] = [
     "eyes",
     "eyelashes",
@@ -528,7 +656,7 @@ pub(crate) fn thin_shadows(
     parts: Query<&Name, (With<Mesh3d>, Without<NotShadowCaster>)>,
     new_parts: Query<(Entity, &Name), (Added<Mesh3d>, Without<NotShadowCaster>)>,
 ) {
-    // 1. Existing descendants when `ThinShadows` is freshly added to a root.
+    // Every part of a person who has just been given `ThinShadows`.
     for person in &added_people {
         for part in children.iter_descendants(person) {
             if let Ok(name) = parts.get(part)
@@ -538,7 +666,7 @@ pub(crate) fn thin_shadows(
             }
         }
     }
-    // 2. Dynamically added garments / close-up heads spawned under a root that already has `ThinShadows`.
+    // A part spawned this frame under somebody who has it: a garment, a close-up head.
     for (part, name) in &new_parts {
         if casts_thin_shadow(name.as_str()) {
             continue;
@@ -587,7 +715,7 @@ pub fn known_bone_name(name: &str) -> &'static str {
     }
 }
 
-/// Deterministic per-entity hash in `0.0..1.0` so crowds never blink in unison.
+/// A hash of `entity` in `0.0..1.0`, so people in a crowd do not blink together.
 fn entity_unit_hash(entity: Entity, salt: u32) -> f32 {
     let mut h = entity.index_u32().wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x85eb_ca6b);
     h ^= h >> 15;
@@ -596,47 +724,192 @@ fn entity_unit_hash(entity: Entity, salt: u32) -> f32 {
     (h & 0xffff) as f32 / 65_536.0
 }
 
-/// Scratch buffers and smoothed look states reused across frames with zero heap allocations.
+/// Poses reused from person to person, so posing allocates nothing once warm.
 #[derive(Default)]
 pub(crate) struct AnimateScratch {
     pose: anim::Pose,
     old_pose: anim::Pose,
     blended_pose: anim::Pose,
-    smoothed_look: EntityHashMap<Vec2>,
     blink_clock: f32,
 }
 
-/// Head gaze angular smoothing time constant, seconds (eyes lead instantly; head follows).
+/// What a person stands in with no clip: each bone's relaxed rotation, and which bones
+/// breathe and drift, measured once from their bones.
+#[derive(Clone, Debug, Default)]
+struct Stand {
+    pose: anim::Pose,
+    spine_01: Option<usize>,
+    spine_03: Option<usize>,
+    neck: Option<usize>,
+    head: Option<usize>,
+    eyes: [Option<usize>; 2],
+}
+
+/// What the library keeps of a person's pose from one frame to the next, on their root.
+/// It comes with their [`PersonAnimation`] and goes with them.
+#[derive(Component, Clone, Debug, Default)]
+pub(crate) struct PoseMemory {
+    /// The look the head has turned to, following [`PersonAnimation::look`] over
+    /// [`HEAD_LOOK_SMOOTH`]; `None` until they are posed near.
+    head_look: Option<Vec2>,
+    /// Whether they were posed last time and have not been hidden since.
+    posed: bool,
+    /// The clip they were in when last posed; `None` at rest.
+    clip: Option<String>,
+    /// The pose they were last drawn in, before the feet and the hands, and the one
+    /// before it, `since` seconds apart.
+    last: anim::Pose,
+    before: anim::Pose,
+    gap: f32,
+    has_before: bool,
+    /// Seconds since they were last posed.
+    since: f32,
+    /// What is left of a change of clip made with no [`Leaving`].
+    blend: anim::InertialBlend,
+    stand: Option<Stand>,
+}
+
+/// How long the head takes to come round to a new look, seconds: the time constant it
+/// follows [`PersonAnimation::look`] by. The eyes go at once.
 const HEAD_LOOK_SMOOTH: f32 = 0.14;
 
+/// Over how many seconds a change of clip made with no [`Leaving`], a cut, is blended
+/// away from the pose the person was in.
+pub const CUT_BLEND: f32 = 0.3;
+
+/// A person's stand, read from their bones.
+fn stand_of(person: &AshlarPerson, bones: &Query<(&BoneRestPose, &mut Transform)>) -> Stand {
+    let mut stand = Stand::default();
+    for &bone in person.bone_entities.values() {
+        let Ok((rest, _)) = bones.get(bone) else {
+            continue;
+        };
+        if stand.pose.rotations.len() <= rest.index {
+            stand.pose.rotations.resize(rest.index + 1, Quat::IDENTITY);
+        }
+        stand.pose.rotations[rest.index] = rest.relaxed;
+        let index = Some(rest.index);
+        match rest.name {
+            "pelvis" => stand.pose.pelvis_offset = rest.relaxed_offset,
+            "spine_01" => stand.spine_01 = index,
+            "spine_03" => stand.spine_03 = index,
+            "neck_01" => stand.neck = index,
+            "head" => stand.head = index,
+            "eye_l" => stand.eyes[0] = index,
+            "eye_r" => stand.eyes[1] = index,
+            _ => {}
+        }
+    }
+    stand
+}
+
+/// Turns the bone at `index` of `pose` by `over`, after what it has.
+fn turn(pose: &mut anim::Pose, index: Option<usize>, over: Quat) {
+    if let Some(rotation) = index.and_then(|index| pose.rotations.get_mut(index)) {
+        *rotation *= over;
+    }
+}
+
+/// Where the ground under a foot at `at` is, for a person whose root is at height `y`:
+/// what `ground` answers, unless that is further from `y` than [`FOOT_GROUND`].
+fn foot_ground(ground: &dyn nav::WorldStage, at: Vec3, y: f32) -> (f32, Vec3) {
+    match ground.ground_3d(Vec3::new(at.x, y, at.z)) {
+        nav::GroundQuery::Sample(sample) if (sample.height - y).abs() <= FOOT_GROUND => {
+            (sample.height, sample.normal)
+        }
+        _ => (y, Vec3::Y),
+    }
+}
+
+/// The grip of a hand in character space: the point `grip` puts it at from `bone`, or the
+/// bone's own place with none.
+fn grip_point(rig: &anim::Rig, pose: &anim::Pose, bone: usize, grip: Vec3) -> Vec3 {
+    let frame = pose.world(rig, bone) * rig.bind_world_rotation(bone);
+    pose.position(rig, bone) + frame * grip
+}
+
+/// Bends the arm on `side` so the grip, `grip` from bone `bone`, goes `weight` of the way
+/// to `target`, in character space. The elbow stays on the side of the shoulder-to-wrist
+/// line the pose has it.
+fn reach(
+    rig: &anim::Rig,
+    pose: &mut anim::Pose,
+    side: anim::Side,
+    (bone, grip): (usize, Vec3),
+    target: Vec3,
+    weight: f32,
+) {
+    let arm = rig.arm(side);
+    let was = [pose.rotations[arm.upper], pose.rotations[arm.lower]];
+    let shoulder = pose.position(rig, arm.upper);
+    let elbow = pose.position(rig, arm.lower);
+    let wrist = pose.position(rig, arm.end);
+    let bend = (elbow - shoulder).reject_from(wrist - shoulder);
+    // The grip is off the wrist, and turns with the forearm: a few rounds put it there.
+    for _ in 0..3 {
+        let off = grip_point(rig, pose, bone, grip) - pose.position(rig, arm.end);
+        pose.reach_hand(rig, side, target - off, None, bend, 1.0);
+    }
+    if weight < 1.0 {
+        pose.rotations[arm.upper] = was[0].slerp(pose.rotations[arm.upper], weight);
+        pose.rotations[arm.lower] = was[1].slerp(pose.rotations[arm.lower], weight);
+    }
+}
+
+/// Poses every person who is drawn, from their clip or their stand, then holds their feet
+/// on the ground `G` gives, puts their hands where a [`PersonReach`] says, turns their head
+/// and eyes to their look, and moves their face's shapes.
+///
+/// - A change of clip with a [`Leaving`] is the driver's crossfade, eased. One without, a
+///   cut, is blended over [`CUT_BLEND`] from the pose the person was in, by
+///   [`anim::InertialBlend`], so a person is never drawn jumping from one pose to another.
+/// - The head follows the look over [`HEAD_LOOK_SMOOTH`]; the eyes turn at once, by what
+///   the head has not turned yet, so they rest on what is looked at.
+/// - Each person blinks on a clock of their own while their animation plays, every 3 to
+///   4.6 s, so a crowd does not blink together; with the clock held, as a still holds it,
+///   the blinks go by the animation's time.
+/// - A bone's transform is written only when it differs from what is there, and any
+///   difference at all is written, so a pose held still marks nothing as changed and slow
+///   motion never steps.
 #[allow(
     clippy::type_complexity,
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     clippy::needless_pass_by_value,
-    reason = "zero-allocation per-frame pose + eye-lead gaze + guarded morph evaluation"
+    reason = "a Bevy system's query is what it reads of a person; one pass over a person's \
+              bones and shapes"
 )]
-pub(crate) fn animate_people(
+pub(crate) fn animate_people<G: nav::WorldStage + Resource>(
     time: Res<Time>,
+    ground: Option<Res<G>>,
     mut commands: Commands,
     mut scratch: Local<AnimateScratch>,
     mut chars: Query<
         (
-            (Entity, &AshlarPerson, Option<&Transform>),
+            (Entity, Ref<AshlarPerson>, Option<&Transform>),
             (Option<&Visibility>, Has<Unposed>),
-            &mut PersonAnimation,
+            (&mut PersonAnimation, &mut PoseMemory),
             Option<&PersonClips>,
             Option<&InheritedVisibility>,
             Option<&Posed>,
             Option<&PersonLevel>,
             Option<&PersonFace>,
-            (Option<&PersonRig>, Option<&mut PersonFeet>),
+            (
+                Option<&PersonRig>,
+                Option<&mut PersonFeet>,
+                Option<&PersonReach>,
+            ),
         ),
         Without<BoneRestPose>,
     >,
+    sockets: Query<(&Transform, &ChildOf), Without<BoneRestPose>>,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
+    let ground = ground
+        .as_deref()
+        .map(|ground| ground as &dyn nav::WorldStage);
     scratch.blink_clock += dt;
     let look_alpha = if dt > 0.0 {
         1.0 - (-dt / HEAD_LOOK_SMOOTH).exp()
@@ -647,24 +920,37 @@ pub(crate) fn animate_people(
     for (
         (person, ch, root),
         (visibility, unposed),
-        mut anim,
+        (mut anim, mut memory),
         clips,
         shown,
         posed,
         level,
         face,
-        (rig, mut feet),
+        (rig, mut feet, reaching),
     ) in &mut chars
     {
         if anim.playing {
             anim.time += dt;
         }
+        memory.since += dt;
+        if ch.is_changed() {
+            memory.stand = None;
+            memory.posed = false;
+        }
+        // A person nobody can see keeps the pose they had: moving fifty bones marks
+        // fifty transforms and every skin under them as changed. So does one the levels
+        // leave out this frame, being far off or out of the camera's view. One hidden
+        // this frame is posed afresh the first frame they are drawn again.
         let hidden = visibility == Some(&Visibility::Hidden);
         let skipped =
             shown.is_some_and(|shown| !shown.get()) || posed.is_some_and(|posed| !posed.0);
         if hidden || (skipped && !unposed) {
             if hidden && !unposed {
                 commands.entity(person).try_insert(Unposed);
+            }
+            if hidden {
+                memory.posed = false;
+                memory.head_look = None;
             }
             if let Some(feet) = feet.as_mut() {
                 feet.lock.reset();
@@ -674,26 +960,30 @@ pub(crate) fn animate_people(
         if unposed {
             commands.entity(person).try_remove::<Unposed>();
         }
-
+        let step = memory.since;
+        memory.since = 0.0;
+        // Past street detail nobody sees a face: no look, no blink and no shapes, and the
+        // clip has the feet and the hands.
         let near = level.is_none_or(|level| *level == PersonLevel::Street);
         let t = anim.time;
         let breathe = (t * 1.35).sin();
 
-        // Smooth head gaze while eyes lead immediately toward `anim.look`.
         let head_look = if near {
-            let cur = scratch.smoothed_look.entry(person).or_insert(anim.look);
-            *cur = cur.lerp(anim.look, look_alpha);
-            *cur
+            let look = memory.head_look.get_or_insert(anim.look);
+            *look = look.lerp(anim.look, look_alpha);
+            *look
         } else {
+            memory.head_look = None;
             Vec2::ZERO
         };
-        // Residual gaze delta + 35% of total look goes to eyeballs so eyes lead the head turn!
         let eye_look = if near {
-            (anim.look - head_look) + head_look * 0.35
+            anim.look - head_look
         } else {
             Vec2::ZERO
         };
 
+        // A clip, when the person has the one asked for, is the whole pose, and the feet
+        // it has down are those of the clips it is made of.
         let clip = anim
             .clip
             .as_deref()
@@ -701,22 +991,91 @@ pub(crate) fn animate_people(
         let leaving = anim.leaving.as_ref().and_then(|leaving| {
             let old = clips?.0.get(&leaving.clip)?;
             let x = leaving.progress.clamp(0.0, 1.0);
+            // Eased, so the change neither starts nor ends with a jerk.
             Some((old, leaving.time, x * x * (3.0 - 2.0 * x)))
         });
 
         let s = &mut *scratch;
-        let has_pose = if let Some(clip) = clip {
+        if let Some(clip) = clip {
             clip.sample_into(t, &mut s.pose);
             if let Some((old, at, x)) = leaving {
                 old.sample_into(at, &mut s.old_pose);
                 s.old_pose.blend_into(&s.pose, x, &mut s.blended_pose);
                 s.pose.copy_from(&s.blended_pose);
             }
-            true
         } else {
-            false
-        };
+            // Standing at rest, with breath and a head that drifts.
+            let stand = memory.stand.get_or_insert_with(|| stand_of(&ch, &bones));
+            s.pose.copy_from(&stand.pose);
+            turn(
+                &mut s.pose,
+                stand.spine_01,
+                Quat::from_rotation_x(0.014 * breathe),
+            );
+            turn(
+                &mut s.pose,
+                stand.spine_03,
+                Quat::from_rotation_x(0.018 * breathe),
+            );
+            turn(
+                &mut s.pose,
+                stand.neck,
+                Quat::from_rotation_y(0.05 * (t * 0.55).sin()),
+            );
+            let micro_saccade = ((t * 2.7).sin() * (t * 1.13).cos()).powi(3) * 0.025;
+            turn(
+                &mut s.pose,
+                stand.head,
+                Quat::from_rotation_y(0.09 * (t * 0.55).sin() + micro_saccade)
+                    * Quat::from_rotation_x(0.025 * (t * 0.85).cos()),
+            );
+        }
 
+        // A cut is blended away from the pose last drawn; a crossfade the driver runs is
+        // not, nor is the first pose after they were hidden.
+        let name = clip.map(|clip| clip.name.as_str());
+        let faded = leaving.is_some_and(|(old, ..)| memory.clip.as_deref() == Some(&old.name));
+        if memory.posed && memory.clip.as_deref() != name && !faded {
+            let PoseMemory {
+                last,
+                before,
+                gap,
+                has_before,
+                blend,
+                ..
+            } = &mut *memory;
+            blend.transition(
+                last,
+                (*has_before).then_some(&*before),
+                *gap,
+                &s.pose,
+                CUT_BLEND,
+            );
+        }
+        if !memory.posed {
+            memory.blend = anim::InertialBlend::default();
+        }
+        memory.blend.apply(&mut s.pose, step);
+        if memory.clip.as_deref() != name {
+            memory.clip = name.map(ToOwned::to_owned);
+        }
+        {
+            let PoseMemory {
+                last,
+                before,
+                gap,
+                has_before,
+                posed: was_posed,
+                ..
+            } = &mut *memory;
+            std::mem::swap(last, before);
+            last.copy_from(&s.pose);
+            *has_before = *was_posed;
+            *gap = step;
+            *was_posed = true;
+        }
+
+        // Near, the feet that are down are held where they were put down, on the ground.
         let down = feet.as_deref().zip(clip).and_then(|(feet, clip)| {
             let now = feet.down(&clip.name, t)?;
             match leaving {
@@ -727,85 +1086,116 @@ pub(crate) fn animate_people(
                 None => Some(now),
             }
         });
+        match (rig.zip(root), feet.as_mut(), down) {
+            (Some((rig, root)), Some(feet), Some(down)) if near => {
+                let yaw = root.rotation.to_euler(EulerRot::YXZ).0;
+                let placed = (root.translation, yaw);
+                match ground {
+                    Some(ground) => {
+                        let y = root.translation.y;
+                        feet.lock
+                            .hold_on_ground(&rig.0, &mut s.pose, placed, down, dt, |at| {
+                                foot_ground(ground, at, y)
+                            });
+                    }
+                    None => feet.lock.hold(&rig.0, &mut s.pose, placed, down, dt),
+                }
+            }
+            (_, Some(feet), _) => feet.lock.reset(),
+            _ => {}
+        }
+
+        // Near, a hand a driver puts somewhere goes there.
+        if near
+            && let (Some(rig), Some(root), Some(reaching)) = (rig, root, reaching)
+            && s.pose.rotations.len() >= rig.0.len()
+        {
+            for side in anim::Side::BOTH {
+                let Some(hand) = reaching.hand(side).filter(|hand| hand.weight > 0.0) else {
+                    continue;
+                };
+                let socket = match side {
+                    anim::Side::Right => SocketId::HandGripR,
+                    anim::Side::Left => SocketId::HandGripL,
+                };
+                let grip = ch
+                    .socket_entities
+                    .get(&socket)
+                    .and_then(|socket| sockets.get(*socket).ok())
+                    .and_then(|(at, parent)| {
+                        let (bone, _) = bones.get(parent.parent()).ok()?;
+                        Some((bone.index, at.translation))
+                    })
+                    .filter(|(bone, _)| *bone < s.pose.rotations.len())
+                    .unwrap_or((rig.0.arm(side).end, Vec3::ZERO));
+                let target = root.rotation.inverse() * (hand.at - root.translation);
+                reach(
+                    &rig.0,
+                    &mut s.pose,
+                    side,
+                    grip,
+                    target,
+                    hand.weight.min(1.0),
+                );
+            }
+        }
 
         let mut lid_follow = anim::EyeLidFollow::default();
-        if has_pose {
-            match (rig.zip(root), feet.as_mut(), down) {
-                (Some((rig, root)), Some(feet), Some(down)) if near => {
-                    let yaw = root.rotation.to_euler(EulerRot::YXZ).0;
-                    feet.lock
-                        .hold(&rig.0, &mut scratch.pose, (root.translation, yaw), down, dt);
-                }
-                (_, Some(feet), _) => feet.lock.reset(),
-                _ => {}
+        if let Some(rig) = rig {
+            if near && eye_look != Vec2::ZERO {
+                lid_follow = rig
+                    .0
+                    .apply_eye_gaze(&mut s.pose, eye_look.x, eye_look.y, 0.0);
             }
-            if let Some(rig) = rig {
-                if near && eye_look.length_squared() > 1e-6 {
-                    lid_follow =
-                        rig.0
-                            .apply_eye_gaze(&mut scratch.pose, eye_look.x, eye_look.y, 0.0);
-                }
-                rig.0.apply_twist_bones(&mut scratch.pose);
+            rig.0.apply_twist_bones(&mut s.pose);
+        } else if near && eye_look != Vec2::ZERO {
+            // With no measured skeleton the eyes are turned by their names.
+            let eyes = memory
+                .stand
+                .get_or_insert_with(|| stand_of(&ch, &bones))
+                .eyes;
+            let over = Quat::from_rotation_y(eye_look.x.clamp(-0.55, 0.55))
+                * Quat::from_rotation_x(eye_look.y.clamp(-0.40, 0.40));
+            for eye in eyes {
+                turn(&mut s.pose, eye, over);
             }
-        } else if let Some(feet) = feet.as_mut() {
-            feet.lock.reset();
         }
 
         for &bone_ent in ch.bone_entities.values() {
             let Ok((rest, mut tf)) = bones.get_mut(bone_ent) else {
                 continue;
             };
-            let (rot, offset) = if has_pose {
-                (
-                    scratch
-                        .pose
-                        .rotations
-                        .get(rest.index)
-                        .copied()
-                        .unwrap_or(Quat::IDENTITY),
-                    if rest.name == "pelvis" {
-                        scratch.pose.pelvis_offset
-                    } else {
-                        Vec3::ZERO
-                    },
-                )
+            let rot = s
+                .pose
+                .rotations
+                .get(rest.index)
+                .copied()
+                .unwrap_or(Quat::IDENTITY);
+            let offset = if rest.name == "pelvis" {
+                s.pose.pelvis_offset
             } else {
-                let over = match rest.name {
-                    "spine_01" => Quat::from_rotation_x(0.014 * breathe),
-                    "spine_03" => Quat::from_rotation_x(0.018 * breathe),
-                    "neck_01" => Quat::from_rotation_y(0.05 * (t * 0.55).sin()),
-                    "head" => {
-                        let micro_saccade = ((t * 2.7).sin() * (t * 1.13).cos()).powi(3) * 0.025;
-                        Quat::from_rotation_y(0.09 * (t * 0.55).sin() + micro_saccade)
-                            * Quat::from_rotation_x(0.025 * (t * 0.85).cos())
-                    }
-                    "eye_l" | "eye_r" if near && eye_look.length_squared() > 1e-6 => {
-                        Quat::from_rotation_y(eye_look.x.clamp(-0.55, 0.55))
-                            * Quat::from_rotation_x(eye_look.y.clamp(-0.40, 0.40))
-                    }
-                    _ => Quat::IDENTITY,
-                };
-                (rest.relaxed * over, rest.relaxed_offset)
+                Vec3::ZERO
             };
+            // A look is turned in the parent's frame, which for a person upright is the
+            // world's: left about the vertical, down about the axis through the ears.
             let share = match rest.name {
                 "neck_01" => 0.4,
                 "head" => 0.6,
                 _ => 0.0,
             };
-            let look = if near && share > 0.0 && head_look.length_squared() > 1e-8 {
+            let look = if near && share > 0.0 && head_look != Vec2::ZERO {
                 Quat::from_rotation_y(head_look.x * share)
                     * Quat::from_rotation_x(head_look.y * share)
             } else {
                 Quat::IDENTITY
             };
-            let next_translation = rest.translation + offset;
-            let next_rotation = (look * rest.rotation * rot).normalize();
-            // Guard Transform writes so stationary bones don't trigger change detection / skin re-uploads.
-            if tf.translation.distance_squared(next_translation) > 1e-10 {
-                tf.translation = next_translation;
+            let translation = rest.translation + offset;
+            let rotation = (look * rest.rotation * rot).normalize();
+            if tf.translation != translation {
+                tf.translation = translation;
             }
-            if tf.rotation.dot(next_rotation).abs() < 0.999_999 {
-                tf.rotation = next_rotation;
+            if tf.rotation != rotation {
+                tf.rotation = rotation;
             }
         }
 
@@ -813,8 +1203,6 @@ pub(crate) fn animate_people(
             continue;
         }
 
-        // Per-entity desynchronized blink clock (period 3.0..4.6s, unique phase per entity)
-        // when playing, or deterministic at explicit `anim.time` when paused (for tests/captures).
         let blink_w = if anim.playing {
             let period = 3.0 + entity_unit_hash(person, 1) * 1.6;
             let offset = entity_unit_hash(person, 2) * period;
@@ -848,7 +1236,7 @@ pub(crate) fn animate_people(
         let blink_l = weight("eyeBlinkLeft");
         let blink_r = weight("eyeBlinkRight");
 
-        // Guard MeshMorphWeights writes so unchanged expressions don't trigger GPU buffer re-upload!
+        // A weight is written only when it moves, so a face held still uploads nothing.
         if let Ok(mut mmw) = mesh_morphs.get_mut(ch.body_entity)
             && let MeshMorphWeights::Value { weights } = mmw.bypass_change_detection()
         {
@@ -866,6 +1254,7 @@ pub(crate) fn animate_people(
             }
         }
 
+        // The teeth and the tongue drop with the jaw the skin's shapes open.
         for (part, names) in &ch.shaped_parts {
             if let Ok(mut mmw) = mesh_morphs.get_mut(*part)
                 && let MeshMorphWeights::Value { weights } = mmw.bypass_change_detection()
@@ -884,6 +1273,7 @@ pub(crate) fn animate_people(
             }
         }
 
+        // The lashes close with the lids.
         if let Some(lash_ent) = ch.eyelash_entity
             && let Ok(mut mmw) = mesh_morphs.get_mut(lash_ent)
             && let MeshMorphWeights::Value { weights } = mmw.bypass_change_detection()
@@ -986,7 +1376,7 @@ mod tests {
             ]),
         ));
         world
-            .run_system_once(animate_people)
+            .run_system_once(animate_people::<LevelGround>)
             .expect("the system runs");
         let MeshMorphWeights::Value { weights } =
             world.get::<MeshMorphWeights>(face).expect("weights")
@@ -1011,6 +1401,84 @@ mod tests {
             (weights[0] - 0.6).abs() < 1e-6 && weights[1].abs() < 1e-6,
             "the teeth's jaw opens with the skin's, and nothing else moves them: {weights:?}"
         );
+    }
+
+    #[test]
+    fn the_eyes_go_first_to_a_look_and_rest_on_it_once_the_head_has_turned() {
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        let bone = |world: &mut World, name: &'static str, index| {
+            world
+                .spawn((
+                    Transform::default(),
+                    BoneRestPose {
+                        name,
+                        translation: Vec3::ZERO,
+                        rotation: Quat::IDENTITY,
+                        index,
+                        relaxed: Quat::IDENTITY,
+                        relaxed_offset: Vec3::ZERO,
+                    },
+                ))
+                .id()
+        };
+        let head = bone(&mut world, "head", 0);
+        let eye = bone(&mut world, "eye_l", 1);
+        let person = world
+            .spawn((
+                Transform::default(),
+                AshlarPerson {
+                    bone_entities: [("head".to_owned(), head), ("eye_l".to_owned(), eye)]
+                        .into_iter()
+                        .collect(),
+                    socket_entities: BTreeMap::new(),
+                    body_entity: Entity::PLACEHOLDER,
+                    eyelash_entity: None,
+                    morph_names: Vec::new(),
+                    shaped_parts: Vec::new(),
+                },
+                PersonAnimation {
+                    playing: false,
+                    ..default()
+                },
+            ))
+            .id();
+        let frame = |world: &mut World| {
+            world
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+            world
+                .run_system_once(animate_people::<LevelGround>)
+                .expect("the system runs");
+        };
+        frame(&mut world);
+        let turned = |world: &World, bone| {
+            world
+                .get::<Transform>(bone)
+                .expect("a bone")
+                .rotation
+                .to_euler(EulerRot::YXZ)
+                .0
+        };
+        world
+            .get_mut::<PersonAnimation>(person)
+            .expect("animated")
+            .look = Vec2::new(0.5, 0.0);
+        frame(&mut world);
+        // The eyes are most of the way there at once, and the head has only begun.
+        assert!(turned(&world, eye) > 0.4, "{}", turned(&world, eye));
+        assert!(turned(&world, head) < 0.1, "{}", turned(&world, head));
+        for _ in 0..120 {
+            frame(&mut world);
+        }
+        // Once the head faces it, its 0.6 of the look and the neck's 0.4, the eyes look
+        // straight out of it: they rest on what is looked at, not past it.
+        assert!(
+            (turned(&world, head) - 0.3).abs() < 1e-3,
+            "{}",
+            turned(&world, head)
+        );
+        assert!(turned(&world, eye).abs() < 1e-3, "{}", turned(&world, eye));
     }
 
     #[test]

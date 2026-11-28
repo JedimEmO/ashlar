@@ -1,29 +1,26 @@
 [package]
 name = "ashlar-people-bake"
-description = "Pure Bevy-free offline cooker for ashlar's people: recipes to cooked .body/.head/.garment/.motion/.person and KTX2 maps."
+description = "Makes ashlar's people without Bevy: a recipe to the cooked files a game loads."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# Block compression encoders forwarded directly to `ashlar-material` (off by default for build speed).
+# `bc` adds `block_compressed`, which makes the BC7 and BC5 copy of a cooked person's
+# maps. Off by default for the encoder's sake, as in `ashlar-material`.
 [features]
 default = []
-bc = ["ashlar-material/bc"]
-astc = ["ashlar-material/astc"]
+bc = ["dep:ctt-intel-texture-compressor"]
 
 [dependencies]
-ashlar-material = { workspace = true, features = ["zstd"] }
+ashlar-material.workspace = true
 ashlar-people = { workspace = true, features = ["encode"] }
 ashlar-people-anim.workspace = true
 ashlar-people-skin.workspace = true
 ashlar-people-wardrobe.workspace = true
-blake3.workspace = true
+ctt-intel-texture-compressor = { workspace = true, optional = true }
 glam.workspace = true
 meshopt.workspace = true
-ron.workspace = true
-serde.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -1,18 +1,23 @@
 //! What a scene is played with: the people cast in it as they stand when it starts, and
-//! the game's 3D ground, navigation ways, and camera occlusion.
+//! the game's ground and ways.
 
 use std::collections::BTreeMap;
 
-use ashlar_people_nav::{End, GroundQuery, WorldStage};
 use glam::{Vec2, Vec3};
 
 /// What a stage says of the ground at a point.
+///
+/// A game that has no heights of its own and a game that has not loaded the ground at a
+/// point yet are two answers: somebody on level ground stands at the height they stood at,
+/// and somebody on ground not yet known is not shown at all, since any height a scene made
+/// up for them would be wrong.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Ground {
     /// The ground is this high, metres.
     At(f32),
-    /// The stage has no heights: the ground is level, and a person keeps their tracked height.
+    /// The stage has no heights: the ground is level, and a person stands at the height
+    /// they stood at, or the height their mark gives.
     Level,
     /// The ground here is not known yet. Nobody is shown standing on it until it is.
     Unknown,
@@ -31,27 +36,20 @@ impl Ground {
     }
 }
 
-impl From<GroundQuery> for Ground {
-    fn from(query: GroundQuery) -> Self {
-        match query {
-            GroundQuery::Sample(sample) => Self::At(sample.height),
-            GroundQuery::Level => Self::Level,
-            GroundQuery::Unknown | _ => Self::Unknown,
-        }
-    }
-}
-
-/// The game's world, as a scene asks it: how high the ground is, the way from one point
-/// to another, and optional camera occlusion raycasts.
+/// The game's world, as a scene asks it: how high the ground is, and the way from one
+/// point to another.
+///
+/// Both have defaults, level ground at the height a person stood at and a straight line,
+/// so a game with nothing better implements neither.
 pub trait Stage {
-    /// Planar ground at world `[x, z]`: its height, level, or not known yet.
+    /// The ground at world `[x, z]`: its height, level, or not known yet.
     fn ground(&self, at: Vec2) -> Ground {
         let _ = at;
         Ground::Level
     }
 
-    /// 3D floor-aware ground at `at` (using `at.y` to disambiguate stacked storeys).
-    /// Defaults to [`ground`](Self::ground).
+    /// The ground under `at`, where `at.y` says which of several stacked floors is meant.
+    /// [`ground`](Self::ground) by default.
     fn ground_3d(&self, at: Vec3) -> Ground {
         self.ground(Vec2::new(at.x, at.z))
     }
@@ -61,8 +59,8 @@ pub trait Stage {
         vec![from, to]
     }
 
-    /// 3D points a walk from `from` to `to` goes through. Defaults to lifting [`path`](Self::path)
-    /// linearly between `from.y` and `to.y`.
+    /// The points a walk from `from` to `to` goes through, with heights. By default the
+    /// points of [`path`](Self::path), rising evenly along it from `from.y` to `to.y`.
     fn path_3d(&self, from: Vec3, to: Vec3) -> Vec<Vec3> {
         let pts = self.path(Vec2::new(from.x, from.z), Vec2::new(to.x, to.z));
         if pts.len() <= 1 {
@@ -83,51 +81,13 @@ pub trait Stage {
             })
             .collect()
     }
-
-    /// Optional camera line-of-sight occlusion raycast from `target` (`from`) to camera
-    /// `eye` (`to`). Returns `Some(t)` with `t in (0.0..1.0)` at the closest blocking wall,
-    /// or `None` when clear.
-    fn raycast_occlusion(&self, from: Vec3, to: Vec3) -> Option<f32> {
-        let _ = (from, to);
-        None
-    }
 }
 
-/// A stage with level ground, straight ways, and no occluders.
+/// A stage with level ground and straight ways.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenStage;
 
 impl Stage for OpenStage {}
-
-/// Adapter bridging any [`WorldStage`] from `ashlar-people-nav` directly into [`Stage`].
-pub struct WorldStageAdapter<'a, W: WorldStage + ?Sized>(pub &'a W);
-
-impl<W: WorldStage + ?Sized> Stage for WorldStageAdapter<'_, W> {
-    fn ground(&self, at: Vec2) -> Ground {
-        Ground::from(self.0.ground_3d(Vec3::new(at.x, 0.0, at.y)))
-    }
-
-    fn ground_3d(&self, at: Vec3) -> Ground {
-        Ground::from(self.0.ground_3d(at))
-    }
-
-    fn path(&self, from: Vec2, to: Vec2) -> Vec<Vec2> {
-        self.0
-            .path_3d(End::at(from), End::at(to), 0.0)
-            .points()
-            .to_vec()
-    }
-
-    fn path_3d(&self, from: Vec3, to: Vec3) -> Vec<Vec3> {
-        self.0
-            .path_3d(End::at_3d(from), End::at_3d(to), 0.0)
-            .points_3d()
-    }
-
-    fn raycast_occlusion(&self, from: Vec3, to: Vec3) -> Option<f32> {
-        self.0.raycast_occlusion(from, to)
-    }
-}
 
 /// What a body is doing, in the terms of `ashlar-people-bevy`'s `Motion`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -173,11 +133,13 @@ pub struct Start {
     pub seen: bool,
     /// What their body is doing.
     pub motion: Motion,
-    /// What they look at, if anything.
+    /// What they look at, if anything: the point, and the distances the look comes on
+    /// over.
     pub look: Option<Gaze>,
 }
 
-/// A look: a point and the distances over which the head turns to it.
+/// A look: a point and the distances over which the head turns to it, as
+/// `ashlar-people-bevy`'s `LookAt`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gaze {
     /// The point.
@@ -209,6 +171,7 @@ pub struct Actor {
     pub gait: Option<String>,
     /// Every clip they have, by name.
     pub clips: BTreeMap<String, ClipFacts>,
-    /// How high their eyes are above their feet, metres.
+    /// How high their eyes are above their feet, metres: what a look at them and a shot
+    /// of them aim at. [`EYES`](crate::EYES) is near enough for a grown person.
     pub eyes: f32,
 }

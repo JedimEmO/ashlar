@@ -168,6 +168,7 @@ fn body() -> CookedBody {
             rotations: vec![[0.0, 0.0, 0.0, 1.0]; 4],
             pelvis_offsets: vec![[0.0; 3]; 2],
             travel: Vec::new(),
+            contacts: Vec::new(),
         }],
         distant: vec![
             far(Shown::Uncovered(rest), true, 0.0, 0, 0.5),
@@ -1097,6 +1098,24 @@ fn a_person_comes_when_near_goes_when_far_and_holds_nothing_while_away() {
     run_until(&mut app, |world| {
         spawned(world, &[person]) && shown(&parts(world, person), "hat_piece") == 1
     });
+
+    // A close-up head a scene put on them is the scene's to take off: it stays on their
+    // root while they are away.
+    let close = server_of(&app).load::<HeadAsset>("people/night-watch.head");
+    app.world_mut()
+        .entity_mut(person)
+        .insert(CloseUp(close.clone()));
+    for _ in 0..10 {
+        app.update();
+    }
+    move_to(&mut app, person, 120.0);
+    run_until(&mut app, |world| {
+        world.get::<PersonSpawned>(person).is_none()
+    });
+    assert_eq!(
+        app.world().get::<CloseUp>(person).map(|close| close.0.id()),
+        Some(close.id())
+    );
     let _ = std::fs::remove_dir_all(assets);
 }
 

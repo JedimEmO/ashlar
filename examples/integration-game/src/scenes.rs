@@ -1,4 +1,5 @@
-//! Staged scenes in the settlement: the watch changing at the bridge at dusk.
+//! Staged scenes: the watch changing at the settlement's bridge at dusk, and on the
+//! station's bridge at the evening handover.
 //!
 //! The content step copies each scene's script from the repository under `scenes/`.
 //! `ashlar-people-scene-bevy` plays it on the residents cast in it, who are taken out of
@@ -6,9 +7,10 @@
 //! residents play which roles, when a scene is played, where the ground is for it, and
 //! shows its lines at the foot of the screen.
 //!
-//! `G` plays the watch's scene, and `Enter` skips a scene that plays. It plays by itself
-//! once a day as the clock passes 17:36, when the clock is running and nothing is taking
-//! stills. `--scene watch` plays it as the game starts, and with `--scene-at SECONDS`
+//! `G` plays the place's scene, and `Enter` skips a scene that plays. Each plays by itself
+//! once a day as the clock passes its hour, 17:36 in the settlement and 18:00 on the
+//! station, when the clock is running and nothing is taking stills. `--scene watch` or
+//! `--scene bridge-watch` plays one as the game starts, and with `--scene-at SECONDS`
 //! holds it at that time for a still; `--no-close-ups` plays it with everybody's own head.
 
 use std::collections::BTreeMap;
@@ -32,7 +34,7 @@ use crate::{
 pub struct Staging {
     /// What `--scene` calls it.
     pub name: &'static str,
-    /// Which world place this scene belongs to.
+    /// The place it plays in.
     pub place: Place,
     /// Its script, under the game's assets.
     pub file: &'static str,
@@ -45,7 +47,8 @@ pub struct Staging {
     pub stand: [f32; 2],
 }
 
-/// The game's scenes (settlement watch handover + orbital station bridge handover).
+/// The game's scenes: the change of the watch in the settlement, and on the station's
+/// bridge. Each plays at its hour in its own place, or when `G` is pressed there.
 pub const SCENES: [Staging; 2] = [
     Staging {
         name: "watch",
@@ -69,7 +72,8 @@ pub const SCENES: [Staging; 2] = [
             ("night", "night-officer", "Night Officer"),
             ("engineer", "engineer", "Engineer"),
         ],
-        stand: [27.0, 0.0],
+        // In the works' corridor, west of the bridge's doorway and off the line through it.
+        stand: [26.5, -0.7],
     },
 ];
 
@@ -79,7 +83,7 @@ pub fn staging(name: &str) -> Option<&'static Staging> {
     SCENES.iter().find(|staging| staging.name == name)
 }
 
-/// Default staged scene for `place`.
+/// The scene that plays in `place` at its hour, or when `G` is pressed.
 #[must_use]
 pub fn default_staging(place: Place) -> Option<&'static Staging> {
     SCENES.iter().find(|staging| staging.place == place)

@@ -13,7 +13,9 @@ import bevy_pbr::render::pbr_functions::visibility_range_dither;
 struct ClothUniform {
     // x = sheen strength (0..1), yzw = unused
     params: vec4<f32>,
-    // xyz = room bounce (`AshlarInteriorLight`), linear cd/m², w = unused
+    // xyz = the light that has gone round the room the person stands in, as the walls
+    // round them receive it, in linear cd/m²: on the diffuse albedo, under the same
+    // occlusion. Zero adds nothing. w = unused.
     indoor: vec4<f32>,
 }
 
@@ -37,7 +39,8 @@ fn fragment(
         lit.a,
     );
 
-    // Grazing fibre sheen driven by recovered surface irradiance.
+    // The sheen is as bright as the light on the cloth, which is recovered from the
+    // lit colour. A fold in shadow therefore has no sheen, and no light is singled out.
     let base = pbr_input.material.base_color.rgb;
     let irradiance = min(lit.rgb / max(base, vec3<f32>(0.03)), vec3<f32>(6.0));
     let ndv = clamp(dot(normalize(pbr_input.N), normalize(pbr_input.V)), 0.0, 1.0);

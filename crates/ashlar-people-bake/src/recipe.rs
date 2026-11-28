@@ -1,0 +1,838 @@
+//! What each part of a person is drawn with: its mesh, its maps and its material.
+//!
+//! This is the one place the look of a person is written down. The cook cuts what it
+//! builds into files, and the studio's live preview spawns it as it is
+//! ([`PeopleWorkshop::drawn_whole`]), so the look-dev a studio shows is the person a game
+//! loads.
+
+use ashlar_people::{
+    BakedMesh, MaterialBinding,
+    cooked::{
+        CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
+        CookedMorph, CookedPart, CookedStandard, MaterialKind, PartRole, Shown,
+    },
+};
+use ashlar_people_skin::{
+    HairStyle, IRIS_RADIUS_UV, PortraitMeshes, SkinBakeOptions, generate_beard_card_planes,
+    generate_beard_texture, generate_eye_planes, generate_eyebrow_texture,
+    generate_eyelash_texture, generate_hair_card_planes, generate_hair_textures,
+    generate_skin_planes_cached,
+};
+use ashlar_people_wardrobe::{EquippedCharacter, FittedAttachment};
+use glam::Vec3;
+
+use crate::{
+    CookError, PeopleWorkshop,
+    maps::{
+        CUTOUT_ALPHA, TextureRole, TextureWrap, card_planes_to_cooked, planes_to_cooked_pbr,
+        planes_to_cooked_pbr_at, rgba_to_cooked, srgb_channel_to_linear,
+    },
+};
+
+/// Share of the light outside that reaches the front of the teeth.
+const MOUTH_INTERIOR_LIGHT: f32 = 0.5;
+/// How far into the mouth light falls off, in metres.
+const MOUTH_DEPTH_M: f32 = 0.012;
+/// Deep mouth tint relative to the light outside.
+const MOUTH_WALLS: [f32; 3] = [1.0, 0.6, 0.55];
+
+/// The side of the maps of a rigid attachment, a weapon or a shield.
+const ATTACHMENT_MAPS: u32 = 256;
+
+/// Whether a mesh's triangles may be reordered for the vertex cache.
+///
+/// A part drawn with blending or hashed alpha in layers over itself (the brows, the
+/// lashes, the beard's shell, the cards) is drawn in the order it was authored in, which
+/// puts its inner layers first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// Reorder for the post-transform vertex cache.
+    Cache,
+    /// Keep the authored triangle order.
+    Authored,
+}
+
+impl PeopleWorkshop {
+    /// The whole of `equipped` as one drawn set, for a live preview: the skin uncut with
+    /// all its shapes, the face's parts, the hair `hair` cut as the wardrobe clips it,
+    /// every garment and every rigid attachment. Simulated cloth is in it as skinned
+    /// meshes; a preview that simulates it replaces those by name.
+    ///
+    /// The parts are named and drawn as the cooked files' are, from the same code.
+    ///
+    /// # Errors
+    ///
+    /// [`CookError::Part`] for a garment whose material does not bake.
+    pub fn drawn_whole(
+        &self,
+        equipped: &EquippedCharacter,
+        hair: HairStyle,
+    ) -> Result<CookedDrawn, CookError> {
+        let mut drawn = CookedDrawn::default();
+        self.push_body_skin(&mut drawn, equipped, true, hair == HairStyle::Bald);
+        self.push_mouth_aux(&mut drawn, equipped);
+        let portrait = PortraitMeshes::build(
+            &equipped.character,
+            &self.pack.mesh,
+            hair,
+            equipped.hair_clip_mode,
+        );
+        self.push_portrait_parts(&mut drawn, equipped, &portrait);
+        let mut baked = Baked::new();
+        self.push_equipment(&mut drawn, &mut baked, equipped)?;
+        for attachment in &equipped.rigid_attachments {
+            self.push_attachment(&mut drawn, &mut baked, attachment)?;
+        }
+        Ok(drawn)
+    }
+
+    pub(crate) fn push_body_skin(
+        &self,
+        drawn: &mut CookedDrawn,
+        equipped: &EquippedCharacter,
+        bake_maps: bool,
+        bald: bool,
+    ) {
+        let spec = &equipped.character.spec;
+        let look = &spec.appearance;
+        // The skin keeps its triangle order until it is cut into pieces by region, which
+        // reads `body_regions` triangle by triangle; each piece is reordered after.
+        let mesh_i = push_mesh(drawn, &equipped.character.body_mesh, None, Order::Authored);
+        let mut base = if bake_maps {
+            let planes = generate_skin_planes_cached(
+                &self.skin_cache,
+                look,
+                equipped.character.eyes,
+                &SkinBakeOptions {
+                    age_years: spec.phenotype.age,
+                    bald,
+                    detail_layers: Vec::new(),
+                    threads: self.threads,
+                },
+                spec.seed,
+            );
+            let (albedo, normal, orm) = planes_to_cooked_pbr(&planes, TextureWrap::CLAMP);
+            let alb_i = push_image(drawn, albedo);
+            let norm_i = push_image(drawn, normal);
+            let orm_i = push_image(drawn, orm);
+            CookedStandard {
+                base_color: [1.0; 4],
+                base_color_texture: Some(alb_i),
+                normal_map_texture: Some(norm_i),
+                metallic_roughness_texture: Some(orm_i),
+                occlusion_texture: Some(orm_i),
+                metallic: 0.0,
+                perceptual_roughness: 1.0,
+                ior: 1.4,
+                ..standard_default()
+            }
+        } else {
+            fallback_standard(&equipped.character.body_mesh.material)
+        };
+        base.reflectance = 0.36;
+        base.clearcoat = 0.11;
+        base.clearcoat_perceptual_roughness = 0.38;
+        base.diffuse_transmission = 0.18;
+        base.thickness = 0.012;
+        let mat_i = push_material(
+            drawn,
+            CookedMaterial {
+                kind: MaterialKind::Skin {
+                    params: [look.melanin, 0.8, 0.6, 1.0],
+                },
+                base,
+            },
+        );
+        drawn.parts.push(CookedPart {
+            name: "human_body".into(),
+            mesh: mesh_i,
+            material: mat_i,
+            attach: CookedAttach::Skin,
+            casts_shadows: self.part_casts_shadows("human_body", true),
+            visible_to: None,
+            morph_weights: count16(equipped.character.body_mesh.morph_targets.len()),
+            role: PartRole::Body,
+            shown: Shown::Always,
+        });
+    }
+
+    pub(crate) fn push_mouth_aux(&self, drawn: &mut CookedDrawn, equipped: &EquippedCharacter) {
+        let mouth_front = equipped
+            .character
+            .aux_meshes
+            .iter()
+            .flat_map(|aux| &aux.positions)
+            .map(|p| p.z)
+            .fold(f32::NEG_INFINITY, f32::max);
+        for aux in &equipped.character.aux_meshes {
+            if aux.positions.is_empty() || aux.indices.is_empty() {
+                continue;
+            }
+            let colors = mouth_shade(aux, mouth_front);
+            let mesh_i = push_mesh(drawn, aux, Some(colors), Order::Cache);
+            let mut base = fallback_standard(&aux.material);
+            base.base_color = [
+                base.base_color[0] * MOUTH_INTERIOR_LIGHT,
+                base.base_color[1] * MOUTH_INTERIOR_LIGHT,
+                base.base_color[2] * MOUTH_INTERIOR_LIGHT,
+                1.0,
+            ];
+            base.clearcoat = 0.0;
+            base.reflectance = 0.15;
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Standard,
+                    base,
+                },
+            );
+            drawn.parts.push(CookedPart {
+                name: aux.name.clone(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: self.part_casts_shadows(&aux.name, true),
+                visible_to: None,
+                morph_weights: count16(aux.morph_targets.len()),
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+    }
+
+    /// The eyes, lashes, tear line, brows, hair and beard of `portrait`; answers the
+    /// materials of the hair's shell and of its cards, for the other cuts of the hair to
+    /// be drawn in.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one block a part of the face, each its mesh, maps and material"
+    )]
+    pub(crate) fn push_portrait_parts(
+        &self,
+        drawn: &mut CookedDrawn,
+        equipped: &EquippedCharacter,
+        portrait: &PortraitMeshes,
+    ) -> (Option<u32>, Option<u32>) {
+        let look = &equipped.character.spec.appearance;
+        let detail = self.detail;
+
+        if let Some(eye_mesh) = &portrait.eyes {
+            let planes = generate_eye_planes(look, detail.eye);
+            let (map, _, _) = planes_to_cooked_pbr(&planes, TextureWrap::CLAMP);
+            let tex_i = push_image(drawn, map);
+            let mesh_i = push_mesh(drawn, eye_mesh, None, Order::Cache);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Eye {
+                        params: [0.009, IRIS_RADIUS_UV, 0.0, 0.0],
+                    },
+                    base: CookedStandard {
+                        base_color: [1.0; 4],
+                        base_color_texture: Some(tex_i),
+                        metallic: 0.0,
+                        perceptual_roughness: 0.04,
+                        ior: 1.336,
+                        clearcoat: 1.0,
+                        clearcoat_perceptual_roughness: 0.015,
+                        ..standard_default()
+                    },
+                },
+            );
+            drawn.parts.push(CookedPart {
+                name: "human_eyes".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: self.part_casts_shadows("human_eyes", true),
+                visible_to: None,
+                morph_weights: 0,
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+
+        if let Some(lash_mesh) = &portrait.lashes {
+            let map = generate_eyelash_texture(look, detail.hair);
+            let tex_i = push_image(
+                drawn,
+                rgba_to_cooked(&map, TextureRole::Cutout, TextureWrap::CLAMP),
+            );
+            let mesh_i = push_mesh(drawn, lash_mesh, None, Order::Authored);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Standard,
+                    base: CookedStandard {
+                        base_color: [1.0; 4],
+                        base_color_texture: Some(tex_i),
+                        alpha: CookedAlpha::Mask(CUTOUT_ALPHA),
+                        double_sided: true,
+                        cull: 0,
+                        metallic: 0.0,
+                        perceptual_roughness: 0.58,
+                        ..standard_default()
+                    },
+                },
+            );
+            drawn.parts.push(CookedPart {
+                name: "human_eyelashes".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: false,
+                visible_to: None,
+                morph_weights: count16(lash_mesh.morph_targets.len()),
+                role: PartRole::Lashes,
+                shown: Shown::Always,
+            });
+        }
+
+        if let Some(tear_mesh) = &portrait.tears {
+            let mesh_i = push_mesh(drawn, tear_mesh, None, Order::Authored);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Standard,
+                    base: CookedStandard {
+                        base_color: srgba_to_linear(0.62, 0.28, 0.29, 0.65),
+                        alpha: CookedAlpha::Blend,
+                        metallic: 0.0,
+                        perceptual_roughness: 0.03,
+                        ior: 1.336,
+                        clearcoat: 1.0,
+                        clearcoat_perceptual_roughness: 0.015,
+                        ..standard_default()
+                    },
+                },
+            );
+            drawn.parts.push(CookedPart {
+                name: "human_tear_meniscus".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: false,
+                visible_to: None,
+                morph_weights: 0,
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+
+        {
+            let map = generate_eyebrow_texture(look, detail.hair);
+            let tex_i = push_image(
+                drawn,
+                rgba_to_cooked(&map, TextureRole::Color, TextureWrap::CLAMP),
+            );
+            let mesh_i = push_mesh(drawn, &portrait.brows, None, Order::Authored);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Standard,
+                    base: CookedStandard {
+                        base_color: [1.0; 4],
+                        base_color_texture: Some(tex_i),
+                        alpha: CookedAlpha::Blend,
+                        double_sided: true,
+                        cull: 0,
+                        metallic: 0.0,
+                        perceptual_roughness: 0.62,
+                        depth_bias: 2.0,
+                        ..standard_default()
+                    },
+                },
+            );
+            drawn.parts.push(CookedPart {
+                name: "human_eyebrows".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: false,
+                visible_to: None,
+                morph_weights: count16(portrait.brows.morph_targets.len()),
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+
+        // The hair's pigment, and the specular tint it gives the highlight. The cards'
+        // edges dissolve with hashed alpha (the tint's fourth channel).
+        let raw_hair =
+            Vec3::from_array(look.hair_color).clamp(Vec3::splat(0.02), Vec3::splat(0.95));
+        let hair_lin = Vec3::new(
+            raw_hair.x.powf(2.15),
+            raw_hair.y.powf(2.15),
+            raw_hair.z.powf(2.15),
+        );
+        let tinted = (hair_lin * 3.0 + Vec3::splat(0.25)).min(Vec3::ONE);
+        let hair_spec = [tinted.x, tinted.y, tinted.z, 1.0];
+        let soft_edges = 1.0_f32;
+        let hair_tint = [hair_lin.x, hair_lin.y, hair_lin.z, soft_edges];
+
+        let mut hair_mat_idx = None;
+        if let Some(hair_mesh) = &portrait.hair {
+            let maps = generate_hair_textures(look, detail.hair);
+            let alb_i = push_image(
+                drawn,
+                rgba_to_cooked(&maps.albedo, TextureRole::Color, TextureWrap::REPEAT_U),
+            );
+            let norm_i = push_image(
+                drawn,
+                rgba_to_cooked(&maps.normal, TextureRole::Normal, TextureWrap::REPEAT_U),
+            );
+            let mesh_i = push_mesh(drawn, hair_mesh, None, Order::Cache);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Hair {
+                        params: [0.8, 0.5, 0.5, 0.4],
+                        tint: hair_tint,
+                    },
+                    base: CookedStandard {
+                        base_color: [1.0; 4],
+                        base_color_texture: Some(alb_i),
+                        normal_map_texture: Some(norm_i),
+                        metallic: 0.0,
+                        perceptual_roughness: 0.5,
+                        reflectance: 0.4,
+                        specular_tint: hair_spec,
+                        anisotropy_strength: 0.8,
+                        ..standard_default()
+                    },
+                },
+            );
+            hair_mat_idx = Some(mat_i);
+            drawn.parts.push(CookedPart {
+                name: "human_hair".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: self.part_casts_shadows("human_hair", true),
+                visible_to: None,
+                morph_weights: 0,
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+
+        let mut hair_cards_mat_idx = None;
+        if let Some(cards_mesh) = &portrait.hair_cards {
+            let planes = generate_hair_card_planes(look, detail.cards);
+            let (alb, norm) = card_planes_to_cooked(&planes, TextureWrap::CLAMP);
+            let alb_i = push_image(drawn, alb);
+            let norm_i = push_image(drawn, norm);
+            let mesh_i = push_mesh(drawn, cards_mesh, None, Order::Authored);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Hair {
+                        params: [0.85, 0.7, 0.45, 0.8],
+                        tint: hair_tint,
+                    },
+                    base: CookedStandard {
+                        base_color: [1.0; 4],
+                        base_color_texture: Some(alb_i),
+                        normal_map_texture: Some(norm_i),
+                        alpha: CookedAlpha::Mask(CUTOUT_ALPHA),
+                        double_sided: true,
+                        cull: 0,
+                        metallic: 0.0,
+                        perceptual_roughness: 0.58,
+                        reflectance: 0.4,
+                        specular_tint: hair_spec,
+                        anisotropy_strength: 0.85,
+                        ..standard_default()
+                    },
+                },
+            );
+            hair_cards_mat_idx = Some(mat_i);
+            drawn.parts.push(CookedPart {
+                name: "human_hair_cards".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: self.part_casts_shadows("human_hair_cards", true),
+                visible_to: None,
+                morph_weights: 0,
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+
+        if let Some(beard_mesh) = &portrait.beard {
+            let maps = generate_beard_texture(look, detail.hair);
+            let alb_i = push_image(
+                drawn,
+                rgba_to_cooked(&maps.albedo, TextureRole::Color, TextureWrap::REPEAT_U),
+            );
+            let norm_i = push_image(
+                drawn,
+                rgba_to_cooked(&maps.normal, TextureRole::Normal, TextureWrap::REPEAT_U),
+            );
+            let mesh_i = push_mesh(drawn, beard_mesh, None, Order::Authored);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Hair {
+                        params: [0.5, 0.4, 0.3, 0.2],
+                        tint: hair_tint,
+                    },
+                    base: CookedStandard {
+                        base_color: [1.0; 4],
+                        base_color_texture: Some(alb_i),
+                        normal_map_texture: Some(norm_i),
+                        alpha: CookedAlpha::Blend,
+                        metallic: 0.0,
+                        perceptual_roughness: 0.72,
+                        reflectance: 0.3,
+                        specular_tint: hair_spec,
+                        anisotropy_strength: 0.5,
+                        ..standard_default()
+                    },
+                },
+            );
+            drawn.parts.push(CookedPart {
+                name: "human_beard".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: self.part_casts_shadows("human_beard", true),
+                visible_to: None,
+                morph_weights: count16(beard_mesh.morph_targets.len()),
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+
+        if let Some(cards_mesh) = &portrait.beard_cards {
+            let planes = generate_beard_card_planes(look, detail.cards);
+            let (alb, norm) = card_planes_to_cooked(&planes, TextureWrap::CLAMP);
+            let alb_i = push_image(drawn, alb);
+            let norm_i = push_image(drawn, norm);
+            let mesh_i = push_mesh(drawn, cards_mesh, None, Order::Authored);
+            let mat_i = push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Hair {
+                        params: [0.6, 0.6, 0.3, 0.4],
+                        tint: hair_tint,
+                    },
+                    base: CookedStandard {
+                        base_color: [1.0, 1.0, 1.0, 0.6],
+                        base_color_texture: Some(alb_i),
+                        normal_map_texture: Some(norm_i),
+                        alpha: CookedAlpha::Mask(CUTOUT_ALPHA),
+                        double_sided: true,
+                        cull: 0,
+                        metallic: 0.0,
+                        perceptual_roughness: 0.74,
+                        reflectance: 0.3,
+                        specular_tint: hair_spec,
+                        anisotropy_strength: 0.6,
+                        ..standard_default()
+                    },
+                },
+            );
+            drawn.parts.push(CookedPart {
+                name: "human_beard_cards".into(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: false,
+                visible_to: None,
+                morph_weights: count16(cards_mesh.morph_targets.len()),
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+
+        (hair_mat_idx, hair_cards_mat_idx)
+    }
+
+    /// Every skinned garment piece of `equipped`, each material baked once.
+    pub(crate) fn push_equipment(
+        &self,
+        drawn: &mut CookedDrawn,
+        baked: &mut Baked,
+        equipped: &EquippedCharacter,
+    ) -> Result<(), CookError> {
+        let size = self.garment_maps();
+        for piece in &equipped.skinned_equipment {
+            if piece.positions.is_empty() || piece.indices.is_empty() {
+                continue;
+            }
+            let mesh_i = push_mesh(drawn, piece, None, Order::Cache);
+            let mat_i = self.push_garment_material(drawn, baked, &piece.material, size)?;
+            drawn.parts.push(CookedPart {
+                name: piece.name.clone(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: self.part_casts_shadows(&piece.name, true),
+                visible_to: None,
+                morph_weights: count16(piece.morph_targets.len()),
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+        Ok(())
+    }
+
+    /// A rigid attachment, hung from its bone.
+    fn push_attachment(
+        &self,
+        drawn: &mut CookedDrawn,
+        baked: &mut Baked,
+        attachment: &FittedAttachment,
+    ) -> Result<(), CookError> {
+        let mesh = CookedMesh {
+            positions: attachment.positions.iter().map(Vec3::to_array).collect(),
+            normals: attachment.normals.iter().map(Vec3::to_array).collect(),
+            tangents: attachment
+                .tangents
+                .iter()
+                .map(glam::Vec4::to_array)
+                .collect(),
+            uvs: attachment.uvs.iter().map(glam::Vec2::to_array).collect(),
+            colors: Vec::new(),
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
+            indices: attachment.indices.clone(),
+            morphs: Vec::new(),
+        };
+        let mesh_i = u32::try_from(drawn.meshes.len()).unwrap_or(u32::MAX);
+        drawn.meshes.push(mesh);
+        let mat_i =
+            self.push_garment_material(drawn, baked, &attachment.material, ATTACHMENT_MAPS)?;
+        drawn.parts.push(CookedPart {
+            name: attachment.name.clone(),
+            mesh: mesh_i,
+            material: mat_i,
+            attach: CookedAttach::Bone {
+                bone: attachment.parent_bone,
+                translation: attachment.bone_local_translation.to_array(),
+                rotation: attachment.bone_local_rotation.to_array(),
+                scale: [1.0; 3],
+            },
+            casts_shadows: self.part_casts_shadows(&attachment.name, true),
+            visible_to: None,
+            morph_weights: 0,
+            role: PartRole::Other,
+            shown: Shown::Always,
+        });
+        Ok(())
+    }
+
+    /// The side of a garment's maps at this detail.
+    const fn garment_maps(&self) -> u32 {
+        match self.detail.garments {
+            0 => 1024,
+            size => size,
+        }
+    }
+
+    /// The material of `binding` at `size`, baked from its graph the first time it is
+    /// asked for in `drawn` and found there after.
+    fn push_garment_material(
+        &self,
+        drawn: &mut CookedDrawn,
+        baked: &mut Baked,
+        binding: &MaterialBinding,
+        size: u32,
+    ) -> Result<u32, CookError> {
+        if let Some((_, _, index)) = baked
+            .iter()
+            .find(|(known, side, _)| known == binding && *side == size)
+        {
+            return Ok(*index);
+        }
+        let (planes, sheen) = self
+            .fabrics
+            .synthesize_planes(binding, size, self.threads)
+            .map_err(|err| CookError::Part {
+                part: binding.material.clone(),
+                why: err.to_string(),
+            })?;
+        let wrap = TextureWrap {
+            repeat_u: true,
+            repeat_v: binding.repeats_v(),
+        };
+        let (albedo, normal, orm) = planes_to_cooked_pbr_at(&planes, size, wrap);
+        let alb_i = push_image(drawn, albedo);
+        let norm_i = push_image(drawn, normal);
+        let orm_i = push_image(drawn, orm);
+        let double_sided = binding.is_double_sided();
+        let base = CookedStandard {
+            base_color: [1.0; 4],
+            base_color_texture: Some(alb_i),
+            normal_map_texture: Some(norm_i),
+            metallic_roughness_texture: Some(orm_i),
+            occlusion_texture: Some(orm_i),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
+            double_sided,
+            cull: if double_sided { 0 } else { 2 },
+            uv_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            ..fallback_standard(binding)
+        };
+        let kind = if sheen > 0.05 {
+            MaterialKind::Cloth {
+                params: [sheen, 0.0, 0.0, 0.0],
+            }
+        } else {
+            MaterialKind::Standard
+        };
+        let index = push_material(drawn, CookedMaterial { kind, base });
+        baked.push((binding.clone(), size, index));
+        Ok(index)
+    }
+}
+
+/// The garment materials already baked into one drawn set: each binding and map size,
+/// with its material's index.
+pub(crate) type Baked = Vec<(MaterialBinding, u32, u32)>;
+
+/// A count as the `u16` a part holds it in.
+fn count16(count: usize) -> u16 {
+    u16::try_from(count).unwrap_or(u16::MAX)
+}
+
+/// `mesh` as a cooked mesh, its triangles in `order`.
+pub(crate) fn cooked_mesh(
+    mesh: &BakedMesh,
+    colors: Option<Vec<[f32; 4]>>,
+    order: Order,
+) -> CookedMesh {
+    let positions: Vec<[f32; 3]> = mesh.positions.iter().map(Vec3::to_array).collect();
+    let indices = if order == Order::Cache && !mesh.indices.is_empty() && !positions.is_empty() {
+        meshopt::optimize_vertex_cache(&mesh.indices, positions.len())
+    } else {
+        mesh.indices.clone()
+    };
+    CookedMesh {
+        normals: mesh.normals.iter().map(Vec3::to_array).collect(),
+        tangents: mesh.tangents.iter().map(glam::Vec4::to_array).collect(),
+        uvs: mesh.uvs.iter().map(glam::Vec2::to_array).collect(),
+        colors: colors.unwrap_or_default(),
+        joint_indices: mesh.joint_indices.clone(),
+        joint_weights: mesh.joint_weights.clone(),
+        indices,
+        morphs: mesh
+            .morph_targets
+            .iter()
+            .map(|target| CookedMorph {
+                name: target.name.clone(),
+                positions: target.position_deltas.iter().map(Vec3::to_array).collect(),
+                normals: target.normal_deltas.iter().map(Vec3::to_array).collect(),
+            })
+            .collect(),
+        positions,
+    }
+}
+
+pub(crate) fn push_mesh(
+    drawn: &mut CookedDrawn,
+    mesh: &BakedMesh,
+    colors: Option<Vec<[f32; 4]>>,
+    order: Order,
+) -> u32 {
+    let index = u32::try_from(drawn.meshes.len()).unwrap_or(u32::MAX);
+    drawn.meshes.push(cooked_mesh(mesh, colors, order));
+    index
+}
+
+pub(crate) fn push_image(drawn: &mut CookedDrawn, image: CookedImage) -> u32 {
+    if let Some(at) = drawn.images.iter().position(|known| *known == image) {
+        return u32::try_from(at).unwrap_or(u32::MAX);
+    }
+    let index = u32::try_from(drawn.images.len()).unwrap_or(u32::MAX);
+    drawn.images.push(image);
+    index
+}
+
+pub(crate) fn push_material(drawn: &mut CookedDrawn, material: CookedMaterial) -> u32 {
+    if let Some(at) = drawn.materials.iter().position(|known| *known == material) {
+        return u32::try_from(at).unwrap_or(u32::MAX);
+    }
+    let index = u32::try_from(drawn.materials.len()).unwrap_or(u32::MAX);
+    drawn.materials.push(material);
+    index
+}
+
+/// The standard material's defaults, as Bevy's `StandardMaterial::default()` has them.
+#[must_use]
+pub fn standard_default() -> CookedStandard {
+    CookedStandard {
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        base_color_texture: None,
+        emissive: [0.0, 0.0, 0.0, 1.0],
+        emissive_texture: None,
+        perceptual_roughness: 0.5,
+        metallic: 0.0,
+        metallic_roughness_texture: None,
+        reflectance: 0.5,
+        specular_tint: [1.0, 1.0, 1.0, 1.0],
+        diffuse_transmission: 0.0,
+        specular_transmission: 0.0,
+        thickness: 0.0,
+        ior: 1.5,
+        attenuation_distance: f32::INFINITY,
+        attenuation_color: [1.0, 1.0, 1.0, 1.0],
+        normal_map_texture: None,
+        flip_normal_map_y: false,
+        occlusion_texture: None,
+        clearcoat: 0.0,
+        clearcoat_perceptual_roughness: 0.5,
+        anisotropy_strength: 0.0,
+        anisotropy_rotation: 0.0,
+        double_sided: false,
+        cull: 2,
+        unlit: false,
+        fog_enabled: true,
+        alpha: CookedAlpha::Opaque,
+        depth_bias: 0.0,
+        uv_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    }
+}
+
+/// The standard material a binding's fallback values describe, with no maps.
+#[must_use]
+pub fn fallback_standard(binding: &MaterialBinding) -> CookedStandard {
+    let fb = binding.fallback;
+    CookedStandard {
+        base_color: fb.base_color,
+        metallic: fb.metallic,
+        perceptual_roughness: fb.roughness,
+        ior: fb.ior,
+        clearcoat: fb.clearcoat,
+        clearcoat_perceptual_roughness: fb.clearcoat_roughness,
+        ..standard_default()
+    }
+}
+
+fn srgba_to_linear(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
+    [
+        srgb_channel_to_linear(r),
+        srgb_channel_to_linear(g),
+        srgb_channel_to_linear(b),
+        a,
+    ]
+}
+
+/// The colour of each vertex of a part inside the mouth: darker and warmer the further
+/// it is behind `front`, the front of the teeth, and the less it faces out.
+#[must_use]
+pub fn mouth_shade(part: &BakedMesh, front: f32) -> Vec<[f32; 4]> {
+    part.positions
+        .iter()
+        .zip(&part.normals)
+        .map(|(p, n)| {
+            let deep = (front - p.z).max(0.0);
+            let lit = ((-deep / MOUTH_DEPTH_M).exp() * (0.6 + 0.4 * n.z.max(0.0))).clamp(0.04, 1.0);
+            let warm = 0.4 + 0.6 * (1.0 - lit);
+            let [r, g, b] = MOUTH_WALLS.map(|wall| lit * (1.0 + (wall - 1.0) * warm));
+            [r, g, b, 1.0]
+        })
+        .collect()
+}

@@ -1,4 +1,4 @@
-//! Clips: poses at even intervals, for one skeleton, with zero-allocation sampling.
+//! Clips: poses at even intervals, for one skeleton.
 
 use glam::Vec3;
 
@@ -22,7 +22,7 @@ pub struct Clip {
     pub looped: bool,
     frames: Vec<Pose>,
     travel: Vec<f32>,
-    /// Optional ground-truth `[left, right]` foot contact flags per frame.
+    /// The feet the take reported down at each pose, `[left, right]`.
     contacts: Option<Vec<[bool; 2]>>,
 }
 
@@ -65,7 +65,9 @@ impl Clip {
         self
     }
 
-    /// Attaches model-reported `[left, right]` foot contact flags per frame.
+    /// The clip with the feet its take reported down at each pose, `[left, right]`; ignored
+    /// unless there is one pair a pose. [`Contacts`](crate::Contacts) fuses them with what
+    /// the poses themselves show.
     #[must_use]
     pub fn with_contacts(mut self, contacts: Vec<[bool; 2]>) -> Self {
         if contacts.len() == self.frames.len() {
@@ -74,15 +76,17 @@ impl Clip {
         self
     }
 
-    /// Optional ground-truth `[left, right]` foot contact flags per frame.
+    /// The feet its take reported down at each pose, `[left, right]`, when it reported them.
     #[must_use]
     pub fn contacts(&self) -> Option<&[[bool; 2]]> {
         self.contacts.as_deref()
     }
 
     /// For a clip played once that travels, how far along the ground its body has gone at
-    /// each pose, metres from the first, straight ahead. Empty for a clip that stays where
-    /// it is, or that travels at a steady [`speed`](Clip::speed).
+    /// each pose, metres from the first, straight ahead: its path, taken out of its poses
+    /// so the body can be moved along it and the feet agree with the ground however fast
+    /// it goes. Empty for a clip that stays where it is, or that travels at a steady
+    /// [`speed`](Clip::speed).
     #[must_use]
     pub fn travel(&self) -> &[f32] {
         &self.travel
@@ -111,67 +115,27 @@ impl Clip {
     /// picking a thing up takes hold of it, and one of putting it down lets it go.
     #[must_use]
     pub fn lowest_hand(&self, rig: &Rig) -> f32 {
-        let low = |pose: &Pose| {
-            Side::BOTH
-                .into_iter()
-                .map(|side| pose.position(rig, rig.arm(side).end).y)
-                .fold(f32::MAX, f32::min)
-        };
-        let lowest = self
-            .frames
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| low(a).total_cmp(&low(b)))
-            .map_or(0, |(index, _)| index);
-        lowest as f32 / FRAMES_PER_SECOND
+        lowest_hand_over(rig, self.frames.len(), |frame, out| {
+            out.copy_from(&self.frames[frame]);
+        })
     }
 
     /// How far each hand is from the chest over the clip, left then right, each pose
-    /// weighted by how fast the hands move there against the chest.
+    /// weighted by how fast the hands move there against the chest: where the clip works,
+    /// not where it rests between strokes.
     #[must_use]
     pub fn reaches(&self, rig: &Rig) -> [f32; 2] {
-        let chest = rig.spine.last().copied().unwrap_or(rig.pelvis);
-        let hands: Vec<[Vec3; 2]> = self
-            .frames
-            .iter()
-            .map(|pose| {
-                let at = pose.position(rig, chest);
-                Side::BOTH.map(|side| pose.position(rig, rig.arm(side).end) - at)
-            })
-            .collect();
-        let count = hands.len();
-        let mut sums = [0.0_f32; 2];
-        let mut weights = 0.0_f32;
-        for index in 0..count {
-            let next = if self.looped {
-                (index + 1) % count
-            } else {
-                (index + 1).min(count - 1)
-            };
-            let moved =
-                hands[index][0].distance(hands[next][0]) + hands[index][1].distance(hands[next][1]);
-            for side in 0..2 {
-                sums[side] += moved * hands[index][side].length();
-            }
-            weights += moved;
-        }
-        if weights <= f32::EPSILON {
-            let all = count.max(1) as f32;
-            return [0, 1]
-                .map(|side| hands.iter().map(|hand| hand[side].length()).sum::<f32>() / all);
-        }
-        sums.map(|sum| sum / weights)
+        reaches_over(rig, self.frames.len(), self.looped, |frame, out| {
+            out.copy_from(&self.frames[frame]);
+        })
     }
 
-    /// The hand further from the chest where the clip works.
+    /// The hand further from the chest where the clip works, as [`Clip::reaches`] says:
+    /// past it lies the head of a tool held in both, the far end of a rake on the ground or
+    /// of an axe swung. One clip has one, so the tool does not turn end for end mid-stroke.
     #[must_use]
     pub fn far_hand(&self, rig: &Rig) -> Side {
-        let [left, right] = self.reaches(rig);
-        if right >= left {
-            Side::Right
-        } else {
-            Side::Left
-        }
+        far_hand_of(self.reaches(rig))
     }
 
     /// The pose at `time` seconds. A looping clip wraps round; a one-shot holds its ends.
@@ -221,6 +185,77 @@ pub fn travelled(path: &[f32], time: f32) -> f32 {
         return last;
     }
     path[lower] + (path[upper] - path[lower]) * at.fract()
+}
+
+/// Seconds into `count` poses, which `pose_at` fills in turn, at which a hand comes
+/// nearest the ground.
+pub(crate) fn lowest_hand_over(
+    rig: &Rig,
+    count: usize,
+    mut pose_at: impl FnMut(usize, &mut Pose),
+) -> f32 {
+    let mut pose = Pose::bind(rig);
+    let mut lowest = (0, f32::MAX);
+    for frame in 0..count {
+        pose_at(frame, &mut pose);
+        let low = Side::BOTH
+            .into_iter()
+            .map(|side| pose.position(rig, rig.arm(side).end).y)
+            .fold(f32::MAX, f32::min);
+        if low < lowest.1 {
+            lowest = (frame, low);
+        }
+    }
+    lowest.0 as f32 / FRAMES_PER_SECOND
+}
+
+/// How far each hand is from the chest over `count` poses, which `pose_at` fills in turn,
+/// left then right, each pose weighted by how fast the hands move there against the chest.
+pub(crate) fn reaches_over(
+    rig: &Rig,
+    count: usize,
+    looped: bool,
+    mut pose_at: impl FnMut(usize, &mut Pose),
+) -> [f32; 2] {
+    let chest = rig.spine.last().copied().unwrap_or(rig.pelvis);
+    let mut pose = Pose::bind(rig);
+    let hands: Vec<[Vec3; 2]> = (0..count)
+        .map(|frame| {
+            pose_at(frame, &mut pose);
+            let at = pose.position(rig, chest);
+            Side::BOTH.map(|side| pose.position(rig, rig.arm(side).end) - at)
+        })
+        .collect();
+    let mut sums = [0.0_f32; 2];
+    let mut weights = 0.0_f32;
+    for index in 0..count {
+        let next = if looped {
+            (index + 1) % count
+        } else {
+            (index + 1).min(count - 1)
+        };
+        let moved =
+            hands[index][0].distance(hands[next][0]) + hands[index][1].distance(hands[next][1]);
+        for side in 0..2 {
+            sums[side] += moved * hands[index][side].length();
+        }
+        weights += moved;
+    }
+    if weights <= f32::EPSILON {
+        // A clip that never moves its hands: each pose alike.
+        let all = count.max(1) as f32;
+        return [0, 1].map(|side| hands.iter().map(|hand| hand[side].length()).sum::<f32>() / all);
+    }
+    sums.map(|sum| sum / weights)
+}
+
+/// The hand of `[left, right]` reaches that is further, the right on a tie.
+pub(crate) fn far_hand_of([left, right]: [f32; 2]) -> Side {
+    if right >= left {
+        Side::Right
+    } else {
+        Side::Left
+    }
 }
 
 /// One person's clips, by name.

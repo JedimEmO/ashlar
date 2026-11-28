@@ -1,16 +1,12 @@
-//! Crowd-safe skin motion-vector preservation across first frames AND skin buffer slot shifts.
+//! A skin drawn for the first time moves with its joints from its first frame.
 //!
-//! Bevy stores previous-frame joint matrices alongside current-frame matrices in a packed
-//! GPU buffer (`SkinUniforms`). When a skin spawns or becomes visible for the first time,
-//! its previous-frame slot contains stale matrices from another entity (causing a dark TAA
-//! reprojection flash). Equally, when ANOTHER entity despawns or hides in a crowd, Bevy
-//! compacts slots so existing moving skins shift indices — writing `current` into `prev`
-//! on a slot shift would zero their motion vector and cause a 1-frame TAA smear!
-//!
-//! This plugin caches each active skin's last uploaded matrices by [`MainEntity`]:
-//! - Brand-new skin → seeds `prev_buffer` with `current` (zero false motion on frame 1).
-//! - Existing skin that shifted to a new slot → copies its **true previous-frame matrices**
-//!   into the new slot of `prev_buffer` (preserving accurate TAA motion vectors!).
+//! Bevy keeps the joint matrices of each skin of the frame before beside this frame's,
+//! to draw the motion of a skinned mesh from. A skin that has just become visible is given
+//! a place in those buffers, and last frame's matrices at that place are another skin's,
+//! or none. For its first frame it moves from wherever those put it, and a temporal
+//! resolve reprojects what it saw last frame from there: a garment put on, a head changed
+//! for a close-up or a person come into view was drawn dark for that frame. The matrices
+//! of the frame before are written here, as this frame's, for each skin new to its place.
 
 use bevy::{
     mesh::skinning::SkinnedMesh,
@@ -23,7 +19,7 @@ use bevy::{
     },
 };
 
-/// Preserves accurate previous-frame skin matrices on first-frame spawns and crowd slot shifts.
+/// Writes the previous frame's joints of a skin new to its place in Bevy's buffers.
 #[derive(Default)]
 pub struct FirstFrameSkinsPlugin;
 
@@ -64,11 +60,6 @@ fn bytes(matrices: &[Mat4]) -> Vec<u8> {
         .collect()
 }
 
-struct LastSkinState {
-    slot: u32,
-    matrices: Vec<Mat4>,
-}
-
 #[allow(
     clippy::needless_pass_by_value,
     reason = "a Bevy system's parameters are its inputs"
@@ -77,53 +68,24 @@ fn settle_new_skins(
     uniforms: Res<SkinUniforms>,
     queue: Res<RenderQueue>,
     joints: Res<SkinJoints>,
-    mut placed: Local<HashMap<MainEntity, LastSkinState>>,
+    mut placed: Local<HashMap<MainEntity, u32>>,
 ) {
-    let mut now = HashMap::with_capacity(placed.len());
+    let mut now = HashMap::default();
     for skin in uniforms.all_skins() {
         let Some(at) = uniforms.skin_index(*skin) else {
             continue;
         };
+        now.insert(*skin, at);
+        if placed.get(skin) == Some(&at) {
+            continue;
+        }
         let count = joints.0.get(skin).copied().unwrap_or(0);
         let start = at as usize;
-        let Some(current) = uniforms.current_staging_buffer.get(start..start + count) else {
+        let Some(matrices) = uniforms.current_staging_buffer.get(start..start + count) else {
             continue;
         };
-        match placed.remove(skin) {
-            Some(mut prev) if prev.slot == at => {
-                // Same slot as last frame: Bevy's own buffer swap already preserved `prev`.
-                prev.matrices.clear();
-                prev.matrices.extend_from_slice(current);
-                now.insert(*skin, prev);
-            }
-            Some(mut prev) => {
-                // Slot shifted because another crowd member spawned/despawned!
-                // Write this skin's TRUE previous-frame matrices to its new `prev_buffer` slot.
-                let offset = (start * size_of::<Mat4>()) as u64;
-                let source = if prev.matrices.len() == count {
-                    &prev.matrices[..]
-                } else {
-                    current
-                };
-                queue.write_buffer(&uniforms.prev_buffer, offset, &bytes(source));
-                prev.slot = at;
-                prev.matrices.clear();
-                prev.matrices.extend_from_slice(current);
-                now.insert(*skin, prev);
-            }
-            None => {
-                // Brand-new skin on its first visible frame: seed `prev` with `current`.
-                let offset = (start * size_of::<Mat4>()) as u64;
-                queue.write_buffer(&uniforms.prev_buffer, offset, &bytes(current));
-                now.insert(
-                    *skin,
-                    LastSkinState {
-                        slot: at,
-                        matrices: current.to_vec(),
-                    },
-                );
-            }
-        }
+        let offset = (start * size_of::<Mat4>()) as u64;
+        queue.write_buffer(&uniforms.prev_buffer, offset, &bytes(matrices));
     }
     *placed = now;
 }

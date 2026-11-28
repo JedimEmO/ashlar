@@ -6,9 +6,8 @@
 //! dye palettes, and gait modifiers for any setting (medieval village, orbital station,
 //! cyberpunk district, fantasy guild, etc.).
 //!
-//! Determinism is guaranteed by hashing the stable [`RoleId`] string key (FNV-1a 64-bit)
-//! rather than an enum discriminant, so adding or reordering roles in a table never
-//! perturbs existing seeds.
+//! A person is drawn from their seed and the FNV-1a hash of their role's key, so adding
+//! or reordering roles in a table changes nobody already cast.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -165,9 +164,6 @@ const fn default_wear_range() -> [f32; 2] {
 pub struct RoleProfile {
     /// Stable role identifier.
     pub id: RoleId,
-    /// Optional faction / department tag (e.g. `"command"`, `"engineering"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub department: Option<String>,
     /// Sex presentation policy.
     #[serde(default)]
     pub sex: SexPolicy,
@@ -202,6 +198,11 @@ pub struct RoleProfile {
     pub bald_chance: f32,
     /// Candidate masculine beard styles.
     pub beards_masculine: Vec<BeardStyle>,
+    /// Skin darker than this melanin has hair from the two darkest colours only.
+    pub dark_hair_melanin: f32,
+    /// How grey hair goes by the age it is greyest, the least and the most: a person's
+    /// share is drawn between the two. Greying starts at 42 and is full at 68.
+    pub greying: [f32; 2],
     /// Outfit & palette rules.
     pub outfit: OutfitRule,
     /// Extra gait stoop bias (e.g. field labour).
@@ -358,13 +359,13 @@ fn apply_colouring(
         .clamp(0.40, profile.max_skin_roughness);
     spec.appearance.eye_color = EYES[dice.pick(EYES.len())];
 
-    let darkest = if spec.appearance.melanin > 0.42 {
+    let darkest = if spec.appearance.melanin > profile.dark_hair_melanin {
         2
     } else {
         HAIR.len()
     };
     let pigment = HAIR[dice.pick(darkest)];
-    let grey = ((age - 42.0) / 26.0).clamp(0.0, 1.0) * (0.45 + 0.55 * dice.unit());
+    let grey = ((age - 42.0) / 26.0).clamp(0.0, 1.0) * lerp_range(profile.greying, dice.unit());
     spec.appearance.hair_color = mix(pigment, [0.42, 0.41, 0.40], grey);
 
     spec.appearance.beard = if feminine {
@@ -526,7 +527,6 @@ mod tests {
         let mut table = RoleTable::default();
         table.insert(RoleProfile {
             id: RoleId::from("worker"),
-            department: None,
             sex: SexPolicy::Any,
             female_height_m: 1.64,
             male_height_m: 1.77,
@@ -545,6 +545,8 @@ mod tests {
             bald_age: 50.0,
             bald_chance: 0.3,
             beards_masculine: vec![BeardStyle::CleanShaven, BeardStyle::ShortBeard],
+            dark_hair_melanin: 0.45,
+            greying: [0.5, 1.0],
             outfit: OutfitRule {
                 presets: vec![OutfitPreset::Commoner],
                 disable_cloak: true,
@@ -579,7 +581,6 @@ mod tests {
         });
         table.insert(RoleProfile {
             id: RoleId::from("technician"),
-            department: Some("engineering".to_owned()),
             sex: SexPolicy::Any,
             female_height_m: 1.65,
             male_height_m: 1.78,
@@ -595,6 +596,8 @@ mod tests {
             bald_age: 42.0,
             bald_chance: 0.25,
             beards_masculine: vec![BeardStyle::CleanShaven, BeardStyle::LightStubble],
+            dark_hair_melanin: 0.40,
+            greying: [0.4, 1.0],
             outfit: OutfitRule {
                 presets: vec![OutfitPreset::CrewHarness],
                 disable_cloak: true,
@@ -616,7 +619,6 @@ mod tests {
         });
         table.insert(RoleProfile {
             id: RoleId::from("engineer"),
-            department: Some("engineering".to_owned()),
             outfit: OutfitRule {
                 bare_hands: true,
                 ..table.get("technician").expect("technician").outfit.clone()
@@ -654,6 +656,35 @@ mod tests {
         assert_eq!(tech.wardrobe.hands, HandStyle::WorkGloves);
         assert_eq!(tech.wardrobe.trim_color, [0.46, 0.105, 0.012]);
         assert_eq!(eng.wardrobe.cloak, CloakStyle::None);
+    }
+
+    #[test]
+    fn how_dark_and_how_grey_hair_goes_is_the_roles_own() {
+        let table = sample_role_table();
+        let worker = table.get("worker").expect("worker").clone();
+        let old = |greying: [f32; 2]| RoleProfile {
+            age_range: [70.0, 78.0],
+            greying,
+            ..worker.clone()
+        };
+        for seed in 0..40 {
+            let grey = old([1.0, 1.0]).cast(seed).spec.appearance.hair_color;
+            let off = (0..3).map(|i| (grey[i] - [0.42, 0.41, 0.40][i]).abs());
+            assert!(
+                off.fold(0.0, f32::max) < 1e-5,
+                "greyest at the most: {grey:?}"
+            );
+            let hair = old([0.0, 0.0]).cast(seed).spec.appearance.hair_color;
+            assert!(HAIR.contains(&hair), "no grey at all: {hair:?}");
+            // With the threshold under every skin, everybody's hair is one of the darkest two.
+            let dark = RoleProfile {
+                age_range: [20.0, 30.0],
+                dark_hair_melanin: 0.0,
+                ..worker.clone()
+            };
+            let hair = dark.cast(seed).spec.appearance.hair_color;
+            assert!(HAIR[..2].contains(&hair), "{hair:?}");
+        }
     }
 
     #[test]

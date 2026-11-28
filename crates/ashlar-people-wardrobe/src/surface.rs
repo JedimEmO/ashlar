@@ -164,9 +164,12 @@ impl RaySurface {
 
         let mut nearest = limit;
         let mut t_curr = t_enter;
-        // Upper bound on voxel steps across a clipped ray segment to guarantee termination.
-        let max_steps =
-            (((t_exit - t_enter) * self.inv_cell * dir.length()).ceil() as usize + 8).min(512);
+        // A segment crosses one cell per border on each axis, so it visits at most its
+        // extent in cells summed over the three axes, plus the cell it starts in on each.
+        // The grid's own extent bounds the same count for a segment as long as the grid.
+        let along = (t_exit - t_enter) * self.inv_cell * dir.abs().element_sum();
+        let across = ((self.bounds_max - self.bounds_min) * self.inv_cell).element_sum();
+        let max_steps = along.min(across).ceil() as usize + 4;
         for _ in 0..max_steps {
             if t_curr > nearest || t_curr > t_exit {
                 break;
@@ -239,5 +242,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A ray along a full 3D diagonal crosses about 1.7 times as many cells as its length
+    /// in cells, so a walk bounded by its length stops short of a far hit.
+    #[test]
+    fn a_long_diagonal_ray_reaches_the_far_corner() {
+        let far = Vec3::splat(1.2);
+        let normal = Vec3::ONE.normalize();
+        let side = normal.cross(Vec3::Y).normalize() * 0.05;
+        let up = normal.cross(side);
+        let near = Vec3::splat(-0.05);
+        let tris = vec![
+            [far - side - up, side * 2.0, side + up * 2.0],
+            [near, Vec3::X * 0.01, Vec3::Y * 0.01],
+        ];
+        let surf = RaySurface::from_tris(tris);
+        let hit = surf.radius(Vec3::ZERO, normal, 3.0);
+        let reference = surf.radius_brute_force(Vec3::ZERO, normal, 3.0);
+        assert!(reference.is_some());
+        assert_eq!(hit, reference);
     }
 }

@@ -1,16 +1,22 @@
 //! Animation for ashlar's people.
 //!
-//! - [`Rig`] measures one person's skeleton using semantic [`BoneRole`](ashlar_people::BoneRole)
-//!   lookup, non-identity bind rotations, automatic twist-bone distribution, and eye/jaw joints.
-//! - [`Motion`] reads SMPL/ARDY `.npz` takes (including auxiliary foot contacts, smoothed root,
-//!   and heading tracks); [`from_bvh`] and [`from_gltf`] import `.bvh` and `.glb` animations
-//!   into the format-agnostic [`GenericMotionClip`] IR.
-//! - [`MotionBank`] compresses clips with static-track stripping and 48-bit smallest-three
-//!   quaternion packing, shareable via `Arc` with zero per-frame allocations.
-//! - [`PoseStack`], [`BoneMask`], and [`InertialBlend`] compose masked upper-body layers,
-//!   additive layers, cubic Hermite inertialized transitions, and 2-bone analytic Arm IK.
-//! - [`FootLock`] pins planted feet to flat or uneven/sloped/stepped terrain without skating,
-//!   re-lock jitter, or twist pops.
+//! A [`Rig`] measures one person's skeleton, finding its bones by the role their names
+//! give. A [`Motion`] is a take from a motion model, read from the `.npz` archive the model
+//! writes, and [`retarget`] plays it on the rig and returns a [`Clip`]: poses at even
+//! intervals, for that body. A [`MotionBank`] holds a person's clips compressed, in the
+//! codes a cooked `.motion` file stores, for a crowd to share.
+//!
+//! Animation is generated, not written by hand. The model moves the body's large joints;
+//! [`stand`] holds what it leaves alone, a resting stance and the curl of the fingers.
+//!
+//! Legs are solved with two-bone inverse kinematics, so a foot goes where the take put
+//! it whatever the length of the leg, and [`FootLock`] holds a foot that is down where it
+//! was put down, on flat ground or on ground it is told the height of. An arm reaches for
+//! a point the same way ([`Pose::reach_hand`]), and [`InertialBlend`] eases one pose into
+//! the next without sampling both.
+//!
+//! The crate knows nothing about a renderer. The Bevy adapter plays clips on live bones
+//! and the glTF exporter writes them as animations.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -39,7 +45,7 @@ pub use clip::{Clip, ClipSet, FRAMES_PER_SECOND, travelled};
 pub use feet::{Contacts, FootLock};
 pub use gait::Gait;
 pub use importers::{GenericMotionClip, ImportError, from_bvh, from_gltf, retarget_generic};
-pub use layers::{BoneMask, HandReach, InertialBlend, LayerMode, PoseLayer, PoseStack};
+pub use layers::InertialBlend;
 pub use loops::{LoopWindow, find_loop};
 pub use motion::{Frame, JOINTS, Joint, Motion, MotionError};
 pub use npz::NpzError;

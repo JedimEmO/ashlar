@@ -1,5 +1,5 @@
-//! A skeleton measured for animation, with semantic role lookup, non-identity bind
-//! rotation support, twist-bone distribution, and eye/jaw articulation.
+//! A skeleton measured for animation: its bones found by role, its bind rotations, the
+//! twist bones that share a limb's roll, and the eyes.
 
 use ashlar_people::{BoneRole, FittedSkeleton, cooked::CookedBone, infer_bone_role};
 use glam::{Quat, Vec3};
@@ -49,22 +49,27 @@ pub struct Limb {
     pub tip: Option<usize>,
 }
 
-/// One twist bone driven automatically from a parent or child joint's roll.
+/// A twist bone and the roll it takes a share of.
+///
+/// A twist bone on a forearm or a calf takes half the roll of the hand or the foot below
+/// it, so the skin between elbow and wrist turns along the bone instead of wringing at
+/// the wrist. One on an upper arm or a thigh takes back half the roll of that bone, so the
+/// shoulder or the hip does not turn with it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TwistLink {
-    /// Twist bone index.
+    /// The twist bone.
     pub bone: usize,
-    /// Parent limb bone index (whose frame this twist bone lives under).
+    /// The limb bone it hangs from, along whose length it rolls.
     pub parent: usize,
-    /// Source bone whose twist is read (`parent` for proximal, child joint for distal).
+    /// The bone whose roll it takes: the hand or foot below a forearm or calf, or the upper
+    /// arm or thigh itself.
     pub source: usize,
-    /// Fraction of source twist applied (typically `0.5` distal or `-0.5` counter-twist proximal).
+    /// The share of that roll it takes: `0.5` below, `-0.5` at the shoulder or hip.
     pub weight: f32,
-    /// True for distal twist (forearm→hand, calf→foot), false for proximal (upperarm, thigh).
-    pub distal: bool,
 }
 
-/// Eyelid morph target follow weights produced by [`Rig::apply_eye_gaze`].
+/// How far the eyelids follow the eyes, from [`Rig::apply_eye_gaze`], as weights for the
+/// lid morphs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EyeLidFollow {
     /// Upper-lid lift (`eyeLookUpLeft` / `eyeLookUpRight`), `0..=1`.
@@ -78,8 +83,9 @@ pub struct EyeLidFollow {
 /// A fitted skeleton with the bones an animation needs looked up once.
 ///
 /// Positions are in character space in the bind pose: metres, `+Y` up, `+Z` forward,
-/// the ground at `y = 0`. Supports arbitrary non-identity bind rotations (`world_bind_rotation`)
-/// as well as semantic [`BoneRole`] matching across HM08, UE Mannequin, Mixamo, Rigify, and VRM.
+/// the ground at `y = 0`. Bones are found by the [`BoneRole`] their names give, so the
+/// naming of `MakeHuman`, the UE Mannequin, Mixamo, Rigify and VRM all serve, and a bone
+/// may rest with any rotation.
 #[derive(Clone, Debug)]
 pub struct Rig {
     names: Vec<String>,
@@ -108,19 +114,17 @@ pub struct Rig {
 }
 
 impl Rig {
-    /// Measures a skeleton, or returns `None` when it lacks a pelvis, an arm or a leg.
+    /// Measures a skeleton, or returns `None` when it lacks a pelvis, an arm or a leg, or
+    /// a bone of an arm or a leg is next to nothing beside the other bone of that limb.
     #[must_use]
     pub fn new(skeleton: &FittedSkeleton) -> Option<Self> {
-        let count = skeleton.bones.len();
-        let mut world_rots = Vec::with_capacity(count);
-        for (i, b) in skeleton.bones.iter().enumerate() {
-            let parent_rot = b
+        let mut world_rots: Vec<Quat> = Vec::with_capacity(skeleton.bones.len());
+        for bone in &skeleton.bones {
+            let parent_rot = bone
                 .parent
                 .and_then(|p| world_rots.get(usize::from(p)).copied())
                 .unwrap_or(Quat::IDENTITY);
-            let local = b.local_rotation;
-            world_rots.push((parent_rot * local).normalize());
-            let _ = i;
+            world_rots.push((parent_rot * bone.local_rotation).normalize());
         }
         Self::from_parts(
             skeleton.bones.iter().map(|b| b.name.clone()).collect(),
@@ -136,7 +140,8 @@ impl Rig {
     }
 
     /// Measures a cooked skeleton, its bones parents before children, or returns `None`
-    /// when it lacks a pelvis, an arm or a leg, or a bone's parent comes after it.
+    /// when it lacks a pelvis, an arm or a leg, a bone of a limb is next to nothing, or a
+    /// bone's parent comes after it.
     #[must_use]
     pub fn from_cooked(bones: &[CookedBone]) -> Option<Self> {
         let mut placed: Vec<(Vec3, Quat)> = Vec::with_capacity(bones.len());
@@ -246,38 +251,41 @@ impl Rig {
 
         let arms = [arm(Side::Left)?, arm(Side::Right)?];
         let legs = [leg(Side::Left)?, leg(Side::Right)?];
+        // The leg and arm solvers need two bones of some length each: a limb whose shorter
+        // bone is under 2 % of the longer one, or under a tenth of a millimetre, cannot bend.
+        let length = |a: usize, b: usize| bind[a].distance(bind[b]);
+        for limb in arms.iter().chain(&legs) {
+            let (upper, lower) = (length(limb.upper, limb.lower), length(limb.lower, limb.end));
+            if upper.min(lower) < (0.02 * upper.max(lower)).max(1e-4) {
+                return None;
+            }
+        }
 
-        // Discover twist bones automatically from parent relationships & BoneRole::Twist.
+        // A twist bone on a forearm or a calf takes the roll of the hand or foot below it;
+        // one on an upper arm or a thigh takes back that bone's own.
         let mut twist_links = Vec::new();
-        for (idx, role) in roles.iter().enumerate() {
+        for (bone, role) in roles.iter().enumerate() {
             if *role != Some(BoneRole::Twist) {
                 continue;
             }
-            let Some(parent) = parents[idx] else {
+            let Some(parent) = parents[bone] else {
                 continue;
             };
-            let lower_name = names[idx].to_ascii_lowercase();
-            // Distal twist bones sit on forearm/calf and track hand/foot roll (+0.5).
-            // Proximal twist bones sit on upperarm/thigh and counter-rotate (-0.5) near shoulder/hip.
-            let mut matched = None;
-            for limb in arms.iter().chain(legs.iter()) {
+            let found = arms.iter().chain(&legs).find_map(|limb| {
                 if parent == limb.lower {
-                    matched = Some((limb.end, 0.5_f32, true));
-                    break;
+                    Some((limb.end, 0.5))
+                } else if parent == limb.upper {
+                    Some((limb.upper, -0.5))
+                } else {
+                    None
                 }
-                if parent == limb.upper {
-                    matched = Some((limb.upper, -0.5_f32, false));
-                    break;
-                }
-            }
-            if let Some((source, weight, distal)) = matched {
-                let _ = lower_name;
+            });
+            if let Some((source, weight)) = found {
                 twist_links.push(TwistLink {
-                    bone: idx,
+                    bone,
                     parent,
                     source,
                     weight,
-                    distal,
                 });
             }
         }
@@ -359,6 +367,18 @@ impl Rig {
             .find(|&(idx, &p)| p == Some(bone) && self.roles[idx] != Some(BoneRole::Twist))
             .map(|(idx, _)| idx)
             .or_else(|| self.parents.iter().position(|&p| p == Some(bone)))
+    }
+
+    /// Whether `bone` hangs, through any number of bones, from `ancestor`.
+    #[must_use]
+    pub(crate) fn descends(&self, mut bone: usize, ancestor: usize) -> bool {
+        while let Some(parent) = self.parents[bone] {
+            if parent == ancestor {
+                return true;
+            }
+            bone = parent;
+        }
+        false
     }
 
     /// Index of a bone by name.
@@ -454,25 +474,26 @@ impl Rig {
         (self.hip_height() / 0.93).clamp(0.4, 1.6)
     }
 
-    /// Propagate fractional roll from upper/lower limb joints onto `*_twist` bones
-    /// using exact swing-twist decomposition around each limb's bind axis.
-    ///
-    /// Eliminates candy-wrapper collapse at the wrist, shoulder, hip, and ankle whenever
-    /// a `HeroRig` or custom twist-enabled pack is animated.
+    /// Turns each twist bone by its share of its source's roll about the limb's length, as
+    /// its [`TwistLink`] says. The roll is the twist part of the source's own rotation,
+    /// split from the swing.
     pub fn apply_twist_bones(&self, pose: &mut Pose) {
         for link in &self.twist_links {
             if link.bone >= pose.rotations.len() || link.source >= pose.rotations.len() {
                 continue;
             }
-            // Local bone axis expressed in the parent bone's bind frame.
-            let axis_char = self.direction(link.parent);
-            let axis_local = (self.bind_world_rotations[link.parent].inverse() * axis_char)
-                .normalize_or(Vec3::Y);
-            let source_local = pose.rotations[link.source];
-            let (_, twist) = swing_twist(source_local, axis_local);
-            let angle = twist_angle(twist, axis_local);
+            // The limb's length in the bind pose, in character space, then in the frame of
+            // each bone whose rotation is read or written: a rotation in `pose` is in its
+            // bone's own bind frame.
+            let along = self.direction(link.parent);
+            let in_frame = |bone: usize| {
+                (self.bind_world_rotations[bone].inverse() * along).normalize_or(Vec3::Y)
+            };
+            let source_axis = in_frame(link.source);
+            let (_, twist) = swing_twist(pose.rotations[link.source], source_axis);
+            let angle = twist_angle(twist, source_axis);
             pose.rotations[link.bone] =
-                Quat::from_axis_angle(axis_local, angle * link.weight).normalize();
+                Quat::from_axis_angle(in_frame(link.bone), angle * link.weight).normalize();
         }
     }
 
@@ -501,15 +522,13 @@ impl Rig {
             if eye_bone >= pose.rotations.len() {
                 continue;
             }
-            // Convergence turns left eye right (-yaw) and right eye left (+yaw).
+            // Converging, the left eye turns right (-yaw) and the right eye left (+yaw).
             let eye_yaw = (yaw - side.sign() * verg).clamp(-max_yaw, max_yaw);
-            let delta = Quat::from_rotation_y(eye_yaw) * Quat::from_rotation_x(pitch);
-            // Express the character-frame head-relative rotation in the eye bone's bind frame.
-            let head_rot = self
-                .parent(eye_bone)
-                .map_or(Quat::IDENTITY, |p| self.bind_world_rotations[p]);
-            let local_delta = head_rot.inverse() * delta * head_rot;
-            pose.rotations[eye_bone] = local_delta.normalize();
+            let turn = Quat::from_rotation_y(eye_yaw) * Quat::from_rotation_x(pitch);
+            // The turn from the head, in character space, taken into the eye's own bind
+            // frame, as `Pose::set_world` takes a turn.
+            let bind = self.bind_world_rotations[eye_bone];
+            pose.rotations[eye_bone] = (bind.inverse() * turn * bind).normalize();
         }
 
         let up = (-pitch / max_pitch).clamp(0.0, 1.0);
@@ -549,7 +568,8 @@ fn twist_angle(twist: Quat, axis: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use ashlar_people::{
-        BodyRegionMask, CharacterSpec, build_synthetic_pack, ensure_hero_rig, generate_character,
+        BodyRegionMask, CharacterSpec, build_synthetic_pack, cooked::CookedBone, ensure_hero_rig,
+        generate_character,
     };
 
     use super::*;
@@ -590,6 +610,108 @@ mod tests {
 
         let follow = rig.apply_eye_gaze(&mut pose, 0.25, 0.2, 0.05);
         assert!(follow.look_down > 0.3 && follow.blink_follow > 0.05);
+    }
+
+    /// The hero-rigged synthetic person's skeleton as cooked bones, each bone resting with
+    /// the rotation `rest` gives it in character space.
+    fn cooked(rest: impl Fn(usize) -> Quat) -> Vec<CookedBone> {
+        let mut pack = build_synthetic_pack();
+        ensure_hero_rig(&mut pack);
+        let person = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("hero character");
+        let bones = &person.skeleton.bones;
+        bones
+            .iter()
+            .enumerate()
+            .map(|(index, bone)| {
+                let (from, turned) = bone.parent.map_or((Vec3::ZERO, Quat::IDENTITY), |p| {
+                    (bones[usize::from(p)].world_position, rest(usize::from(p)))
+                });
+                CookedBone {
+                    name: bone.name.clone(),
+                    parent: bone.parent,
+                    translation: (turned.inverse() * (bone.world_position - from)).to_array(),
+                    rotation: (turned.inverse() * rest(index)).normalize().to_array(),
+                    relaxed: [0.0, 0.0, 0.0, 1.0],
+                    relaxed_offset: [0.0; 3],
+                }
+            })
+            .collect()
+    }
+
+    /// The angle between two rotations, radians, without the loss `acos` has near nought.
+    fn apart(a: Quat, b: Quat) -> f32 {
+        let d = a.inverse() * b;
+        2.0 * Vec3::new(d.x, d.y, d.z).length().atan2(d.w.abs())
+    }
+
+    #[test]
+    fn twist_bones_and_eyes_turn_alike_whatever_the_bones_rest_with() {
+        let plain = Rig::from_cooked(&cooked(|_| Quat::IDENTITY)).expect("rig");
+        let turned = Rig::from_cooked(&cooked(|bone| {
+            let b = bone as f32;
+            Quat::from_euler(
+                glam::EulerRot::YXZ,
+                0.7 + b * 0.31,
+                -0.4 + b * 0.17,
+                1.1 - b * 0.23,
+            )
+        }))
+        .expect("rig");
+        let posed = |rig: &Rig| {
+            let mut pose = Pose::bind(rig);
+            for side in Side::BOTH {
+                for limb in [rig.arm(side), rig.leg(side)] {
+                    // The upper bone rolls about its length, and the hand or foot rolls
+                    // about the forearm's or calf's and swings a little.
+                    let roll = Quat::from_axis_angle(rig.direction(limb.upper), -0.6);
+                    let turn = Quat::from_axis_angle(rig.direction(limb.lower), 0.9)
+                        * Quat::from_rotation_x(0.3);
+                    pose.set_world(rig, limb.upper, roll);
+                    pose.set_world(rig, limb.lower, roll);
+                    pose.set_world(rig, limb.end, roll * turn);
+                }
+            }
+            rig.apply_twist_bones(&mut pose);
+            let follow = rig.apply_eye_gaze(&mut pose, 0.25, 0.2, 0.05);
+            (pose, follow)
+        };
+        let (a, follow_a) = posed(&plain);
+        let (b, follow_b) = posed(&turned);
+        assert_eq!(follow_a, follow_b);
+        let mut checked = 0;
+        for link in plain.twist_links() {
+            let (wa, wb) = (a.world(&plain, link.bone), b.world(&turned, link.bone));
+            assert!(
+                apart(wa, wb) < 2e-4,
+                "{}: {wa:?} against {wb:?}",
+                plain.name(link.bone)
+            );
+            assert!(apart(wa, a.world(&plain, link.parent)) > 0.05, "it rolls");
+            checked += 1;
+        }
+        assert!(checked >= 4);
+        for side in Side::BOTH {
+            let eye = plain.eye(side).expect("an eye");
+            let (wa, wb) = (a.world(&plain, eye), b.world(&turned, eye));
+            assert!(apart(wa, wb) < 2e-4, "{side:?} eye: {wa:?} against {wb:?}");
+        }
+    }
+
+    #[test]
+    fn a_limb_with_a_bone_of_next_to_no_length_is_refused() {
+        let mut bones = cooked(|_| Quat::IDENTITY);
+        let rig = Rig::from_cooked(&bones).expect("rig");
+        let calf = rig.leg(Side::Left).lower;
+        let foot = rig.leg(Side::Left).end;
+        // The foot moved onto the knee: the calf has no length.
+        bones[foot].translation = [0.0; 3];
+        for (child, bone) in bones.iter_mut().enumerate() {
+            if bone.parent == Some(foot as u16) {
+                bone.translation = (rig.bind(child) - rig.bind(calf)).to_array();
+            }
+        }
+        assert!(Rig::from_cooked(&bones).is_none());
     }
 
     #[test]

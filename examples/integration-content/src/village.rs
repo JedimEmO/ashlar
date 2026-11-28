@@ -624,6 +624,43 @@ mod tests {
         }
     }
 
+    /// The watch scene at 17:36 has the night watchman come in off the road to the
+    /// watchman's post, so he is not on it before then, and he goes home to eat at
+    /// midnight, which is a long walk from the bridge.
+    #[test]
+    fn the_night_watchman_comes_on_after_dusk_and_eats_at_midnight() {
+        let mut life = Life::new(village(|_| [1.2, 2.6], &LAMPS)).expect("the hamlet is sound");
+        let night = life
+            .village()
+            .residents
+            .iter()
+            .position(|resident| resident.calling == "night watchman")
+            .expect("the hamlet has a night watchman");
+        for day in 1..=4 {
+            let plan = life.plan_at(night, life.time_of(day, 20.0));
+            let guards: Vec<f32> = plan
+                .steps
+                .iter()
+                .filter(|step| step.doing_str() == "guard")
+                .map(|step| life.hour_at(step.start))
+                .collect();
+            assert!(!guards.is_empty(), "day {day}: no watch kept");
+            assert!(
+                guards.iter().all(|&hour| hour >= 19.0 || hour < 7.0),
+                "day {day}: on watch at {guards:?}"
+            );
+            let midnight_meal = plan
+                .steps
+                .iter()
+                .any(|step| step.doing_str() == "eat" && life.hour_at(step.start) < 2.5);
+            assert!(
+                midnight_meal,
+                "day {day}: no meal at midnight:\n{}",
+                life.diary(night, life.time_of(day, 20.0)).join("\n")
+            );
+        }
+    }
+
     #[test]
     #[ignore = "prints a day of everybody's, to read"]
     fn print_a_day() {

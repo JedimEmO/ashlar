@@ -468,12 +468,9 @@ dependencies = [
  "ashlar-people-anim",
  "ashlar-people-skin",
  "ashlar-people-wardrobe",
- "blake3",
+ "ctt-intel-texture-compressor",
  "glam",
  "meshopt",
- "ron",
- "serde",
- "tempfile",
  "thiserror 2.0.20",
 ]
 
@@ -482,10 +479,10 @@ name = "ashlar-people-bevy"
 version = "0.1.0"
 dependencies = [
  "ashlar-bevy",
- "ashlar-material",
  "ashlar-people",
  "ashlar-people-anim",
- "ashlar-people-skin",
+ "ashlar-people-bake",
+ "ashlar-people-nav",
  "ashlar-people-wardrobe",
  "bevy",
  "naga",
@@ -615,6 +612,7 @@ dependencies = [
  "glam",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 
@@ -5203,6 +5201,7 @@ name = "people-studio"
 version = "0.1.0"
 dependencies = [
  "ashlar-people",
+ "ashlar-people-bake",
  "ashlar-people-bevy",
  "ashlar-people-cast",
  "ashlar-people-gltf",

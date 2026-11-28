@@ -1,8 +1,9 @@
-//! A person standing at rest, and the resting hand/grip poses clips borrow.
+//! A person standing at rest, and the pieces of that pose other poses borrow.
 //!
 //! The bind pose holds the arms out with flat, spread hands and the feet apart. Standing
-//! at rest, the arms hang clear of the hips, the fingers and thumb curl naturally, and the
-//! feet come in under the hips.
+//! at rest, the arms hang clear of the hips, the fingers curl and the feet come in under
+//! the hips. A motion model drives the body's large joints and leaves the fingers alone,
+//! so a retargeted clip takes its hands from here.
 
 use ashlar_people::BoneRole;
 use glam::{Quat, Vec3};
@@ -35,48 +36,39 @@ pub fn relaxed(rig: &Rig, gait: &Gait) -> Pose {
     pose
 }
 
-/// Curls the fingers and thumbs of both hands as a resting hand holds them, leaving every
-/// other bone as it is. The wrist is not touched.
+/// Curls the fingers of both hands as a resting hand holds them, leaving every other
+/// bone as it is. The wrist is not touched.
 pub fn curl_fingers(rig: &Rig, pose: &mut Pose) {
     for side in Side::BOTH {
-        apply_hand_grip(rig, pose, side, 0.0);
+        curl_hand(rig, pose, side);
     }
 }
 
-/// Sets the finger and thumb curl on one hand: `grip = 0.0` is a relaxed resting hand,
-/// `grip = 1.0` is a closed grip around a tool handle or prop.
-pub fn apply_hand_grip(rig: &Rig, pose: &mut Pose, side: Side, grip: f32) {
-    let grip = grip.clamp(0.0, 1.0);
+/// Curls the fingers of one hand as a resting hand holds them. The thumb is left as the
+/// bind pose holds it.
+fn curl_hand(rig: &Rig, pose: &mut Pose, side: Side) {
     let hand = rig.arm(side).end;
     let Some(palm) = palm_normal(rig, hand) else {
         return;
     };
-    for bone in 0..rig.len() {
-        if bone >= pose.rotations.len() || !descends_from(rig, bone, hand) {
+    for bone in 0..rig.len().min(pose.rotations.len()) {
+        if !rig.descends(bone, hand) {
             continue;
         }
-        if let Some((strength, joint, is_thumb)) = finger_joint(rig, bone) {
-            let bind_dir = rig.direction(bone);
-            let axis = if is_thumb {
-                // Thumb opposes across the palm rather than folding straight into the palm plane.
-                let across = Vec3::new(-side.sign(), -0.5, 0.3).normalize();
-                bind_dir.cross(across).try_normalize()
-            } else {
-                bind_dir.cross(palm).try_normalize()
-            };
-            let base = if is_thumb {
-                THUMB_CURL[joint]
-            } else {
-                FINGER_CURL[joint]
-            };
-            let angle = base * (strength + 1.55 * grip);
+        if let Some((strength, joint)) = finger_joint(rig, bone) {
+            let axis = rig.direction(bone).cross(palm).try_normalize();
             pose.rotations[bone] = axis.map_or(Quat::IDENTITY, |axis| {
-                let bind_w = rig.bind_world_rotation(bone);
-                let local_axis = (bind_w.inverse() * axis).normalize_or(Vec3::X);
-                Quat::from_axis_angle(local_axis, angle)
+                curl(rig, bone, axis, FINGER_CURL[joint] * strength)
             });
         }
     }
+}
+
+/// The rotation of `bone` that turns it by `angle` about `axis`, a direction in character
+/// space, taken into the bone's own bind frame.
+fn curl(rig: &Rig, bone: usize, axis: Vec3, angle: f32) -> Quat {
+    let local = (rig.bind_world_rotation(bone).inverse() * axis).normalize_or(Vec3::X);
+    Quat::from_axis_angle(local, angle)
 }
 
 /// Distance between the two feet.
@@ -137,10 +129,9 @@ const LEAN_SHARE: (f32, f32) = (1.15, 0.8);
 const FOREARM_TURN: f32 = 0.35;
 /// Curl of the three joints of a finger, knuckle first, in radians.
 const FINGER_CURL: [f32; 3] = [0.26, 0.40, 0.26];
-/// Curl of the three joints of the thumb, base first, in radians.
-const THUMB_CURL: [f32; 3] = [0.14, 0.20, 0.16];
 
-/// Hangs an arm naturally at the side, clear of the hip, with relaxed wrist and fingers.
+/// Hangs an arm at the side, clear of the hip, the wrist turned a little and the fingers
+/// curled.
 fn hang_arm(rig: &Rig, pose: &mut Pose, side: Side) {
     let limb = rig.arm(side);
     let sign = side.sign();
@@ -159,84 +150,48 @@ fn hang_arm(rig: &Rig, pose: &mut Pose, side: Side) {
     if let Some(palm) = palm_normal(rig, limb.end)
         && let Some(axis) = rig.direction(limb.end).cross(palm).try_normalize()
     {
-        let bind_w = rig.bind_world_rotation(limb.end);
-        let local_axis = (bind_w.inverse() * axis).normalize_or(Vec3::X);
-        pose.rotations[limb.end] = Quat::from_axis_angle(local_axis, 0.10);
+        pose.rotations[limb.end] = curl(rig, limb.end, axis, 0.10);
     }
-    apply_hand_grip(rig, pose, side, 0.0);
+    curl_hand(rig, pose, side);
 }
 
-fn descends_from(rig: &Rig, mut bone: usize, ancestor: usize) -> bool {
-    while let Some(parent) = rig.parent(bone) {
-        if parent == ancestor {
-            return true;
-        }
-        bone = parent;
-    }
-    false
-}
-
-/// Strength, phalanx index (`0..=2`), and whether this bone is a thumb joint.
-fn finger_joint(rig: &Rig, bone: usize) -> Option<(f32, usize, bool)> {
-    if let Some(&BoneRole::Finger {
+/// How strongly a finger curls and which joint this is, from its [`BoneRole`]: the outer
+/// fingers curl more than the index, as a resting hand does. Not a thumb.
+fn finger_joint(rig: &Rig, bone: usize) -> Option<(f32, usize)> {
+    let &BoneRole::Finger {
         finger, phalanx, ..
-    }) = rig.role(bone)
-    {
-        let joint = usize::from(phalanx.min(2));
-        return match finger {
-            0 => Some((0.8, joint, true)),
-            1 => Some((0.7, joint, false)),
-            2 => Some((0.9, joint, false)),
-            3 => Some((1.05, joint, false)),
-            4 => Some((1.15, joint, false)),
-            _ => None,
-        };
-    }
-    let name = rig.name(bone);
-    let base = name
-        .strip_suffix("_l")
-        .or_else(|| name.strip_suffix("_r"))?;
-    let (finger, joint) = base.rsplit_once('_')?;
-    let (strength, is_thumb) = match finger {
-        "thumb" => (0.8, true),
-        "index" => (0.7, false),
-        "middle" => (0.9, false),
-        "ring" => (1.05, false),
-        "pinky" => (1.15, false),
+    } = rig.role(bone)?
+    else {
+        return None;
+    };
+    let strength = match finger {
+        1 => 0.7,
+        2 => 0.9,
+        3 => 1.05,
+        4 => 1.15,
         _ => return None,
     };
-    let joint = match joint {
-        "01" => 0,
-        "02" => 1,
-        "03" => 2,
-        _ => return None,
-    };
-    Some((strength, joint, is_thumb))
+    Some((strength, usize::from(phalanx.min(2))))
 }
 
 /// Unit normal pointing out of the palm in the bind pose, from the spread of the knuckles.
 fn palm_normal(rig: &Rig, hand: usize) -> Option<Vec3> {
-    let knuckle = |finger_idx: u8, fallback: &str| {
+    let knuckle = |finger_idx: u8| {
         (0..rig.len()).find(|&bone| {
             rig.parent(bone) == Some(hand)
-                && (matches!(
+                && matches!(
                     rig.role(bone),
                     Some(&BoneRole::Finger {
                         finger,
                         phalanx: 0,
                         ..
                     }) if finger == finger_idx
-                ) || rig
-                    .name(bone)
-                    .strip_suffix("_l")
-                    .or_else(|| rig.name(bone).strip_suffix("_r"))
-                    .and_then(|base| base.strip_suffix("_01"))
-                    == Some(fallback))
+                )
         })
     };
     let origin = rig.bind(hand);
-    let index = rig.bind(knuckle(1, "index")?) - origin;
-    let pinky = rig.bind(knuckle(4, "pinky")?) - origin;
+    let index = rig.bind(knuckle(1)?) - origin;
+    let pinky = rig.bind(knuckle(4)?) - origin;
     let normal = index.cross(pinky).try_normalize()?;
     // The bind pose holds the palms facing the ground.
     Some(if normal.y > 0.0 { -normal } else { normal })
@@ -244,7 +199,9 @@ fn palm_normal(rig: &Rig, hand: usize) -> Option<Vec3> {
 
 #[cfg(test)]
 mod tests {
-    use ashlar_people::{BodyRegionMask, CharacterSpec, build_synthetic_pack, generate_character};
+    use ashlar_people::{
+        BodyRegionMask, CharacterSpec, build_synthetic_pack, cooked::CookedBone, generate_character,
+    };
 
     use super::*;
 
@@ -289,19 +246,80 @@ mod tests {
         }
     }
 
+    /// The synthetic person, which has no fingers, with five of three joints on each hand,
+    /// laid out along the arm as the bind pose holds a flat hand.
+    fn rig_with_hands() -> Rig {
+        let plain = rig();
+        let mut bones: Vec<CookedBone> = (0..plain.len())
+            .map(|bone| {
+                let from = plain.parent(bone).map_or(Vec3::ZERO, |p| plain.bind(p));
+                CookedBone {
+                    name: plain.name(bone).to_owned(),
+                    parent: plain.parent(bone).map(|p| p as u16),
+                    translation: (plain.bind(bone) - from).to_array(),
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    relaxed: [0.0, 0.0, 0.0, 1.0],
+                    relaxed_offset: [0.0; 3],
+                }
+            })
+            .collect();
+        for side in Side::BOTH {
+            let (hand, suffix) = (
+                plain.arm(side).end,
+                if side == Side::Left { "l" } else { "r" },
+            );
+            for (finger, across) in [
+                ("thumb", 0.04),
+                ("index", 0.025),
+                ("middle", 0.008),
+                ("ring", -0.01),
+                ("pinky", -0.025),
+            ] {
+                let mut parent = hand;
+                for joint in 1..=3 {
+                    let step = if joint == 1 {
+                        Vec3::new(side.sign() * 0.08, 0.0, across)
+                    } else {
+                        Vec3::new(side.sign() * 0.03, 0.0, 0.0)
+                    };
+                    bones.push(CookedBone {
+                        name: format!("{finger}_0{joint}_{suffix}"),
+                        parent: Some(parent as u16),
+                        translation: step.to_array(),
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                        relaxed: [0.0, 0.0, 0.0, 1.0],
+                        relaxed_offset: [0.0; 3],
+                    });
+                    parent = bones.len() - 1;
+                }
+            }
+        }
+        Rig::from_cooked(&bones).expect("rig")
+    }
+
     #[test]
-    fn gripping_curls_fingers_stronger_than_resting() {
-        let rig = rig();
-        let mut rest = Pose::bind(&rig);
-        let mut fist = Pose::bind(&rig);
-        apply_hand_grip(&rig, &mut rest, Side::Right, 0.0);
-        apply_hand_grip(&rig, &mut fist, Side::Right, 1.0);
-        if let Some(idx) = rig.find("index_02_r") {
-            let rest_angle = rest.rotations[idx].to_axis_angle().1;
-            let fist_angle = fist.rotations[idx].to_axis_angle().1;
+    fn each_knuckle_of_a_finger_curls_by_its_own_joint() {
+        let rig = rig_with_hands();
+        let mut pose = Pose::bind(&rig);
+        curl_fingers(&rig, &mut pose);
+        // The middle finger's first knuckle curls as a first knuckle, its second as a
+        // second, by the middle finger's strength; the thumb stays as it rests.
+        for (name, angle) in [
+            ("middle_01_r", FINGER_CURL[0] * 0.9),
+            ("middle_02_r", FINGER_CURL[1] * 0.9),
+            ("middle_03_r", FINGER_CURL[2] * 0.9),
+            ("index_01_l", FINGER_CURL[0] * 0.7),
+            ("pinky_02_l", FINGER_CURL[1] * 1.15),
+            ("thumb_01_r", 0.0),
+            ("thumb_02_l", 0.0),
+        ] {
+            let bone = rig
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} is on the rig"));
+            let curled = pose.rotations[bone].angle_between(Quat::IDENTITY);
             assert!(
-                fist_angle > rest_angle * 1.8,
-                "fist ({fist_angle:.2}) should curl much further than rest ({rest_angle:.2})"
+                (curled - angle).abs() < 1e-4,
+                "{name} curls {curled}, not {angle}"
             );
         }
     }

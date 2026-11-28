@@ -195,7 +195,7 @@ impl DetourStack {
     }
 }
 
-/// Pre-indexed stay window for fast $O(k)$ social queries at a single place.
+/// One stay at a place, as the day's index holds it for finding company.
 #[derive(Clone, Copy, Debug)]
 struct SocialStay {
     resident: usize,
@@ -204,8 +204,12 @@ struct SocialStay {
     end: f64,
 }
 
-/// Pre-indexed per-day social & tool-ownership schedule, eliminating $O(N^2)$ scans across
-/// all residents every frame.
+/// The stays of everybody's day at each place, for company, and who holds each tool when,
+/// built once a day so a frame does not read every resident's plan.
+///
+/// A day's index holds every stay that overlaps the day before it as well as the day
+/// itself, so who holds a tool is settled the same way on either side of midnight: a
+/// stay begun before midnight that lost the tool still loses it after.
 struct DayIndex {
     bucket: i64,
     detour_rev: u64,
@@ -368,8 +372,8 @@ impl Life {
             return;
         }
         #[allow(clippy::cast_precision_loss, reason = "day count fits f64")]
-        let window_start = bucket as f64 * day_secs;
-        let window_end = window_start + day_secs;
+        let window_start = (bucket - 1) as f64 * day_secs;
+        let window_end = window_start + 2.0 * day_secs;
 
         let mut social_by_place: HashMap<u16, Vec<SocialStay>> = HashMap::new();
         let mut raw_tool_stays: HashMap<(u16, ActivityId, Option<u16>), Vec<(f64, f64, usize)>> =
@@ -377,7 +381,8 @@ impl Life {
 
         let resident_count = self.village.residents.len();
         for resident in 0..resident_count {
-            // Collect plans spanning [window_start, window_end] plus any active detour.
+            // Collect the plans spanning the day and the one before it, plus any active
+            // detour.
             let first_day = day_of(
                 &self.village,
                 &self.village.residents[resident],
@@ -399,8 +404,6 @@ impl Life {
 
             let mut ingest_step = |step: &Step, from_detour: bool| {
                 if step.end <= window_start || step.start >= window_end {
-                    // For tools that began slightly before midnight, keep stays overlapping
-                    // the window.
                     return;
                 }
                 if !from_detour
@@ -462,8 +465,14 @@ impl Life {
         });
     }
 
-    /// Whether the stay `resident` is in at `time` takes up the tool of its work, resolved
-    /// in $O(\log S)$ from the pre-indexed daily tool schedule.
+    /// Whether the stay `resident` is in at `time` takes up the tool of its work: the
+    /// place has a tool for it, at the spot they stand at when the tool names one, and
+    /// nobody who began such a stay before them still has it when they begin theirs.
+    /// Two at one work share one tool: whoever began first has it until they stop, and
+    /// one who began while it was in somebody's hands goes without for the whole of their
+    /// stay, midnight or not, so it never goes from one pair of hands to another. Like
+    /// everything else of a day it is read from the plans, and is the same whenever it
+    /// is asked.
     pub fn takes_tool(&mut self, resident: usize, time: f64) -> bool {
         let plan = self.steps_at(resident, time);
         let (_, step) = plan.step_at(time);
@@ -1190,9 +1199,9 @@ impl Life {
         })
     }
 
-    /// The day `resident` is in at `time` (including any active detour), one line per step.
+    /// The day `resident` is in at `time`, a line a step: the hour it starts and what it is.
     pub fn diary(&mut self, resident: usize, time: f64) -> Vec<String> {
-        let plan = self.steps_at(resident, time);
+        let plan = self.plan_at(resident, time);
         plan.steps
             .iter()
             .filter(|step| step.end > step.start)
@@ -1215,7 +1224,10 @@ impl Life {
             .collect()
     }
 
-    /// The place `resident` goes to after what they are doing at `time` (including active detours).
+    /// The place `resident` goes to after what they are doing at `time`, if they are
+    /// staying somewhere and go somewhere else before their day's end. One who is on
+    /// their way already has nowhere next: where they are going is what they are about.
+    /// One sent home goes home next.
     pub fn then(&mut self, resident: usize, time: f64) -> Option<u16> {
         let plan = self.steps_at(resident, time);
         let (number, step) = plan.step_at(time);

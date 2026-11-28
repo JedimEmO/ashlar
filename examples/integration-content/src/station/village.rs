@@ -1125,6 +1125,86 @@ mod tests {
     }
 
     #[test]
+    fn the_cook_cooks_at_the_galley_before_every_meal() {
+        let (mut life, _) = life();
+        let cook = life
+            .village()
+            .residents
+            .iter()
+            .position(|resident| resident.calling == "cook")
+            .expect("the station has a cook");
+        for day in 1..=3 {
+            let diary = life.diary(cook, life.time_of(day, 12.0)).join("\n");
+            assert_eq!(
+                diary.matches("cooking at the galley").count(),
+                3,
+                "day {day}:\n{diary}"
+            );
+        }
+    }
+
+    /// A tool is in one pair of hands for the whole of a stay, at the reactor, in
+    /// engineering and anywhere else, midnight or not, and never in two at once.
+    #[test]
+    fn a_tool_stays_in_one_pair_of_hands_for_a_whole_stay_across_midnight() {
+        use ashlar_people_life::StepKind;
+        let (mut life, _) = life();
+        let crew = life.village().residents.len();
+        let mut checked = 0;
+        for day in 1..=3 {
+            let mut held: Vec<(f64, f64, usize, u16, String)> = Vec::new();
+            for resident in 0..crew {
+                let plan = life.plan_at(resident, life.time_of(day, 12.0));
+                for step in &plan.steps {
+                    let StepKind::Stay { place, doing, .. } = &step.kind else {
+                        continue;
+                    };
+                    let tools = &life.village().places[usize::from(*place)].tools;
+                    if !tools.iter().any(|tool| tool.doing == *doing) || step.end - step.start < 4.0
+                    {
+                        continue;
+                    }
+                    let day_length = 24.0 * f64::from(SECONDS_PER_HOUR);
+                    let midnight = (step.start / day_length).ceil() * day_length;
+                    let mut times = vec![
+                        step.start + 1.0,
+                        f64::midpoint(step.start, step.end),
+                        step.end - 1.0,
+                    ];
+                    if midnight > step.start + 1.0 && midnight < step.end - 1.0 {
+                        times.extend([midnight - 0.5, midnight + 0.5]);
+                    }
+                    let takes: Vec<bool> = times
+                        .iter()
+                        .map(|&time| life.takes_tool(resident, time))
+                        .collect();
+                    assert!(
+                        takes.iter().all(|&t| t == takes[0]),
+                        "{} at {} from {}: {takes:?}",
+                        life.village().residents[resident].name,
+                        life.village().places[usize::from(*place)].name,
+                        ashlar_people_life::clock(life.hour_at(step.start)),
+                    );
+                    if takes[0] {
+                        held.push((step.start, step.end, resident, *place, doing.to_string()));
+                    }
+                    checked += 1;
+                }
+            }
+            for (k, a) in held.iter().enumerate() {
+                for b in &held[k + 1..] {
+                    assert!(
+                        !(a.3 == b.3 && a.4 == b.4 && a.0 < b.1 && b.0 < a.1),
+                        "two hold the tool for {} at once: {a:?} {b:?}",
+                        a.4
+                    );
+                }
+            }
+        }
+        assert!(checked > 10, "only {checked} stays at a tool");
+    }
+
+    #[test]
     #[ignore = "prints the crew's day, to read"]
     fn print_a_day() {
         let (mut life, _) = life();

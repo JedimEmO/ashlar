@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use ashlar_people::{
     BakedMesh, BodyPack, BodyRegion, BodyRegionMask, CharacterSpec, EvalError, HairClipMode,
-    MaterialBinding, MaterialParam, generate_character,
+    MaterialBinding, generate_character,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -52,7 +52,7 @@ pub enum EquipmentSlot {
     /// Upper torso garment + sleeves + lower skirt/coattails.
     Torso,
     /// A garment worn over the torso garment: a coat, a jacket or a harness. Only a recipe
-    /// named in [`WardrobeSpec::custom_slots`] (or [`OutfitSpec::slots`]) fills it.
+    /// named in [`WardrobeSpec::custom_slots`] fills it.
     Outer,
     /// Trousers / breeches.
     Legs,
@@ -253,14 +253,6 @@ pub enum FootwearStyle {
 }
 
 impl FootwearStyle {
-    /// Whether this footwear cut rises up the calf.
-    pub const fn has_shaft(self) -> bool {
-        matches!(
-            self,
-            Self::LeatherBoots | Self::GreaveBoots | Self::DeckBoots
-        )
-    }
-
     /// Content key in [`EquipmentRegistry`].
     pub const fn key(self) -> Option<&'static str> {
         match self {
@@ -841,132 +833,7 @@ impl Default for WardrobeSpec {
     }
 }
 
-/// Per-slot declarative garment specification: recipe key plus optional
-/// material, dye, wear, and typed parameter overrides.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GarmentSlotSpec {
-    /// Content key in [`EquipmentRegistry`] (e.g. `"torso:gambeson"`, `"hands:work_gloves"`).
-    pub recipe: String,
-    /// Optional material catalog key override (e.g. `"cloth:linen"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub material: Option<String>,
-    /// Optional primary dye override (linear RGB).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dye: Option<[f32; 3]>,
-    /// Optional trim / accent colour override (linear RGB).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trim: Option<[f32; 3]>,
-    /// Optional weathering override in `[0, 1]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wear: Option<f32>,
-    /// Arbitrary typed recipe parameters.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub params: BTreeMap<String, MaterialParam>,
-}
-
-impl GarmentSlotSpec {
-    /// Create a slot specification referencing `recipe` with no per-slot overrides.
-    pub fn new(recipe: impl Into<String>) -> Self {
-        Self {
-            recipe: recipe.into(),
-            material: None,
-            dye: None,
-            trim: None,
-            wear: None,
-            params: BTreeMap::new(),
-        }
-    }
-}
-
-/// Unified slot-keyed outfit specification addressing every [`EquipmentSlot`]
-/// uniformly through `slots`, paired with palette/cut defaults in `base`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OutfitSpec {
-    /// Active slot recipes keyed uniformly by [`EquipmentSlot`].
-    #[serde(default)]
-    pub slots: BTreeMap<EquipmentSlot, GarmentSlotSpec>,
-    /// Shared palette, metal finish, wear, and pattern defaults.
-    #[serde(default)]
-    pub base: WardrobeSpec,
-}
-
-impl Default for OutfitSpec {
-    fn default() -> Self {
-        WardrobeSpec::default().to_outfit_spec()
-    }
-}
-
-impl OutfitSpec {
-    /// Build a unified [`OutfitSpec`] from a curated [`OutfitPreset`].
-    #[must_use]
-    pub fn from_preset(preset: OutfitPreset) -> Self {
-        preset.build().to_outfit_spec()
-    }
-
-    /// Lower this unified slot map to a [`WardrobeSpec`] whose effective recipes
-    /// match `self.slots` exactly (explicitly clearing any omitted slots).
-    #[must_use]
-    pub fn to_wardrobe_spec(&self) -> WardrobeSpec {
-        let mut out = self.base.clone();
-        out.custom_slots.clear();
-        for slot in LAYER_ORDER {
-            if let Some(entry) = self.slots.get(&slot) {
-                out.custom_slots.insert(slot, entry.recipe.clone());
-                if let Some(dye) = entry.dye {
-                    match slot {
-                        EquipmentSlot::Torso => out.primary_dye = dye,
-                        EquipmentSlot::Legs => out.secondary_dye = dye,
-                        EquipmentSlot::Cloak | EquipmentSlot::Outer => out.cloak_dye = dye,
-                        EquipmentSlot::Footwear
-                        | EquipmentSlot::Belt
-                        | EquipmentSlot::Hands
-                        | EquipmentSlot::Armor => out.leather_tint = dye,
-                        EquipmentSlot::Headwear => {
-                            if let Some(hat) = &mut out.hat {
-                                hat.felt = dye;
-                            }
-                        }
-                    }
-                }
-                if let Some(trim) = entry.trim {
-                    out.trim_color = trim;
-                }
-                if let Some(wear) = entry.wear {
-                    out.wear = wear;
-                }
-                if slot == EquipmentSlot::Torso
-                    && let Some(mat) = &entry.material
-                {
-                    out.dress_fabric = Some(mat.clone());
-                }
-            } else {
-                out.custom_slots.insert(slot, String::new());
-            }
-        }
-        out
-    }
-}
-
 impl WardrobeSpec {
-    /// Lift this [`WardrobeSpec`] into the unified slot-keyed [`OutfitSpec`] representation.
-    #[must_use]
-    pub fn to_outfit_spec(&self) -> OutfitSpec {
-        let mut slots = BTreeMap::new();
-        for slot in LAYER_ORDER {
-            if let Some(key) = self.recipe_key(slot) {
-                let mut entry = GarmentSlotSpec::new(key);
-                if slot == EquipmentSlot::Torso {
-                    entry.material.clone_from(&self.dress_fabric);
-                }
-                slots.insert(slot, entry);
-            }
-        }
-        OutfitSpec {
-            slots,
-            base: self.clone(),
-        }
-    }
-
     /// Whether the active footwear recipe has a calf shaft (honouring `custom_slots`).
     #[must_use]
     pub fn has_shafted_footwear(&self) -> bool {
@@ -1352,24 +1219,6 @@ impl EquipmentRegistry {
         self.builders.insert((slot, recipe_key.into()), builder);
     }
 
-    /// Assemble a complete character dressed in a unified [`OutfitSpec`] plus any
-    /// additional [`EquipmentLoadout`] items.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WardrobeError`] if a slot references an unregistered recipe or
-    /// character evaluation fails.
-    pub fn assemble_outfit(
-        &self,
-        pack: &BodyPack,
-        spec: &CharacterSpec,
-        outfit: &OutfitSpec,
-        extra_loadout: &EquipmentLoadout,
-    ) -> Result<EquippedCharacter, WardrobeError> {
-        let wardrobe = outfit.to_wardrobe_spec();
-        self.assemble_wardrobe(pack, spec, &wardrobe, extra_loadout)
-    }
-
     /// Assemble a complete character dressed in `wardrobe` plus any additional
     /// [`EquipmentLoadout`] garments, plates, or rigid socket attachments (weapons/shields).
     ///
@@ -1599,22 +1448,6 @@ pub fn assemble_wardrobe(
     extra_loadout: &EquipmentLoadout,
 ) -> Result<EquippedCharacter, WardrobeError> {
     EquipmentRegistry::with_builtins().assemble_wardrobe(pack, spec, wardrobe, extra_loadout)
-}
-
-/// Convenience helper assembling a character with a unified [`OutfitSpec`] using
-/// the default built-in [`EquipmentRegistry`].
-///
-/// # Errors
-///
-/// Returns [`WardrobeError`] if a slot references an unregistered recipe or
-/// character evaluation fails.
-pub fn assemble_outfit(
-    pack: &BodyPack,
-    spec: &CharacterSpec,
-    outfit: &OutfitSpec,
-    extra_loadout: &EquipmentLoadout,
-) -> Result<EquippedCharacter, WardrobeError> {
-    EquipmentRegistry::with_builtins().assemble_outfit(pack, spec, outfit, extra_loadout)
 }
 
 // ---------------------------------------------------------------------------

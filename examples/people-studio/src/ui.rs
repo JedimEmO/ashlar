@@ -585,8 +585,9 @@ pub fn default_studio_role_table() -> RoleTable {
         let is_crew = trim.is_some();
         table.insert(RoleProfile {
             id: RoleId::from(name),
-            department: is_crew.then(|| name.to_owned()),
             sex: SexPolicy::Any,
+            dark_hair_melanin: if is_crew { 0.40 } else { 0.45 },
+            greying: if is_crew { [0.4, 1.0] } else { [0.5, 1.0] },
             female_height_m: 1.65,
             male_height_m: 1.78,
             age_range: [22.0, 56.0],

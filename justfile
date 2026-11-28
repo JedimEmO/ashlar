@@ -14,15 +14,16 @@ test: && test-features
     cargo test --workspace
 
 # The test runs `test` makes after the workspace's: the content step with
-# `bc` and with `astc`, and the material crate's ASTC test. The gate runs
-# them as a step of their own.
-[doc("The content step's BC and ASTC copies and the material crate's ASTC test.")]
+# `bc` and with `astc`, the material crate's ASTC test, the people's cook
+# with `bc` and the studio's preview spawn. The gate runs them as a step of
+# their own.
+[doc("The content step's BC and ASTC copies, the material crate's ASTC test, the people's BC copy and preview.")]
 test-features:
     cargo test -p ashlar-content --features bc
     cargo test -p ashlar-content --features astc
     cargo test -p ashlar-material --features astc,zstd --test astc
     cargo test -p ashlar-people-bake --features bc
-    cargo test -p ashlar-people-bake --features astc
+    cargo test -p ashlar-people-bevy --features preview --lib
 
 # Clippy with the workspace lint set, warnings fatal, and the web demo's
 # content step, which only its `content` feature builds.
@@ -91,7 +92,6 @@ configs:
     cargo check -p ashlar-people-gltf --all-targets
     cargo check -p ashlar-people-bake --all-targets
     cargo check -p ashlar-people-bake --features bc --all-targets
-    cargo check -p ashlar-people-bake --features astc --all-targets
     cargo check -p ashlar-people-bevy --all-targets
     cargo check -p ashlar-people-bevy --features preview --all-targets
     cargo check -p ashlar-people-nav --all-targets

@@ -1,10 +1,9 @@
-//! Pure-Rust workshop holding shared baking state (`BodyPack`, `CanonicalSkinCache`,
-//! `EquipmentRegistry`, `MaterialSynthCatalog`, and `PeopleDetail`).
+//! What every person cooked at one detail shares: the body pack, the skin cache, the
+//! wardrobe's recipes, the fabric graphs, and how many threads a bake may take.
 
-use ashlar_people::{
-    BodyPack, BodyRegionMask, CharacterSpec, GeneratedCharacter, HairClipMode,
-    generate_character_with_head,
-};
+use std::num::NonZeroUsize;
+
+use ashlar_people::{BodyPack, CharacterSpec, GeneratedCharacter, HairClipMode};
 use ashlar_people_skin::{CanonicalSkinCache, MaterialSynthCatalog};
 use ashlar_people_wardrobe::{
     EquipmentLoadout, EquipmentRegistry, EquippedCharacter, WardrobeError, WardrobeSpec,
@@ -29,7 +28,8 @@ pub struct PeopleDetail {
     pub garments: u32,
     /// Whether the face keeps all its expression shapes or only the two that blink.
     pub expressions: bool,
-    /// Whether skirts and cloaks are marked as live simulated cloth (rejected by offline cook).
+    /// Whether skirts and cloaks are simulated cloth. A live preview simulates them; the
+    /// cook refuses them.
     pub cloth: bool,
     /// Whether small parts cast shadows.
     pub small_shadows: bool,
@@ -83,8 +83,8 @@ impl PeopleDetail {
     };
 }
 
-/// Shared pure-Rust cooking context over a [`BodyPack`], skin cache, wardrobe registry,
-/// and `ashlar-material` fabric library. Zero Bevy dependencies.
+/// What cooking people at one detail needs, made once: a [`BodyPack`], the skin cache at
+/// the detail's skin size, the wardrobe's recipes and the fabric graphs.
 pub struct PeopleWorkshop {
     pub(crate) pack: BodyPack,
     pub(crate) skin_cache: CanonicalSkinCache,
@@ -92,10 +92,11 @@ pub struct PeopleWorkshop {
     pub(crate) fabrics: MaterialSynthCatalog,
     pub(crate) detail: PeopleDetail,
     pub(crate) shapes: Option<Vec<String>>,
+    pub(crate) threads: NonZeroUsize,
 }
 
 impl PeopleWorkshop {
-    /// Sets up a pure-Rust cooking workshop over `pack` at `detail`.
+    /// A workshop over `pack` at `detail`, whose bakes each take one thread.
     #[must_use]
     pub fn new(pack: BodyPack, detail: PeopleDetail) -> Self {
         let skin_cache = CanonicalSkinCache::build_for_pack(&pack, detail.skin);
@@ -106,7 +107,23 @@ impl PeopleWorkshop {
             fabrics: MaterialSynthCatalog::with_builtins(),
             detail,
             shapes: None,
+            threads: NonZeroUsize::MIN,
         }
+    }
+
+    /// The workshop with each bake (the skin, a garment's graph) divided across at most
+    /// `threads` threads. A caller cooking several people at once divides its own budget
+    /// between them; the cook never takes a thread a core of its own accord.
+    #[must_use]
+    pub const fn with_threads(mut self, threads: NonZeroUsize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    /// How many threads a bake may take.
+    #[must_use]
+    pub const fn threads(&self) -> NonZeroUsize {
+        self.threads
     }
 
     /// Keeps only the face's shapes named in `shapes` where the detail keeps expressions,
@@ -117,14 +134,26 @@ impl PeopleWorkshop {
         self
     }
 
-    /// Mutable access to register custom garment recipes on the workshop's [`EquipmentRegistry`].
+    /// The wardrobe's recipes, to register a game's own garments on.
     pub fn wardrobe_mut(&mut self) -> &mut EquipmentRegistry {
         &mut self.wardrobe
     }
 
-    /// Mutable access to register custom `ashlar-material` graphs on the fabric catalog.
+    /// The fabric graphs, to register a game's own on.
     pub fn fabrics_mut(&mut self) -> &mut MaterialSynthCatalog {
         &mut self.fabrics
+    }
+
+    /// The fabric graphs garments are baked from.
+    #[must_use]
+    pub const fn fabrics(&self) -> &MaterialSynthCatalog {
+        &self.fabrics
+    }
+
+    /// The skin cache, at the detail's skin size.
+    #[must_use]
+    pub const fn skin_cache(&self) -> &CanonicalSkinCache {
+        &self.skin_cache
     }
 
     /// The underlying [`BodyPack`].
@@ -148,36 +177,32 @@ impl PeopleWorkshop {
         self.wardrobe.hair_clip_mode(wardrobe)
     }
 
-    /// Evaluates and dresses `spec` in `wardrobe`, trimming unkept facial morph targets.
+    /// Makes `spec` and dresses them in `wardrobe` with `loadout` in their hands, keeping
+    /// the face's shapes this workshop keeps: the person [`Self::drawn_whole`] draws.
+    ///
+    /// # Errors
+    ///
+    /// A [`WardrobeError`] when the recipe does not evaluate or names an unknown garment.
+    pub fn dress_with(
+        &self,
+        spec: &CharacterSpec,
+        wardrobe: &WardrobeSpec,
+        loadout: &EquipmentLoadout,
+    ) -> Result<EquippedCharacter, WardrobeError> {
+        let mut equipped = self
+            .wardrobe
+            .assemble_wardrobe(&self.pack, spec, wardrobe, loadout)?;
+        self.keep_expressions(&mut equipped.character);
+        Ok(equipped)
+    }
+
+    /// Makes `spec` and dresses them in `wardrobe`, with nothing in their hands.
     pub(crate) fn dress(
         &self,
         spec: &CharacterSpec,
         wardrobe: &WardrobeSpec,
     ) -> Result<EquippedCharacter, WardrobeError> {
-        let mut equipped = self.wardrobe.assemble_wardrobe(
-            &self.pack,
-            spec,
-            wardrobe,
-            &EquipmentLoadout::default(),
-        )?;
-        self.keep_expressions(&mut equipped.character);
-        Ok(equipped)
-    }
-
-    /// Evaluates a bare `body` with `head`'s head and neck seamlessly stitched on.
-    pub(crate) fn bare_with_head(
-        &self,
-        body: &CharacterSpec,
-        head: &CharacterSpec,
-        bare: &WardrobeSpec,
-    ) -> Result<EquippedCharacter, WardrobeError> {
-        let mut equipped = self.dress(body, bare)?;
-        if head != body {
-            equipped.character =
-                generate_character_with_head(&self.pack, body, head, BodyRegionMask::NONE)?;
-            self.keep_expressions(&mut equipped.character);
-        }
-        Ok(equipped)
+        self.dress_with(spec, wardrobe, &EquipmentLoadout::default())
     }
 
     /// Drops facial morph targets not requested by [`Self::detail`] / [`Self::shapes`].

@@ -249,6 +249,21 @@ impl ActivityTable {
         self.0.get(id)
     }
 
+    /// Whether `id` is in the table, or is one of the five core primitives, which are
+    /// understood without it.
+    #[must_use]
+    pub fn defines(&self, id: &ActivityId) -> bool {
+        self.0.contains_key(id)
+            || matches!(
+                id.as_str(),
+                ActivityId::SLEEP
+                    | ActivityId::AWAY
+                    | ActivityId::WALK
+                    | ActivityId::IDLE
+                    | ActivityId::INDOORS
+            )
+    }
+
     /// Whether `id` is unseen (indoors or away).
     #[must_use]
     pub fn is_unseen(&self, id: &ActivityId) -> bool {
@@ -672,10 +687,62 @@ pub enum VillageError {
     /// A resident's home takes no sleeper, or their pace or the hour's length is not positive.
     #[error("{0}")]
     Resident(String),
+    /// A task, a spot, a tool or the indoor activity names an activity the village's
+    /// table does not define.
+    #[error("{what} names the activity `{activity}`, which the village's table does not define")]
+    Activity {
+        /// What names it.
+        what: String,
+        /// The activity.
+        activity: ActivityId,
+    },
+}
+
+/// Checks every index of `village`, every number a plan divides by, and that every
+/// activity it names is defined.
+pub(crate) fn check(village: &Village) -> Result<(), VillageError> {
+    check_indices(village)?;
+    check_activities(village)
+}
+
+/// Checks that every activity `village` names is one its table defines.
+fn check_activities(village: &Village) -> Result<(), VillageError> {
+    let defined = |what: &dyn Fn() -> String, activity: &ActivityId| {
+        if village.activities.defines(activity) {
+            Ok(())
+        } else {
+            Err(VillageError::Activity {
+                what: what(),
+                activity: activity.clone(),
+            })
+        }
+    };
+    if let Some(indoors) = &village.indoor_activity {
+        defined(&|| "the village's indoor activity".to_owned(), indoors)?;
+    }
+    for place in &village.places {
+        for (number, spot) in place.spots.iter().enumerate() {
+            for doing in &spot.doing {
+                defined(&|| format!("spot {number} of {}", place.name), doing)?;
+            }
+        }
+        for tool in &place.tools {
+            defined(
+                &|| format!("the {} at {}", tool.thing, place.name),
+                &tool.doing,
+            )?;
+        }
+    }
+    for resident in &village.residents {
+        for task in &resident.routine.tasks {
+            defined(&|| format!("{}'s routine", resident.name), &task.doing)?;
+        }
+    }
+    Ok(())
 }
 
 /// Checks every index of `village` and every number a plan divides by.
-pub(crate) fn check(village: &Village) -> Result<(), VillageError> {
+fn check_indices(village: &Village) -> Result<(), VillageError> {
     let index = |what: String, kind, index: usize, len: usize| {
         if index < len {
             Ok(())

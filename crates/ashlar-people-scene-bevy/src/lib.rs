@@ -1,6 +1,49 @@
-//! The Bevy side of staged scenes: loads scripts, preloads close-up heads while waiting,
-//! claims actors deterministically inside [`ashlar_people_bevy::DrivePeople::Claim`] (strictly before
-//! everyday life drivers), plays them in [`PlayScenes`], and frames the highest-priority active scene camera.
+//! The Bevy side of staged scenes: a scene's file as an asset, and a scene played on
+//! spawned people.
+//!
+//! `ashlar-people-scene` plans a scene ahead from its script and reads it back at any
+//! time. This crate plays one. Spawn a [`ScenePlay`] with the script's handle and the
+//! people cast in it:
+//!
+//! ```no_run
+//! # use bevy::prelude::*;
+//! # use ashlar_people_scene_bevy::ScenePlay;
+//! fn change_the_watch(mut commands: Commands, server: Res<AssetServer>) {
+//! #   let (day, night) = (Entity::PLACEHOLDER, Entity::PLACEHOLDER);
+//!     commands.spawn(
+//!         ScenePlay::new(server.load("scenes/watch.scene.ron"))
+//!             .cast("day", day)
+//!             .cast("night", night),
+//!     );
+//! }
+//! ```
+//!
+//! Once the script has loaded and everybody cast has been spawned, the scene
+//! [claims](ashlar_people_bevy::Claims) each of them as `"scene"` in
+//! [`DrivePeople::Claim`](ashlar_people_bevy::DrivePeople::Claim), before any everyday
+//! driver writes them that frame, and plans itself from where they stand. From then on it
+//! writes their [`PersonDrive`](ashlar_people_bevy::PersonDrive) and their
+//! [`PersonFace`](ashlar_people_bevy::PersonFace) each frame in [`PlayScenes`], after
+//! [`DrivePeople::Write`](ashlar_people_bevy::DrivePeople::Write) and before
+//! [`DrivePeople::Apply`](ashlar_people_bevy::DrivePeople::Apply). At its end it lets them
+//! go where it leaves them, and whatever drove them before has them again: a villager
+//! walks back into their day from there.
+//!
+//! The scene has its own clock. [`ScenePlay::pause`], [`ScenePlay::skip`],
+//! [`ScenePlay::stop`] and [`ScenePlay::hold_at`] work it, and a still held at a time is
+//! the same each time. What happens in it comes to the game as [`SceneEvent`]s: it
+//! started, a line was said, a cue, it ended, it was skipped.
+//!
+//! The scene does not own the game's camera. Its camera is [`SceneView`] each frame, the
+//! view of the strongest scene playing with shots, and a camera with [`SceneCamera`] on it
+//! is put there while one plays and put back after.
+//!
+//! What the game says to it is its ground and its ways, by [`SceneStage`], which the game
+//! implements on a resource of its own and names in [`ScenePlugin`].
+//!
+//! A person something stronger claims during a scene is lost to it. A role the script
+//! says is optional is let go for good and the scene carries on without them; any other
+//! stops the scene, and everybody in it is let go where they stand.
 
 mod camera;
 mod play;
@@ -30,7 +73,7 @@ pub const SCENE_EXTENSION: &str = "scene.ron";
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct SceneAsset(pub Script);
 
-/// Reads `.scene.ron` files, and checks that everything a script names is valid.
+/// Reads `.scene.ron` files, and checks that everything a script names is in it.
 #[derive(Default, TypePath)]
 pub struct SceneLoader;
 
@@ -67,39 +110,37 @@ pub enum SceneLoadError {
     /// The file is not a scene.
     #[error("the scene's file is not a scene: {0}")]
     Ron(#[from] ron::error::SpannedError),
-    /// The script fails validation.
+    /// The script names something it does not have, or a number it cannot play.
     #[error("the scene's script does not hold together: {0}")]
     Script(#[from] ashlar_people_scene::ScriptError),
 }
 
-/// The game's world as a scene asks it: ground heights, navigation paths, and camera
-/// line-of-sight occlusion raycasts.
+/// The game's world as a scene asks it, on a resource the game names in [`ScenePlugin`]:
+/// how high the ground is, and the way from one point to another.
 pub trait SceneStage: Resource {
-    /// Planar ground at world `[x, z]`.
+    /// The ground at world `[x, z]`: its height; [`Ground::Level`] for a game with no
+    /// heights, where a person keeps the height they had; or [`Ground::Unknown`] where the
+    /// game has not loaded it yet, where a person is not shown, and one waiting to come on
+    /// at an entrance there is not spawned, until it is known.
     fn ground(&self, at: Vec2) -> Ground {
         let _ = at;
         Ground::Level
     }
 
-    /// 3D floor-aware ground at `at`. Defaults to [`ground`](Self::ground).
+    /// The ground under `at`, where `at.y` says which of several stacked floors is meant.
+    /// [`ground`](Self::ground) by default.
     fn ground_3d(&self, at: Vec3) -> Ground {
         self.ground(at.xz())
     }
 
-    /// The points a walk from `from` to `to` goes through, both ends included.
+    /// The points a walk from `from` to `to` goes through, both ends included, for a
+    /// walk the script says is found. A straight line by default.
     fn path(&self, from: Vec2, to: Vec2) -> Vec<Vec2> {
         vec![from, to]
     }
-
-    /// Optional camera occlusion raycast from `from` (target) to `to` (eye).
-    /// Returns `Some(t)` in `(0.0..1.0)` at the closest blocking wall, or `None` if clear.
-    fn raycast_occlusion(&self, from: Vec3, to: Vec3) -> Option<f32> {
-        let _ = (from, to);
-        None
-    }
 }
 
-/// Level ground, straight ways, and no occluders.
+/// Level ground and straight ways, for a game with nothing better.
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct OpenGround;
 
@@ -120,10 +161,6 @@ impl<S: SceneStage> ashlar_people_scene::Stage for StageOf<'_, S> {
     fn path(&self, from: Vec2, to: Vec2) -> Vec<Vec2> {
         self.0.path(from, to)
     }
-
-    fn raycast_occlusion(&self, from: Vec3, to: Vec3) -> Option<f32> {
-        self.0.raycast_occlusion(from, to)
-    }
 }
 
 /// What happened in a scene.
@@ -132,20 +169,14 @@ impl<S: SceneStage> ashlar_people_scene::Stage for StageOf<'_, S> {
 pub enum Happening {
     /// It started: everybody cast is claimed and the plan is made.
     Started,
-    /// A cue of the script came: a line, interact, choice, named cue, point reached, or shot.
+    /// A cue of the script came: a line, a named cue, a point reached, a cut.
     Cue(Cue),
-    /// The player selected an option for a branching dialogue [`Cue::Choice`].
-    Chosen {
-        /// Choice identifier.
-        id: String,
-        /// Zero-based selected option index.
-        option: usize,
-    },
     /// Somebody stronger took a role's person over, and the scene let them go.
     Lost(String),
     /// It was skipped to its end.
     Skipped,
-    /// It was stopped, or lost a role it could not go on without.
+    /// It was stopped, or lost a role it could not go on without, and let everybody go
+    /// where they stood.
     Stopped,
     /// It ended, and let everybody go.
     Ended,
@@ -162,19 +193,29 @@ pub struct SceneEvent {
     pub what: Happening,
 }
 
-/// The camera the highest-priority active scene wants this frame, or `None` while no scene
-/// with shots plays.
+/// The camera the scene playing wants this frame, or `None` while no scene with shots
+/// plays. Where two with shots play at once, the one of the higher priority has it. A game
+/// that drives its own camera reads it; [`SceneCamera`] does it for one.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct SceneView(pub Option<View>);
 
 /// A scene to play, on an entity of its own.
+///
+/// It waits until its script has loaded and everybody cast has been spawned, and then
+/// plays. A role cast with somebody not yet spawned, who has an entrance in the script,
+/// is put there while the scene waits, and seen there once the game knows the ground
+/// there, so a game that spawns people only near has them spawned standing on it. One who
+/// has not come after [`ScenePlay::WAIT`] seconds is left out if the role is optional,
+/// and the scene fails if it is not.
 #[derive(Component, Debug)]
 pub struct ScenePlay {
     /// The script.
     pub script: Handle<SceneAsset>,
     /// Who plays each role, by the role's name.
     pub cast: BTreeMap<String, Entity>,
-    /// Heads for close-ups, by role: preloaded during `Waiting` so they are ready on frame 1.
+    /// Heads for close-ups, by role: each is asked for while the scene waits, so it has
+    /// loaded by the first frame, and put on its person as a
+    /// [`CloseUp`](ashlar_people_bevy::CloseUp) while it plays.
     pub close_ups: BTreeMap<String, String>,
     /// The name the scene claims its people by.
     pub claim: Cow<'static, str>,
@@ -183,21 +224,25 @@ pub struct ScenePlay {
     pub(crate) clock: f32,
     pub(crate) paused: bool,
     pub(crate) asked: Option<Asked>,
-    pub(crate) choices: Vec<(String, usize)>,
     pub(crate) preloaded_heads: BTreeMap<String, Handle<HeadAsset>>,
     pub(crate) phase: Phase,
 }
 
+/// What the game asked a scene to do since it last played a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Asked {
     Skip,
     Stop,
 }
 
+/// Where a scene is.
 #[derive(Debug)]
 pub(crate) enum Phase {
+    /// Waiting for the script and the people, for so many seconds.
     Waiting(f32),
+    /// Playing.
     Playing(Box<play::Playing>),
+    /// Over.
     Over,
 }
 
@@ -217,7 +262,6 @@ impl ScenePlay {
             clock: 0.0,
             paused: false,
             asked: None,
-            choices: Vec::new(),
             preloaded_heads: BTreeMap::new(),
             phase: Phase::Waiting(0.0),
         }
@@ -230,8 +274,7 @@ impl ScenePlay {
         self
     }
 
-    /// Draws `role` with the close-up head at `path` while the scene plays (preloaded during
-    /// waiting to avoid mid-cutscene pop-in).
+    /// Draws `role` with the head at `path` while the scene plays.
     #[must_use]
     pub fn close_up(mut self, role: impl Into<String>, path: impl Into<String>) -> Self {
         self.close_ups.insert(role.into(), path.into());
@@ -243,12 +286,6 @@ impl ScenePlay {
     pub const fn at_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
-    }
-
-    /// Records the player's choice for a branching dialogue [`Cue::Choice`] and resumes playback.
-    pub fn choose(&mut self, id: impl Into<String>, option: usize) {
-        self.choices.push((id.into(), option));
-        self.paused = false;
     }
 
     /// Stops the scene's clock.
@@ -277,7 +314,9 @@ impl ScenePlay {
         self.asked = Some(Asked::Stop);
     }
 
-    /// Puts the clock at `seconds` and stops it there, for a still.
+    /// Puts the clock at `seconds` and stops it there, for a still. The moment is the
+    /// script's at that time, whatever was played before it. At or past the scene's
+    /// length it ends, and everybody is let go.
     pub const fn hold_at(&mut self, seconds: f32) {
         self.clock = seconds;
         self.paused = true;
@@ -321,7 +360,9 @@ impl ScenePlay {
 pub struct PlayScenes;
 
 /// Loads scenes and plays every [`ScenePlay`] on the people cast in it, with `S` the
-/// game's [`SceneStage`].
+/// game's [`SceneStage`]. The game adds
+/// [`AshlarPeoplePlugin`](ashlar_people_bevy::AshlarPeoplePlugin) too, or at least
+/// [`DrivePlugin`](ashlar_people_bevy::DrivePlugin), which applies the drives.
 pub struct ScenePlugin<S: SceneStage = OpenGround> {
     stage: std::marker::PhantomData<fn() -> S>,
 }

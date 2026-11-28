@@ -15,7 +15,7 @@ The first vertical slices of `ashlar-people*` proved procedural bodies, wardrobe
 - `.bodypack` v2 hardcoded MakeHuman `hm08` topology, single-UV vertices, identity bind rotations, and fixed humanoid `BodyRegion` bits, blocking arbitrary Blender/glTF stylized or non-humanoid packs.
 - `ashlar-people-cast` and `ashlar-people-life` hardcoded medieval hamlet and sci-fi station enums (`Role`, `Department`, `Activity`, `routines.rs`) inside library crates.
 - `ashlar-people-bevy` shaders spread parameters across multiple uniform bindings (risking browser UBO limits), duplicated indoor bounce lighting instead of reading `ashlar_bevy::prelude::AshlarInteriorLight`, and lacked WebGPU limit validation.
-- `ashlar-people-nav` used $O(N^3)$ Floyd-Warshall on 2D graphs with no auto-derivation from `ashlar::Room` + portals and no local crowd avoidance; `ashlar-people-scene` duplicated path walking and lacked smooth shot blends, occlusion raycasts, and walk-and-talk cues.
+- `ashlar-people-nav` used $O(N^3)$ Floyd-Warshall on 2D graphs with no auto-derivation from `ashlar::Room` + portals and no local crowd avoidance; `ashlar-people-scene` duplicated path walking and lacked smooth shot blends.
 
 ## Decision
 
@@ -36,10 +36,11 @@ We unify the thirteen `ashlar-people*` crates directly onto `ashlar` core while 
    - `ashlar-people-cast` (`RoleTable`) and `ashlar-people-life` (`ActivityId`, `ActivityTable`, `DayIndex`, `DetourStack`) are 100% open-schema and RON/JSON-serializable; medieval hamlet and sci-fi station tables live in `examples/integration-content`.
    - `ashlar-people-nav` provides sparse A\*, wall-segment LOS protection, 2D ORCA local crowd avoidance, `WorldStage`, and `BuildingNav::from_cooked_building` auto-derived from `ashlar::Room` and portals.
    - `ashlar-people-anim` adds BVH & glTF clip importers, layered `PoseStack`/`BoneMask`/`InertialBlend`, terrain-aware foot IK, 2-bone arm IK, twist bones, and eye gaze + eyelid follow.
-   - `ashlar-people-scene` reuses `ashlar-people-nav::Walk`, adds 3D elevation, smooth shot blends, camera occlusion raycasts, concurrent walk-and-talk, audio/viseme hooks, `Interact`/`Choice` beats, and deterministic `DrivePeople::{Claim, Write, Apply}` handoff.
+   - `ashlar-people-scene` reuses `ashlar-people-nav::Walk`, adds 3D elevation, smooth shot blends, and deterministic `DrivePeople::{Claim, Write, Apply}` handoff.
 
 ## Consequences
 
 - Any game can drop in realistic human packs, stylized Blender `.glb` characters, or non-humanoid species without forking engine crates.
 - Games shipping people compile no cooker, no material graph engine, and no solid kernel, and pass the exact same WebGPU browser-floor validation as `ashlar-bevy`.
 - Offline cooks can run on headless CI machines with no GPU or Bevy windowing dependencies and share texture/motion caches across entire crowds.
+- A person is now drawn from their seed and the hash of their role's key, where it was the role's place in an enum, so everybody in the hamlet and on the station is cast afresh: the same seed gives a different body, face, hair and dyes than before, and every cooked person and its cache is cooked again. The ranges, palettes and rules of each role are as they were, and the two thresholds the village and the crew held apart, how dark skin has to be for the darkest hair only and how grey hair goes, are each role table's own again.

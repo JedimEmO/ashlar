@@ -186,7 +186,18 @@ mod tests {
 
     #[test]
     fn body_pack_round_trip_v3_and_malformed_safety() {
-        let pack = build_synthetic_pack();
+        let mut pack = build_synthetic_pack();
+        // A slider of its own, so the round trip carries one.
+        pack.sliders.push(SliderDef {
+            name: "ear_length".into(),
+            min: 0.0,
+            max: 1.0,
+            default: 0.25,
+            rule: SliderRule::Direct {
+                target: "jawOpen".into(),
+                bias: 0.1,
+            },
+        });
         assert!(
             pack.mesh.face_regions.contains(&BodyRegion::Ears),
             "synthetic pack covers all 24 regions including Ears"
@@ -195,13 +206,47 @@ mod tests {
             let bytes = encode_body_pack(&pack, compress).expect("encode v3");
             assert_eq!(&bytes[..12], &BODY_PACK_V3_MAGIC);
             let decoded = decode_body_pack(&bytes).expect("decode v3");
-            assert_eq!(decoded.name, pack.name);
             assert_eq!(decoded.mesh.positions.len(), pack.mesh.positions.len());
-            assert_eq!(decoded.mesh.uv_pool.len(), pack.mesh.uv_pool.len());
-            assert_eq!(decoded.mesh.face_uvs.len(), pack.mesh.face_uvs.len());
-            assert_eq!(decoded.regions.len(), pack.regions.len());
+            assert_eq!(decoded.mesh.quads.len(), pack.mesh.quads.len());
+            assert_eq!(decoded.morphs.len(), pack.morphs.len());
             assert_eq!(decoded.bones.len(), pack.bones.len());
             assert_eq!(decoded.sockets.len(), pack.sockets.len());
+            assert_eq!(decoded.colliders.len(), pack.colliders.len());
+            // The pack has no `PartialEq`; its fields' printed values are compared instead,
+            // which a float written and read back exactly keeps.
+            let fields: [(&str, fn(&BodyPack) -> String); 22] = [
+                ("name", |p| format!("{:?}", p.name)),
+                ("license", |p| format!("{:?}", p.license)),
+                ("positions", |p| format!("{:?}", p.mesh.positions)),
+                ("uvs", |p| format!("{:?}", p.mesh.uvs)),
+                ("uv pool", |p| format!("{:?}", p.mesh.uv_pool)),
+                ("face uvs", |p| format!("{:?}", p.mesh.face_uvs)),
+                ("quads", |p| format!("{:?}", p.mesh.quads)),
+                ("face regions", |p| format!("{:?}", p.mesh.face_regions)),
+                ("joints", |p| format!("{:?}", p.mesh.joint_indices)),
+                ("weights", |p| format!("{:?}", p.mesh.joint_weights)),
+                ("regions", |p| format!("{:?}", p.regions)),
+                ("morphs", |p| format!("{:?}", p.morphs)),
+                ("bones", |p| format!("{:?}", p.bones)),
+                ("sockets", |p| format!("{:?}", p.sockets)),
+                ("colliders", |p| format!("{:?}", p.colliders)),
+                ("eyes", |p| format!("{:?}", p.eyes)),
+                ("aux meshes", |p| format!("{:?}", p.aux_submeshes)),
+                ("landmarks", |p| format!("{:?}", p.landmarks)),
+                ("sliders", |p| format!("{:?}", p.sliders)),
+                ("head swap", |p| format!("{:?}", p.head_swap)),
+                ("height policy", |p| format!("{:?}", p.height_policy)),
+                ("face region ids", |p| {
+                    format!("{:?}", p.mesh.face_region_ids)
+                }),
+            ];
+            for (what, field) in fields {
+                // An empty list of face region ids reads back as the ids the regions give.
+                if what == "face region ids" && pack.mesh.face_region_ids.is_empty() {
+                    continue;
+                }
+                assert!(field(&decoded) == field(&pack), "{what} differs");
+            }
         }
 
         // Crafted header claiming u32::MAX uncompressed bytes must error cleanly, never OOM.

@@ -1,5 +1,6 @@
-// Depth, normal and motion prepass for hair. Cuts out masked hair cards identically
-// to `hair_kajiya.wesl` while leaving opaque hair shells whole and respecting LOD dither.
+// Depth, normal and motion prepass for hair. It cuts the cards out exactly as
+// `hair_kajiya.wesl` does, and leaves opaque hair shells whole as it does, so the
+// main pass finds the depth it expects.
 
 import bevy_render::globals::Globals;
 import bevy_pbr::{
@@ -10,6 +11,7 @@ import bevy_pbr::{
 @if(VISIBILITY_RANGE_DITHER)
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
+// `hair_kajiya.wesl`'s uniform; the prepass reads only `tint.w`, soft edges or a hard cutoff.
 struct HairUniform {
     params: vec4<f32>,
     tint: vec4<f32>,
@@ -27,7 +29,10 @@ fn hash22(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-// NaN-safe hashed alpha testing (Wyman and McGuire 2017). Keep in step with `hair_kajiya.wesl`.
+// Hashed alpha testing (Wyman and McGuire 2017). The threshold is a hash of the
+// surface position at about one cell per pixel, so it follows the surface, and
+// temporal anti-aliasing resolves it into a soft edge.
+// Keep in step with the copy in `hair_kajiya.wesl`.
 fn hashed_threshold(uv: vec2<f32>, frame: u32) -> f32 {
     let coord = uv * 4096.0;
     let rate = max(length(dpdx(coord)), length(dpdy(coord)));
@@ -46,10 +51,13 @@ fn hashed_threshold(uv: vec2<f32>, frame: u32) -> f32 {
     let mid = (x - 0.5 * m) / one_minus_m;
     let high = 1.0 - (1.0 - x) * (1.0 - x) / denom;
     let t = select(select(select(high, mid, x < 1.0 - m), low, x < m), x, m < 1e-5);
+    // Each frame shifts the threshold by the golden ratio, so over a few frames a
+    // texel is kept in proportion to its alpha and the resolve reads as translucent.
     let shifted = fract(t + f32(frame % 64u) * 0.61803399);
     return clamp(shifted, 0.02, 1.0);
 }
 
+// A card thins out towards its tip, so a lock ends in wisps and not in a cut edge.
 fn tip_fade(v: f32) -> f32 {
     return 1.0 - 0.9 * smoothstep(0.45, 1.0, v);
 }
@@ -62,7 +70,8 @@ fn cut_out(in: VertexOutput) {
     let material = pbr_bindings::material;
     let masked = (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS)
         == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK;
-    // Uniform control flow derivatives & texture sample before branching.
+    // The sample and the hash take derivatives, which a browser allows only outside a
+    // branch, so both are taken for every fragment and used by the masked ones.
     let uv = (material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
     let sampled_a = textureSampleBias(
         pbr_bindings::base_color_texture,

@@ -793,8 +793,68 @@ pub fn cook_jobs(threads: usize) -> NonZeroUsize {
 }
 
 /// The stack each cooking thread gets, as `ashlar-content` gives its own: a
-/// cook recurses through the recipe's geometry and the kernel's calls.
+/// cook recurses through the recipe's geometry and the kernel's calls, and a
+/// person's through the tailor's fitting and the material graphs.
 const COOK_STACK: usize = 16 << 20;
+
+/// `each` of `items` on up to `jobs` threads named `name`, each with a
+/// 16 MiB stack and taking the next item when it finishes one; each
+/// item's answer, in the order of `items`. The answers are the same however
+/// many threads run.
+///
+/// # Errors
+///
+/// A thread that does not start, or one whose cook panicked.
+pub fn on_cook_threads<T: Sync, R: Send>(
+    name: &str,
+    items: &[T],
+    jobs: NonZeroUsize,
+    each: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<Result<R>>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<R>>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
+        for worker in 0..jobs.get().min(items.len()) {
+            let run = || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let done = each(item);
+                    if let Ok(mut slot) = slots[index].lock() {
+                        *slot = Some(done);
+                    }
+                }
+            };
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("{name}-{worker}"))
+                    .stack_size(COOK_STACK)
+                    .spawn_scoped(scope, run)?,
+            );
+        }
+        for worker in workers {
+            if worker.join().is_err() {
+                bail!("a {name} thread panicked");
+            }
+        }
+        Ok(())
+    })?;
+    Ok(slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Err(anyhow::anyhow!("a {name} thread stopped early")))
+        })
+        .collect())
+}
 
 /// Cook each of `structures` to [`structure_path`] over
 /// [`LodPolicy::ladder`], with the props `props` names cooked into its file,
@@ -811,12 +871,9 @@ pub fn write_structures(
     props: &BTreeMap<String, Vec<Placed>>,
     jobs: NonZeroUsize,
 ) -> Result<Vec<(String, usize)>> {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let ladder = LodPolicy::ladder();
     let work: Vec<(&String, &Building)> = structures.iter().collect();
-    let cook_one = |(key, building): (&String, &Building)| -> Result<(String, usize)> {
+    let cook_one = |&(key, building): &(&String, &Building)| -> Result<(String, usize)> {
         let path = structure_path(key);
         let bytes = match props.get(key) {
             Some(placed) if !placed.is_empty() => {
@@ -828,46 +885,8 @@ pub fn write_structures(
         .bytes;
         Ok((path, bytes))
     };
-    let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<Result<(String, usize)>>>> =
-        work.iter().map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|scope| -> Result<()> {
-        let mut workers = Vec::new();
-        for worker in 0..jobs.get().min(work.len()) {
-            let run = || {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&item) = work.get(index) else {
-                        break;
-                    };
-                    let done = cook_one(item);
-                    if let Ok(mut slot) = slots[index].lock() {
-                        *slot = Some(done);
-                    }
-                }
-            };
-            workers.push(
-                std::thread::Builder::new()
-                    .name(format!("structure-cook-{worker}"))
-                    .stack_size(COOK_STACK)
-                    .spawn_scoped(scope, run)?,
-            );
-        }
-        for worker in workers {
-            if worker.join().is_err() {
-                bail!("a structure's cook panicked");
-            }
-        }
-        Ok(())
-    })?;
-    slots
+    on_cook_threads("structure-cook", &work, jobs, cook_one)?
         .into_iter()
-        .map(|slot| {
-            slot.into_inner()
-                .ok()
-                .flatten()
-                .context("a structure was not cooked")?
-        })
         .collect()
 }
 
@@ -960,7 +979,32 @@ pub fn cook_only(
 
 #[cfg(test)]
 mod tests {
-    use super::{COOK_JOBS, cook_jobs};
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{COOK_JOBS, cook_jobs, on_cook_threads};
+
+    #[test]
+    fn cook_threads_answer_in_order_and_never_run_more_than_asked() {
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..24).collect();
+        let jobs = NonZeroUsize::new(3).expect("three");
+        let answers = on_cook_threads("test-cook", &items, jobs, |item| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(item * 2)
+        })
+        .expect("the threads run");
+        let answers: Vec<usize> = answers
+            .into_iter()
+            .map(|a| a.expect("each cooks"))
+            .collect();
+        assert_eq!(answers, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        assert!(most.load(Ordering::SeqCst) <= 3, "{most:?} ran at once");
+    }
 
     #[test]
     fn no_more_structures_cook_at_once_than_there_are_threads() {

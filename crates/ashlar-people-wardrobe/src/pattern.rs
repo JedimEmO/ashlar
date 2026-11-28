@@ -1174,7 +1174,7 @@ mod tests {
         let cloth = MaterialBinding::new("cloth:wool", ashlar_people::PbrFallback::default());
         let cut = Cut::new(&profile, JacketPattern::traveler_coat());
         let mut trousers =
-            crate::tailor::build_tailored_trousers("legs", &profile, false, false, cloth.clone());
+            crate::TrouserPattern::straight().build("legs", &profile, false, cloth.clone());
         let (standard, _) = cut.skirt("coat", cloth.clone(), Some(&trousers), None);
         let driver = profile.bone(&["thigh_l"]);
         for pt in &mut trousers.positions {
