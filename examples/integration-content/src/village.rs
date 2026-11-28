@@ -8,17 +8,16 @@
 //! A person's pace is the speed their walk travels at on their own legs, which is known
 //! only once they are cooked. [`village`] takes it from the caller.
 
-use ashlar_people_life::{
-    Activity::{
-        Away, Browse, Chat, Chop, DrawWater, Eat, Guard, Hammer, Hoe, Housework, Rest, Sell, Sit,
-        Sleep, Stretch, Sweep, TendLamp, Watch, Weed,
-    },
-    Place, Resident, Routine, Spot, Tool, Village,
-};
+use ashlar_people_life::{ActivityId, Place, Resident, Routine, Spot, Tool, Village};
 
 use ashlar::glam::Vec2;
 
-use crate::{houses, people::VILLAGERS, settlement, streets};
+use crate::{
+    cast_tables::{hamlet_activities, hamlet_routines},
+    houses,
+    people::VILLAGERS,
+    settlement, streets,
+};
 
 /// The village's file, under the game's assets.
 pub const VILLAGE_FILE: &str = "people/hamlet.village.ron";
@@ -178,27 +177,28 @@ const HOUSEHOLDS: [(&str, &str, &str, &[&str]); 11] = [
 
 fn routine(calling: &str) -> Routine {
     match calling {
-        "stallkeeper" => Routine::merchant(),
-        "smallholder" | "farmhand" => Routine::farmer(),
-        "night watchman" => Routine::night_watch(),
-        "woodcutter" => Routine::wright(),
-        "watchman" => Routine::guard(),
-        "elder" => Routine::elder(),
-        "traveller" => Routine::traveller(),
-        _ => Routine::villager(),
+        "stallkeeper" => hamlet_routines::merchant(),
+        "smallholder" | "farmhand" => hamlet_routines::farmer(),
+        "night watchman" => hamlet_routines::night_watch(),
+        "woodcutter" => hamlet_routines::wright(),
+        "watchman" => hamlet_routines::guard(),
+        "elder" => hamlet_routines::elder(),
+        "traveller" => hamlet_routines::traveller(),
+        _ => hamlet_routines::villager(),
     }
 }
 
 /// The tool called `name` among the street's, for the work `doing` at the place's spot
 /// number `spot`, held as [`streets::grip_of`] says.
-fn tool(doing: ashlar_people_life::Activity, name: &str, spot: u16) -> Tool {
+fn tool(doing: &str, name: &str, spot: u16) -> Tool {
     let (grip, both_hands) = streets::grip_of(name);
     Tool {
-        doing,
+        doing: ActivityId::from(doing),
         thing: streets::tool_id(name),
         spot: Some(spot),
         grip,
         both_hands,
+        socket: None,
     }
 }
 
@@ -212,10 +212,14 @@ fn house(name: &str, step: u16, faces: [f32; 2], beside: [f32; 2], broom: &str) 
         name: name.to_owned(),
         node: step,
         spots: vec![
-            Spot::new(indoors, [-faces[0], -faces[1]], &[Sleep, Eat, Housework]),
-            Spot::new(beside, faces, &[Sweep, Stretch]),
+            Spot::new(
+                indoors,
+                [-faces[0], -faces[1]],
+                &["sleep", "eat", "housework"],
+            ),
+            Spot::new(beside, faces, &["sweep", "stretch"]),
         ],
-        tools: vec![tool(Sweep, broom, 1)],
+        tools: vec![tool("sweep", broom, 1)],
     }
 }
 
@@ -238,12 +242,12 @@ fn homes() -> Vec<Place> {
     woodcutter.spots[0].at = [cottage_door[0], cottage_door[1] + 4.3];
     // The yard west of the porch, where the wood is split and things mended.
     woodcutter.spots.extend([
-        Spot::new([79.6, 94.4], [1.0, 0.0], &[Chop, Stretch]).by(30),
-        Spot::new([79.2, 92.2], north, &[Hammer]).by(30),
+        Spot::new([79.6, 94.4], [1.0, 0.0], &["chop", "stretch"]).by(30),
+        Spot::new([79.2, 92.2], north, &["hammer"]).by(30),
     ]);
     woodcutter.tools.extend([
-        tool(Chop, "carried-axe", 2),
-        tool(Hammer, "carried-hammer", 3),
+        tool("chop", "carried-axe", 2),
+        tool("hammer", "carried-hammer", 3),
     ]);
     vec![
         house(
@@ -287,6 +291,7 @@ fn homes() -> Vec<Place> {
 
 /// The places, in the order the village's file holds them.
 #[must_use]
+#[allow(clippy::too_many_lines, reason = "static hamlet place table")]
 pub fn places() -> Vec<Place> {
     let well = single(streets::WELL);
     let stall = single(streets::STALL);
@@ -306,7 +311,7 @@ pub fn places() -> Vec<Place> {
             name: "the well".to_owned(),
             node: 21,
             // The well faces the road, and its crank is drawn from the front.
-            spots: vec![Spot::new([well[0], well[1] - 1.25], north, &[DrawWater])],
+            spots: vec![Spot::new([well[0], well[1] - 1.25], north, &["draw_water"])],
             tools: Vec::new(),
         },
         Place {
@@ -314,21 +319,21 @@ pub fn places() -> Vec<Place> {
             node: 29,
             spots: vec![
                 // Three on the grass south of the benches, turned in on one another.
-                Spot::new([36.6, 76.4], [1.0, 0.2], &[Chat, Rest, Watch]),
-                Spot::new([38.3, 76.6], [-1.0, 0.2], &[Chat, Rest, Watch]),
-                Spot::new([37.5, 77.9], [0.0, -1.0], &[Chat, Rest, Watch]),
+                Spot::new([36.6, 76.4], [1.0, 0.2], &["chat", "rest", "watch"]),
+                Spot::new([38.3, 76.6], [-1.0, 0.2], &["chat", "rest", "watch"]),
+                Spot::new([37.5, 77.9], [0.0, -1.0], &["chat", "rest", "watch"]),
                 // The benches either side of the lamp face the road. A sitter's spot is
                 // where their feet are, out in front of the seat.
                 Spot::new(
                     [green[0] - 2.2, green[1] - 1.05 - SEAT_REACH],
                     south,
-                    &[Sit],
+                    &["sit"],
                 )
                 .by(25),
                 Spot::new(
                     [green[0] + 2.2, green[1] - 1.05 - SEAT_REACH],
                     south,
-                    &[Sit],
+                    &["sit"],
                 )
                 .by(25),
             ],
@@ -339,11 +344,16 @@ pub fn places() -> Vec<Place> {
             node: 23,
             spots: vec![
                 // Its goods face the road. The keeper stands behind them.
-                Spot::new([stall[0], stall[1] + 1.3], south, &[Sell, Sweep, Stretch]).by(27),
-                Spot::new([stall[0] - 0.7, stall[1] - 1.5], north, &[Browse]),
-                Spot::new([stall[0] + 0.8, stall[1] - 1.6], north, &[Browse]),
+                Spot::new(
+                    [stall[0], stall[1] + 1.3],
+                    south,
+                    &["sell", "sweep", "stretch"],
+                )
+                .by(27),
+                Spot::new([stall[0] - 0.7, stall[1] - 1.5], north, &["browse"]),
+                Spot::new([stall[0] + 0.8, stall[1] - 1.6], north, &["browse"]),
             ],
-            tools: vec![tool(Sweep, "carried-broom-stall", 0)],
+            tools: vec![tool("sweep", "carried-broom-stall", 0)],
         },
         Place {
             name: "the field".to_owned(),
@@ -351,34 +361,43 @@ pub fn places() -> Vec<Place> {
             // On the strips between the rows, each facing a bed. The rake lies at the
             // one most worked at.
             spots: vec![
-                Spot::new([beds[0], strips[0]], south, &[Hoe, Weed, Stretch]),
-                Spot::new([beds[1] + 0.4, strips[0]], north, &[Hoe, Weed, Stretch]),
-                Spot::new([beds[1] - 0.6, strips[1]], north, &[Hoe, Weed, Stretch]).by(39),
+                Spot::new([beds[0], strips[0]], south, &["hoe", "weed", "stretch"]),
+                Spot::new(
+                    [beds[1] + 0.4, strips[0]],
+                    north,
+                    &["hoe", "weed", "stretch"],
+                ),
+                Spot::new(
+                    [beds[1] - 0.6, strips[1]],
+                    north,
+                    &["hoe", "weed", "stretch"],
+                )
+                .by(39),
             ],
-            tools: vec![tool(Hoe, "carried-rake", 1)],
+            tools: vec![tool("hoe", "carried-rake", 1)],
         },
         Place {
             name: "the notice board".to_owned(),
             node: 31,
-            spots: vec![Spot::new([board[0], board[1] - 1.2], north, &[Watch])],
+            spots: vec![Spot::new([board[0], board[1] - 1.2], north, &["watch"])],
             tools: Vec::new(),
         },
         Place {
             name: "the bridge".to_owned(),
             node: 10,
-            spots: vec![Spot::new([113.6, 65.7], [1.0, 0.0], &[Guard, Watch])],
+            spots: vec![Spot::new([113.6, 65.7], [1.0, 0.0], &["guard", "watch"])],
             tools: Vec::new(),
         },
         Place {
             name: "the west road".to_owned(),
             node: 1,
-            spots: vec![Spot::new([1.5, 65.9], [-1.0, 0.0], &[Guard, Watch])],
+            spots: vec![Spot::new([1.5, 65.9], [-1.0, 0.0], &["guard", "watch"])],
             tools: Vec::new(),
         },
         Place {
             name: "the road west".to_owned(),
             node: 0,
-            spots: vec![Spot::new([-14.0, 65.4], [1.0, 0.0], &[Away])],
+            spots: vec![Spot::new([-14.0, 65.4], [1.0, 0.0], &["away"])],
             tools: Vec::new(),
         },
     ]);
@@ -427,7 +446,7 @@ fn lamp_places(
             spots: vec![Spot::new(
                 (post - towards * 0.7).to_array(),
                 towards.to_array(),
-                &[TendLamp],
+                &["tend_lamp"],
             )],
             tools: Vec::new(),
         });
@@ -500,11 +519,15 @@ pub fn village(pace_of: impl Fn(&str) -> [f32; 2], lamps: &[[f32; 2]]) -> Villag
     Village {
         seconds_per_hour: SECONDS_PER_HOUR,
         nodes,
+        node_heights: Vec::new(),
+        node_storeys: Vec::new(),
         ways,
         narrows: NARROWS.to_vec(),
         places,
         residents,
         keep_right: None,
+        activities: hamlet_activities(),
+        indoor_activity: Some(ActivityId::from("housework")),
     }
 }
 

@@ -5,7 +5,8 @@
   "footwear": "LeatherBoots",
   "boots": { "height_m": 0.23, "cuff_m": 0.014, "laced": true },
   "cloak": "None",
-  "armor": "TrainingGloves",
+  "armor": "None",
+  "hands": "TrainingGloves",
   "dress": {
     "ease_m": 0.0038,
     "bodice_drape": 0.82,

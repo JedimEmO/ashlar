@@ -1,8 +1,11 @@
 //! Interactive Bevy 0.20 Character Creator Studio UI for `people-studio`.
 
 use ashlar_people::{AdultBase, BeardStyle, CharacterSpec, LodLevel};
+use ashlar_people_cast::{
+    AncestryMix, AnkleBootsPolicy, HatRule, OutfitRule, RoleId, RoleProfile, RoleTable, SexPolicy,
+};
 use ashlar_people_skin::HairStyle;
-use ashlar_people_wardrobe::{OutfitPreset, PauldronPattern, WardrobeSpec};
+use ashlar_people_wardrobe::{MetalKind, OutfitPreset, PauldronPattern, WardrobeSpec};
 use bevy::{picking::hover::Hovered, prelude::*, ui::UiGlobalTransform};
 
 use crate::ViewerState;
@@ -254,7 +257,7 @@ fn normalize_ancestry(a: &mut [f32; 3]) {
 }
 
 /// Interactive button actions handled by `handle_creator_ui`.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Debug)]
 pub enum UiAction {
     SelectTab(CreatorTab),
     SliderStep(SliderId, f32),
@@ -272,6 +275,7 @@ pub enum UiAction {
     CycleArmor,
     CycleGuards,
     CycleBelt,
+    CycleHands,
     CycleFootwear,
     CycleMetal,
     CycleWind,
@@ -285,29 +289,28 @@ pub enum UiAction {
     Randomize,
     ResetSpec,
     ApplyHeroPreset(HeroPreset),
-    /// Stand a person made from a seed and a role in the studio.
-    ApplyCast(u64, ashlar_people_cast::Role),
+    /// Stand a person made from a seed and a data-driven role key in the studio.
+    ApplyCast(u64, String),
     SavePreset,
     LoadPreset,
     ExportGlb,
 }
 
-/// Curated look-dev character archetypes inspired by *Crimson Desert* and *Baldur's Gate 3*.
+/// Curated look-dev character archetypes demonstrating facial sculpts, hair grooms, and outfits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HeroPreset {
-    /// Sylvia reference study.
+    /// Wide-brimmed hat portrait study.
     Sylvia,
-    /// Tifa reference study.
-    Tifa,
-    /// Kassandra reference study.
-    Kassandra,
-
-    /// Rugged weathered mercenary (*Crimson Desert* Kliff archetype).
-    Kliff,
-    /// Refined bearded wizard (*Baldur's Gate 3* Gale archetype).
-    Gale,
-    /// Sharp-featured dark-haired cleric (*Baldur's Gate 3* Shadowheart archetype).
-    Shadowheart,
+    /// Martial brawler with training gloves.
+    Brawler,
+    /// Draped half-cape hoplite study.
+    Hoplite,
+    /// Rugged weathered frontier warden.
+    Warden,
+    /// Refined bearded scholar.
+    Scholar,
+    /// Sharp-featured dark-haired acolyte.
+    Acolyte,
     /// Printed sundress and auburn bob.
     June,
     /// Satin slip and high ponytail.
@@ -325,17 +328,22 @@ impl HeroPreset {
             ..Default::default()
         };
         match self {
-            Self::June | Self::Mira | Self::Imani | Self::Sylvia | Self::Tifa | Self::Kassandra => {
+            Self::June
+            | Self::Mira
+            | Self::Imani
+            | Self::Sylvia
+            | Self::Brawler
+            | Self::Hoplite => {
                 let (json, groom) = match self {
                     Self::Sylvia => (
                         include_str!("../../../assets/people/portraits/sylvia.json"),
                         HairStyle::CenterPart,
                     ),
-                    Self::Tifa => (
+                    Self::Brawler => (
                         include_str!("../../../assets/people/portraits/tifa.json"),
                         HairStyle::CenterPart,
                     ),
-                    Self::Kassandra => (
+                    Self::Hoplite => (
                         include_str!("../../../assets/people/portraits/kassandra.json"),
                         HairStyle::HighPonytail,
                     ),
@@ -357,7 +365,7 @@ impl HeroPreset {
                     groom,
                 )
             }
-            Self::Kliff => {
+            Self::Warden => {
                 s.seed = 42;
                 s.phenotype.height_m = 1.84;
                 s.phenotype.age = 44.0;
@@ -396,7 +404,7 @@ impl HeroPreset {
                 s.sculpt_overrides.insert("browDownRight".into(), 0.07);
                 (s, HairStyle::ShortCrop)
             }
-            Self::Gale => {
+            Self::Scholar => {
                 s.seed = 108;
                 s.phenotype.height_m = 1.80;
                 s.phenotype.age = 39.0;
@@ -435,7 +443,7 @@ impl HeroPreset {
                 s.sculpt_overrides.insert("mouthSmileRight".into(), 0.09);
                 (s, HairStyle::CenterPart)
             }
-            Self::Shadowheart => {
+            Self::Acolyte => {
                 s.seed = 256;
                 s.phenotype.height_m = 1.69;
                 s.phenotype.age = 28.0;
@@ -477,41 +485,41 @@ impl HeroPreset {
         }
     }
 
-    /// Signature RPG wardrobe preset for this hero archetype.
+    /// Signature wardrobe preset for this archetype.
     pub fn outfit(self) -> WardrobeSpec {
         match self {
             Self::Sylvia => serde_json::from_str(include_str!(
                 "../../../assets/people/portraits/sylvia-wardrobe.json"
             ))
             .expect("built-in wardrobe"),
-            Self::Tifa => serde_json::from_str(include_str!(
+            Self::Brawler => serde_json::from_str(include_str!(
                 "../../../assets/people/portraits/tifa-wardrobe.json"
             ))
             .expect("built-in wardrobe"),
-            Self::Kassandra => serde_json::from_str(include_str!(
+            Self::Hoplite => serde_json::from_str(include_str!(
                 "../../../assets/people/portraits/kassandra-wardrobe.json"
             ))
             .expect("built-in wardrobe"),
             Self::June => OutfitPreset::Sundress.build(),
             Self::Mira => OutfitPreset::SlipDress.build(),
             Self::Imani => OutfitPreset::KeyholeDress.build(),
-            Self::Kliff => OutfitPreset::Ranger.build(),
-            Self::Gale => OutfitPreset::Scholar.build(),
-            Self::Shadowheart => OutfitPreset::Paladin.build(),
+            Self::Warden => OutfitPreset::Ranger.build(),
+            Self::Scholar => OutfitPreset::Scholar.build(),
+            Self::Acolyte => OutfitPreset::Paladin.build(),
         }
     }
 
     /// Every look, in the order the panel lists them.
     pub const ALL: [Self; 9] = [
-        Self::Kliff,
-        Self::Gale,
-        Self::Shadowheart,
+        Self::Warden,
+        Self::Scholar,
+        Self::Acolyte,
         Self::June,
         Self::Mira,
         Self::Imani,
         Self::Sylvia,
-        Self::Tifa,
-        Self::Kassandra,
+        Self::Brawler,
+        Self::Hoplite,
     ];
 
     /// Finds a look by its label, ignoring case.
@@ -525,16 +533,119 @@ impl HeroPreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Sylvia => "Sylvia",
-            Self::Tifa => "Tifa",
-            Self::Kassandra => "Kassandra",
+            Self::Brawler => "Brawler",
+            Self::Hoplite => "Hoplite",
             Self::June => "June",
             Self::Mira => "Mira",
             Self::Imani => "Imani",
-            Self::Kliff => "Kliff",
-            Self::Gale => "Gale",
-            Self::Shadowheart => "Shadowheart",
+            Self::Warden => "Warden",
+            Self::Scholar => "Scholar",
+            Self::Acolyte => "Acolyte",
         }
     }
+}
+
+/// Built-in sample [`RoleTable`] for `people-studio --cast SEED:ROLE` when no `--cast-table`
+/// file is supplied.
+#[must_use]
+pub fn default_studio_role_table() -> RoleTable {
+    let mut table = RoleTable::default();
+    let village_cloth = vec![
+        [0.19, 0.16, 0.11],
+        [0.085, 0.066, 0.045],
+        [0.030, 0.050, 0.085],
+        [0.115, 0.028, 0.022],
+        [0.150, 0.115, 0.030],
+        [0.040, 0.065, 0.035],
+    ];
+    let suit_palette = vec![[0.050, 0.056, 0.064], [0.038, 0.040, 0.045]];
+    let roles: [(&str, OutfitPreset, Option<[f32; 3]>, bool); 5] = [
+        ("farmer", OutfitPreset::Commoner, None, false),
+        ("guard", OutfitPreset::Gambeson, None, false),
+        (
+            "officer",
+            OutfitPreset::CrewDutyJacket,
+            Some([0.030, 0.075, 0.250]),
+            false,
+        ),
+        (
+            "engineer",
+            OutfitPreset::CrewHarness,
+            Some([0.46, 0.105, 0.012]),
+            true,
+        ),
+        (
+            "technician",
+            OutfitPreset::CrewHarness,
+            Some([0.46, 0.105, 0.012]),
+            false,
+        ),
+    ];
+    for (name, preset, trim, bare_hands) in roles {
+        let is_crew = trim.is_some();
+        table.insert(RoleProfile {
+            id: RoleId::from(name),
+            department: is_crew.then(|| name.to_owned()),
+            sex: SexPolicy::Any,
+            female_height_m: 1.65,
+            male_height_m: 1.78,
+            age_range: [22.0, 56.0],
+            muscle_range: [0.0, 0.6],
+            weight_range: [-0.4, 0.4],
+            weight_spread: true,
+            ancestry: if is_crew {
+                AncestryMix::Cosmopolitan
+            } else {
+                AncestryMix::LocalWithVisitors {
+                    local: [0.82, 0.06, 0.12],
+                    visitor_chance: 0.15,
+                }
+            },
+            base_skin_roughness: 0.44,
+            max_skin_roughness: 0.64,
+            hair_feminine: vec![
+                HairStyle::LowBun,
+                HairStyle::HighPonytail,
+                HairStyle::SidePartBob,
+            ],
+            hair_masculine: vec![HairStyle::ShortCrop, HairStyle::SweptMedium],
+            bald_age: 48.0,
+            bald_chance: 0.25,
+            beards_masculine: vec![
+                BeardStyle::CleanShaven,
+                BeardStyle::LightStubble,
+                BeardStyle::ShortBeard,
+            ],
+            outfit: OutfitRule {
+                presets: vec![preset],
+                disable_cloak: true,
+                primary_palette: if is_crew {
+                    suit_palette.clone()
+                } else {
+                    village_cloth.clone()
+                },
+                secondary_palette: vec![[0.085, 0.066, 0.045], [0.10, 0.09, 0.08]],
+                coat_palette: Vec::new(),
+                skirt_dye_chance: 0.0,
+                fixed_trim: trim,
+                trim_from_primary: !is_crew,
+                dress_fabric: None,
+                leather_tan_range: (!is_crew).then_some([0.7, 1.2]),
+                metal_override: is_crew.then_some(MetalKind::ForgedSteel),
+                wear_range: [0.15, 0.45],
+                ankle_boots: AnkleBootsPolicy::KeepPreset,
+                bare_hands,
+                hat: (name == "farmer").then(|| HatRule {
+                    chance: 0.5,
+                    brim_m: [0.085, 0.115],
+                    crown_m: [0.10, 0.13],
+                    felt_palette: vec![[0.42, 0.33, 0.16], [0.10, 0.08, 0.06]],
+                }),
+            },
+            stoop_bias: 0.0,
+        });
+    }
+    table
 }
 
 /// Marker on the entire right-hand creator panel (toggled by `Tab`).
@@ -613,6 +724,7 @@ pub enum DynamicLabel {
     Armor,
     Guards,
     Belt,
+    Hands,
     Footwear,
     Metal,
     Wind,
@@ -933,7 +1045,14 @@ pub fn spawn_creator_ui(commands: &mut Commands, initial_tab: CreatorTab) {
                             (DynamicLabel::Guards, UiAction::CycleGuards, 98.0),
                         ],
                     );
-                    spawn_cycle_row(p, "Belt", DynamicLabel::Belt, UiAction::CycleBelt);
+                    spawn_cycle_controls(
+                        p,
+                        "Belt / Hands",
+                        &[
+                            (DynamicLabel::Belt, UiAction::CycleBelt, 98.0),
+                            (DynamicLabel::Hands, UiAction::CycleHands, 98.0),
+                        ],
+                    );
                     spawn_cycle_row(
                         p,
                         "Footwear",
@@ -1195,14 +1314,14 @@ fn spawn_cycle_controls(
                     ..default()
                 })
                 .with_child(label(name, 11.5, theme::TEXT));
-            for &(dyn_label, action, width) in controls {
+            for (dyn_label, action, width) in controls {
                 cycle
                     .spawn((
-                        action,
+                        action.clone(),
                         tone,
                         Hovered::default(),
                         Node {
-                            width: Val::Px(width),
+                            width: Val::Px(*width),
                             height: Val::Px(25.0),
                             padding: UiRect::horizontal(Val::Px(9.0)),
                             justify_content: JustifyContent::SpaceBetween,
@@ -1213,7 +1332,7 @@ fn spawn_cycle_controls(
                         BackgroundColor(tone.rest),
                     ))
                     .with_children(|b| {
-                        b.spawn((dyn_label, label("", 11.5, theme::TEXT)));
+                        b.spawn((*dyn_label, label("", 11.5, theme::TEXT)));
                         b.spawn(label(">", 11.0, theme::TEXT_MUTED));
                     });
             }
@@ -1377,6 +1496,7 @@ pub fn sync_creator_ui(
             }
             .into(),
             DynamicLabel::Belt => state.wardrobe.belt.label().into(),
+            DynamicLabel::Hands => state.wardrobe.hands.label().into(),
             DynamicLabel::Footwear => state.wardrobe.footwear.label().into(),
             DynamicLabel::Metal => state.wardrobe.metal.label().into(),
             DynamicLabel::Wind => state.wind_mode.label().into(),
@@ -1444,8 +1564,8 @@ mod tests {
         let pack = ashlar_people::build_synthetic_pack();
         for (preset, piece) in [
             (HeroPreset::Sylvia, "brim_hat"),
-            (HeroPreset::Tifa, "training_gloves"),
-            (HeroPreset::Kassandra, "half_cape_sash"),
+            (HeroPreset::Brawler, "training_gloves"),
+            (HeroPreset::Hoplite, "half_cape_sash"),
         ] {
             let (mut spec, _) = preset.build();
             let starting_volume = spec.body_sculpt.bust_volume;

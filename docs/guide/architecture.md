@@ -1,10 +1,12 @@
 # Architecture
 
-ashlar is thirteen crates, and the first thing to know about them is which half each belongs to.
+ashlar is twenty-six crates — thirteen for buildings, worlds and materials, and thirteen for metahumans, animation, navigation, daily life and staged scenes — and the first thing to know about them is which half each belongs to.
 The *content* half runs when content changes and writes files.
 The *game* half loads those files and draws them, and never links the content half.
 
 ## The crates
+
+### Core, buildings, worlds and materials
 
 | Crate | What it is | Half |
 | --- | --- | --- |
@@ -13,7 +15,7 @@ The *game* half loads those files and draws them, and never links the content ha
 | `ashlar-strands` | Strand sets: placing, meshing and reading baked grass, fur and moss | game |
 | `ashlar-bevy` | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for the game; tool features for authoring | game |
 | `ashlar-manifold` | The mesher and `CachedMesher`, over the native Manifold kernel, with its level set for sculpted solids | content |
-| `ashlar-material` | Material graphs, the default library of 92 graphs, the bake and the KTX2 export | content |
+| `ashlar-material` | Material graphs, the default library of 92+ graphs (including people cloth, leather, metal and trim graphs), the bake and the KTX2 export | content |
 | `ashlar-organic` | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers, shrubs, deadwood, and ivy grown over a meshed building | content |
 | `ashlar-cloth` | Cloth draped or hung once at cook time and cushions in closed form, both written as grid solids | content |
 | `ashlar-things` | Things: the `Family` trait, kits, classes, stable ids, arrangements, dressing of furniture, floors, walls, contents and yards by rule and household, fences laid over the ground, placement by hand, and merged or loose dispositions baked under an exposure | content |
@@ -22,28 +24,59 @@ The *game* half loads those files and draws them, and never links the content ha
 | `ashlar-content` | The content step as a library: bake a game's buildings, props, materials and multi-chunk worlds to files | content |
 | `ashlar-impostor` | Bakes a prop into a hemi-octahedral impostor atlas for drawing it far away | content |
 
+### Metahumans, animation, navigation, daily life and scenes
+
+| Crate | What it is | Half |
+| --- | --- | --- |
+| `ashlar-people` | Pure domain: open-schema `.bodypack` v3 (with v2 auto-upgrade), `HeroRig`, split-seam UVs, semantic `BoneRole`s, landmarks, sockets, character evaluation, and cooked `.body`/`.head`/`.garment`/`.motion`/`.person` binary formats (zero Bevy, zero kernel) | both |
+| `ashlar-people-anim` | Pure animation: SMPL/NPZ, BVH and glTF clip importers, shared quantized `MotionBank` (48-bit quats), `PoseStack` / `BoneMask` / `InertialBlend`, terrain-aware foot IK, 2-bone arm IK, twist bones, eye gaze & eyelids (zero Bevy) | both |
+| `ashlar-people-skin` | Procedural skin, iris, sclera, lash/brow/hair/beard synthesis, plus `MaterialSynthCatalog` delegating fabric/leather/metal directly to `ashlar-material` | content |
+| `ashlar-people-wardrobe` | Parametric garments, shoes, hats, gloves (`HandStyle`), cloaks, armour, rigid socket attachments, and unified `OutfitSpec` | content |
+| `ashlar-people-cast` | Data-driven population casting from RON/JSON `RoleTable`s with stable string-keyed FNV-1a determinism | content |
+| `ashlar-people-gltf` | Compact glTF 2.0 / GLB character exporter with embedded PBR textures, morph targets, and deduplicated materials | content |
+| `ashlar-people-bake` | Pure Bevy-free offline cooker: bakes bodies, heads, garments, shared `.motion` banks, and deduplicated KTX2/BC7/ASTC maps via `ashlar-material` and `CookCache` | content |
+| `ashlar-people-bevy` | Bevy runtime for metahumans: 6 WebGPU-validated WESL shaders (1 UBO), unified `AshlarInteriorLight` indoor bounce, shared `Arc<MotionBank>`, focal-length LOD, TAA-safe crowd posing, `DrivePeople::{Claim, Write, Apply}`; opt-in `preview` feature for studio tools | game |
+| `ashlar-people-nav` | Pure 3D navigation: sparse A\* + $O(1)$ connectivity, wall LOS protection, `BuildingNav` auto-derived from `ashlar::Room` + portals, 2D ORCA crowd avoidance, and `WorldStage` | both |
+| `ashlar-people-life` | Pure daily life planner: open-schema `ActivityId` + `ActivityTable`, pre-indexed `DayIndex`, composable `DetourStack`, and 3D `Spot`/`Moment` | both |
+| `ashlar-people-life-bevy` | Bevy driver bridging `ashlar-people-life` and `PersonDrive` with ORCA crowd steering, `DoorLocked`-aware doors, and generic socket/IK tool carry | game |
+| `ashlar-people-scene` | Pure staged scenes: reusable `Walk` paths, 3D elevation, smooth shot blends, camera occlusion raycasts, walk-and-talk + audio/viseme cues, `Interact`/`Choice` beats | both |
+| `ashlar-people-scene-bevy` | Bevy scene player: claim acquisition in `DrivePeople::Claim`, playback in `PlayScenes`, close-up head preloading, and priority-arbitrated `SceneView` | game |
+
 Each crate depends only on the ones listed before it here:
 
 ```text
-ashlar-surface    nothing of ours
-ashlar-strands    nothing of ours
-ashlar            ashlar-surface
-ashlar-organic    ashlar
-ashlar-cloth      ashlar
-ashlar-things     ashlar
-ashlar-terrain    ashlar
-ashlar-world      ashlar, ashlar-organic, ashlar-terrain
-ashlar-manifold   ashlar
-ashlar-material   ashlar-surface, ashlar-strands
-ashlar-impostor   ashlar, ashlar-material
-ashlar-content    ashlar, ashlar-manifold, ashlar-material, ashlar-impostor, ashlar-world
-ashlar-bevy       ashlar; ashlar-strands under `strands`; ashlar-material only under the tool features
+ashlar-surface          nothing of ours
+ashlar-strands          nothing of ours
+ashlar                  ashlar-surface
+ashlar-organic          ashlar
+ashlar-cloth            ashlar
+ashlar-things           ashlar
+ashlar-terrain          ashlar
+ashlar-world            ashlar, ashlar-organic, ashlar-terrain
+ashlar-manifold         ashlar
+ashlar-material         ashlar-surface, ashlar-strands
+ashlar-impostor         ashlar, ashlar-material
+ashlar-content          ashlar, ashlar-manifold, ashlar-material, ashlar-impostor, ashlar-world
+ashlar-bevy             ashlar; ashlar-strands under `strands`; ashlar-material only under tool features
+
+ashlar-people           ashlar-surface (zero Bevy, zero manifold)
+ashlar-people-anim      ashlar-people
+ashlar-people-skin      ashlar-people, ashlar-material
+ashlar-people-wardrobe  ashlar-people, ashlar-people-skin
+ashlar-people-cast      ashlar-people, ashlar-people-anim, ashlar-people-skin, ashlar-people-wardrobe
+ashlar-people-gltf      ashlar-people, ashlar-people-skin, ashlar-people-wardrobe
+ashlar-people-bake      ashlar-people, ashlar-people-anim, ashlar-people-skin, ashlar-people-wardrobe, ashlar-material (zero Bevy, zero manifold)
+ashlar-people-bevy      ashlar-bevy, ashlar-people, ashlar-people-anim (default: zero content crates; `preview` adds skin/wardrobe)
+ashlar-people-nav       ashlar
+ashlar-people-life      ashlar-people-nav
+ashlar-people-life-bevy ashlar-bevy, ashlar-people-bevy, ashlar-people-life
+ashlar-people-scene     ashlar-people-nav
+ashlar-people-scene-bevy ashlar-people-bevy, ashlar-people-scene
 ```
 
-`ashlar` knows nothing about Bevy, files or kernels, so a dedicated server can depend on it alone.
-`ashlar-bevy` with default features depends on neither `ashlar-manifold` nor `ashlar-material`,
-so a game builds no solid kernel and no graph engine.
-`crates/ashlar-bevy/tests/boundary.rs` holds that with `cargo tree`, because a feature added in the wrong place would quietly undo it.
+`ashlar` and all ten pure/offline people crates know nothing about Bevy or the native Manifold kernel, so a dedicated server or headless build farm can depend on them without compiling a renderer or C++ solid kernel.
+`ashlar-bevy` and `ashlar-people-bevy` with default features depend on none of the content crates (`ashlar-manifold`, `ashlar-material`, `ashlar-people-bake`, `ashlar-people-skin`, `ashlar-people-wardrobe`, `ashlar-people-cast`), and building-only games linking `ashlar-bevy` pay zero people dependency tax.
+`crates/ashlar-bevy/tests/boundary.rs` and `crates/ashlar-people/tests/boundary.rs` enforce these dependency boundaries with `cargo tree`, because a feature added in the wrong place would quietly undo them.
 A game still needs a C++ compiler: `ashlar` uses `meshopt`, which compiles a small C++ library, and a `wasm32` build needs a clang that targets it.
 
 ## How content flows

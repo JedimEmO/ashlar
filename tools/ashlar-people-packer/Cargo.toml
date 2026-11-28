@@ -11,13 +11,19 @@ anyhow.workspace = true
 clap.workspace = true
 flate2.workspace = true
 glam.workspace = true
+gltf.workspace = true
 image.workspace = true
+ron.workspace = true
 ashlar-people = { workspace = true, features = ["encode"] }
 ashlar-people-wardrobe.workspace = true
 ashlar-people-gltf.workspace = true
 ashlar-people-skin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ashlar-people-bake.workspace = true
+gltf-json.workspace = true
 
 [lints]
 workspace = true

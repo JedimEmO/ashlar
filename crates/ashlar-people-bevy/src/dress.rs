@@ -26,12 +26,14 @@
 //! cut the outfit asks for is the one drawn.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Weak};
 
 use ashlar_people::{
     BodyRegionMask, HairClipMode, SocketId,
     cooked::{CookedAttach, CookedPart, PartRole, Shown},
 };
 use bevy::{
+    asset::StrongHandle,
     light::NotShadowCaster,
     mesh::{
         morph::MeshMorphWeights,
@@ -44,7 +46,7 @@ use crate::{
     AnimatePeople, AshlarPerson, BoneRestPose, PersonAnimation, PersonClips, SkinMaterial,
     cooked::{
         AnyMaterial, BodyAsset, BodyLoader, Drawable, GarmentAsset, GarmentLoader, HeadAsset,
-        HeadLoader, PersonAsset, PersonLoader, SkinTone,
+        HeadLoader, MotionBankAsset, MotionBankLoader, PersonAsset, PersonLoader, SkinTone,
     },
     distant::{DistantMaterial, Merged, MergedKey, MergedMeshes, merged, shows},
     known_bone_name,
@@ -63,6 +65,8 @@ impl Plugin for DressPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<PersonAsset>()
             .init_asset::<BodyAsset>()
+            .init_asset::<MotionBankAsset>()
+            .init_asset_loader::<MotionBankLoader>()
             .init_asset::<HeadAsset>()
             .init_asset::<GarmentAsset>()
             .init_asset_loader::<PersonLoader>()
@@ -120,15 +124,19 @@ pub struct PersonHead(pub Handle<HeadAsset>);
 #[derive(Component, Clone, Debug)]
 pub struct CloseUp(pub Handle<HeadAsset>);
 
-/// The skin materials made for people whose colouring is not their body's: one for each
-/// body's skin and colouring, so two people of one colouring on one body share it.
-#[derive(Resource, Default)]
-pub(crate) struct SkinTones(HashMap<(AssetId<SkinMaterial>, [u32; 8]), Handle<SkinMaterial>>);
+/// Optional shared `.motion` bank for a person, populated from [`PersonAsset::motion_bank`].
+#[derive(Component, Clone, Debug)]
+pub struct PersonMotionBank(pub Handle<MotionBankAsset>);
 
-/// The skin materials made for heads with a colour map of their own: one for each skin a
-/// head is put on and each map, so a head on a person twice is drawn in one.
+/// Weak-handle cache of per-tone skin materials, automatically freeing VRAM once no
+/// spawned person uses that tone.
 #[derive(Resource, Default)]
-pub(crate) struct HeadSkins(HashMap<(AssetId<SkinMaterial>, AssetId<Image>), Handle<SkinMaterial>>);
+pub(crate) struct SkinTones(HashMap<(AssetId<SkinMaterial>, [u32; 8]), Weak<StrongHandle>>);
+
+/// Weak-handle cache of per-head custom-map skin materials, automatically freeing VRAM
+/// once no spawned person wears that close-up head.
+#[derive(Resource, Default)]
+pub(crate) struct HeadSkins(HashMap<(AssetId<SkinMaterial>, AssetId<Image>), Weak<StrongHandle>>);
 
 /// The stores a person's merged meshes go to, and the material they are drawn in, made
 /// the first time anybody is spawned.
@@ -285,12 +293,16 @@ pub(crate) fn read_recipes(
                 || recipe.garments.clone(),
                 |paths| paths.into_iter().map(|path| server.load(path)).collect(),
             );
-            commands.entity(entity).insert((
+            let mut entity_cmd = commands.entity(entity);
+            entity_cmd.insert((
                 PersonBody(recipe.body.clone()),
                 PersonHead(recipe.head.clone()),
                 Outfit(outfit),
                 FromRecipe(file.0.id()),
             ));
+            if let Some(bank) = &recipe.motion_bank {
+                entity_cmd.insert(PersonMotionBank(bank.clone()));
+            }
         } else if server.load_state(&file.0).is_failed() {
             warn!("a person's recipe did not load: {:?}", file.0.path());
             commands.entity(entity).insert(PersonFailed);
@@ -319,6 +331,30 @@ fn settled(
     (ready, failed)
 }
 
+/// Resolves an optional handle from `assets`, marking `entity` as [`PersonFailed`] if the
+/// handle failed to load. Returns `Ok(None)` when absent, `Ok(Some(&T))` when loaded, and
+/// `Err(())` while still loading or after failure.
+fn resolve_optional<'a, T: Asset>(
+    handle: Option<&Handle<T>>,
+    assets: &'a Assets<T>,
+    server: &AssetServer,
+    entity: Entity,
+    kind: &str,
+    commands: &mut Commands,
+) -> Result<Option<&'a T>, ()> {
+    let Some(handle) = handle else {
+        return Ok(None);
+    };
+    if let Some(asset) = assets.get(handle) {
+        return Ok(Some(asset));
+    }
+    if server.load_state(handle).is_failed() {
+        warn!("a person's {kind} did not load: {:?}", handle.path());
+        commands.entity(entity).insert(PersonFailed);
+    }
+    Err(())
+}
+
 /// Spawns each person whose body, head and outfit have loaded, and marks the ones whose
 /// body, head or a garment of their first outfit failed.
 #[allow(
@@ -332,6 +368,7 @@ pub(crate) fn spawn_bodies(
             Entity,
             &PersonBody,
             Option<&PersonHead>,
+            Option<&PersonMotionBank>,
             Option<&Outfit>,
             Has<crate::presence::PersonNear>,
             Has<crate::PersonDrive>,
@@ -340,6 +377,7 @@ pub(crate) fn spawn_bodies(
     >,
     bodies: Res<Assets<BodyAsset>>,
     heads: Res<Assets<HeadAsset>>,
+    motion_banks: Res<Assets<MotionBankAsset>>,
     garments: Res<Assets<GarmentAsset>>,
     mut skins: ResMut<Assets<SkinMaterial>>,
     mut tones: ResMut<SkinTones>,
@@ -349,29 +387,38 @@ pub(crate) fn spawn_bodies(
     presence: Option<Res<crate::presence::PresenceSettings>>,
 ) {
     let mut budget = crate::presence::SpawnBudget::of(presence.as_deref());
-    for (entity, body, head, outfit, near, driven) in &people {
+    for (entity, body, head, motion_bank, outfit, near, driven) in &people {
         let outfit = outfit.map_or(&[][..], |outfit| &outfit.0[..]);
         let head_id = head.map(|head| head.0.id());
-        let Some(asset) = bodies.get(&body.0) else {
-            if server.load_state(&body.0).is_failed() {
-                warn!("a person's body did not load: {:?}", body.0.path());
-                commands.entity(entity).insert(PersonFailed);
-            }
+        let Ok(Some(asset)) = resolve_optional(
+            Some(&body.0),
+            &bodies,
+            &server,
+            entity,
+            "body",
+            &mut commands,
+        ) else {
             continue;
         };
-        let head = match head {
-            None => None,
-            Some(head) => {
-                if let Some(head) = heads.get(&head.0) {
-                    Some(head)
-                } else {
-                    if server.load_state(&head.0).is_failed() {
-                        warn!("a person's head did not load: {:?}", head.0.path());
-                        commands.entity(entity).insert(PersonFailed);
-                    }
-                    continue;
-                }
-            }
+        let Ok(shared_bank) = resolve_optional(
+            motion_bank.map(|b| &b.0),
+            &motion_banks,
+            &server,
+            entity,
+            "motion bank",
+            &mut commands,
+        ) else {
+            continue;
+        };
+        let Ok(head) = resolve_optional(
+            head.map(|h| &h.0),
+            &heads,
+            &server,
+            entity,
+            "head",
+            &mut commands,
+        ) else {
+            continue;
         };
         match settled(outfit, &garments, &server) {
             (_, true) => {
@@ -401,6 +448,7 @@ pub(crate) fn spawn_bodies(
                     &mut commands,
                     (asset, body.0.id()),
                     head.zip(head_id),
+                    shared_bank,
                     (skin, face_skin),
                     material,
                     entity,
@@ -452,7 +500,7 @@ fn skin_in(
     let own = body_skin(body)?;
     let material = skins.get(&own)?;
     if material.base.base_color.to_linear() == tone.base_color
-        && material.extension.params == tone.params
+        && material.extension.uniform.params == tone.params
     {
         return Some(own);
     }
@@ -470,14 +518,22 @@ fn skin_in(
         ]
         .map(f32::to_bits),
     );
-    if let Some(handle) = tones.0.get(&key) {
-        return Some(handle.clone());
+    if let Some(handle) = tones
+        .0
+        .get(&key)
+        .and_then(Weak::upgrade)
+        .map(Handle::Strong)
+    {
+        return Some(handle);
     }
+    tones.0.retain(|_, weak| weak.strong_count() > 0);
     let mut theirs = material.clone();
     theirs.base.base_color = Color::LinearRgba(tone.base_color);
-    theirs.extension.params = tone.params;
+    theirs.extension.uniform.params = tone.params;
     let handle = skins.add(theirs);
-    tones.0.insert(key, handle.clone());
+    if let Handle::Strong(strong) = &handle {
+        tones.0.insert(key, Arc::downgrade(strong));
+    }
     Some(handle)
 }
 
@@ -503,14 +559,17 @@ fn head_skin_in(
 ) -> Option<AnyMaterial> {
     let (skin, map) = (skin?, head.skin_map.as_ref()?);
     let key = (skin.id(), map.id());
-    if let Some(handle) = made.0.get(&key) {
-        return Some(AnyMaterial::Skin(handle.clone()));
+    if let Some(handle) = made.0.get(&key).and_then(Weak::upgrade).map(Handle::Strong) {
+        return Some(AnyMaterial::Skin(handle));
     }
+    made.0.retain(|_, weak| weak.strong_count() > 0);
     let mut theirs = skins.get(skin)?.clone();
     theirs.base.base_color_texture = Some(map.clone());
     theirs.base.base_color = Color::WHITE;
     let handle = skins.add(theirs);
-    made.0.insert(key, handle.clone());
+    if let Handle::Strong(strong) = &handle {
+        made.0.insert(key, Arc::downgrade(strong));
+    }
     Some(AnyMaterial::Skin(handle))
 }
 
@@ -620,7 +679,7 @@ fn put_on(
     }
     for (_, entities) in before {
         for entity in entities {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
         }
     }
     let cut = hair_cut(
@@ -744,6 +803,7 @@ fn spawn_body(
     commands: &mut Commands,
     (body, body_id): (&BodyAsset, AssetId<BodyAsset>),
     head: Option<(&HeadAsset, AssetId<HeadAsset>)>,
+    shared_bank: Option<&MotionBankAsset>,
     (skin, face_skin): (Option<Handle<SkinMaterial>>, Option<AnyMaterial>),
     distant: Handle<StandardMaterial>,
     root: Entity,
@@ -825,15 +885,23 @@ fn spawn_body(
         spawned.extend(levels);
         levels
     });
+    let bank = shared_bank
+        .filter(|bank| bank.fits == 0 || bank.fits == body.fit())
+        .map_or_else(|| Arc::clone(&body.clips), |bank| Arc::clone(&bank.clips));
     let mut person = commands.entity(root);
     if let Some(feet) = &body.feet {
-        person.insert((
-            crate::PersonRig(feet.rig.clone()),
-            crate::PersonFeet::of(feet),
-        ));
+        let person_feet = if shared_bank.is_some() {
+            crate::cooked::BodyFeet::of(&body.bones, &bank).map_or_else(
+                || crate::PersonFeet::of(feet),
+                |f| crate::PersonFeet::of(&f),
+            )
+        } else {
+            crate::PersonFeet::of(feet)
+        };
+        person.insert((crate::PersonRig(feet.rig.clone()), person_feet));
     }
     person.insert((
-        PersonClips(body.clips.clone()),
+        PersonClips(bank),
         PersonAnimation::default(),
         PersonLevel::default(),
         AshlarPerson {

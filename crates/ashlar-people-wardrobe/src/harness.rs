@@ -163,7 +163,7 @@ fn lay_strap(
         let edge = |sign: f32| {
             let mut edge = *pt;
             edge.p += across * sign * STRAP * scale;
-            bed.skin.fit(&mut edge, STAND_OFF * scale, 1.0);
+            bed.skin.fit(&mut edge, bed.off, 1.0);
             edge
         };
         rows.push([edge(-1.0), edge(1.0)]);

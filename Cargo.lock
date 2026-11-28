@@ -434,11 +434,13 @@ dependencies = [
 name = "ashlar-people"
 version = "0.1.0"
 dependencies = [
+ "ashlar-surface",
  "bevy_mikktspace",
  "blake3",
  "glam",
- "postcard",
+ "meshopt",
  "proptest",
+ "ron",
  "ruzstd",
  "serde",
  "thiserror 2.0.20",
@@ -461,15 +463,17 @@ dependencies = [
 name = "ashlar-people-bake"
 version = "0.1.0"
 dependencies = [
+ "ashlar-material",
  "ashlar-people",
  "ashlar-people-anim",
- "ashlar-people-bevy",
  "ashlar-people-skin",
  "ashlar-people-wardrobe",
- "bevy",
- "ctt-intel-texture-compressor",
+ "blake3",
  "glam",
  "meshopt",
+ "ron",
+ "serde",
+ "tempfile",
  "thiserror 2.0.20",
 ]
 
@@ -477,10 +481,16 @@ dependencies = [
 name = "ashlar-people-bevy"
 version = "0.1.0"
 dependencies = [
+ "ashlar-bevy",
+ "ashlar-material",
  "ashlar-people",
  "ashlar-people-anim",
+ "ashlar-people-skin",
+ "ashlar-people-wardrobe",
  "bevy",
+ "naga",
  "thiserror 2.0.20",
+ "wgpu",
 ]
 
 [[package]]
@@ -491,7 +501,9 @@ dependencies = [
  "ashlar-people-anim",
  "ashlar-people-skin",
  "ashlar-people-wardrobe",
+ "ron",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -505,6 +517,7 @@ dependencies = [
  "gltf",
  "gltf-json",
  "image",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 
@@ -535,6 +548,7 @@ dependencies = [
 name = "ashlar-people-nav"
 version = "0.1.0"
 dependencies = [
+ "ashlar",
  "glam",
  "thiserror 2.0.20",
 ]
@@ -545,13 +559,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ashlar-people",
+ "ashlar-people-bake",
  "ashlar-people-gltf",
  "ashlar-people-skin",
  "ashlar-people-wardrobe",
  "clap",
  "flate2",
  "glam",
+ "gltf",
+ "gltf-json",
  "image",
+ "ron",
  "serde",
  "serde_json",
 ]
@@ -560,6 +578,7 @@ dependencies = [
 name = "ashlar-people-scene"
 version = "0.1.0"
 dependencies = [
+ "ashlar-people-nav",
  "glam",
  "ron",
  "serde",
@@ -581,7 +600,9 @@ dependencies = [
 name = "ashlar-people-skin"
 version = "0.1.0"
 dependencies = [
+ "ashlar-material",
  "ashlar-people",
+ "ashlar-surface",
  "glam",
  "serde",
 ]
@@ -2689,15 +2710,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cobs"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
-dependencies = [
- "thiserror 2.0.20",
-]
-
-[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3128,18 +3140,6 @@ checksum = "52c8d4141cf0f60fb2f7aefaf352d3ffa5171ef0ab09731c64391801e95e48f1"
 dependencies = [
  "bytemuck",
 ]
-
-[[package]]
-name = "embedded-io"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
-
-[[package]]
-name = "embedded-io"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encase"
@@ -3977,6 +3977,7 @@ dependencies = [
  "ashlar-people-life",
  "ashlar-people-nav",
  "ashlar-people-scene",
+ "ashlar-people-skin",
  "ashlar-people-wardrobe",
  "ashlar-showcase",
  "ashlar-terrain",
@@ -5202,12 +5203,14 @@ name = "people-studio"
 version = "0.1.0"
 dependencies = [
  "ashlar-people",
- "ashlar-people-bake",
+ "ashlar-people-bevy",
  "ashlar-people-cast",
  "ashlar-people-gltf",
  "ashlar-people-skin",
  "ashlar-people-wardrobe",
  "bevy",
+ "clap",
+ "ron",
  "serde",
  "serde_json",
 ]
@@ -5329,18 +5332,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
-]
-
-[[package]]
-name = "postcard"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
-dependencies = [
- "cobs",
- "embedded-io 0.4.0",
- "embedded-io 0.6.1",
- "serde",
 ]
 
 [[package]]

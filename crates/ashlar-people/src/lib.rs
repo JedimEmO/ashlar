@@ -22,6 +22,7 @@ pub mod eval;
 mod figure;
 mod headwear;
 pub use headwear::HatOpening;
+pub mod hero_rig;
 pub mod mask;
 pub mod material;
 pub mod pack;
@@ -38,20 +39,26 @@ pub use eval::{
     BakedMesh, BodyCollider, EvalError, EyeAnchor, FittedBone, FittedSkeleton, GeneratedCharacter,
     RuntimeMorphTarget, SocketTable, SolvedSocket, compute_mikktspace_tangents,
     compute_smooth_normals, crosses_uv_seam, generate_character, generate_character_with_head,
-    normalize_weights, seam_density_bound,
+    generate_character_with_region_set, normalize_weights, seam_density_bound,
 };
-pub use mask::{BodyRegion, BodyRegionMask, HairClipMode};
+pub use hero_rig::{ensure_hero_rig, infer_bone_role};
+pub use mask::{BodyRegion, BodyRegionMask, HairClipMode, MAX_REGIONS, RegionDef, RegionSet};
 pub use material::{MaterialBinding, MaterialParam, PbrFallback};
 pub use pack::{
-    AuxSubmeshTemplate, BodyPack, BoneTemplate, CanonicalMesh, ColliderTemplate, EyeTemplate,
-    FrameRule, LandmarkRule, MorphCategory, MorphTargetDef, PackError, SocketId, SocketTemplate,
-    SparseDelta, decode_body_pack, encode_body_pack,
+    AuxMorphPolicy, AuxSubmeshTemplate, BODY_PACK_MAGIC, BODY_PACK_V2_VERSION, BODY_PACK_V3_MAGIC,
+    BODY_PACK_VERSION, BodyPack, BoneRole, BoneTemplate, CanonicalMesh, ColliderTemplate,
+    EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, MAX_BODYPACK_BYTES,
+    MorphCategory, MorphTargetDef, PackError, SliderDef, SliderRule, SocketId, SocketTemplate,
+    SparseDelta, TwistDriver, decode_body_pack, encode_body_pack, populate_standard_landmarks,
+    upgrade_v2_to_v3,
 };
 pub use spec::{
     AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec, LodLevel,
     Phenotype, RigProfile,
 };
-pub use subdiv::{MorphSource, SubdividedCage, subdivide_catmull_clark};
+pub use subdiv::{
+    MorphSource, SubdividedCage, subdivide_catmull_clark, subdivide_catmull_clark_split_uv,
+};
 pub use synthetic::build_synthetic_pack;
 
 #[cfg(test)]
@@ -178,17 +185,94 @@ mod tests {
     }
 
     #[test]
-    fn body_pack_round_trip_uncompressed() {
+    fn body_pack_round_trip_v3_and_malformed_safety() {
         let pack = build_synthetic_pack();
-        let bytes = encode_body_pack(&pack, false).expect("encode uncompressed");
-        let decoded = decode_body_pack(&bytes).expect("decode uncompressed");
-        assert_eq!(decoded.name, pack.name);
-        assert_eq!(decoded.mesh.positions.len(), pack.mesh.positions.len());
-        assert_eq!(decoded.mesh.quads.len(), pack.mesh.quads.len());
-        assert_eq!(decoded.morphs.len(), pack.morphs.len());
-        assert_eq!(decoded.bones.len(), pack.bones.len());
-        assert_eq!(decoded.sockets.len(), pack.sockets.len());
-        assert_eq!(decoded.colliders.len(), pack.colliders.len());
+        assert!(
+            pack.mesh.face_regions.contains(&BodyRegion::Ears),
+            "synthetic pack covers all 24 regions including Ears"
+        );
+        for compress in [false, cfg!(feature = "encode")] {
+            let bytes = encode_body_pack(&pack, compress).expect("encode v3");
+            assert_eq!(&bytes[..12], &BODY_PACK_V3_MAGIC);
+            let decoded = decode_body_pack(&bytes).expect("decode v3");
+            assert_eq!(decoded.name, pack.name);
+            assert_eq!(decoded.mesh.positions.len(), pack.mesh.positions.len());
+            assert_eq!(decoded.mesh.uv_pool.len(), pack.mesh.uv_pool.len());
+            assert_eq!(decoded.mesh.face_uvs.len(), pack.mesh.face_uvs.len());
+            assert_eq!(decoded.regions.len(), pack.regions.len());
+            assert_eq!(decoded.bones.len(), pack.bones.len());
+            assert_eq!(decoded.sockets.len(), pack.sockets.len());
+        }
+
+        // Crafted header claiming u32::MAX uncompressed bytes must error cleanly, never OOM.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&BODY_PACK_V3_MAGIC);
+        bomb.extend_from_slice(&BODY_PACK_VERSION.to_le_bytes());
+        bomb.push(1);
+        bomb.extend_from_slice(&[0u8; 32]);
+        bomb.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_body_pack(&bomb),
+            Err(PackError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn synthetic_arms_both_have_outward_winding_and_non_identity_rig_works() {
+        let mut pack = build_synthetic_pack();
+        let ch = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("synthetic generates");
+        // Verify both left (+X) and right (-X) arm front (+Z) normals point outward (+Z).
+        let mut checked_l = 0usize;
+        let mut checked_r = 0usize;
+        for (p, n) in ch.body_mesh.positions.iter().zip(&ch.body_mesh.normals) {
+            if (0.95..1.30).contains(&p.y) && p.z > 0.03 {
+                if p.x > 0.28 {
+                    assert!(n.z > 0.2, "left arm front normal should face +Z, got {n}");
+                    checked_l += 1;
+                } else if p.x < -0.28 {
+                    assert!(n.z > 0.2, "right arm front normal should face +Z, got {n}");
+                    checked_r += 1;
+                }
+            }
+        }
+        assert!(checked_l > 5 && checked_r > 5);
+
+        // Non-identity bind rotations and pack-declared custom sliders work cleanly.
+        let rot = glam::Quat::from_rotation_y(0.5);
+        pack.bones[0].world_bind_rotation = rot;
+        pack.morphs.push(MorphTargetDef {
+            name: "custom.ear_len".into(),
+            category: MorphCategory::Identity,
+            scale: 0.05,
+            deltas: vec![SparseDelta {
+                vertex: 0,
+                d: [0, i16::MAX, 0],
+            }],
+        });
+        pack.sliders.push(SliderDef {
+            name: "ear_length".into(),
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            rule: SliderRule::Direct {
+                target: "custom.ear_len".into(),
+                bias: 0.0,
+            },
+        });
+        let mut spec = CharacterSpec::default();
+        spec.sliders.insert("ear_length".into(), 1.0);
+        let custom = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("custom rig");
+        assert!((custom.skeleton.bones[0].world_rotation.dot(rot)).abs() > 0.999);
+        assert!(
+            (custom.skeleton.bones[0].inverse_bind_matrix
+                * glam::Mat4::from_rotation_translation(
+                    custom.skeleton.bones[0].world_rotation,
+                    custom.skeleton.bones[0].world_position,
+                )
+                - glam::Mat4::IDENTITY)
+                .abs_diff_eq(glam::Mat4::IDENTITY - glam::Mat4::IDENTITY, 1e-4)
+        );
     }
 
     #[test]

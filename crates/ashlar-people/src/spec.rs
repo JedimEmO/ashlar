@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// Ranges are normalized so `0.0` is a neutral adult baseline, while negative
 /// and positive values span realistic human variation.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Phenotype {
     /// Target standing height in metres (`1.35..=2.15`, default `1.75`).
     pub height_m: f32,
@@ -267,6 +268,10 @@ pub struct CharacterSpec {
     /// Fine anatomical facial sculpt sliders.
     #[serde(default)]
     pub face: FaceSculptSpec,
+    /// Pack-declared arbitrary sliders (slider name → value in the pack's declared range,
+    /// e.g. `"ear_length"`, `"snout_depth"`, `"tail_thickness"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sliders: BTreeMap<String, f32>,
     /// Fine per-morph sculpt overrides (morph target name → weight in `-1.0..=1.0`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sculpt_overrides: BTreeMap<String, f32>,
@@ -287,6 +292,7 @@ impl Default for CharacterSpec {
             phenotype: Phenotype::default(),
             face: FaceSculptSpec::default(),
             body_sculpt: BodySculptSpec::default(),
+            sliders: BTreeMap::new(),
             sculpt_overrides: BTreeMap::new(),
             appearance: AppearanceSpec::default(),
             rig: RigProfile::GameStandard,
@@ -406,6 +412,9 @@ impl CharacterSpec {
         };
         let mut s_rand = || (rng.next_f32() + rng.next_f32() - 1.0) * 0.78;
         let face = FaceSculptSpec {
+            chin_width: s_rand() * 0.75,
+            cheek_height: s_rand() * 0.75,
+            cupids_bow: s_rand() * 0.75,
             face_width: s_rand(),
             jaw_width: (s_rand() - 0.22 * sex).clamp(-0.9, 0.9),
             chin_prominence: s_rand(),
@@ -420,7 +429,6 @@ impl CharacterSpec {
             brow_ridge: (s_rand() - 0.25 * sex).clamp(-0.9, 0.9),
             lip_fullness: (s_rand() + 0.18 * sex).clamp(-0.9, 0.9),
             mouth_width: s_rand() * 0.80,
-            ..FaceSculptSpec::default()
         };
 
         Self {
@@ -438,6 +446,7 @@ impl CharacterSpec {
             },
             face,
             body_sculpt: BodySculptSpec::default(),
+            sliders: BTreeMap::new(),
             sculpt_overrides: BTreeMap::new(),
             appearance: AppearanceSpec {
                 melanin,

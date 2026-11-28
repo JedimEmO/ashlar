@@ -9,14 +9,20 @@ use std::{
     f32::consts::{PI, TAU},
 };
 
+use ashlar_material::bake::Planes;
 use ashlar_people::{
-    AppearanceSpec, BakedMesh, BeardStyle, BodyRegion, CanonicalMesh, FittedSkeleton, HairClipMode,
-    MaterialBinding, PbrFallback, compute_mikktspace_tangents, compute_smooth_normals,
+    AppearanceSpec, BakedMesh, BeardStyle, BodyRegion, BoneRole, CanonicalMesh, FittedSkeleton,
+    HairClipMode, MaterialBinding, PbrFallback, compute_mikktspace_tangents,
+    compute_smooth_normals, normalize_weights,
 };
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::{skin_tex::linear_to_srgb_u8, sss_lut::RgbaImage};
+use crate::{
+    eyes::transfer_nearest_morphs,
+    image::{RgbaImage, make_planes, planes_to_rgba},
+    skin_tex::linear_to_srgb_u8,
+};
 
 #[inline]
 fn hash_u32(mut x: u32) -> f32 {
@@ -103,6 +109,43 @@ impl HairStyle {
             Self::LowBun => "Low Bun",
             Self::Bald => "Bald",
         }
+    }
+}
+
+/// Data-driven serializable hair groom descriptor (allowing RON/JSON packs or
+/// character recipes to customize hair silhouette, part offset, and volume on
+/// top of the built-in [`HairStyle`] families).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroomSpec {
+    /// Base structural groom family.
+    pub style: HairStyle,
+    /// Optional length multiplier (`1.0` = default preset length).
+    #[serde(default = "default_one")]
+    pub length_scale: f32,
+    /// Optional crown volume lift multiplier (`1.0` = default preset lift).
+    #[serde(default = "default_one")]
+    pub volume_scale: f32,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+impl GroomSpec {
+    /// Construct a default [`GroomSpec`] for `style`.
+    #[must_use]
+    pub const fn from_style(style: HairStyle) -> Self {
+        Self {
+            style,
+            length_scale: 1.0,
+            volume_scale: 1.0,
+        }
+    }
+}
+
+impl From<HairStyle> for GroomSpec {
+    fn from(style: HairStyle) -> Self {
+        Self::from_style(style)
     }
 }
 
@@ -301,13 +344,13 @@ struct CardColSpec {
     clippy::many_single_char_names,
     clippy::similar_names
 )]
-fn rasterize_strand_card_atlas(
+fn rasterize_strand_card_planes(
     appearance: &AppearanceSpec,
     size: u32,
     col_specs: &[CardColSpec; 4],
     salt_fleck_prob: f32,
     is_beard: bool,
-) -> HairTextureSet {
+) -> Planes {
     let w = size as usize;
     let h = size as usize;
     let total = w * h;
@@ -545,47 +588,35 @@ fn rasterize_strand_card_atlas(
         }
     }
 
-    let mut albedo_data = vec![0u8; total * 4];
-    let mut normal_data = vec![0u8; total * 4];
+    let mut base_color = Vec::with_capacity(total);
+    let mut normals = Vec::with_capacity(total);
+    let mut opacity = Vec::with_capacity(total);
     for idx in 0..total {
-        let a = out_a[idx].clamp(0.0, 1.0);
         let rgb = out_rgb[idx];
-        let n = out_n[idx].normalize_or(Vec3::Z);
-        let out_i = idx * 4;
-        albedo_data[out_i] = linear_to_srgb_u8(rgb.x);
-        albedo_data[out_i + 1] = linear_to_srgb_u8(rgb.y);
-        albedo_data[out_i + 2] = linear_to_srgb_u8(rgb.z);
-        albedo_data[out_i + 3] = (a * 255.0).round() as u8;
-
-        normal_data[out_i] = ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-        normal_data[out_i + 1] = ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-        normal_data[out_i + 2] = ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-        normal_data[out_i + 3] = 255;
+        base_color.push([
+            rgb.x.clamp(0.0, 1.0),
+            rgb.y.clamp(0.0, 1.0),
+            rgb.z.clamp(0.0, 1.0),
+        ]);
+        normals.push(out_n[idx].normalize_or(Vec3::Z).to_array());
+        opacity.push(out_a[idx].clamp(0.0, 1.0));
     }
-
-    HairTextureSet {
-        albedo: RgbaImage {
-            width: size,
-            height: size,
-            is_srgb: true,
-            data: albedo_data,
-        },
-        normal: RgbaImage {
-            width: size,
-            height: size,
-            is_srgb: false,
-            data: normal_data,
-        },
-    }
+    let rough_val = if is_beard { 0.64 } else { 0.44 };
+    make_planes(
+        size,
+        0.5,
+        base_color,
+        normals,
+        vec![1.0; total],
+        vec![rough_val; total],
+        vec![0.0; total],
+        Some(opacity),
+    )
 }
 
-/// Synthesize a `size × size` **4-column Z-layered individual-fiber hair-card atlas**
-/// (Col 0: dense volume root lock, Col 1: sculpted 2-clump wavy lock, Col 2: tapered
-/// fringe & face-framing lock, Col 3: delicate flyaway & baby-hair micro-strands).
-pub fn generate_hair_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairTextureSet {
-    let specs = [
+fn hair_card_col_specs() -> [CardColSpec; 4] {
+    [
         CardColSpec {
-            // Col 0: dense full under-volume lock with dark cavity backing + crisp top fibers
             strand_count: 260,
             base_radius_px: 1.85,
             sub_clumps: 2,
@@ -597,7 +628,6 @@ pub fn generate_hair_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairT
             seed_off: 11,
         },
         CardColSpec {
-            // Col 1: sculpted mid-layer lock with lush body & 2 silky pointed sub-clumps
             strand_count: 230,
             base_radius_px: 1.65,
             sub_clumps: 2,
@@ -609,7 +639,6 @@ pub fn generate_hair_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairT
             seed_off: 37,
         },
         CardColSpec {
-            // Col 2: silky tapered fringe & framing lock with ultra-soft root feather
             strand_count: 180,
             base_radius_px: 1.48,
             sub_clumps: 2,
@@ -621,7 +650,6 @@ pub fn generate_hair_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairT
             seed_off: 71,
         },
         CardColSpec {
-            // Col 3: airy delicate flyaways & forehead/temple baby-hair micro-strands
             strand_count: 88,
             base_radius_px: 1.18,
             sub_clumps: 3,
@@ -632,15 +660,11 @@ pub fn generate_hair_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairT
             backing_alpha: 0.0,
             seed_off: 113,
         },
-    ];
-    rasterize_strand_card_atlas(appearance, size, &specs, 0.0, false)
+    ]
 }
 
-/// Synthesize a `size × size` **4-column individual-whisker rasterized beard-card atlas**
-/// (Col 0: delicate cheek fade wisps, Col 1: medium jaw whiskers, Col 2: full sculpted
-/// chin locks, Col 3: dense fine mustache strands) with feathery wispy fiber silhouettes!
-pub fn generate_beard_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairTextureSet {
-    let specs = [
+fn beard_card_col_specs() -> [CardColSpec; 4] {
+    [
         CardColSpec {
             strand_count: 155,
             base_radius_px: 1.35,
@@ -685,8 +709,38 @@ pub fn generate_beard_card_atlas(appearance: &AppearanceSpec, size: u32) -> Hair
             backing_alpha: 0.0,
             seed_off: 523,
         },
-    ];
-    rasterize_strand_card_atlas(appearance, size, &specs, 0.06, true)
+    ]
+}
+
+/// Rasterize the 4-column hair-card atlas directly into linear `f32` [`Planes`]
+/// (carrying `opacity` for `ashlar-material`'s coverage-preserving cutout mip chain).
+#[must_use]
+pub fn generate_hair_card_planes(appearance: &AppearanceSpec, size: u32) -> Planes {
+    rasterize_strand_card_planes(appearance, size, &hair_card_col_specs(), 0.0, false)
+}
+
+/// Rasterize the 4-column beard-card atlas directly into linear `f32` [`Planes`].
+#[must_use]
+pub fn generate_beard_card_planes(appearance: &AppearanceSpec, size: u32) -> Planes {
+    rasterize_strand_card_planes(appearance, size, &beard_card_col_specs(), 0.06, true)
+}
+
+/// Synthesize a `size × size` **4-column Z-layered individual-fiber hair-card atlas**
+/// (Col 0: dense volume root lock, Col 1: sculpted 2-clump wavy lock, Col 2: tapered
+/// fringe & face-framing lock, Col 3: delicate flyaway & baby-hair micro-strands).
+pub fn generate_hair_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairTextureSet {
+    let planes = generate_hair_card_planes(appearance, size);
+    let (albedo, normal, _) = planes_to_rgba(&planes, false);
+    HairTextureSet { albedo, normal }
+}
+
+/// Synthesize a `size × size` **4-column individual-whisker rasterized beard-card atlas**
+/// (Col 0: delicate cheek fade wisps, Col 1: medium jaw whiskers, Col 2: full sculpted
+/// chin locks, Col 3: dense fine mustache strands) with feathery wispy fiber silhouettes!
+pub fn generate_beard_card_atlas(appearance: &AppearanceSpec, size: u32) -> HairTextureSet {
+    let planes = generate_beard_card_planes(appearance, size);
+    let (albedo, normal, _) = planes_to_rgba(&planes, false);
+    HairTextureSet { albedo, normal }
 }
 
 const HEAD_PHI_BINS: usize = 48;
@@ -2127,14 +2181,21 @@ pub fn build_hair_cards_mesh(
     }
 
     let HairGroomBuilder {
+        hull,
         mut positions,
         uvs,
         indices,
-        macro_normals,
+        mut macro_normals,
         ..
     } = gb;
-    tuck_under_brim(clip_mode, canonical, deformed_positions, &mut positions);
-    let v_count = positions.len();
+    tuck_under_brim(
+        clip_mode,
+        canonical,
+        deformed_positions,
+        Some(&hull),
+        &mut positions,
+        Some(&mut macro_normals),
+    );
     let local_normals = compute_smooth_normals(&positions, &indices);
     // Hybrid Normal Transfer: 54% smooth skull/neck macro-normal + 46% tubular lock curvature!
     let normals: Vec<Vec3> = local_normals
@@ -2143,6 +2204,7 @@ pub fn build_hair_cards_mesh(
         .map(|(&ln, &mn)| (mn * 0.54 + ln * 0.46).normalize_or(mn))
         .collect();
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+    let (joint_indices, joint_weights) = skin_hair_cards(&positions, &hull, skeleton, head_bone);
 
     Some(BakedMesh {
         name: "human_hair_cards".into(),
@@ -2151,8 +2213,8 @@ pub fn build_hair_cards_mesh(
         tangents,
         uvs,
         indices,
-        joint_indices: vec![[head_bone, 0, 0, 0]; v_count],
-        joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; v_count],
+        joint_indices,
+        joint_weights,
         morph_targets: Vec::new(),
         material: MaterialBinding::new(
             "hair:cards",
@@ -2277,6 +2339,30 @@ pub fn build_beard_mesh(
     skeleton: &FittedSkeleton,
     appearance: &AppearanceSpec,
     seed: u64,
+) -> Option<BakedMesh> {
+    build_beard_mesh_with_morphs(
+        beard,
+        canonical,
+        deformed_positions,
+        skeleton,
+        appearance,
+        seed,
+        None,
+    )
+}
+
+/// Build the feathered beard root-shadow mesh and transfer jaw/mouth facial morph
+/// targets from `body_mesh` so the beard tracks speech and expressions.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+#[must_use]
+pub fn build_beard_mesh_with_morphs(
+    beard: BeardStyle,
+    canonical: &CanonicalMesh,
+    deformed_positions: &[Vec3],
+    skeleton: &FittedSkeleton,
+    appearance: &AppearanceSpec,
+    seed: u64,
+    body_mesh: Option<&BakedMesh>,
 ) -> Option<BakedMesh> {
     if beard != BeardStyle::ShortBeard {
         return None;
@@ -2414,6 +2500,11 @@ pub fn build_beard_mesh(
 
     let normals = compute_smooth_normals(&positions, &indices);
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+    let morph_targets = body_mesh
+        .map(|body| {
+            transfer_nearest_morphs(&positions, body, BEARD_MORPH_NAMES, 0.025 * head_scale)
+        })
+        .unwrap_or_default();
 
     Some(BakedMesh {
         name: "human_beard".into(),
@@ -2424,7 +2515,7 @@ pub fn build_beard_mesh(
         indices,
         joint_indices,
         joint_weights,
-        morph_targets: Vec::new(),
+        morph_targets,
         material: MaterialBinding::new(
             "hair:beard",
             PbrFallback {
@@ -2455,6 +2546,30 @@ pub fn build_beard_cards_mesh(
     skeleton: &FittedSkeleton,
     appearance: &AppearanceSpec,
     seed: u64,
+) -> Option<BakedMesh> {
+    build_beard_cards_mesh_with_morphs(
+        beard,
+        canonical,
+        deformed_positions,
+        skeleton,
+        appearance,
+        seed,
+        None,
+    )
+}
+
+/// Build layered directional 3D beard & mustache hair-card tufts and transfer
+/// jaw/mouth facial morph targets from `body_mesh`.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+#[must_use]
+pub fn build_beard_cards_mesh_with_morphs(
+    beard: BeardStyle,
+    canonical: &CanonicalMesh,
+    deformed_positions: &[Vec3],
+    skeleton: &FittedSkeleton,
+    appearance: &AppearanceSpec,
+    seed: u64,
+    body_mesh: Option<&BakedMesh>,
 ) -> Option<BakedMesh> {
     if beard != BeardStyle::ShortBeard {
         return None;
@@ -2667,6 +2782,11 @@ pub fn build_beard_cards_mesh(
         .map(|(&ln, &fn_s)| (fn_s * 0.78 + ln * 0.22).normalize_or(fn_s))
         .collect();
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+    let morph_targets = body_mesh
+        .map(|body| {
+            transfer_nearest_morphs(&positions, body, BEARD_MORPH_NAMES, 0.030 * head_scale)
+        })
+        .unwrap_or_default();
 
     Some(BakedMesh {
         name: "human_beard_cards".into(),
@@ -2677,7 +2797,7 @@ pub fn build_beard_cards_mesh(
         indices,
         joint_indices,
         joint_weights,
-        morph_targets: Vec::new(),
+        morph_targets,
         material: MaterialBinding::new(
             "hair:beard_cards",
             PbrFallback {
@@ -2920,7 +3040,14 @@ pub fn build_procedural_hair_mesh(
         *p = hull.project_outside(*p, clearance * clip_scale).0;
     }
 
-    tuck_under_brim(clip_mode, canonical, deformed_positions, &mut positions);
+    tuck_under_brim(
+        clip_mode,
+        canonical,
+        deformed_positions,
+        Some(&hull),
+        &mut positions,
+        None,
+    );
     let mut normals = compute_smooth_normals(&positions, &indices);
 
     let mut seam_dup: HashMap<u32, u32> = HashMap::new();
@@ -2984,17 +3111,114 @@ pub fn build_procedural_hair_mesh(
     })
 }
 
+const BEARD_MORPH_NAMES: &[&str] = &[
+    "jawOpen",
+    "jawForward",
+    "jawLeft",
+    "jawRight",
+    "mouthClose",
+    "mouthFunnel",
+    "mouthPucker",
+    "mouthLeft",
+    "mouthRight",
+    "mouthSmileLeft",
+    "mouthSmileRight",
+    "mouthFrownLeft",
+    "mouthFrownRight",
+    "mouthLowerDownLeft",
+    "mouthLowerDownRight",
+    "mouthUpperUpLeft",
+    "mouthUpperUpRight",
+    "mouthStretchLeft",
+    "mouthStretchRight",
+    "mouthShrugLower",
+    "mouthShrugUpper",
+];
+
+/// Blend shoulder-length hair cards smoothly from `head` into `neck`, `chest`/`spine_03`,
+/// and `clavicle_l`/`clavicle_r` below the jawline so long hair drapes naturally when
+/// turning or pitching the head instead of spearing rigidly into the torso.
+fn skin_hair_cards(
+    positions: &[Vec3],
+    hull: &BodyCollisionHull,
+    skeleton: &FittedSkeleton,
+    head_bone: u16,
+) -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
+    let neck_bone = skeleton
+        .find_role(&BoneRole::Neck(0))
+        .or_else(|| skeleton.find_any_bone(&["neck_01", "neck"]))
+        .unwrap_or(head_bone);
+    let chest_bone = skeleton
+        .find_role(&BoneRole::Spine(2))
+        .or_else(|| skeleton.find_any_bone(&["spine_03", "spine_02", "chest"]))
+        .unwrap_or(neck_bone);
+    let clav_l = skeleton
+        .find_role(&BoneRole::ClavicleLeft)
+        .or_else(|| skeleton.find_any_bone(&["clavicle_l"]))
+        .unwrap_or(chest_bone);
+    let clav_r = skeleton
+        .find_role(&BoneRole::ClavicleRight)
+        .or_else(|| skeleton.find_any_bone(&["clavicle_r"]))
+        .unwrap_or(chest_bone);
+
+    let jaw_y = hull.body_y_max;
+    let shoulder_y = f32::midpoint(hull.body_y_min, hull.body_y_max);
+    let span = (jaw_y - shoulder_y).max(0.06);
+
+    let mut ji = Vec::with_capacity(positions.len());
+    let mut jw = Vec::with_capacity(positions.len());
+    for &p in positions {
+        if p.y >= jaw_y || (neck_bone == head_bone && chest_bone == head_bone) {
+            ji.push([head_bone, 0, 0, 0]);
+            jw.push([1.0, 0.0, 0.0, 0.0]);
+            continue;
+        }
+        let drop = ((jaw_y - p.y) / span).clamp(0.0, 1.0);
+        let smooth = drop * drop * (3.0 - 2.0 * drop);
+        let w_torso = (smooth * 0.72).clamp(0.0, 0.72);
+        let w_neck = ((1.0 - (drop - 0.35).abs() * 2.0).clamp(0.0, 1.0) * 0.35).min(1.0 - w_torso);
+        let w_head = (1.0 - w_torso - w_neck).max(0.0);
+        let lateral = ((p.x.abs() - 0.055) / 0.075).clamp(0.0, 1.0);
+        let clav_bone = if p.x >= 0.0 { clav_l } else { clav_r };
+        let w_clav = w_torso * lateral * 0.65;
+        let w_chest = w_torso - w_clav;
+
+        let weights = normalize_weights([w_head, w_neck, w_chest, w_clav]);
+        ji.push([head_bone, neck_bone, chest_bone, clav_bone]);
+        jw.push(weights);
+    }
+    (ji, jw)
+}
+
 fn tuck_under_brim(
     mode: HairClipMode,
     canonical: &CanonicalMesh,
     deformed: &[Vec3],
+    hull: Option<&BodyCollisionHull>,
     positions: &mut [Vec3],
+    mut normals: Option<&mut [Vec3]>,
 ) {
     if mode == HairClipMode::UnderBrim
         && let Some(opening) = ashlar_people::HatOpening::measure(canonical, deformed)
     {
-        for p in positions {
-            *p = opening.tuck(*p);
+        for (i, p) in positions.iter_mut().enumerate() {
+            let tucked = opening.tuck(*p);
+            if tucked.distance_squared(*p) > 1e-10 {
+                // Ensure tucking never pushes hair vertices inside the skull surface,
+                // then re-clamp inside the hat opening so nothing pokes through the crown.
+                let final_p = if let Some(h) = hull {
+                    let (pushed, push_n) = h.project_outside(tucked, 0.0012);
+                    if let Some(ns) = normals.as_deref_mut()
+                        && let Some(slot) = ns.get_mut(i)
+                    {
+                        *slot = push_n;
+                    }
+                    opening.tuck(pushed)
+                } else {
+                    tucked
+                };
+                *p = final_p;
+            }
         }
     }
 }

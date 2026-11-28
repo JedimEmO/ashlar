@@ -41,8 +41,9 @@ use ashlar_people_bake::{
     PeopleDetail, PeopleWorkshop,
     anim::{Motion, Retarget, Take},
 };
-use ashlar_people_cast::{Person, Role};
 use ashlar_people_wardrobe::{CloakStyle, MetalKind, WardrobeSpec};
+
+use crate::cast_tables::{Role, cast_person};
 
 /// Where the people's files go, under the game's assets.
 pub const PEOPLE_DIR: &str = "people";
@@ -120,10 +121,13 @@ pub const WALK_ENDS: [&str; 6] = [
     "stroll-stop",
 ];
 
-/// The takes of work and of rest, which everybody is given too: anybody can be sent to
-/// the well, and anybody can sit down. The last four are played once, to sit down and
-/// get up and to pick a tool up and put it down.
-pub const WORK: [&str; 13] = [
+/// Takes shared by both the hamlet and the station: stretching, sitting, and tool pickup/putdown.
+pub const COMMON_WORK: [&str; 6] = [
+    "stretch", "sit", "sit-down", "get-up", "pick-up", "put-down",
+];
+
+/// Hamlet-specific work takes (not cooked onto station crew bodies).
+pub const WORK: [&str; 7] = [
     "tend-lamp",
     "draw-water",
     "sweep",
@@ -131,12 +135,6 @@ pub const WORK: [&str; 13] = [
     "weed",
     "chop",
     "hammer",
-    "stretch",
-    "sit",
-    "sit-down",
-    "get-up",
-    "pick-up",
-    "put-down",
 ];
 
 /// The take everybody runs in, when it rains.
@@ -276,7 +274,10 @@ impl Villager {
         }
         takes.extend(STANDING);
         takes.extend(GESTURES);
-        takes.extend(WORK);
+        takes.extend(COMMON_WORK);
+        if !self.role.is_crew() {
+            takes.extend(WORK);
+        }
         takes.extend(self.work);
         takes
     }
@@ -305,7 +306,7 @@ impl Villager {
     /// What they wear, by the day and in a storm when they stand the watch.
     #[must_use]
     pub fn wardrobe(&self) -> WardrobeSpec {
-        Person::cast(self.seed, self.role).wardrobe
+        cast_person(self.seed, self.role).wardrobe
     }
 
     /// Every way what they wear clips their hair: by the day, and in a storm when they
@@ -512,8 +513,8 @@ fn cook_close_ups(
         cooked.close_workshop = Some(started.elapsed().as_secs_f32());
         let cook_one = |villager: &'static Villager| -> Result<(File, f32)> {
             let started = std::time::Instant::now();
-            let body = Person::cast(villager.body_of().seed, villager.body_of().role);
-            let person = Person::cast(villager.seed, villager.role);
+            let body = cast_person(villager.body_of().seed, villager.body_of().role);
+            let person = cast_person(villager.seed, villager.role);
             let head = workshop
                 .cook_head(
                     &body.spec,
@@ -670,6 +671,7 @@ pub fn cook_station(
             .context("the village did not write")?;
         fs::write(assets.join(crate::station::village::VILLAGE_FILE), text)?;
     }
+    write_scenes(assets)?;
     Ok(cooked)
 }
 
@@ -771,6 +773,13 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
     let bc_directory = cfg!(feature = "bc").then(|| assets.join(cast.bc_dir));
     if let Some(bc_directory) = &bc_directory {
         fs::create_dir_all(bc_directory)?;
+    } else {
+        // A block-compressed copy left by an earlier `--features bc` run would be loaded
+        // in place of the plain people this run writes (mirroring `map_outputs` in `main.rs`).
+        let stale_bc = assets.join(cast.bc_dir);
+        if stale_bc.exists() {
+            fs::remove_dir_all(&stale_bc)?;
+        }
     }
     let detail = PeopleDetail::STREET;
     let takes = read_takes(cast, source)?;
@@ -897,9 +906,7 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
     for villager in cast.villagers {
         let key_file = directory.join(format!("{}.key", villager.name));
         let kept = fs::read_to_string(&key_file).is_ok_and(|found| found == clothes_key(villager))
-            && recipes_of(villager)
-                .iter()
-                .all(|recipe| directory.join(recipe).exists())
+            && recipes_of(villager).iter().all(|recipe| there(recipe))
             && worn_by(villager).is_some_and(|worn| worn.iter().all(|garment| there(garment)));
         if kept {
             result.kept += 1;
@@ -914,7 +921,7 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
         let cook_one = |job: Job| -> Result<Cooked> {
             match job {
                 Job::Body(owner, on) => {
-                    let person = Person::cast(owner.seed, owner.role);
+                    let person = cast_person(owner.seed, owner.role);
                     let wanted = body_takes(on);
                     let given: Vec<(Retarget, &Motion)> = takes
                         .iter()
@@ -932,8 +939,8 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
                     })
                 }
                 Job::Head(villager) => {
-                    let body = Person::cast(villager.body_of().seed, villager.body_of().role);
-                    let person = Person::cast(villager.seed, villager.role);
+                    let body = cast_person(villager.body_of().seed, villager.body_of().role);
+                    let person = cast_person(villager.seed, villager.role);
                     let head = workshop
                         .cook_head(
                             &body.spec,
@@ -951,7 +958,7 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
                 }
                 Job::Clothes(villager) => {
                     let body = villager.body_of();
-                    let spec = Person::cast(body.seed, body.role).spec;
+                    let spec = cast_person(body.seed, body.role).spec;
                     // Each garment with the wardrobe it was cut in, which names its file.
                     let cook = |wardrobe: WardrobeSpec,
                                 keep: &dyn Fn(&CookedGarment) -> bool|
@@ -982,6 +989,7 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
                         let mut recipe = PersonRecipe {
                             body: body_file(body.name),
                             head: head_file(villager.name),
+                            motion_bank: None,
                             garments: Vec::new(),
                         };
                         for (garment, cut_in) in garments {
@@ -1387,5 +1395,32 @@ mod tests {
         let cooked = cook(&assets, &nowhere, 1, &[]).expect("a missing pack is not an error");
         assert_eq!(cooked.written, Vec::<PathBuf>::new());
         assert!(cooked.skipped.is_some_and(|why| why.contains("pack-anny")));
+    }
+
+    #[cfg(not(feature = "bc"))]
+    #[test]
+    fn plain_cook_removes_stale_bc_directory() {
+        let root =
+            std::env::temp_dir().join(format!("ashlar-people-stale-bc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bc_dir = root.join(PEOPLE_BC_DIR);
+        fs::create_dir_all(&bc_dir).expect("create stale bc dir");
+        fs::write(bc_dir.join("stale.person"), b"\x00\xffstale").expect("write stale file");
+
+        let pack_path = Path::new(SOURCE).join("canonical.bodypack");
+        if pack_path.exists() {
+            // Test with an empty cast so it completes instantaneously without cooking villagers.
+            let empty_cast = Cast {
+                villagers: &[],
+                dir: PEOPLE_DIR,
+                bc_dir: PEOPLE_BC_DIR,
+            };
+            cook_files(&empty_cast, &root, Path::new(SOURCE), 1).expect("cook empty cast");
+            assert!(
+                !bc_dir.exists(),
+                "stale people-bc directory must be removed when `bc` feature is off"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

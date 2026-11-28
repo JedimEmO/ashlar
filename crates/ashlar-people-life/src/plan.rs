@@ -1,20 +1,19 @@
 //! A day planned ahead.
 //!
 //! A person's day runs from the hour they wake to the hour they wake next, and it begins
-//! and ends asleep at home. Between the two the planner picks, one after another, a task
-//! their routine has open at that hour, a place for it and a spot nobody planned earlier
-//! holds, and walks them there. It never picks one they could not get home from by bed.
+//! and ends asleep (or away) at home. Between the two the planner picks, one after another,
+//! a task their routine has open at that hour, a place for it and a spot nobody planned
+//! earlier holds, and walks them there. It never picks one they could not get home from by
+//! bed.
 //!
-//! The plan is a function of the village, the person and the number of the day. Nothing
-//! that happens in play changes it.
+//! The plan is a pure deterministic function of the village, the resident and the day number.
 
 use std::{collections::HashMap, sync::Arc};
 
-use glam::Vec2;
-
 use ashlar_people_nav::{End, KEEP_RIGHT, Navigator, Walk};
+use glam::{Vec2, Vec3};
 
-use crate::village::{Activity, Resident, Village, Where};
+use crate::village::{ActivityId, Resident, Village, Where};
 
 /// What one step of a plan is.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +25,7 @@ pub enum StepKind {
         /// The spot of it.
         spot: u16,
         /// What.
-        doing: Activity,
+        doing: ActivityId,
     },
     /// On the way to a spot of a place.
     Go {
@@ -38,15 +37,17 @@ pub enum StepKind {
         spot: u16,
     },
     /// Out of the plan: held by something in play where they were taken, as they were.
-    /// A plan never has this step; only what [`Life::take`](crate::Life::take) puts in
-    /// place of one does.
     Held {
         /// Where they stand, world `[x, z]`.
         at: Vec2,
+        /// Optional vertical height `y`, metres.
+        y: Option<f32>,
+        /// Optional storey index.
+        storey: Option<i32>,
         /// Which way they face.
         facing: Vec2,
         /// What they are doing: what they were at when taken, or standing about.
-        doing: Activity,
+        doing: ActivityId,
         /// The place they were at, or on their way to.
         place: u16,
         /// The spot of it they stand at, if they stand at one.
@@ -68,10 +69,19 @@ pub struct Step {
 impl Step {
     /// What the person is doing in the step.
     #[must_use]
-    pub const fn doing(&self) -> Activity {
-        match self.kind {
-            StepKind::Stay { doing, .. } | StepKind::Held { doing, .. } => doing,
-            StepKind::Go { .. } => Activity::Walk,
+    pub fn doing(&self) -> ActivityId {
+        match &self.kind {
+            StepKind::Stay { doing, .. } | StepKind::Held { doing, .. } => doing.clone(),
+            StepKind::Go { .. } => ActivityId::walk(),
+        }
+    }
+
+    /// Borrowed activity name string.
+    #[must_use]
+    pub fn doing_str(&self) -> &str {
+        match &self.kind {
+            StepKind::Stay { doing, .. } | StepKind::Held { doing, .. } => doing.as_str(),
+            StepKind::Go { .. } => ActivityId::WALK,
         }
     }
 
@@ -159,9 +169,14 @@ struct Choice {
 }
 
 /// Every plan made so far, and what it takes to make another.
+///
+/// Uses a wide sliding retention window around `anchor_day` so residents with staggered wake
+/// hours (such as day workers and night watch spanning midnight) never thrash each other's
+/// cached plans.
 pub(crate) struct Planner {
     pub(crate) navigator: Box<dyn Navigator>,
     plans: HashMap<(usize, i64), Arc<Plan>>,
+    anchor_day: Option<i64>,
 }
 
 impl Planner {
@@ -169,12 +184,27 @@ impl Planner {
         Self {
             navigator,
             plans: HashMap::new(),
+            anchor_day: None,
         }
     }
 
-    /// Forgets every plan but those of the days in `keep`.
-    pub(crate) fn forget(&mut self, keep: std::ops::RangeInclusive<i64>) {
-        self.plans.retain(|(_, day), _| keep.contains(day));
+    /// Advances the retention window around `day` only when it moves far enough or the cache
+    /// grows large, avoiding per-call thrashing across midnight or staggered schedules.
+    pub(crate) fn maybe_prune(&mut self, day: i64, resident_count: usize) {
+        let should_prune = match self.anchor_day {
+            None => {
+                self.anchor_day = Some(day);
+                false
+            }
+            Some(anchor) => {
+                (day - anchor).abs() >= 2 || self.plans.len() > resident_count.max(1) * 10
+            }
+        };
+        if should_prune {
+            self.anchor_day = Some(day);
+            let keep = (day - 3)..=(day + 3);
+            self.plans.retain(|(_, d), _| keep.contains(d));
+        }
     }
 
     /// The plan of `resident` for their day number `day`.
@@ -203,8 +233,8 @@ impl Planner {
                 let held = plan.steps.iter().any(|step| {
                     step.start < until
                         && step.end > from
-                        && matches!(step.kind, StepKind::Stay { place: p, spot: s, doing }
-                            if p == place && s == spot && !doing.unseen())
+                        && matches!(&step.kind, StepKind::Stay { place: p, spot: s, doing }
+                            if *p == place && *s == spot && !village.activities.is_unseen(doing))
                 });
                 if held {
                     return true;
@@ -231,8 +261,8 @@ impl Planner {
                 let there = plan.steps.iter().any(|step| {
                     step.start < until
                         && step.end > from
-                        && matches!(step.kind, StepKind::Stay { place: p, doing, .. }
-                            if p == place && doing.together())
+                        && matches!(&step.kind, StepKind::Stay { place: p, doing, .. }
+                            if *p == place && village.activities.is_together(doing))
                 });
                 if there {
                     return true;
@@ -260,7 +290,7 @@ impl Planner {
         to.into_iter()
             .filter_map(|place| {
                 let spots = &village.places[usize::from(place)].spots;
-                let spot = spots.iter().position(|s| s.doing.contains(&task.doing))?;
+                let spot = spots.iter().position(|s| s.allows(&task.doing))?;
                 let walk = self.walk_between(village, from, (place, place_index(spot)), lane);
                 Some(f64::from(walk.length()))
             })
@@ -291,31 +321,27 @@ impl Planner {
         let minute = hour / 60.0;
         let pace = f64::from(resident.pace);
         let start = day_start(village, resident, day);
-        let end = start + 24.0 * hour;
+        let end_t = start + 24.0 * hour;
         let bed = start + f64::from(resident.routine.awake()) * hour;
         #[allow(
             clippy::cast_sign_loss,
             reason = "the day's number is only mixed into a seed"
         )]
         let mut dice = Dice(scramble(resident.seed) ^ scramble(day as u64));
-        // People who share a way do not walk in one line: each has a lane of their own.
-        // In a narrow place the lanes are as much closer together as they are nearer the way.
         let keep = village.keep_right();
         let lane = keep + (dice.unit() - 0.5) * 0.5 * (keep / KEEP_RIGHT);
         let home = (resident.home, 0_u16);
 
         let home_place = &village.places[usize::from(home.0)];
-        // Somebody whose home is the road out of the village is away, not asleep.
-        let night = if home_place.offers(Activity::Sleep) {
-            Activity::Sleep
+        let night = if home_place.offers_name(ActivityId::SLEEP) {
+            ActivityId::sleep()
         } else {
-            Activity::Away
+            ActivityId::away()
         };
-        // What they do at home when there is nothing else to.
-        let indoors = if night == Activity::Sleep {
-            Activity::Housework
+        let indoors = if night.is(ActivityId::SLEEP) {
+            village.indoors_activity()
         } else {
-            Activity::Away
+            ActivityId::away()
         };
 
         let mut steps: Vec<Step> = Vec::new();
@@ -332,12 +358,11 @@ impl Planner {
             kind: StepKind::Stay {
                 place: home.0,
                 spot: home.1,
-                doing: indoors,
+                doing: indoors.clone(),
             },
         });
         now += rising;
 
-        // A day of very short tasks still ends.
         for _ in 0..200 {
             let share = dice.unit();
             #[allow(
@@ -349,8 +374,6 @@ impl Planner {
                 let task = &resident.routine.tasks[number];
                 task.times == 0 || done[number] < task.times
             };
-            // What has to be done later today, and the latest it can be begun. Nothing
-            // picked now may run past that.
             let coming: Vec<(usize, f64, f64)> = resident
                 .routine
                 .tasks
@@ -359,7 +382,6 @@ impl Planner {
                 .filter(|(number, task)| task.must && open(*number) && !task.open_at(hour_now))
                 .map(|(number, task)| {
                     let opens = now + f64::from((task.from - hour_now).rem_euclid(24.0)) * hour;
-                    // It is begun by the hour it closes, and early enough to be done by bed.
                     let closes = (opens
                         + f64::from((task.until - task.from).rem_euclid(24.0)) * hour)
                         .min(bed - f64::from(task.minutes[0]) * minute - 30.0);
@@ -375,13 +397,12 @@ impl Planner {
                 let shortest = f64::from(task.minutes[0]) * minute;
                 let longest = f64::from(task.minutes[1]) * minute;
                 if task.at == Where::Round {
-                    // Every place of their work that takes it, in the order that walks least.
                     let mut left: Vec<(u16, u16)> = resident
                         .work
                         .iter()
                         .filter_map(|&place| {
                             let spots = &village.places[usize::from(place)].spots;
-                            let spot = spots.iter().position(|s| s.doing.contains(&task.doing))?;
+                            let spot = spots.iter().position(|s| s.allows(&task.doing))?;
                             Some((place, place_index(spot)))
                         })
                         .collect();
@@ -432,13 +453,9 @@ impl Planner {
                 let before = choices.len();
                 for place in places {
                     let spots = &village.places[usize::from(place)].spots;
-                    // Somebody who can do the next thing where they stand does not shuffle
-                    // over to the spot beside it.
-                    let stays =
-                        here.0 == place && spots[usize::from(here.1)].doing.contains(&task.doing);
+                    let stays = here.0 == place && spots[usize::from(here.1)].allows(&task.doing);
                     for (spot, _) in spots.iter().enumerate().filter(|(number, spot)| {
-                        spot.doing.contains(&task.doing)
-                            && (!stays || *number == usize::from(here.1))
+                        spot.allows(&task.doing) && (!stays || *number == usize::from(here.1))
                     }) {
                         let to = (place, place_index(spot));
                         let walk = self.walk_between(village, here, to, lane);
@@ -447,7 +464,6 @@ impl Planner {
                             f64::from(self.walk_between(village, to, home, lane).length()) / pace;
                         let mut room = bed - now - there - back;
                         if !task.must {
-                            // And they are away again in time for what has to be done.
                             for &(due, _, closes) in &coming {
                                 let on = self.way_to(
                                     village,
@@ -465,7 +481,7 @@ impl Planner {
                         let longest = longest.min(room);
                         let seconds = shortest + (longest - shortest) * f64::from(share);
                         let arrive = now + there;
-                        if !task.doing.unseen()
+                        if !village.activities.is_unseen(&task.doing)
                             && self.taken(
                                 village,
                                 index,
@@ -475,15 +491,11 @@ impl Planner {
                         {
                             continue;
                         }
-                        // The same again straight away is rare, and a long walk is a
-                        // reason to do something nearer.
                         let again = if last == Some(number) { 0.05 } else { 1.0 };
                         let variety = 1.0 / (1.0 + 2.0 * f32::from(done[number]));
                         #[allow(clippy::cast_possible_truncation, reason = "seconds of a walk")]
                         let near = 1.0 / (1.0 + there as f32 / 90.0);
-                        // Company draws company: a stall with its keeper at it, a
-                        // green with somebody on it.
-                        let drawn = if task.doing.together()
+                        let drawn = if village.activities.is_together(&task.doing)
                             && self.company_at(village, index, place, (arrive, arrive + seconds))
                         {
                             5.0
@@ -502,14 +514,12 @@ impl Planner {
                         });
                     }
                 }
-                // A task with many spots to do it at is no likelier for that.
                 #[allow(clippy::cast_precision_loss, reason = "a handful of spots")]
                 let spots = (choices.len() - before).max(1) as f32;
                 for choice in &mut choices[before..] {
                     choice.weight /= spots;
                 }
             }
-            // What has to be done is done before anything else that is open.
             if choices
                 .iter()
                 .any(|choice| resident.routine.tasks[choice.task].must)
@@ -518,20 +528,17 @@ impl Planner {
             }
             let total: f32 = choices.iter().map(|choice| choice.weight).sum();
             if choices.is_empty() || total <= 0.0 {
-                // Nothing is open this hour, or nothing fits before what has to be done.
                 let soon = coming
                     .iter()
                     .map(|&(_, opens, _)| opens - now)
                     .fold(f64::INFINITY, f64::min);
                 if soon <= 60.0 * minute && here != home {
-                    // It is not worth going home for: they stand where they are.
                     let wait = soon.clamp(1.0, 15.0 * minute);
-                    stay(&mut steps, now, now + wait, here, Activity::Idle);
+                    stay(&mut steps, now, now + wait, here, ActivityId::idle());
                     now += wait;
                     last = None;
                     continue;
                 }
-                // They wait at home, if there is the time left to go and wait.
                 let wait = soon.clamp(1.0, 15.0 * minute);
                 let back = if here == home {
                     None
@@ -557,7 +564,7 @@ impl Planner {
                     now += walking;
                     here = home;
                 }
-                stay(&mut steps, now, now + wait, home, indoors);
+                stay(&mut steps, now, now + wait, home, indoors.clone());
                 now += wait;
                 last = None;
                 continue;
@@ -572,7 +579,7 @@ impl Planner {
                 draw -= choice.weight;
             }
             let choice = choices.swap_remove(picked);
-            let doing = resident.routine.tasks[choice.task].doing;
+            let doing = resident.routine.tasks[choice.task].doing.clone();
             for leg in choice.legs {
                 let to = (leg.place, leg.spot);
                 if to != here {
@@ -588,7 +595,7 @@ impl Planner {
                     });
                     now += seconds;
                 }
-                stay(&mut steps, now, now + leg.seconds, to, doing);
+                stay(&mut steps, now, now + leg.seconds, to, doing.clone());
                 now += leg.seconds;
                 here = to;
             }
@@ -614,20 +621,32 @@ impl Planner {
             stay(&mut steps, now, bed, home, indoors);
             now = bed;
         }
-        stay(&mut steps, now, end.max(now), home, night);
+        stay(&mut steps, now, end_t.max(now), home, night);
         Plan { steps }
     }
 }
 
-/// The end of a walk at a spot of a place: where it is, and the node it is reached by.
+/// The 3D end of a walk at a spot of a place: position, optional height/storey, and graph node.
 pub(crate) fn end(village: &Village, (place, spot): (u16, u16)) -> End {
     let place = &village.places[usize::from(place)];
     let spot = &place.spots[usize::from(spot)];
-    End::by(Vec2::from(spot.at), spot.node.unwrap_or(place.node))
+    let node = spot.node.unwrap_or(place.node);
+    let y = spot
+        .y
+        .or_else(|| village.node_heights.get(usize::from(node)).copied())
+        .unwrap_or(0.0);
+    let storey = spot.storey.or_else(|| {
+        village
+            .node_storeys
+            .get(usize::from(node))
+            .copied()
+            .flatten()
+    });
+    End::by_3d(Vec3::new(spot.at[0], y, spot.at[1]), node).with_storey(storey)
 }
 
 /// Adds a stay to `steps`, or lengthens the last when it is the same thing at the same spot.
-fn stay(steps: &mut Vec<Step>, start: f64, end: f64, at: (u16, u16), doing: Activity) {
+fn stay(steps: &mut Vec<Step>, start: f64, end: f64, at: (u16, u16), doing: ActivityId) {
     if let Some(Step {
         end: last_end,
         kind:
@@ -638,7 +657,9 @@ fn stay(steps: &mut Vec<Step>, start: f64, end: f64, at: (u16, u16), doing: Acti
             },
         ..
     }) = steps.last_mut()
-        && (*place, *spot, *last) == (at.0, at.1, doing)
+        && *place == at.0
+        && *spot == at.1
+        && *last == doing
     {
         *last_end = end;
         return;
@@ -681,11 +702,6 @@ pub(crate) fn day_of(village: &Village, resident: &Resident, time: f64) -> i64 {
 /// The most places a round is ordered exactly for; past it the nearest is taken next.
 const ROUND_EXACT: usize = 7;
 
-/// The order to visit every place in that walks least: `first[k]` is the way from where
-/// one stands to place `k`, and `between[a][b]` the way from `a` to `b`.
-///
-/// Taking the nearest next starts a round in its middle when one lives beside it, and
-/// leaves the far end for last. Up to [`ROUND_EXACT`] places every order is tried.
 fn shortest_round(first: &[f32], between: &[Vec<f32>]) -> Vec<usize> {
     fn walk(
         order: &mut Vec<usize>,

@@ -1,7 +1,10 @@
-//! Offscreen stills: `people-studio --capture out.png [--hero mira] [--camera portrait]`.
+//! Command-line options and offscreen still capture for `people-studio`.
 //!
-//! The studio renders to an image instead of a window, saves it and exits, so a
-//! look can be checked from a script or by an agent without a desktop session.
+//! Example:
+//! `people-studio --capture out.png --hero mira --camera portrait --hide-ui`
+//! `people-studio --pack custom.bodypack --cast 7:worker`
+
+use std::path::PathBuf;
 
 use bevy::{
     camera::RenderTarget,
@@ -11,11 +14,132 @@ use bevy::{
         view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
     },
 };
+use clap::Parser;
 
 use crate::{
     AnimMode, CameraPreset, PendingUiActions, ViewerState,
+    motion::ClipOverride,
     ui::{CreatorTab, HeroPreset, UiAction},
 };
+
+/// Interactive Bevy 0.20 Character Creator Studio & offscreen capture tool.
+#[derive(Parser, Resource, Clone, Debug)]
+#[command(name = "people-studio", about = "Ashlar Character Creator Studio")]
+pub(crate) struct StudioCli {
+    /// Custom `.bodypack` (v2 or v3) path; defaults to `assets/people/canonical.bodypack`.
+    #[arg(long)]
+    pub(crate) pack: Option<PathBuf>,
+
+    /// Optional RON or JSON `RoleTable` path for `--cast SEED:ROLE`.
+    #[arg(long)]
+    pub(crate) cast_table: Option<PathBuf>,
+
+    /// Render an offscreen still to this PNG path and exit.
+    #[arg(long)]
+    pub(crate) capture: Option<PathBuf>,
+
+    /// Offscreen capture resolution `WIDTHxHEIGHT` (default `1600x900`).
+    #[arg(long, default_value = "1600x900")]
+    pub(crate) size: String,
+
+    /// Built-in studio look preset (warden, scholar, acolyte, june, mira, imani, sylvia, brawler, hoplite).
+    #[arg(long)]
+    pub(crate) hero: Option<String>,
+
+    /// Camera framing preset (`portrait`, `bust`, `full`).
+    #[arg(long, default_value = "full")]
+    pub(crate) camera: String,
+
+    /// Initially selected sidebar tab (`body`, `figure`, `face`, `look`, `gear`, `scene`).
+    #[arg(long)]
+    pub(crate) tab: Option<String>,
+
+    /// Hide the sidebar UI.
+    #[arg(long)]
+    pub(crate) hide_ui: bool,
+
+    /// Start in walking animation mode.
+    #[arg(long)]
+    pub(crate) walk: bool,
+
+    /// Cast a person from the active `RoleTable` as `SEED:ROLE` (e.g. `7:farmer` or `5:officer`).
+    #[arg(long)]
+    pub(crate) cast: Option<String>,
+
+    /// Override active animation clip by name (from `assets/people/motion`).
+    #[arg(long)]
+    pub(crate) clip: Option<String>,
+
+    /// Hold the `--clip` override frozen at this timestamp (seconds).
+    #[arg(long)]
+    pub(crate) clip_time: Option<f32>,
+
+    /// Orbit camera yaw override in degrees.
+    #[arg(long)]
+    pub(crate) yaw: Option<f32>,
+
+    /// Orbit camera zoom factor override (>1 zooms in).
+    #[arg(long)]
+    pub(crate) zoom: Option<f32>,
+
+    /// Comma-separated entity names to hide (useful for visual inspection).
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) hide: Vec<String>,
+
+    /// Number of settle frames before capturing an offscreen still.
+    #[arg(long, default_value_t = 40)]
+    pub(crate) frames: u32,
+}
+
+impl StudioCli {
+    /// Builds a [`ClipOverride`] when `--clip` was passed.
+    pub(crate) fn clip_override(&self) -> Option<ClipOverride> {
+        Some(ClipOverride {
+            name: self.clip.clone()?,
+            at: self.clip_time,
+        })
+    }
+
+    /// Builds a [`CaptureRequest`] when `--capture` was passed.
+    pub(crate) fn capture_request(&self) -> Option<CaptureRequest> {
+        let path = self.capture.as_ref()?.to_string_lossy().into_owned();
+        let size = self
+            .size
+            .split_once('x')
+            .and_then(|(w, h)| Some(UVec2::new(w.parse().ok()?, h.parse().ok()?)))
+            .unwrap_or(UVec2::new(1600, 900));
+        let camera = match self.camera.to_ascii_lowercase().as_str() {
+            "portrait" => CameraPreset::Portrait,
+            "bust" => CameraPreset::Bust,
+            _ => CameraPreset::FullBody,
+        };
+        let tab = self.tab.as_deref().and_then(|name| {
+            CreatorTab::ALL
+                .into_iter()
+                .find(|tab| tab.label().eq_ignore_ascii_case(name))
+        });
+        let cast = self.cast.as_deref().and_then(|cast| {
+            let (seed, role) = cast.split_once(':')?;
+            Some((seed.parse().ok()?, role.to_ascii_lowercase()))
+        });
+        Some(CaptureRequest {
+            path,
+            size,
+            hero: self.hero.as_deref().and_then(HeroPreset::from_name),
+            camera,
+            tab,
+            hide_ui: self.hide_ui,
+            walk: self.walk,
+            cast,
+            yaw: self.yaw,
+            zoom: self.zoom,
+            hide: self.hide.clone(),
+            settle_frames: self.frames,
+            frame: 0,
+            target: None,
+        })
+    }
+}
 
 /// What one offscreen run renders.
 #[derive(Resource)]
@@ -27,8 +151,8 @@ pub(crate) struct CaptureRequest {
     tab: Option<CreatorTab>,
     hide_ui: bool,
     walk: bool,
-    /// `--cast SEED:ROLE`: a person made by `ashlar-people-cast`.
-    cast: Option<(u64, ashlar_people_cast::Role)>,
+    /// `--cast SEED:ROLE`: a person made from a data-driven [`ashlar_people_cast::RoleTable`].
+    cast: Option<(u64, String)>,
     yaw: Option<f32>,
     zoom: Option<f32>,
     /// Entity names to hide, for finding which mesh draws a stray fragment.
@@ -36,57 +160,6 @@ pub(crate) struct CaptureRequest {
     settle_frames: u32,
     frame: u32,
     target: Option<Handle<Image>>,
-}
-
-impl CaptureRequest {
-    /// Reads `--capture` and its options from the command line.
-    pub(crate) fn from_args() -> Option<Self> {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let value = |flag: &str| {
-            args.iter()
-                .position(|a| a == flag)
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str)
-        };
-        let path = value("--capture")?.to_owned();
-        let size = value("--size")
-            .and_then(|s| s.split_once('x'))
-            .and_then(|(w, h)| Some(UVec2::new(w.parse().ok()?, h.parse().ok()?)))
-            .unwrap_or(UVec2::new(1600, 900));
-        Some(Self {
-            path,
-            size,
-            hero: value("--hero").and_then(HeroPreset::from_name),
-            camera: match value("--camera") {
-                Some("portrait") => CameraPreset::Portrait,
-                Some("bust") => CameraPreset::Bust,
-                _ => CameraPreset::FullBody,
-            },
-            tab: value("--tab").and_then(|name| {
-                CreatorTab::ALL
-                    .into_iter()
-                    .find(|tab| tab.label().eq_ignore_ascii_case(name))
-            }),
-            hide_ui: args.iter().any(|a| a == "--hide-ui"),
-            walk: args.iter().any(|a| a == "--walk"),
-            cast: value("--cast").and_then(|cast| {
-                let (seed, role) = cast.split_once(':')?;
-                let role = ashlar_people_cast::Role::ALL
-                    .into_iter()
-                    .chain(ashlar_people_cast::Role::CREW)
-                    .find(|r| format!("{r:?}").eq_ignore_ascii_case(role))?;
-                Some((seed.parse().ok()?, role))
-            }),
-            yaw: value("--yaw").and_then(|v| v.parse::<f32>().ok()),
-            zoom: value("--zoom").and_then(|v| v.parse::<f32>().ok()),
-            hide: value("--hide")
-                .map(|names| names.split(',').map(str::to_owned).collect())
-                .unwrap_or_default(),
-            settle_frames: value("--frames").and_then(|v| v.parse().ok()).unwrap_or(40),
-            frame: 0,
-            target: None,
-        })
-    }
 }
 
 /// Points the studio camera at an image the size of the requested still.
@@ -126,7 +199,7 @@ pub(crate) fn drive_capture(
             if let Some(hero) = request.hero {
                 pending.0.push(UiAction::ApplyHeroPreset(hero));
             }
-            if let Some((seed, role)) = request.cast {
+            if let Some((seed, role)) = request.cast.clone() {
                 pending.0.push(UiAction::ApplyCast(seed, role));
             }
             if let Some(tab) = request.tab {

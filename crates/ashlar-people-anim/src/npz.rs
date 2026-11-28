@@ -1,10 +1,16 @@
 //! A reader for the `.npz` archives a motion model writes.
 //!
 //! An `.npz` is a zip archive of `.npy` arrays. This reads the arrays a take holds,
-//! stored or deflated, little-endian, and nothing else of either format.
+//! stored or deflated, little-endian, with bounds-checked sizes so malformed archives
+//! fail cleanly instead of panicking or exhausting memory.
 
 use std::collections::BTreeMap;
 use std::io::Read;
+
+/// Maximum decompressed byte length accepted for a single `.npy` entry (128 MiB).
+const MAX_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of entries accepted in a single `.npz` archive.
+const MAX_ENTRIES: usize = 1024;
 
 /// Why an archive could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +43,9 @@ pub struct Array {
 }
 
 /// The arrays of an archive, by name without the `.npy` suffix.
+///
+/// # Errors
+/// Returns [`NpzError`] if the zip framing or any `.npy` array is malformed or exceeds bounds.
 pub fn read(bytes: &[u8]) -> Result<BTreeMap<String, Array>, NpzError> {
     let mut arrays = BTreeMap::new();
     for entry in entries(bytes)? {
@@ -55,13 +64,15 @@ struct Entry {
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let end = at.checked_add(2)?;
     Some(usize::from(u16::from_le_bytes(
-        bytes.get(at..at + 2)?.try_into().ok()?,
+        bytes.get(at..end)?.try_into().ok()?,
     )))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
-    usize::try_from(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok()
+    let end = at.checked_add(4)?;
+    usize::try_from(u32::from_le_bytes(bytes.get(at..end)?.try_into().ok()?)).ok()
 }
 
 /// Walks the central directory, which is where a zip records each entry's true sizes.
@@ -73,12 +84,18 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>, NpzError> {
         .windows(4)
         .rposition(|window| window == END)
         .ok_or(NpzError::Zip("no end of central directory"))?;
-    let count = u16_at(bytes, end + 10).ok_or(NpzError::Zip("truncated end record"))?;
-    let mut at = u32_at(bytes, end + 16).ok_or(NpzError::Zip("truncated end record"))?;
+    let count = u16_at(bytes, end.checked_add(10).ok_or(NpzError::Zip("overflow"))?)
+        .ok_or(NpzError::Zip("truncated end record"))?;
+    if count > MAX_ENTRIES {
+        return Err(NpzError::Zip("too many archive entries"));
+    }
+    let mut at = u32_at(bytes, end.checked_add(16).ok_or(NpzError::Zip("overflow"))?)
+        .ok_or(NpzError::Zip("truncated end record"))?;
     let mut found = Vec::with_capacity(count);
     for _ in 0..count {
+        let header_end = at.checked_add(46).ok_or(NpzError::Zip("offset overflow"))?;
         let header = bytes
-            .get(at..at + 46)
+            .get(at..header_end)
             .filter(|header| header.starts_with(CENTRAL))
             .ok_or(NpzError::Zip("bad central directory entry"))?;
         let method = u16_at(header, 10).ok_or(NpzError::Zip("truncated entry"))?;
@@ -91,34 +108,63 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>, NpzError> {
         if packed == 0xffff_ffff || size == 0xffff_ffff {
             return Err(NpzError::Zip("zip64 archives are not supported"));
         }
+        if size > MAX_ENTRY_BYTES {
+            return Err(NpzError::Zip("entry exceeds maximum allowed size"));
+        }
+        let name_end = header_end
+            .checked_add(name_len)
+            .ok_or(NpzError::Zip("name length overflow"))?;
         let name = bytes
-            .get(at + 46..at + 46 + name_len)
+            .get(header_end..name_end)
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .ok_or(NpzError::Zip("truncated entry name"))?;
+        let local_end = local
+            .checked_add(30)
+            .ok_or(NpzError::Zip("local header overflow"))?;
         let local_header = bytes
-            .get(local..local + 30)
+            .get(local..local_end)
             .filter(|header| header.starts_with(LOCAL))
             .ok_or(NpzError::Zip("bad local header"))?;
-        let start = local
-            + 30
-            + u16_at(local_header, 26).ok_or(NpzError::Zip("truncated local header"))?
-            + u16_at(local_header, 28).ok_or(NpzError::Zip("truncated local header"))?;
+        let local_name_len =
+            u16_at(local_header, 26).ok_or(NpzError::Zip("truncated local header"))?;
+        let local_extra_len =
+            u16_at(local_header, 28).ok_or(NpzError::Zip("truncated local header"))?;
+        let start = local_end
+            .checked_add(local_name_len)
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or(NpzError::Zip("data offset overflow"))?;
+        let raw_end = start
+            .checked_add(packed)
+            .ok_or(NpzError::Zip("entry length overflow"))?;
         let raw = bytes
-            .get(start..start + packed)
+            .get(start..raw_end)
             .ok_or(NpzError::Zip("entry runs past the end of the archive"))?;
         let data = match method {
-            0 => raw.to_vec(),
+            0 => {
+                if raw.len() > MAX_ENTRY_BYTES {
+                    return Err(NpzError::Zip("stored entry exceeds maximum allowed size"));
+                }
+                raw.to_vec()
+            }
             8 => {
-                let mut data = Vec::with_capacity(size);
-                flate2::read::DeflateDecoder::new(raw)
+                let mut data = Vec::with_capacity(size.min(4 * 1024 * 1024));
+                let mut limited = flate2::read::DeflateDecoder::new(raw)
+                    .take((MAX_ENTRY_BYTES as u64).saturating_add(1));
+                limited
                     .read_to_end(&mut data)
                     .map_err(|_| NpzError::Zip("an entry does not inflate"))?;
+                if data.len() > MAX_ENTRY_BYTES {
+                    return Err(NpzError::Zip("inflated entry exceeds maximum allowed size"));
+                }
                 data
             }
             _ => return Err(NpzError::Zip("an entry uses an unknown compression method")),
         };
         found.push(Entry { name, data });
-        at += 46 + name_len + extra_len + comment_len;
+        at = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or(NpzError::Zip("central directory stride overflow"))?;
     }
     Ok(found)
 }
@@ -134,15 +180,20 @@ fn parse_npy(name: &str, data: &[u8]) -> Result<Option<Array>, NpzError> {
     }
     let major = *data.get(6).ok_or_else(|| bad("truncated"))?;
     let (header_len, header_at) = if major == 1 {
-        (u16_at(data, 8).ok_or_else(|| bad("truncated"))?, 10)
+        (u16_at(data, 8).ok_or_else(|| bad("truncated"))?, 10usize)
+    } else if major == 2 || major == 3 {
+        (u32_at(data, 8).ok_or_else(|| bad("truncated"))?, 12usize)
     } else {
-        (u32_at(data, 8).ok_or_else(|| bad("truncated"))?, 12)
+        return Err(bad("unsupported .npy version"));
     };
+    let header_end = header_at
+        .checked_add(header_len)
+        .ok_or_else(|| bad("header length overflow"))?;
     let header = data
-        .get(header_at..header_at + header_len)
+        .get(header_at..header_end)
         .map(String::from_utf8_lossy)
         .ok_or_else(|| bad("truncated header"))?;
-    let body = &data[header_at + header_len..];
+    let body = &data[header_end..];
 
     let field = |key: &str| {
         let at = header.find(key)? + key.len();
@@ -159,15 +210,26 @@ fn parse_npy(name: &str, data: &[u8]) -> Result<Option<Array>, NpzError> {
         return Err(bad("column-major arrays are not supported"));
     }
     let shape_text = field("'shape'").ok_or_else(|| bad("no shape"))?;
-    let shape: Vec<usize> = shape_text
+    let mut shape = Vec::new();
+    let tuple = shape_text
         .trim_start_matches('(')
         .split(')')
         .next()
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|axis| axis.trim().parse().ok())
-        .collect();
-    let count: usize = shape.iter().product();
+        .unwrap_or_default();
+    for raw_axis in tuple.split(',') {
+        let trimmed = raw_axis.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dim = trimmed
+            .parse::<usize>()
+            .map_err(|_| bad("invalid shape axis"))?;
+        shape.push(dim);
+    }
+    let count = shape
+        .iter()
+        .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+        .ok_or_else(|| bad("shape element count overflow"))?;
 
     let (width, read): (usize, fn(&[u8]) -> f32) = match descr.as_str() {
         "<f4" => (4, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
@@ -181,7 +243,10 @@ fn parse_npy(name: &str, data: &[u8]) -> Result<Option<Array>, NpzError> {
         "|b1" | "|u1" => (1, |b| f32::from(b[0])),
         _ => return Ok(None),
     };
-    if body.len() < count * width {
+    let expected_bytes = count
+        .checked_mul(width)
+        .ok_or_else(|| bad("array byte length overflow"))?;
+    if body.len() < expected_bytes {
         return Err(bad("fewer values than its shape says"));
     }
     let values = body.chunks_exact(width).take(count).map(read).collect();
@@ -269,5 +334,14 @@ mod tests {
     #[test]
     fn bytes_that_are_not_a_zip_are_refused() {
         assert!(matches!(read(b"not a zip"), Err(NpzError::Zip(_))));
+    }
+
+    #[test]
+    fn overflowing_shape_is_refused_without_panic() {
+        let bad_npy = npy("<f4", "(10000000000, 10000000000)", &[]);
+        assert!(matches!(
+            read(&archive("huge.npy", &bad_npy)),
+            Err(NpzError::Array { .. })
+        ));
     }
 }

@@ -432,6 +432,7 @@ fn the_game_and_the_content_agree_on_their_people() {
         integration_game::people::LAMP_OUT,
         format!("@{}.ashlar", integration_content::streets::LAMP_OUT)
     );
+    let settings = integration_game::people::settings();
     for resident in &village.residents {
         for task in &resident.routine.tasks {
             for voice in [
@@ -439,11 +440,10 @@ fn the_game_and_the_content_agree_on_their_people() {
                 ashlar_people_life::Voice::Speaking,
                 ashlar_people_life::Voice::Listening,
             ] {
-                let last = (integration_game::people::settings().clips)(task.doing, voice)
-                    .last()
-                    .expect("never empty");
+                let clips = settings.clips_for(&village.activities, &task.doing, voice);
+                let last = clips.last().expect("never empty").as_str();
                 assert!(
-                    integration_content::people::STANDING.contains(last),
+                    integration_content::people::STANDING.contains(&last),
                     "`{}` falls back on `{last}`, which nobody is cooked with",
                     resident.name
                 );

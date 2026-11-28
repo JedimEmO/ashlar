@@ -24,7 +24,6 @@ bevy = { version = "0.20.1", default-features = false }
 glam = { version = "0.33.2", features = ["serde"] }
 
 serde = { version = "1.0.229", features = ["derive"] }
-postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 ron = "0.12.2"
 thiserror = "2.0.20"
 anyhow = "1.0.104"
@@ -186,12 +185,11 @@ opt-level = 3
 [profile.dev.package.ashlar-strands]
 opt-level = 3
 
-# The people crates are the same argument again: a skin bake and a fabric
+# The people crates are the same argument again: skin bakes and fabric
 # synthesis are per-texel loops over 1024 to 4096 px maps, the body is
-# subdivided and its garments fitted per vertex, and the adapter builds the mip
-# chains on the CPU when a person spawns. Unoptimised, the studio spent a
-# quarter of a minute dressing one person and then died of a segmentation fault
-# before its first frame; why was not looked into.
+# subdivided and garments fitted per vertex, and cooking runs Toksvig mip
+# chains and meshopt compression on the CPU (using an explicit 16 MiB stack
+# thread in `ashlar-people-bake` so deep debug frames cannot overflow).
 [profile.dev.package.ashlar-people]
 opt-level = 3
 

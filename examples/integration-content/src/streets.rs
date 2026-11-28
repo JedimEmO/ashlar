@@ -96,13 +96,12 @@ pub fn grip_of(name: &str) -> ([f32; 3], bool) {
 
 /// The take a tool is worked in, by the work it is for: the clip the planned day plays for
 /// it first.
-fn work_take(doing: ashlar_people_life::Activity) -> Option<&'static str> {
-    use ashlar_people_life::Activity::{Chop, Hammer, Hoe, Sweep};
-    match doing {
-        Hoe => Some("hoe"),
-        Sweep => Some("sweep"),
-        Chop => Some("chop"),
-        Hammer => Some("hammer"),
+fn work_take(doing: &ashlar_people_life::ActivityId) -> Option<&'static str> {
+    match doing.as_str() {
+        "hoe" => Some("hoe"),
+        "sweep" => Some("sweep"),
+        "chop" => Some("chop"),
+        "hammer" => Some("hammer"),
         _ => None,
     }
 }
@@ -110,7 +109,7 @@ fn work_take(doing: ashlar_people_life::Activity) -> Option<&'static str> {
 /// Whether the take of the work `doing` works furthest from the chest with the right hand,
 /// as `Clip::far_hand` finds it on a person: the head of a tool for two hands lies past
 /// that hand, in the hands and on the ground alike.
-fn works_right(doing: ashlar_people_life::Activity) -> bool {
+fn works_right(doing: &ashlar_people_life::ActivityId) -> bool {
     work_take(doing).is_none_or(works_right_in)
 }
 
@@ -163,7 +162,7 @@ pub fn laid(name: &str, kit: &Kit, request: &ThingRequest) -> ([f64; 2], f64) {
         .into_iter()
         .find_map(|place| {
             let tool = place.tools.iter().find(|tool| tool.thing == id)?;
-            let (spot, doing) = (tool.spot?, tool.doing);
+            let (spot, doing) = (tool.spot?, tool.doing.clone());
             Some((place.clone(), spot, doing))
         })
         .unwrap_or_else(|| panic!("no place lays {name} at a spot"));
@@ -175,7 +174,7 @@ pub fn laid(name: &str, kit: &Kit, request: &ThingRequest) -> ([f64; 2], f64) {
     // It lies the way its work holds it: held by the near hand, its head past the far one.
     // A tool for one hand is in the right.
     let (grip, both_hands) = grip_of(name);
-    let (near, far) = if both_hands && !works_right(doing) {
+    let (near, far) = if both_hands && !works_right(&doing) {
         (right, left)
     } else if both_hands {
         (left, right)

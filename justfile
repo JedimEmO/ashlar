@@ -21,6 +21,8 @@ test-features:
     cargo test -p ashlar-content --features bc
     cargo test -p ashlar-content --features astc
     cargo test -p ashlar-material --features astc,zstd --test astc
+    cargo test -p ashlar-people-bake --features bc
+    cargo test -p ashlar-people-bake --features astc
 
 # Clippy with the workspace lint set, warnings fatal, and the web demo's
 # content step, which only its `content` feature builds.
@@ -81,6 +83,22 @@ configs:
     cargo check -p ashlar-impostor --features zstd --all-targets
     cargo check -p ashlar-cloth --all-targets
     cargo check -p ashlar-things --all-targets
+    cargo check -p ashlar-people --all-targets
+    cargo check -p ashlar-people-anim --all-targets
+    cargo check -p ashlar-people-skin --all-targets
+    cargo check -p ashlar-people-wardrobe --all-targets
+    cargo check -p ashlar-people-cast --all-targets
+    cargo check -p ashlar-people-gltf --all-targets
+    cargo check -p ashlar-people-bake --all-targets
+    cargo check -p ashlar-people-bake --features bc --all-targets
+    cargo check -p ashlar-people-bake --features astc --all-targets
+    cargo check -p ashlar-people-bevy --all-targets
+    cargo check -p ashlar-people-bevy --features preview --all-targets
+    cargo check -p ashlar-people-nav --all-targets
+    cargo check -p ashlar-people-life --all-targets
+    cargo check -p ashlar-people-life-bevy --all-targets
+    cargo check -p ashlar-people-scene --all-targets
+    cargo check -p ashlar-people-scene-bevy --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-surface
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-strands
@@ -94,6 +112,20 @@ configs:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-impostor
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-cloth
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-things
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-anim
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-skin
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-wardrobe
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-cast
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-gltf
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-bake
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-bevy
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-bevy --features preview
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-nav
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-life
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-life-bevy
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-scene
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-people-scene-bevy
 
 # What CI runs.
 ci: fmt-check lint test webgpu configs doc deny
@@ -258,6 +290,7 @@ draw *args:
 webgpu *args: && words
     cargo test -p ashlar-bevy --test webgpu_limits -- --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test webgpu_limits -- --test-threads 1 {{args}}
+    cargo test -p ashlar-people-bevy --test webgpu_limits -- --test-threads 1 {{args}}
 
 # No mention of the old GL path is left outside the changelog, the roadmap's
 # stage records and the decision records, tracked or untracked. `git grep`

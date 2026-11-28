@@ -4,10 +4,14 @@
 //! position in the take's own space, which has `+Y` up, `+Z` forward and the left side at
 //! `+X`, in metres, like a person's own. Its rest pose is a T-pose with every joint's
 //! frame aligned to the world, so a joint's rotation is how far it has turned from rest.
+//!
+//! When present in the `.npz` archive, auxiliary motion-model tracks (`foot_contacts`,
+//! `smooth_root_pos`, `global_root_heading`) are preserved alongside the frames.
 
 use glam::{Mat3, Quat, Vec3};
 
 use crate::npz::{self, Array, NpzError};
+use crate::rig::Side;
 
 /// Number of joints in a take.
 pub const JOINTS: usize = 27;
@@ -47,6 +51,37 @@ pub enum Joint {
 }
 
 impl Joint {
+    /// All 27 joints in canonical index order.
+    pub const ALL: [Self; JOINTS] = [
+        Self::Hips,
+        Self::Spine,
+        Self::Spine1,
+        Self::Spine2,
+        Self::Spine3,
+        Self::Neck,
+        Self::Head,
+        Self::RightShoulder,
+        Self::RightArm,
+        Self::RightForeArm,
+        Self::RightHand,
+        Self::RightHandEnd,
+        Self::RightHandThumb1,
+        Self::LeftShoulder,
+        Self::LeftArm,
+        Self::LeftForeArm,
+        Self::LeftHand,
+        Self::LeftHandEnd,
+        Self::LeftHandThumb1,
+        Self::RightUpLeg,
+        Self::RightLeg,
+        Self::RightFoot,
+        Self::RightToeBase,
+        Self::LeftUpLeg,
+        Self::LeftLeg,
+        Self::LeftFoot,
+        Self::LeftToeBase,
+    ];
+
     /// The joint this one hangs from, or `None` for the hips.
     #[must_use]
     pub const fn parent(self) -> Option<Self> {
@@ -73,6 +108,40 @@ impl Joint {
             Self::LeftFoot => Self::LeftLeg,
             Self::LeftToeBase => Self::LeftFoot,
         })
+    }
+
+    /// Canonical name for this joint when exporting to generic motion IR.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hips => "pelvis",
+            Self::Spine => "spine_01",
+            Self::Spine1 => "spine_02",
+            Self::Spine2 => "spine_03",
+            Self::Spine3 => "chest",
+            Self::Neck => "neck_01",
+            Self::Head => "head",
+            Self::RightShoulder => "clavicle_r",
+            Self::RightArm => "upperarm_r",
+            Self::RightForeArm => "lowerarm_r",
+            Self::RightHand => "hand_r",
+            Self::RightHandEnd => "hand_end_r",
+            Self::RightHandThumb1 => "thumb_01_r",
+            Self::LeftShoulder => "clavicle_l",
+            Self::LeftArm => "upperarm_l",
+            Self::LeftForeArm => "lowerarm_l",
+            Self::LeftHand => "hand_l",
+            Self::LeftHandEnd => "hand_end_l",
+            Self::LeftHandThumb1 => "thumb_01_l",
+            Self::RightUpLeg => "thigh_r",
+            Self::RightLeg => "calf_r",
+            Self::RightFoot => "foot_r",
+            Self::RightToeBase => "ball_r",
+            Self::LeftUpLeg => "thigh_l",
+            Self::LeftLeg => "calf_l",
+            Self::LeftFoot => "foot_l",
+            Self::LeftToeBase => "ball_l",
+        }
     }
 }
 
@@ -106,19 +175,30 @@ pub struct Frame {
     pub positions: [Vec3; JOINTS],
 }
 
-/// A take: frames at even intervals.
+/// A take: frames at even intervals, plus optional auxiliary model tracks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Motion {
     /// Frames a second.
     pub fps: f32,
     /// The frames, first to last.
     pub frames: Vec<Frame>,
+    /// Optional ground-truth foot contact flags per frame:
+    /// `[left_heel, left_toe, right_heel, right_toe]`.
+    pub foot_contacts: Option<Vec<[bool; 4]>>,
+    /// Optional smoothed root positions per frame from the motion model.
+    pub smooth_root_pos: Option<Vec<Vec3>>,
+    /// Optional global root heading unit vectors `[sin, cos]` / `[x, z]` per frame.
+    pub global_root_heading: Option<Vec<[f32; 2]>>,
 }
 
 impl Motion {
     /// Reads a take from the `.npz` archive the model writes.
     ///
-    /// It reads `global_rot_mats`, `posed_joints` and `fps`, and ignores the rest.
+    /// Reads `global_rot_mats`, `posed_joints`, and `fps`, plus optional
+    /// `foot_contacts`, `smooth_root_pos`, and `global_root_heading` tracks when present.
+    ///
+    /// # Errors
+    /// Returns [`MotionError`] if the archive or required arrays are missing or malformed.
     pub fn from_npz(bytes: &[u8]) -> Result<Self, MotionError> {
         let arrays = npz::read(bytes)?;
         let get = |name: &'static str| {
@@ -129,6 +209,9 @@ impl Motion {
         let rotations = get("global_rot_mats")?;
         let positions = get("posed_joints")?;
         let fps = get("fps")?.values.first().copied().unwrap_or(20.0);
+        if !fps.is_finite() || fps <= 0.0 {
+            return Err(MotionError::Empty);
+        }
         let count = shaped(
             rotations,
             "global_rot_mats",
@@ -157,7 +240,56 @@ impl Motion {
                 }),
             })
             .collect();
-        Ok(Self { fps, frames })
+
+        let foot_contacts = arrays.get("foot_contacts").and_then(|arr| {
+            let n = shaped(arr, "foot_contacts", &[4], "(frames, 4)").ok()?;
+            if n != count {
+                return None;
+            }
+            Some(
+                (0..count)
+                    .map(|f| {
+                        let c = &arr.values[f * 4..f * 4 + 4];
+                        [c[0] > 0.5, c[1] > 0.5, c[2] > 0.5, c[3] > 0.5]
+                    })
+                    .collect(),
+            )
+        });
+
+        let smooth_root_pos = arrays.get("smooth_root_pos").and_then(|arr| {
+            let n = shaped(arr, "smooth_root_pos", &[3], "(frames, 3)").ok()?;
+            if n != count {
+                return None;
+            }
+            Some(
+                (0..count)
+                    .map(|f| {
+                        let p = &arr.values[f * 3..f * 3 + 3];
+                        Vec3::new(p[0], p[1], p[2])
+                    })
+                    .collect(),
+            )
+        });
+
+        let global_root_heading = arrays.get("global_root_heading").and_then(|arr| {
+            let n = shaped(arr, "global_root_heading", &[2], "(frames, 2)").ok()?;
+            if n != count {
+                return None;
+            }
+            Some(
+                (0..count)
+                    .map(|f| [arr.values[f * 2], arr.values[f * 2 + 1]])
+                    .collect(),
+            )
+        });
+
+        Ok(Self {
+            fps,
+            frames,
+            foot_contacts,
+            smooth_root_pos,
+            global_root_heading,
+        })
     }
 
     /// Length in seconds.
@@ -175,7 +307,23 @@ impl Motion {
         Self {
             fps: self.fps,
             frames: self.frames[from..=to].to_vec(),
+            foot_contacts: self.foot_contacts.as_ref().map(|c| c[from..=to].to_vec()),
+            smooth_root_pos: self.smooth_root_pos.as_ref().map(|p| p[from..=to].to_vec()),
+            global_root_heading: self
+                .global_root_heading
+                .as_ref()
+                .map(|h| h[from..=to].to_vec()),
         }
+    }
+
+    /// Model-reported foot contact for `side` at `frame` (`true` if heel or toe is planted).
+    #[must_use]
+    pub fn foot_contact_at(&self, frame: usize, side: Side) -> Option<bool> {
+        let flags = self.foot_contacts.as_ref()?.get(frame)?;
+        Some(match side {
+            Side::Left => flags[0] || flags[1],
+            Side::Right => flags[2] || flags[3],
+        })
     }
 
     /// Where `joint` sits from its parent in the rest pose, in the take's space.
@@ -237,13 +385,12 @@ pub(crate) mod tests {
             Joint::LeftFoot | Joint::RightFoot => Vec3::NEG_Y * 0.45,
             Joint::LeftToeBase | Joint::RightToeBase => Vec3::new(0.0, -0.06, 0.16),
         };
-        let all: [Joint; JOINTS] = std::array::from_fn(joint_at);
         let frames = (0..count)
             .map(|index| {
                 let turn = Quat::from_rotation_y(0.1);
                 let mut rotations = [Quat::IDENTITY; JOINTS];
                 let mut positions = [Vec3::ZERO; JOINTS];
-                for joint in all {
+                for joint in Joint::ALL {
                     match joint.parent() {
                         None => {
                             rotations[joint as usize] = turn;
@@ -263,40 +410,17 @@ pub(crate) mod tests {
                 }
             })
             .collect();
-        Motion { fps: 20.0, frames }
+        Motion {
+            fps: 20.0,
+            frames,
+            foot_contacts: None,
+            smooth_root_pos: None,
+            global_root_heading: None,
+        }
     }
 
     pub(crate) fn joint_at(index: usize) -> Joint {
-        const ALL: [Joint; JOINTS] = [
-            Joint::Hips,
-            Joint::Spine,
-            Joint::Spine1,
-            Joint::Spine2,
-            Joint::Spine3,
-            Joint::Neck,
-            Joint::Head,
-            Joint::RightShoulder,
-            Joint::RightArm,
-            Joint::RightForeArm,
-            Joint::RightHand,
-            Joint::RightHandEnd,
-            Joint::RightHandThumb1,
-            Joint::LeftShoulder,
-            Joint::LeftArm,
-            Joint::LeftForeArm,
-            Joint::LeftHand,
-            Joint::LeftHandEnd,
-            Joint::LeftHandThumb1,
-            Joint::RightUpLeg,
-            Joint::RightLeg,
-            Joint::RightFoot,
-            Joint::RightToeBase,
-            Joint::LeftUpLeg,
-            Joint::LeftLeg,
-            Joint::LeftFoot,
-            Joint::LeftToeBase,
-        ];
-        ALL[index]
+        Joint::ALL[index]
     }
 
     #[test]
@@ -322,5 +446,30 @@ pub(crate) mod tests {
         let cut = take.window(0.5, 1.5);
         assert_eq!(cut.frames.len(), 21);
         assert_eq!(cut.frames[0], take.frames[10]);
+    }
+
+    #[test]
+    fn real_walk_npz_ingests_auxiliary_tracks() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people/motion");
+        let npz = std::fs::read(format!("{dir}/walk.npz")).expect("walk.npz");
+        let motion = Motion::from_npz(&npz).expect("parses");
+        let contacts = motion.foot_contacts.as_ref().expect("foot_contacts");
+        assert_eq!(contacts.len(), motion.frames.len());
+        assert_eq!(
+            motion
+                .smooth_root_pos
+                .as_ref()
+                .expect("smooth_root_pos")
+                .len(),
+            motion.frames.len()
+        );
+        assert_eq!(
+            motion
+                .global_root_heading
+                .as_ref()
+                .expect("global_root_heading")
+                .len(),
+            motion.frames.len()
+        );
     }
 }

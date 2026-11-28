@@ -1,55 +1,120 @@
 //! How ashlar's people find their way from one point to another.
 //!
-//! A [`Navigator`] answers one question: the way from here to there, as a [`Walk`], a
-//! line a person walks from one end to the other. A walk knows its length, where a
-//! walker is after so many metres, and which way they face there. That is all a plan
-//! of somebody's day needs from a map.
+//! - [`Walk`]: a 3D floor-aware polyline walked from end to end, with corner-rounding
+//!   headings and exact planar/3D arc-length sampling.
+//! - [`Ways`]: a sparse A\* waypoint graph with $O(1)$ connected-component queries,
+//!   multi-storey awareness, wall-segment LOS protection when joining or leaving the graph,
+//!   and automatic derivation from [`ashlar::CookedBuilding`] rooms and portals
+//!   ([`BuildingNav`]).
+//! - [`avoid`]: local 2D ORCA (Optimal Reciprocal Collision Avoidance) velocity steering so
+//!   walking crowds flow smoothly around each other and stationary obstacles.
+//! - [`WorldStage`]: the shared 3D world query interface (ground height/normal/storey,
+//!   navigation paths, and camera occlusion raycasts) consumed by both daily life and staged
+//!   scenes.
 //!
-//! [`Ways`] is the first navigator: a graph of nodes and the ways between them, drawn
-//! by hand, with the shortest way between every two nodes worked out once. A walker
-//! keeps to the right of a way, and goes straight over a narrow node: a gate, a
-//! doorstep. A game with a navigation mesh supplies its own navigator instead.
-//!
-//! The crate knows nothing about a renderer, a village or a day.
+//! Pure Rust: zero Bevy, zero solid kernel.
 
+pub mod avoid;
+pub mod building;
+pub mod stage;
 mod walk;
 mod ways;
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
+pub use avoid::{AvoidanceConfig, CrowdAgent, avoid_velocity};
+pub use building::{BuildingNav, NavPortal, RoomNavBuilder, StairLink};
+pub use stage::{GroundQuery, GroundSample, OpenWorldStage, WorldStage};
 pub use walk::Walk;
 pub use ways::{Ways, WaysError};
 
 /// How far to the right of a way's line a person walks, metres.
 pub const KEEP_RIGHT: f32 = 0.9;
 
-/// One end of a walk: the point stood at, and the node of a drawn graph it is come to
-/// and left by, where the caller knows one.
+/// One end of a walk: the point stood at (2D `[x, z]` plus optional height and storey), and
+/// the node of a drawn graph it is reached by when the caller knows one.
 ///
-/// A navigator that has no nodes ignores `node`. [`Ways`] takes the nearest node to
-/// `at` when it is `None`.
+/// A navigator that has no nodes ignores `node`. [`Ways`] picks the nearest visible node
+/// matching `storey` (or nearest in 3D with vertical penalty) when `node` is `None`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct End {
     /// World `[x, z]`.
     pub at: Vec2,
-    /// The node it is reached by.
+    /// World vertical height `y` (metres); `0.0` for planar 2D callers.
+    pub y: f32,
+    /// Optional building storey index for multi-floor disambiguation.
+    pub storey: Option<i32>,
+    /// The graph node it is reached by, if known.
     pub node: Option<u16>,
 }
 
 impl End {
-    /// A point reached by whatever way is nearest.
+    /// A planar 2D point reached by whatever way is nearest.
     #[must_use]
     pub const fn at(at: Vec2) -> Self {
-        Self { at, node: None }
+        Self {
+            at,
+            y: 0.0,
+            storey: None,
+            node: None,
+        }
     }
 
-    /// A point reached by `node`.
+    /// A planar 2D point reached by `node`.
     #[must_use]
     pub const fn by(at: Vec2, node: u16) -> Self {
         Self {
             at,
+            y: 0.0,
+            storey: None,
             node: Some(node),
         }
+    }
+
+    /// A 3D point reached by whatever way is nearest.
+    #[must_use]
+    pub const fn at_3d(pos: Vec3) -> Self {
+        Self {
+            at: Vec2::new(pos.x, pos.z),
+            y: pos.y,
+            storey: None,
+            node: None,
+        }
+    }
+
+    /// A 3D point on a specific building storey.
+    #[must_use]
+    pub const fn on_storey(pos: Vec3, storey: i32) -> Self {
+        Self {
+            at: Vec2::new(pos.x, pos.z),
+            y: pos.y,
+            storey: Some(storey),
+            node: None,
+        }
+    }
+
+    /// A 3D point reached by a specific `node`.
+    #[must_use]
+    pub const fn by_3d(pos: Vec3, node: u16) -> Self {
+        Self {
+            at: Vec2::new(pos.x, pos.z),
+            y: pos.y,
+            storey: None,
+            node: Some(node),
+        }
+    }
+
+    /// Full 3D world position `(at.x, y, at.y)`.
+    #[must_use]
+    pub const fn position(&self) -> Vec3 {
+        Vec3::new(self.at.x, self.y, self.at.y)
+    }
+
+    /// Attaches a storey hint to this end.
+    #[must_use]
+    pub const fn with_storey(mut self, storey: Option<i32>) -> Self {
+        self.storey = storey;
+        self
     }
 }
 

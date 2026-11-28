@@ -107,18 +107,18 @@ fn part(name: &str, mesh: u32, material: u32, role: PartRole, shown: Shown) -> C
 }
 
 fn map(texel: u8) -> CookedImage {
-    CookedImage {
-        width: 4,
-        height: 4,
-        srgb: true,
-        mip_levels: 1,
-        encoding: MapEncoding::Rgba8,
-        data: vec![texel; 64],
-        repeat_u: true,
-        repeat_v: true,
-        filtered: true,
-        anisotropy: 1,
-    }
+    CookedImage::inline(
+        4,
+        4,
+        true,
+        1,
+        MapEncoding::Rgba8,
+        vec![texel; 64],
+        true,
+        true,
+        true,
+        1,
+    )
 }
 
 /// The skin's values on a body whose own colouring is `skin`.
@@ -140,6 +140,7 @@ fn body() -> CookedBody {
         bones: vec![bone("pelvis", None), bone("head", Some(0))],
         inverse_bindposes: vec![Mat4::IDENTITY.to_cols_array(); 2],
         sockets: Vec::new(),
+        envelope_hash: 0,
         drawn: CookedDrawn {
             parts: vec![
                 part("human_body", 0, 0, PartRole::Other, Shown::Uncovered(rest)),
@@ -263,6 +264,7 @@ fn garment(slot: &str, fits: u64, covers: BodyRegionMask, hair: HairClipMode) ->
     piece.name = format!("{slot}_piece");
     CookedGarment {
         slot: slot.to_owned(),
+        layer_order: 0,
         fits,
         bones: 2,
         covers,
@@ -346,6 +348,7 @@ fn write_people(test: &str) -> PathBuf {
     let recipe = |head: &str, garments: &[&str]| PersonRecipe {
         body: "watch.body".into(),
         head: format!("{head}.head"),
+        motion_bank: None,
         garments: garments
             .iter()
             .map(|slot| format!("watch.{slot}.garment"))
@@ -554,7 +557,7 @@ fn people_on_one_body_hold_it_once_a_head_each_and_a_garment_they_both_wear_once
         night_skin.base.base_color.to_linear(),
         LinearRgba::new(0.6, 0.5, 0.45, 1.0)
     );
-    assert_eq!(night_skin.extension.params.x, 0.7);
+    assert_eq!(night_skin.extension.uniform.params.x, 0.7);
 
     // Under the trousers the hips are hidden, and under the hat the hair is cut for it.
     assert_eq!(shown(&day_parts, "human_body_hips"), 0);
@@ -871,7 +874,7 @@ fn a_close_up_head_with_a_map_of_its_own_is_drawn_in_it_over_the_body_s_other_ma
         "the map is in the person's colouring already"
     );
     assert_eq!(face.base.normal_map_texture, body.base.normal_map_texture);
-    assert_eq!(face.extension.params, body.extension.params);
+    assert_eq!(face.extension.uniform.params, body.extension.uniform.params);
     let _ = std::fs::remove_dir_all(assets);
 }
 

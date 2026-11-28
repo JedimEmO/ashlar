@@ -1,13 +1,83 @@
-//! Canonical anatomical body regions and occlusion bitmasks.
+//! Anatomical and pack-declared body regions and occlusion bitmasks.
 //!
-//! Every face on the canonical humanoid cage carries a [`BodyRegion`].
-//! Garments and armour declare a [`BodyRegionMask`] of occluded regions so
-//! hidden skin triangles are culled before meshing and export, eliminating
-//! interpenetration and saving vertex work.
+//! Every face on a canonical cage carries a pack-declared region index (up to
+//! 128 named regions per `.bodypack`, indexed by [`RegionSet`]). Standard
+//! humanoid packs also map onto the 24 [`BodyRegion`] constants so existing
+//! wardrobe and occlusion helpers stay concise.
 
 use serde::{Deserialize, Serialize};
 
-/// Twenty-four canonical anatomical regions covering the human body.
+/// Maximum number of pack-declared regions representable in a [`RegionSet`].
+pub const MAX_REGIONS: usize = 128;
+
+/// One named region declared in a `.bodypack` manifest (e.g. `"head"`,
+/// `"torso_upper"`, `"tail"`, `"wing_l"`, `"chassis"`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegionDef {
+    /// Pack-unique region name.
+    pub name: String,
+    /// Optional mapping to a standard humanoid [`BodyRegion`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<BodyRegion>,
+}
+
+impl RegionDef {
+    /// The 24 standard humanoid regions in canonical index order `0..24`.
+    pub fn standard_humanoid() -> Vec<Self> {
+        BodyRegion::ALL
+            .into_iter()
+            .map(|r| Self {
+                name: r.name().to_owned(),
+                legacy: Some(r),
+            })
+            .collect()
+    }
+}
+
+/// Bitset of up to 128 pack-declared region indices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegionSet(pub u128);
+
+impl RegionSet {
+    /// Empty region set.
+    pub const NONE: Self = Self(0);
+
+    /// Single-region set for pack region index `index` (`0..128`).
+    #[must_use]
+    pub const fn bit(index: u16) -> Self {
+        if (index as usize) < MAX_REGIONS {
+            Self(1u128 << index)
+        } else {
+            Self(0)
+        }
+    }
+
+    /// Combine two sets (bitwise OR).
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Insert a single region index.
+    #[must_use]
+    pub const fn with(self, index: u16) -> Self {
+        Self(self.0 | Self::bit(index).0)
+    }
+
+    /// Test whether region `index` is set.
+    #[must_use]
+    pub const fn contains(self, index: u16) -> bool {
+        (self.0 & Self::bit(index).0) != 0
+    }
+
+    /// True if no regions are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Twenty-four canonical anatomical regions covering a standard humanoid body.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BodyRegion {
@@ -62,35 +132,74 @@ pub enum BodyRegion {
 }
 
 impl BodyRegion {
+    /// All 24 standard humanoid regions in index order.
+    pub const ALL: [Self; 24] = [
+        Self::Scalp,
+        Self::Face,
+        Self::Ears,
+        Self::Neck,
+        Self::Chest,
+        Self::UpperBack,
+        Self::Abdomen,
+        Self::LowerBack,
+        Self::Pelvis,
+        Self::ShoulderL,
+        Self::ShoulderR,
+        Self::UpperArmL,
+        Self::UpperArmR,
+        Self::ForearmL,
+        Self::ForearmR,
+        Self::WristL,
+        Self::WristR,
+        Self::HandL,
+        Self::HandR,
+        Self::ThighL,
+        Self::ThighR,
+        Self::ShinL,
+        Self::ShinR,
+        Self::Feet,
+    ];
+
+    /// Canonical `snake_case` region name used in `.bodypack` v3 manifests.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Scalp => "scalp",
+            Self::Face => "face",
+            Self::Ears => "ears",
+            Self::Neck => "neck",
+            Self::Chest => "chest",
+            Self::UpperBack => "upper_back",
+            Self::Abdomen => "abdomen",
+            Self::LowerBack => "lower_back",
+            Self::Pelvis => "pelvis",
+            Self::ShoulderL => "shoulder_l",
+            Self::ShoulderR => "shoulder_r",
+            Self::UpperArmL => "upper_arm_l",
+            Self::UpperArmR => "upper_arm_r",
+            Self::ForearmL => "forearm_l",
+            Self::ForearmR => "forearm_r",
+            Self::WristL => "wrist_l",
+            Self::WristR => "wrist_r",
+            Self::HandL => "hand_l",
+            Self::HandR => "hand_r",
+            Self::ThighL => "thigh_l",
+            Self::ThighR => "thigh_r",
+            Self::ShinL => "shin_l",
+            Self::ShinR => "shin_r",
+            Self::Feet => "feet",
+        }
+    }
+
+    /// Look up a standard humanoid [`BodyRegion`] by `snake_case` name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.name() == name)
+    }
+
     /// Convert a raw `u8` tag into a [`BodyRegion`], if valid.
     pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Scalp),
-            1 => Some(Self::Face),
-            2 => Some(Self::Ears),
-            3 => Some(Self::Neck),
-            4 => Some(Self::Chest),
-            5 => Some(Self::UpperBack),
-            6 => Some(Self::Abdomen),
-            7 => Some(Self::LowerBack),
-            8 => Some(Self::Pelvis),
-            9 => Some(Self::ShoulderL),
-            10 => Some(Self::ShoulderR),
-            11 => Some(Self::UpperArmL),
-            12 => Some(Self::UpperArmR),
-            13 => Some(Self::ForearmL),
-            14 => Some(Self::ForearmR),
-            15 => Some(Self::WristL),
-            16 => Some(Self::WristR),
-            17 => Some(Self::HandL),
-            18 => Some(Self::HandR),
-            19 => Some(Self::ThighL),
-            20 => Some(Self::ThighR),
-            21 => Some(Self::ShinL),
-            22 => Some(Self::ShinR),
-            23 => Some(Self::Feet),
-            _ => None,
-        }
+        Self::ALL.get(usize::from(v)).copied()
     }
 
     /// Single-bit mask corresponding to this region.
@@ -154,6 +263,20 @@ impl BodyRegionMask {
     /// True if no bits are set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// Convert to a [`RegionSet`] against a pack's region table.
+    #[must_use]
+    pub fn to_region_set(self, regions: &[RegionDef]) -> RegionSet {
+        let mut set = RegionSet::NONE;
+        for (idx, def) in regions.iter().enumerate() {
+            if let Some(legacy) = def.legacy
+                && self.contains(legacy)
+            {
+                set = set.with(idx as u16);
+            }
+        }
+        set
     }
 }
 

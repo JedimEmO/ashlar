@@ -1,33 +1,24 @@
-//! Material slot bindings compatible with `ashlar-surface::Binding`.
+//! Material slot bindings unified with `ashlar-surface`.
 //!
-//! Each generated primitive declares a [`MaterialBinding`] (key + optional
-//! per-instance parameter overrides) alongside a lightweight [`PbrFallback`]
-//! so standalone tools, glTF exports, and default Bevy setups always render
-//! sensible PBR values even without an `ashlar` material library loaded.
+//! Each generated primitive declares a [`MaterialBinding`] (content key +
+//! optional [`ashlar_surface::ParamValue`] overrides) alongside a lightweight
+//! [`PbrFallback`] so standalone tools, glTF exports, and fallback viewers
+//! always render sensible PBR values even without an external material library.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// A typed parameter override for a procedural material graph (mirrors
-/// `ashlar_surface::ParamValue`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum MaterialParam {
-    /// Scalar floating-point parameter.
-    Float(f32),
-    /// Linear RGB colour triplet.
-    Color([f32; 3]),
-    /// Integer count, seed, or period.
-    Int(i32),
-    /// Boolean feature switch.
-    Bool(bool),
-}
+/// A typed parameter override for a procedural material graph — re-exported
+/// directly from [`ashlar_surface::ParamValue`] so people and architectural
+/// materials share one vocabulary.
+pub use ashlar_surface::ParamValue as MaterialParam;
 
 /// Binding of a mesh primitive to a named procedural material key and optional
-/// parameter overrides (wire-compatible with `ashlar_surface::Binding`).
+/// parameter overrides (convertible directly to [`ashlar_surface::Binding`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaterialBinding {
-    /// Content key in a material library (e.g. `"skin:human"`, `"steel:forged"`).
+    /// Content key in a material library (e.g. `"skin:human"`, `"cloth:linen"`).
     pub material: String,
     /// Per-instance graph parameter overrides (e.g. dye tint, wear, seed).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -45,6 +36,16 @@ impl MaterialBinding {
             params: BTreeMap::new(),
             fallback,
         }
+    }
+
+    /// Convert this binding's material key and graph parameter overrides into
+    /// an [`ashlar_surface::Binding`].
+    pub fn to_surface_binding(&self) -> ashlar_surface::Binding {
+        let mut binding = ashlar_surface::Binding::new(self.material.clone());
+        for (name, &value) in &self.params {
+            binding.params.insert(name.clone(), value);
+        }
+        binding
     }
 
     /// Whether the vertical texture coordinate tiles on equipment. U tiles by default.

@@ -160,7 +160,13 @@ mod tests {
                 }
             })
             .collect();
-        Motion { fps, frames }
+        Motion {
+            fps,
+            frames,
+            foot_contacts: None,
+            smooth_root_pos: None,
+            global_root_heading: None,
+        }
     }
 
     #[test]

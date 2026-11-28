@@ -1,4 +1,5 @@
-//! The tool of a villager's work, in their hands while they are at it.
+//! The tool or prop of a villager's work, in their hands or socket while they are at it,
+//! with optional 2-bone Arm IK reach hints during pickup/putdown transitions.
 
 use ashlar_bevy::prelude::AshlarThing;
 use ashlar_people_bevy::{
@@ -11,34 +12,25 @@ use crate::{VillageLife, Villager};
 /// Where on a tool it is held, in the tool's own frame, and whether it takes two hands.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grip {
-    /// The point of the tool in the right hand.
+    /// The point of the tool in the primary hand.
     pub at: Vec3,
-    /// Whether the left hand holds it too, further down the handle.
+    /// Whether the secondary hand holds it too, further down the handle.
     pub both_hands: bool,
 }
 
-/// Puts the tool of a villager's work in their hands while they are at it, and back
-/// where it lay when they stop.
-///
-/// A place of the village names its tools, each a loose thing of the world
-/// ([`AshlarThing`]) by its id, with the work it is for. Whoever takes it up for that work
-/// at the place, as [`Life::takes_tool`] says, has it; a second person at the same work
-/// goes without.
-///
-/// It goes from where it lies into the hands over [`GRASP`] seconds once a hand has come
-/// down to it, as [`Villager::grasp`] says, and back over the ones before a hand comes
-/// down to let it go, so it does not jump the little that is left between where it lies
-/// and where a hand closes on it.
-///
-/// A village's tool says where it is held. `grip`, when it is given, says so instead, by
-/// the tool's id. A tool for two hands runs through both: the hand nearer the chest holds
-/// it at its grip, and its head lies past the other, the hand the clip of the work works
-/// furthest from the chest with ([`Villager::far_hand`]). A tool's handle has to lie along
-/// its own `x` with the head at `-x`, as the kit's tools lie flat. One for one hand is in
-/// the right hand, turned as its grip is.
-///
-/// [`Life::takes_tool`]: ashlar_people_life::Life::takes_tool
-/// [`GRASP`]: crate::GRASP
+/// Optional Arm IK target emitted on a villager while they are reaching down to pick up
+/// or put down a tool (`0.0 < grasp < 1.0`), so animation systems can blend a 2-bone
+/// `Pose::reach_hand` onto the exact tool handle.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct ToolReachTarget {
+    /// World position of the tool's grip point where it lies.
+    pub world_pos: Vec3,
+    /// Blend weight in `[0.0, 1.0]`.
+    pub weight: f32,
+}
+
+/// Puts the tool of a villager's work in their hands (or custom [`SocketId`]) while they
+/// are at it, and back where it lay when they stop.
 #[derive(Default)]
 pub struct CarryToolsPlugin {
     /// Where the tool with this id is held, when not as the village says.
@@ -54,12 +46,10 @@ impl Plugin for CarryToolsPlugin {
     }
 }
 
-/// Where each tool is held, when the game says.
 #[derive(Resource)]
 struct ToolGrip(Option<fn(&str) -> Grip>);
 
 impl ToolGrip {
-    /// Where the tool `id` is held: as the game says, or as the village's `tool` does.
     fn of(&self, id: &str, tool: Option<&ashlar_people_life::Tool>) -> Grip {
         if let Some(grip) = self.0 {
             return grip(id);
@@ -77,20 +67,33 @@ impl ToolGrip {
     }
 }
 
-/// On a tool in somebody's hand: where it lay, in its building's frame.
+/// Maps a string socket name from [`Tool::socket`](ashlar_people_life::Tool::socket) to a
+/// [`SocketId`].
+fn parse_socket(name: &str) -> Option<SocketId> {
+    if let Some(id) = SocketId::from_name(name) {
+        return Some(id);
+    }
+    match name {
+        "right_hand" => Some(SocketId::HandGripR),
+        "left_hand" => Some(SocketId::HandGripL),
+        "hip_r" => Some(SocketId::HipRight),
+        "hip_l" => Some(SocketId::HipLeft),
+        "back" => Some(SocketId::BackPrimary),
+        "head" => Some(SocketId::HeadCrown),
+        "chest" => Some(SocketId::ChestEmblem),
+        _ => None,
+    }
+}
+
 #[derive(Component, Clone, Copy, Debug)]
 struct Lay(Transform);
 
-/// A tool held by `grip`, in the world, with the hand that holds it at its grip at `near`.
-/// A tool for two hands runs from there through `far`, the other hand, and its head, at
-/// its own `-x`, lies past that one. One for one hand sits as `near` is turned, and `far`
-/// is not used.
+/// A tool held by `grip`, in the world, with the primary hand at `near` and secondary hand
+/// at `far` (used when `grip.both_hands` is `true`).
 #[must_use]
 pub fn in_hands(grip: Grip, near: &GlobalTransform, far: Vec3) -> Transform {
     let rotation = if grip.both_hands {
-        // Its `+x` runs from the head to the end it is held at.
         let along = (near.translation() - far).normalize_or(Vec3::X);
-        // Its flat side keeps as near to up as the handle allows.
         let up = (Vec3::Y - along * along.y).normalize_or(Vec3::Z);
         Quat::from_mat3(&Mat3::from_cols(along, up, along.cross(up)))
     } else {
@@ -103,9 +106,6 @@ pub fn in_hands(grip: Grip, near: &GlobalTransform, far: Vec3) -> Transform {
     }
 }
 
-/// The hand that holds a tool at its grip and the other, of the `right` hand and the
-/// `left`: for a tool in both, the one nearer the chest and the far one, past which its
-/// head lies, as the work holds it; a tool for one hand is in the right.
 fn near_and_far<T>(both: bool, far_hand: Option<Side>, right: T, left: T) -> [T; 2] {
     match far_hand {
         Some(Side::Left) if both => [right, left],
@@ -114,8 +114,7 @@ fn near_and_far<T>(both: bool, far_hand: Option<Side>, right: T, left: T) -> [T;
     }
 }
 
-/// `rest` taken `grasp` of the way to `held`: where a tool is as it goes from where it lay
-/// into the hands.
+/// `rest` taken `grasp` of the way to `held`.
 #[must_use]
 pub fn on_the_way(rest: &GlobalTransform, held: &GlobalTransform, grasp: f32) -> GlobalTransform {
     let (rest, held) = (rest.compute_transform(), held.compute_transform());
@@ -128,13 +127,14 @@ pub fn on_the_way(rest: &GlobalTransform, held: &GlobalTransform, grasp: f32) ->
 
 #[allow(
     clippy::needless_pass_by_value,
-    reason = "a Bevy system's parameters are its inputs"
+    clippy::too_many_lines,
+    reason = "a Bevy system coordinating held tools and Arm IK reach targets"
 )]
 fn carry_tools(
     mut commands: Commands,
     village: Res<VillageLife>,
     grip: Res<ToolGrip>,
-    people: Query<(&Villager, &AshlarPerson, &Visibility), With<PersonSpawned>>,
+    people: Query<(Entity, &Villager, &AshlarPerson, &Visibility), With<PersonSpawned>>,
     mut world: ParamSet<(
         TransformHelper,
         Query<(Entity, &AshlarThing, &mut Transform, &ChildOf, Option<&Lay>)>,
@@ -144,31 +144,45 @@ fn carry_tools(
         return;
     };
     let places = &life.village().places;
-    let mut held: Vec<(&str, [Entity; 2], f32)> = Vec::new();
-    for (villager, person, visibility) in &people {
+    let mut held: Vec<(Entity, &str, [Entity; 2], f32)> = Vec::new();
+    for (person_entity, villager, person, visibility) in &people {
         let Some((doing, place)) = villager.doing() else {
+            commands.entity(person_entity).remove::<ToolReachTarget>();
             continue;
         };
         if !villager.holding() || *visibility == Visibility::Hidden {
+            commands.entity(person_entity).remove::<ToolReachTarget>();
             continue;
         }
-        let (Some(right), Some(left)) = (
-            person.socket_entities.get(&SocketId::HandGripR),
-            person.socket_entities.get(&SocketId::HandGripL),
-        ) else {
-            continue;
-        };
         let tool = places[usize::from(place)]
             .tools
             .iter()
-            .find(|tool| tool.doing == doing);
-        if let Some(tool) = tool
-            && !held.iter().any(|(thing, ..)| *thing == tool.thing)
-        {
-            let both = grip.of(&tool.thing, Some(tool)).both_hands;
-            let hands = near_and_far(both, villager.far_hand(), *right, *left);
-            held.push((&tool.thing, hands, villager.grasp()));
+            .find(|tool| &tool.doing == doing);
+        let Some(tool) = tool else {
+            commands.entity(person_entity).remove::<ToolReachTarget>();
+            continue;
+        };
+        if held.iter().any(|(_, thing, ..)| *thing == tool.thing) {
+            continue;
         }
+        let custom_socket = tool
+            .socket
+            .as_deref()
+            .and_then(parse_socket)
+            .and_then(|s| person.socket_entities.get(&s).copied());
+        let hands = if let Some(sock) = custom_socket {
+            [sock, sock]
+        } else {
+            let (Some(right), Some(left)) = (
+                person.socket_entities.get(&SocketId::HandGripR),
+                person.socket_entities.get(&SocketId::HandGripL),
+            ) else {
+                continue;
+            };
+            let both = grip.of(&tool.thing, Some(tool)).both_hands;
+            near_and_far(both, villager.far_hand(), *right, *left)
+        };
+        held.push((person_entity, &tool.thing, hands, villager.grasp()));
     }
     let tool_of = |id: &str| {
         places
@@ -176,12 +190,10 @@ fn carry_tools(
             .flat_map(|place| &place.tools)
             .find(|tool| tool.thing == id)
     };
-    // Which tools there are, then where each hand is, then the tools moved: the hands
-    // are read from every transform, the tools' among them.
     let tools: Vec<(
         Entity,
         Entity,
-        Option<([Entity; 2], f32)>,
+        Option<(Entity, [Entity; 2], f32)>,
         Option<Transform>,
     )> = world
         .p1()
@@ -190,8 +202,8 @@ fn carry_tools(
         .map(|(entity, thing, transform, parent, lay)| {
             let hand = held
                 .iter()
-                .find(|(id, ..)| *id == thing.id)
-                .map(|(_, hands, grasp)| (*hands, *grasp));
+                .find(|(_, id, ..)| *id == thing.id)
+                .map(|&(holder, _, hands, grasp)| (holder, hands, grasp));
             (
                 entity,
                 parent.parent(),
@@ -202,7 +214,7 @@ fn carry_tools(
         .collect();
     let mut moved: Vec<(Entity, GlobalTransform, Vec3, GlobalTransform)> = Vec::new();
     for &(entity, building, hands, _) in &tools {
-        let Some(([near, far], _)) = hands else {
+        let Some((_, [near, far], _)) = hands else {
             continue;
         };
         let helper = world.p0();
@@ -220,7 +232,7 @@ fn carry_tools(
         let Ok((_, thing, mut transform, _, lay)) = things.get_mut(entity) else {
             continue;
         };
-        let Some((_, grasp)) = hand else {
+        let Some((holder, _, grasp)) = hand else {
             if let Some(lay) = lay {
                 *transform = lay.0;
                 commands.entity(entity).remove::<Lay>();
@@ -237,8 +249,20 @@ fn carry_tools(
         let held_by = grip.of(&thing.id, tool_of(&thing.id));
         let in_hands = GlobalTransform::from(in_hands(held_by, near, *far));
         let lying = building.mul_transform(rest);
-        let world = on_the_way(&lying, &in_hands, grasp);
-        *transform = world.reparented_to(building);
+        let world_tf = on_the_way(&lying, &in_hands, grasp);
+        *transform = world_tf.reparented_to(building);
+
+        // Emit an Arm IK reach target while picking up or setting down the tool.
+        if grasp > 0.0 && grasp < 0.99 {
+            let grip_world = lying.transform_point(held_by.at);
+            let reach_weight = (1.0 - (2.0 * grasp - 1.0).abs()).clamp(0.0, 1.0);
+            commands.entity(holder).insert(ToolReachTarget {
+                world_pos: grip_world,
+                weight: reach_weight,
+            });
+        } else {
+            commands.entity(holder).remove::<ToolReachTarget>();
+        }
     }
 }
 
@@ -248,8 +272,6 @@ mod tests {
 
     #[test]
     fn a_tool_for_two_hands_runs_through_both_with_its_head_past_the_far_one() {
-        // A rake worked as the hoe works it: the near hand high by the chest, the far one
-        // low and out in front.
         let near = GlobalTransform::from_xyz(0.1, 1.2, 0.2);
         let far = Vec3::new(-0.2, 0.7, 0.6);
         let grip = Grip {
@@ -257,26 +279,16 @@ mod tests {
             both_hands: true,
         };
         let rake = in_hands(grip, &near, far);
-        // The point it is held at is in the near hand.
         let held = rake.transform_point(grip.at);
         assert!(held.distance(near.translation()) < 1e-4);
-        // The far hand is on the handle's line, on the side of the head, and the head is
-        // the lower end.
         let handle = rake.rotation * Vec3::NEG_X;
         let to_far = far - near.translation();
-        assert!(
-            to_far.cross(handle).length() < 1e-4,
-            "the far hand is off the handle"
-        );
-        assert!(to_far.dot(handle) > 0.0, "the head is past the far hand");
+        assert!(to_far.cross(handle).length() < 1e-4);
+        assert!(to_far.dot(handle) > 0.0);
         let tines = rake.transform_point(Vec3::new(-0.73, 0.0, 0.175));
         let top = rake.transform_point(Vec3::new(0.73, 0.0, 0.175));
-        assert!(
-            tines.y < top.y,
-            "the head is down at the ground: {tines} {top}"
-        );
+        assert!(tines.y < top.y);
 
-        // A tool for one hand turns as the hand does.
         let turned = GlobalTransform::from(
             Transform::from_xyz(0.0, 1.0, 0.0).with_rotation(Quat::from_rotation_y(1.0)),
         );

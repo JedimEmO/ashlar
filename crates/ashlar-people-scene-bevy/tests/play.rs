@@ -138,7 +138,7 @@ fn clips() -> PersonClips {
             Clip::new(name, vec![pose.clone(); frames], speed, looped).expect("it has poses"),
         );
     }
-    PersonClips(set)
+    PersonClips::from_set(&set)
 }
 
 struct Stage {
@@ -639,4 +639,48 @@ fn somebody_entering_where_the_ground_is_not_known_is_not_shown_until_it_is() {
         let (seen, drawn, _) = shown(&app, person);
         assert!(!seen && !drawn, "nobody is shown on ground not known");
     }
+}
+
+#[test]
+fn ending_a_second_scene_does_not_clobber_active_camera_scene_view() {
+    let mut stage = stage();
+    let main_scene = stage.play(false);
+    // Spawn a short camera-less background scene on `elder` that finishes quickly.
+    let bg_script = Script::from_ron(
+        r#"(
+            roles: [(name: "elder")],
+            tracks: { "elder": [Wait(For(0.1))] },
+        )"#,
+    )
+    .expect("bg script");
+    let bg_handle = stage
+        .app
+        .world_mut()
+        .resource_mut::<Assets<SceneAsset>>()
+        .add(SceneAsset(bg_script));
+    let bg_scene = stage
+        .app
+        .world_mut()
+        .spawn(
+            ScenePlay::new(bg_handle)
+                .cast("elder", stage.elder)
+                .at_priority(50),
+        )
+        .id();
+
+    // Advance until `bg_scene` ends while `main_scene` is still playing.
+    let mut bg_ended = false;
+    for _ in 0..30 {
+        stage.app.update();
+        if stage.scene(bg_scene).over() {
+            bg_ended = true;
+            assert!(stage.scene(main_scene).playing());
+            assert!(
+                stage.app.world().resource::<SceneView>().0.is_some(),
+                "ending a camera-less scene clobbered SceneView"
+            );
+            break;
+        }
+    }
+    assert!(bg_ended, "background scene should finish during test");
 }

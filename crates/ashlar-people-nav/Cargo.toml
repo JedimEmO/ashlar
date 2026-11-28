@@ -1,12 +1,13 @@
 [package]
 name = "ashlar-people-nav"
-description = "How ashlar's people find their way: a path from one point to another as a line walked, and a graph of ways drawn by hand as the first way to find one."
+description = "How ashlar's people find their way: 3D floor-aware paths, A* waypoint graphs auto-derived from ashlar buildings, local ORCA crowd avoidance, and the shared WorldStage trait."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ashlar.workspace = true
 glam.workspace = true
 thiserror.workspace = true
 

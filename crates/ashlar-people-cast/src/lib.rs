@@ -1,130 +1,219 @@
-//! People by the dozen.
+//! Data-driven population casting: people by the dozen from serializable [`RoleTable`]s.
 //!
-//! A place needs more people than anyone will write by hand. [`Person::cast`] makes one
-//! from a seed and a [`Role`]: a body and a face inside the range real people span, hair
-//! that suits their age, clothes cut for what they do, dyed from a palette of cloth a
-//! village could own, and a way of walking that follows from their years and their build.
+//! A place needs more people than anyone will write by hand. A [`RoleTable`] holds
+//! open-schema, RON/JSON-serializable [`RoleProfile`] entries keyed by stable string
+//! [`RoleId`]s — describing age, stature, build, ancestry distribution, hair, outfits,
+//! dye palettes, and gait modifiers for any setting (medieval village, orbital station,
+//! cyberpunk district, fantasy guild, etc.).
 //!
-//! The roles of [`Role::CREW`] are a station's: they wear a work suit in a department's
-//! colour, with a harness, a coat or a jacket over it by what they do, and come from
-//! anywhere.
-//!
-//! The same seed and role always give the same person.
+//! Determinism is guaranteed by hashing the stable [`RoleId`] string key (FNV-1a 64-bit)
+//! rather than an enum discriminant, so adding or reordering roles in a table never
+//! perturbs existing seeds.
+
+use std::{collections::BTreeMap, fmt};
 
 use ashlar_people::{BeardStyle, CharacterSpec};
 use ashlar_people_anim::Gait;
 use ashlar_people_skin::HairStyle;
 use ashlar_people_wardrobe::{
-    BootPattern, BrimHatPattern, CloakStyle, MetalKind, OutfitPreset, WardrobeSpec,
+    BootPattern, BrimHatPattern, CloakStyle, HandStyle, MetalKind, OutfitPreset, WardrobeSpec,
 };
 use serde::{Deserialize, Serialize};
 
-/// What a person does, which decides what they wear and roughly who they are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Role {
-    /// Works the land: a tunic, trousers and boots, often a hat.
-    Farmer,
-    /// Keeps a house or a stall: a dress.
-    Villager,
-    /// Buys and sells: a doublet and good boots.
-    Merchant,
-    /// Stands watch: a padded coat.
-    Guard,
-    /// Passing through: a long coat, worn.
-    Traveller,
-    /// Old enough to be listened to: a robe.
-    Elder,
-    /// Has the watch on a station's bridge: a duty jacket over the suit, in command's colour.
-    Officer,
-    /// Keeps a station's machines going: the suit in engineering's colour, a harness and a
-    /// tool belt.
-    Engineer,
-    /// Watches a station's reactor: as the engineer, with work gloves.
-    Technician,
-    /// Grows a station's food: a coat over the suit, in the sciences' colour.
-    Botanist,
-    /// Sees to a station's crew when they are hurt: as the botanist.
-    Medic,
-    /// Feeds a station: the suit in services' colour.
-    Cook,
-    /// Works a station's dock: the suit in services' colour, a harness, a tool belt and
-    /// gloves.
-    DockHand,
-}
+/// Open-schema string identifier for a population role (e.g. `"farmer"`, `"officer"`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RoleId(pub String);
 
-impl Role {
-    /// Every role of the village.
-    pub const ALL: [Self; 6] = [
-        Self::Farmer,
-        Self::Villager,
-        Self::Merchant,
-        Self::Guard,
-        Self::Traveller,
-        Self::Elder,
-    ];
-
-    /// Every role of a station's crew.
-    pub const CREW: [Self; 7] = [
-        Self::Officer,
-        Self::Engineer,
-        Self::Technician,
-        Self::Botanist,
-        Self::Medic,
-        Self::Cook,
-        Self::DockHand,
-    ];
-
-    /// Whether the role is a station's.
+impl RoleId {
+    /// Borrow the underlying role key.
     #[must_use]
-    pub fn is_crew(self) -> bool {
-        Self::CREW.contains(&self)
-    }
-
-    /// The department a crew role belongs to, which is the colour of their yoke, collar and
-    /// cuffs; `None` for a village role.
-    #[must_use]
-    pub const fn department(self) -> Option<Department> {
-        match self {
-            Self::Officer => Some(Department::Command),
-            Self::Engineer | Self::Technician => Some(Department::Engineering),
-            Self::Botanist | Self::Medic => Some(Department::Sciences),
-            Self::Cook | Self::DockHand => Some(Department::Services),
-            _ => None,
-        }
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-/// A station's departments, each with one colour, few enough to tell apart at ten metres.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Department {
-    /// The bridge: a cobalt blue.
-    Command,
-    /// The machines: a safety orange.
-    Engineering,
-    /// The growing and the healing: a green.
-    Sciences,
-    /// The galley, the stores and the dock: a yellow.
-    Services,
-}
-
-impl Department {
-    /// The department's colour, linear RGB.
-    #[must_use]
-    pub const fn colour(self) -> [f32; 3] {
-        match self {
-            Self::Command => [0.030, 0.075, 0.250],
-            Self::Engineering => [0.46, 0.105, 0.012],
-            Self::Sciences => [0.022, 0.175, 0.105],
-            Self::Services => [0.44, 0.33, 0.025],
-        }
+impl From<&str> for RoleId {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
     }
 }
 
-/// One person: everything needed to build, dress and move them.
+impl From<String> for RoleId {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl fmt::Display for RoleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Sex presentation distribution for a [`RoleProfile`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SexPolicy {
+    /// Draw according to the base seed's natural variation.
+    #[default]
+    Any,
+    /// Always feminine presentation.
+    Feminine,
+    /// Always masculine presentation.
+    Masculine,
+}
+
+/// Regional ancestry distribution model for a [`RoleProfile`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum AncestryMix {
+    /// Mostly a local regional blend `[eu, af, as]` with `visitor_chance` of outsiders.
+    LocalWithVisitors {
+        /// Predominant local ancestry weights `[eu, af, as]`.
+        local: [f32; 3],
+        /// Probability in `[0, 1]` of drawing a visitor from afar.
+        visitor_chance: f32,
+    },
+    /// Cosmopolitan population drawn evenly across ancestry axes.
+    #[default]
+    Cosmopolitan,
+}
+
+/// When to swap footwear to ankle boots on a cast individual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnkleBootsPolicy {
+    /// Keep the preset's footwear pattern.
+    #[default]
+    KeepPreset,
+    /// Use ankle boots on masculine individuals.
+    MasculineOnly,
+    /// Always use ankle boots.
+    Always,
+}
+
+/// Optional fitted-hat rule for a [`RoleProfile`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Person {
-    /// What they do.
-    pub role: Role,
+pub struct HatRule {
+    /// Probability in `[0, 1]` that a cast individual wears a hat.
+    pub chance: f32,
+    /// Brim width range `[min_m, max_m]`.
+    pub brim_m: [f32; 2],
+    /// Crown height range `[min_m, max_m]`.
+    pub crown_m: [f32; 2],
+    /// Linear RGB felt colours to draw from.
+    pub felt_palette: Vec<[f32; 3]>,
+}
+
+/// Declarative outfit & palette rule for a [`RoleProfile`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutfitRule {
+    /// Candidate [`OutfitPreset`]s to pick from.
+    pub presets: Vec<OutfitPreset>,
+    /// Disable cloaks for crowd performance (individual cloaks can be layered later).
+    #[serde(default = "default_true")]
+    pub disable_cloak: bool,
+    /// Linear RGB palette for `primary_dye` (empty keeps the preset's dye).
+    #[serde(default)]
+    pub primary_palette: Vec<[f32; 3]>,
+    /// Linear RGB palette for `secondary_dye` (empty keeps the preset's dye).
+    #[serde(default)]
+    pub secondary_palette: Vec<[f32; 3]>,
+    /// Linear RGB palette for `cloak_dye` / outer coat dye (empty keeps preset).
+    #[serde(default)]
+    pub coat_palette: Vec<[f32; 3]>,
+    /// Probability in `[0, 1]` of giving a dress a contrasting `skirt_dye` from `primary_palette`.
+    #[serde(default)]
+    pub skirt_dye_chance: f32,
+    /// Fixed accent trim colour (e.g. a department or faction colour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_trim: Option<[f32; 3]>,
+    /// If `fixed_trim` is `None`, draw `trim_color` from `primary_palette`.
+    #[serde(default)]
+    pub trim_from_primary: bool,
+    /// Optional dress fabric catalog key override (e.g. `"cloth:linen"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dress_fabric: Option<String>,
+    /// Optional leather tint tan multiplier `[min, max]` applied to `[0.10, 0.054, 0.028]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leather_tan_range: Option<[f32; 2]>,
+    /// Optional fixed metal finish override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal_override: Option<MetalKind>,
+    /// Weathering / wear range `[min, max]`.
+    #[serde(default = "default_wear_range")]
+    pub wear_range: [f32; 2],
+    /// Policy for replacing boot height with ankle boots.
+    #[serde(default)]
+    pub ankle_boots: AnkleBootsPolicy,
+    /// Strip handwear (`wardrobe.hands = HandStyle::None`) even if the chosen preset includes gloves.
+    #[serde(default)]
+    pub bare_hands: bool,
+    /// Optional hat generation rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hat: Option<HatRule>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_wear_range() -> [f32; 2] {
+    [0.15, 0.45]
+}
+
+/// Complete data-driven casting profile for one role.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoleProfile {
+    /// Stable role identifier.
+    pub id: RoleId,
+    /// Optional faction / department tag (e.g. `"command"`, `"engineering"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    /// Sex presentation policy.
+    #[serde(default)]
+    pub sex: SexPolicy,
+    /// Mean feminine stature in metres.
+    pub female_height_m: f32,
+    /// Mean masculine stature in metres.
+    pub male_height_m: f32,
+    /// Age range `[min_years, max_years]`.
+    pub age_range: [f32; 2],
+    /// Muscularity range `[min, max]`.
+    pub muscle_range: [f32; 2],
+    /// Weight distribution: when `weight_spread` is true, draws `weight_range[1] * spread()`,
+    /// otherwise draws uniformly in `weight_range`.
+    pub weight_range: [f32; 2],
+    /// Use bell-shaped centered weight distribution instead of uniform `[min, max]`.
+    #[serde(default = "default_true")]
+    pub weight_spread: bool,
+    /// Ancestry mix.
+    #[serde(default)]
+    pub ancestry: AncestryMix,
+    /// Base skin roughness at age 20.
+    pub base_skin_roughness: f32,
+    /// Maximum skin roughness clamp.
+    pub max_skin_roughness: f32,
+    /// Candidate feminine hairstyles.
+    pub hair_feminine: Vec<HairStyle>,
+    /// Candidate masculine hairstyles.
+    pub hair_masculine: Vec<HairStyle>,
+    /// Age above which masculine baldness may occur.
+    pub bald_age: f32,
+    /// Probability of baldness past `bald_age`.
+    pub bald_chance: f32,
+    /// Candidate masculine beard styles.
+    pub beards_masculine: Vec<BeardStyle>,
+    /// Outfit & palette rules.
+    pub outfit: OutfitRule,
+    /// Extra gait stoop bias (e.g. field labour).
+    #[serde(default)]
+    pub stoop_bias: f32,
+}
+
+/// One cast person produced from a [`RoleTable`] + [`RoleId`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CastPerson {
+    /// Stable string role identifier.
+    pub role: RoleId,
     /// Their body, face and colouring.
     pub spec: CharacterSpec,
     /// How their hair is cut.
@@ -135,19 +224,229 @@ pub struct Person {
     pub gait: Gait,
 }
 
-/// Dyes a village could own, as linear RGB: undyed linen and wool, and the plant dyes.
-const CLOTH: [[f32; 3]; 10] = [
-    [0.19, 0.16, 0.11],    // undyed linen
-    [0.085, 0.066, 0.045], // undyed brown wool
-    [0.030, 0.050, 0.085], // woad blue
-    [0.060, 0.090, 0.115], // faded woad
-    [0.115, 0.028, 0.022], // madder red
-    [0.060, 0.045, 0.032], // walnut brown
-    [0.150, 0.115, 0.030], // weld yellow
-    [0.040, 0.065, 0.035], // moss green
-    [0.040, 0.038, 0.038], // charcoal
-    [0.100, 0.092, 0.080], // ash grey
-];
+/// Collection of data-driven [`RoleProfile`]s serializable as RON or JSON.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RoleTable {
+    /// Role profiles keyed by their stable [`RoleId`].
+    pub roles: BTreeMap<RoleId, RoleProfile>,
+}
+
+impl RoleTable {
+    /// Insert or replace a [`RoleProfile`] in this table.
+    pub fn insert(&mut self, profile: RoleProfile) {
+        self.roles.insert(profile.id.clone(), profile);
+    }
+
+    /// Look up a role profile by string key.
+    #[must_use]
+    pub fn get(&self, role: &str) -> Option<&RoleProfile> {
+        self.roles.get(&RoleId(role.to_owned()))
+    }
+
+    /// Deterministically cast one person from `seed` and `role`.
+    #[must_use]
+    pub fn cast(&self, seed: u64, role: &str) -> Option<CastPerson> {
+        self.get(role).map(|profile| profile.cast(seed))
+    }
+
+    /// Merge all roles from `other` into `self` (overwriting matching keys).
+    pub fn extend_from(&mut self, other: Self) {
+        self.roles.extend(other.roles);
+    }
+}
+
+impl RoleProfile {
+    /// Deterministically cast one [`CastPerson`] from `seed` using this profile.
+    #[must_use]
+    pub fn cast(&self, seed: u64) -> CastPerson {
+        let mut dice = Dice::from_key(seed, self.id.as_str());
+        let mut spec = CharacterSpec::random(seed);
+
+        let feminine = match self.sex {
+            SexPolicy::Feminine => true,
+            SexPolicy::Masculine => false,
+            SexPolicy::Any => spec.phenotype.sex > 0.0,
+        };
+        let strength = 0.62 + 0.33 * dice.unit();
+        spec.phenotype.sex = if feminine { strength } else { -strength };
+        let mean_h = if feminine {
+            self.female_height_m
+        } else {
+            self.male_height_m
+        };
+        spec.phenotype.height_m = (mean_h + 0.16 * dice.spread()).clamp(1.50, 1.96);
+
+        let age = lerp_range(self.age_range, dice.unit());
+        spec.phenotype.age = age;
+        spec.phenotype.muscle = lerp_range(self.muscle_range, dice.unit());
+        spec.phenotype.weight = if self.weight_spread {
+            self.weight_range[1] * dice.spread()
+        } else {
+            lerp_range(self.weight_range, dice.unit())
+        };
+
+        apply_colouring(&mut spec, self, feminine, &mut dice);
+
+        let hair = if feminine {
+            pick_or(&self.hair_feminine, HairStyle::LowBun, &mut dice)
+        } else if age > self.bald_age && dice.unit() < self.bald_chance {
+            HairStyle::Bald
+        } else {
+            pick_or(&self.hair_masculine, HairStyle::ShortCrop, &mut dice)
+        };
+
+        let wardrobe = build_outfit(&self.outfit, feminine, &mut dice);
+        let gait = build_gait(&spec, self.stoop_bias, seed, &mut dice);
+
+        CastPerson {
+            role: self.id.clone(),
+            spec,
+            hair,
+            wardrobe,
+            gait,
+        }
+    }
+}
+
+fn lerp_range(range: [f32; 2], t: f32) -> f32 {
+    range[0] + (range[1] - range[0]) * t
+}
+
+fn pick_or<T: Copy>(items: &[T], fallback: T, dice: &mut Dice) -> T {
+    if items.is_empty() {
+        fallback
+    } else {
+        items[dice.pick(items.len())]
+    }
+}
+
+fn apply_colouring(
+    spec: &mut CharacterSpec,
+    profile: &RoleProfile,
+    feminine: bool,
+    dice: &mut Dice,
+) {
+    let age = spec.phenotype.age;
+    match profile.ancestry {
+        AncestryMix::LocalWithVisitors {
+            local,
+            visitor_chance,
+        } => {
+            if dice.unit() < visitor_chance {
+                let african = 0.2 + 0.6 * dice.unit();
+                spec.phenotype.ancestry = [0.15, african, 0.85 - african];
+            } else {
+                spec.phenotype.ancestry = local;
+            }
+            spec.appearance.melanin = (spec.phenotype.ancestry[1] * 0.72
+                + spec.phenotype.ancestry[2] * 0.34
+                + spec.phenotype.ancestry[0] * 0.18
+                + 0.18 * dice.spread())
+            .clamp(0.06, 0.92);
+        }
+        AncestryMix::Cosmopolitan => {
+            let mix = [dice.unit(), dice.unit(), dice.unit()].map(|v| v * v + 0.02);
+            let total: f32 = mix.iter().sum();
+            spec.phenotype.ancestry = mix.map(|v| v / total);
+            let a = spec.phenotype.ancestry;
+            spec.appearance.melanin =
+                (a[1] * 0.80 + a[2] * 0.38 + a[0] * 0.16 + 0.12 * dice.spread()).clamp(0.06, 0.92);
+        }
+    }
+
+    spec.appearance.skin_roughness = (profile.base_skin_roughness + 0.004 * (age - 20.0))
+        .clamp(0.40, profile.max_skin_roughness);
+    spec.appearance.eye_color = EYES[dice.pick(EYES.len())];
+
+    let darkest = if spec.appearance.melanin > 0.42 {
+        2
+    } else {
+        HAIR.len()
+    };
+    let pigment = HAIR[dice.pick(darkest)];
+    let grey = ((age - 42.0) / 26.0).clamp(0.0, 1.0) * (0.45 + 0.55 * dice.unit());
+    spec.appearance.hair_color = mix(pigment, [0.42, 0.41, 0.40], grey);
+
+    spec.appearance.beard = if feminine {
+        BeardStyle::CleanShaven
+    } else {
+        pick_or(&profile.beards_masculine, BeardStyle::CleanShaven, dice)
+    };
+}
+
+fn build_outfit(rule: &OutfitRule, feminine: bool, dice: &mut Dice) -> WardrobeSpec {
+    let preset = pick_or(&rule.presets, OutfitPreset::Commoner, dice);
+    let mut wardrobe = preset.build();
+    if rule.disable_cloak {
+        wardrobe.cloak = CloakStyle::None;
+    }
+    if !rule.primary_palette.is_empty() {
+        wardrobe.primary_dye = rule.primary_palette[dice.pick(rule.primary_palette.len())];
+    }
+    if !rule.secondary_palette.is_empty() {
+        wardrobe.secondary_dye = rule.secondary_palette[dice.pick(rule.secondary_palette.len())];
+    }
+    if !rule.coat_palette.is_empty() {
+        wardrobe.cloak_dye = rule.coat_palette[dice.pick(rule.coat_palette.len())];
+    }
+    if rule.skirt_dye_chance > 0.0 && !rule.primary_palette.is_empty() {
+        wardrobe.skirt_dye = (dice.unit() < rule.skirt_dye_chance)
+            .then(|| rule.primary_palette[dice.pick(rule.primary_palette.len())]);
+    }
+    if let Some(trim) = rule.fixed_trim {
+        wardrobe.trim_color = trim;
+    } else if rule.trim_from_primary && !rule.primary_palette.is_empty() {
+        wardrobe.trim_color = rule.primary_palette[dice.pick(rule.primary_palette.len())];
+    }
+    if let Some(tan_range) = rule.leather_tan_range {
+        let tan = lerp_range(tan_range, dice.unit());
+        wardrobe.leather_tint = [0.10 * tan, 0.054 * tan, 0.028 * tan];
+    }
+    if let Some(metal) = rule.metal_override {
+        wardrobe.metal = metal;
+    }
+    wardrobe.wear = lerp_range(rule.wear_range, dice.unit());
+    if let Some(fabric) = &rule.dress_fabric {
+        wardrobe.dress_fabric = Some(fabric.clone());
+    }
+    if matches!(
+        (rule.ankle_boots, feminine),
+        (AnkleBootsPolicy::Always, _) | (AnkleBootsPolicy::MasculineOnly, false)
+    ) {
+        wardrobe.boots = Some(BootPattern::ankle());
+    }
+    if rule.bare_hands {
+        wardrobe.hands = HandStyle::None;
+    }
+    if let Some(hat) = &rule.hat
+        && dice.unit() < hat.chance
+        && !hat.felt_palette.is_empty()
+    {
+        let felt = hat.felt_palette[dice.pick(hat.felt_palette.len())];
+        wardrobe.hat = Some(BrimHatPattern {
+            brim_m: lerp_range(hat.brim_m, dice.unit()),
+            crown_m: lerp_range(hat.crown_m, dice.unit()),
+            bend_m: 0.0,
+            felt,
+        });
+    }
+    wardrobe
+}
+
+fn build_gait(spec: &CharacterSpec, stoop_bias: f32, seed: u64, dice: &mut Dice) -> Gait {
+    let age = spec.phenotype.age;
+    let old = ((age - 50.0) / 28.0).clamp(0.0, 1.0);
+    Gait {
+        walk_speed: (1.32 - 0.34 * old + 0.10 * dice.spread()).clamp(0.85, 1.5),
+        stride: 1.0 - 0.12 * old,
+        arm_swing: 0.8 + 0.4 * dice.unit() - 0.2 * old,
+        sway: 0.85 + 0.3 * dice.unit() + 0.25 * spec.phenotype.weight.max(0.0),
+        stoop: 0.14 * old + stoop_bias,
+        stance_width: 0.9 + 0.2 * spec.phenotype.weight.max(0.0),
+        seed: u32::try_from(seed & 0xffff_ffff).unwrap_or(0),
+        ..Gait::default()
+    }
+}
 
 /// Hair colours, darkest first.
 const HAIR: [[f32; 3]; 6] = [
@@ -168,317 +467,29 @@ const EYES: [[f32; 3]; 5] = [
     [0.30, 0.34, 0.36],
 ];
 
-impl Person {
-    /// Makes the person a seed and a role describe.
-    #[must_use]
-    pub fn cast(seed: u64, role: Role) -> Self {
-        if role.is_crew() {
-            return crew(seed, role);
-        }
-        let mut dice = Dice::new(seed, role);
-        let mut spec = CharacterSpec::random(seed);
-
-        // A drawn sex near the middle reads as neither, so each person is moved clear of it.
-        // A villager in a dress is a woman and a guard is a man; the rest are either.
-        let feminine = match role {
-            Role::Villager => true,
-            Role::Guard => false,
-            _ => spec.phenotype.sex > 0.0,
-        };
-        let strength = 0.62 + 0.33 * dice.unit();
-        spec.phenotype.sex = if feminine { strength } else { -strength };
-        spec.phenotype.height_m =
-            (if feminine { 1.64 } else { 1.77 } + 0.16 * dice.spread()).clamp(1.50, 1.96);
-        let (youngest, oldest) = match role {
-            Role::Elder => (58.0, 78.0),
-            Role::Guard => (22.0, 45.0),
-            Role::Merchant => (30.0, 60.0),
-            _ => (19.0, 62.0),
-        };
-        spec.phenotype.age = youngest + (oldest - youngest) * dice.unit();
-        let age = spec.phenotype.age;
-        spec.phenotype.muscle = match role {
-            Role::Farmer | Role::Guard => 0.25 + 0.5 * dice.unit(),
-            Role::Merchant | Role::Elder => -0.3 + 0.4 * dice.unit(),
-            _ => -0.1 + 0.5 * dice.unit(),
-        };
-        spec.phenotype.weight = match role {
-            Role::Merchant => 0.6 * dice.unit(),
-            _ => 0.45 * dice.spread(),
-        };
-        colour(&mut spec, role, feminine, &mut dice);
-
-        let hair = if feminine {
-            [
-                HairStyle::LowBun,
-                HairStyle::LowBun,
-                HairStyle::HighPonytail,
-                HairStyle::SidePartBob,
-                HairStyle::CenterPart,
-                HairStyle::LongWaves,
-            ][dice.pick(6)]
-        } else if age > 50.0 && dice.unit() < 0.3 {
-            HairStyle::Bald
-        } else {
-            [
-                HairStyle::ShortCrop,
-                HairStyle::ShortCrop,
-                HairStyle::SweptMedium,
-                HairStyle::CenterPart,
-            ][dice.pick(4)]
-        };
-
-        let wardrobe = dress(role, feminine, &mut dice);
-
-        let gait = gait(&spec, role, seed, &mut dice);
-
-        Self {
-            role,
-            spec,
-            hair,
-            wardrobe,
-            gait,
-        }
-    }
-}
-
-/// The suits a station issues: slates and greys.
-const SUITS: [[f32; 3]; 4] = [
-    [0.050, 0.056, 0.064], // slate
-    [0.038, 0.040, 0.045], // charcoal
-    [0.068, 0.070, 0.068], // mid grey
-    [0.046, 0.052, 0.044], // grey-green
-];
-
-/// A coat over the suit: off-whites.
-const COATS: [[f32; 3]; 2] = [[0.62, 0.63, 0.61], [0.55, 0.58, 0.59]];
-
-/// One of a station's crew. A crew comes from anywhere, so the ancestry is drawn evenly,
-/// and their years are a working life's.
-fn crew(seed: u64, role: Role) -> Person {
-    let mut dice = Dice::new(seed, role);
-    let mut spec = CharacterSpec::random(seed);
-    let feminine = spec.phenotype.sex > 0.0;
-    let strength = 0.62 + 0.33 * dice.unit();
-    spec.phenotype.sex = if feminine { strength } else { -strength };
-    spec.phenotype.height_m =
-        (if feminine { 1.65 } else { 1.78 } + 0.16 * dice.spread()).clamp(1.50, 1.96);
-    let (youngest, oldest) = match role {
-        Role::Officer => (34.0, 58.0),
-        Role::Technician | Role::DockHand => (22.0, 45.0),
-        _ => (26.0, 56.0),
-    };
-    spec.phenotype.age = youngest + (oldest - youngest) * dice.unit();
-    spec.phenotype.muscle = match role {
-        Role::DockHand | Role::Engineer | Role::Technician => 0.2 + 0.5 * dice.unit(),
-        _ => -0.15 + 0.5 * dice.unit(),
-    };
-    spec.phenotype.weight = 0.5 * dice.spread();
-    let mix = [dice.unit(), dice.unit(), dice.unit()].map(|v| v * v + 0.02);
-    let total: f32 = mix.iter().sum();
-    spec.phenotype.ancestry = mix.map(|v| v / total);
-    let ancestry = spec.phenotype.ancestry;
-    spec.appearance.melanin =
-        (ancestry[1] * 0.80 + ancestry[2] * 0.38 + ancestry[0] * 0.16 + 0.12 * dice.spread())
-            .clamp(0.06, 0.92);
-    // Nobody here works out of doors.
-    spec.appearance.skin_roughness = (0.42 + 0.004 * (spec.phenotype.age - 20.0)).clamp(0.40, 0.60);
-    spec.appearance.eye_color = EYES[dice.pick(EYES.len())];
-    let darkest = if spec.appearance.melanin > 0.4 {
-        2
-    } else {
-        HAIR.len()
-    };
-    let pigment = HAIR[dice.pick(darkest)];
-    let grey = ((spec.phenotype.age - 42.0) / 26.0).clamp(0.0, 1.0) * (0.4 + 0.6 * dice.unit());
-    spec.appearance.hair_color = mix_colour(pigment, [0.42, 0.41, 0.40], grey);
-    spec.appearance.beard = if feminine {
-        BeardStyle::CleanShaven
-    } else {
-        [
-            BeardStyle::CleanShaven,
-            BeardStyle::CleanShaven,
-            BeardStyle::LightStubble,
-            BeardStyle::HeavyStubble,
-            BeardStyle::ShortBeard,
-        ][dice.pick(5)]
-    };
-    // Kept short or kept up: hair a helmet's ring or a console's lamp does not catch.
-    let hair = if feminine {
-        [
-            HairStyle::LowBun,
-            HairStyle::HighPonytail,
-            HairStyle::SidePartBob,
-            HairStyle::LowBun,
-        ][dice.pick(4)]
-    } else if spec.phenotype.age > 40.0 && dice.unit() < 0.3 {
-        HairStyle::Bald
-    } else {
-        [
-            HairStyle::ShortCrop,
-            HairStyle::ShortCrop,
-            HairStyle::SweptMedium,
-        ][dice.pick(3)]
-    };
-    let preset = match role {
-        Role::Officer => OutfitPreset::CrewDutyJacket,
-        Role::Engineer | Role::Technician | Role::DockHand => OutfitPreset::CrewHarness,
-        Role::Botanist | Role::Medic => OutfitPreset::CrewLabCoat,
-        _ => OutfitPreset::CrewJumpsuit,
-    };
-    let mut wardrobe = preset.build();
-    if let Some(department) = role.department() {
-        wardrobe.trim_color = department.colour();
-    }
-    wardrobe.primary_dye = SUITS[dice.pick(SUITS.len())];
-    if preset == OutfitPreset::CrewLabCoat {
-        wardrobe.cloak_dye = COATS[dice.pick(COATS.len())];
-    }
-    wardrobe.metal = MetalKind::ForgedSteel;
-    wardrobe.wear = match role {
-        Role::Engineer | Role::Technician | Role::DockHand => 0.25 + 0.25 * dice.unit(),
-        _ => 0.06 + 0.12 * dice.unit(),
-    };
-    // Only the engineers and the dock wear gloves; the engineer works bare-handed.
-    if role == Role::Engineer {
-        wardrobe.armor = ashlar_people_wardrobe::ArmorStyle::None;
-    }
-    let gait = gait(&spec, role, seed, &mut dice);
-    Person {
-        role,
-        spec,
-        hair,
-        wardrobe,
-        gait,
-    }
-}
-
-fn mix_colour(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    mix(a, b, t)
-}
-
-/// Skin, eyes, hair colour and beard, which go together and with a person's years.
-fn colour(spec: &mut CharacterSpec, role: Role, feminine: bool, dice: &mut Dice) {
-    let age = spec.phenotype.age;
-    // One valley, with a few who came from further off.
-    let far = dice.unit() < 0.15;
-    spec.phenotype.ancestry = if far {
-        let african = 0.2 + 0.6 * dice.unit();
-        [0.15, african, 0.85 - african]
-    } else {
-        [0.82, 0.06, 0.12]
-    };
-    spec.appearance.melanin = (spec.phenotype.ancestry[1] * 0.72
-        + spec.phenotype.ancestry[2] * 0.34
-        + spec.phenotype.ancestry[0] * 0.18
-        + 0.18 * dice.spread())
-    .clamp(0.06, 0.92);
-    // Outdoor work and years both roughen skin.
-    spec.appearance.skin_roughness = (0.44
-        + 0.004 * (age - 20.0)
-        + if matches!(role, Role::Farmer | Role::Traveller) {
-            0.05
-        } else {
-            0.0
-        })
-    .clamp(0.40, 0.68);
-    spec.appearance.eye_color = EYES[dice.pick(EYES.len())];
-    // Hair darkens with skin, and greys from the forties on.
-    let darkest = if spec.appearance.melanin > 0.45 {
-        2
-    } else {
-        HAIR.len()
-    };
-    let pigment = HAIR[dice.pick(darkest)];
-    let grey = ((age - 42.0) / 26.0).clamp(0.0, 1.0) * (0.5 + 0.5 * dice.unit());
-    spec.appearance.hair_color = mix(pigment, [0.42, 0.41, 0.40], grey);
-    spec.appearance.beard = if feminine {
-        BeardStyle::CleanShaven
-    } else {
-        [
-            BeardStyle::CleanShaven,
-            BeardStyle::LightStubble,
-            BeardStyle::HeavyStubble,
-            BeardStyle::ShortBeard,
-            BeardStyle::ShortBeard,
-        ][dice.pick(5)]
-    };
-}
-
-/// Years slow and stoop a walk; weight widens it; everyone has their own rhythm.
-fn gait(spec: &CharacterSpec, role: Role, seed: u64, dice: &mut Dice) -> Gait {
-    let age = spec.phenotype.age;
-    let old = ((age - 50.0) / 28.0).clamp(0.0, 1.0);
-    Gait {
-        walk_speed: (1.32 - 0.34 * old + 0.10 * dice.spread()).clamp(0.85, 1.5),
-        stride: 1.0 - 0.12 * old,
-        arm_swing: 0.8 + 0.4 * dice.unit() - 0.2 * old,
-        sway: 0.85 + 0.3 * dice.unit() + 0.25 * spec.phenotype.weight.max(0.0),
-        stoop: 0.14 * old + if role == Role::Farmer { 0.03 } else { 0.0 },
-        stance_width: 0.9 + 0.2 * spec.phenotype.weight.max(0.0),
-        seed: u32::try_from(seed & 0xffff_ffff).unwrap_or(0),
-        ..Gait::default()
-    }
-}
-
-/// The clothes of a role, dyed from the palette.
-fn dress(role: Role, feminine: bool, dice: &mut Dice) -> WardrobeSpec {
-    let preset = match role {
-        Role::Farmer => OutfitPreset::Commoner,
-        Role::Villager => [OutfitPreset::Sundress, OutfitPreset::KeyholeDress][dice.pick(2)],
-        Role::Merchant => OutfitPreset::Scholar,
-        Role::Guard => OutfitPreset::Gambeson,
-        Role::Traveller => OutfitPreset::Traveler,
-        // The elder; a crew role is dressed by `crew` and never comes here.
-        _ => OutfitPreset::Robe,
-    };
-    let mut wardrobe = preset.build();
-    // A cloak is a cloth simulation of its own, and a street of them is a slow street.
-    wardrobe.cloak = CloakStyle::None;
-    wardrobe.primary_dye = CLOTH[dice.pick(CLOTH.len())];
-    wardrobe.secondary_dye = CLOTH[[1, 8, 9, 0][dice.pick(4)]];
-    wardrobe.skirt_dye =
-        (role == Role::Villager && dice.unit() < 0.4).then(|| CLOTH[dice.pick(CLOTH.len())]);
-    wardrobe.trim_color = CLOTH[dice.pick(CLOTH.len())];
-    let tan = 0.7 + 0.5 * dice.unit();
-    wardrobe.leather_tint = [0.10 * tan, 0.054 * tan, 0.028 * tan];
-    wardrobe.wear = match role {
-        Role::Merchant => 0.08 + 0.12 * dice.unit(),
-        Role::Traveller | Role::Farmer => 0.35 + 0.3 * dice.unit(),
-        _ => 0.15 + 0.3 * dice.unit(),
-    };
-    if role == Role::Villager {
-        wardrobe.dress_fabric = Some("cloth:linen".into());
-    }
-    if matches!(role, Role::Farmer | Role::Villager) && !feminine || role == Role::Farmer {
-        wardrobe.boots = Some(BootPattern::ankle());
-    }
-    if matches!(role, Role::Farmer | Role::Traveller) && dice.unit() < 0.5 {
-        let straw = dice.unit() < 0.5;
-        wardrobe.hat = Some(BrimHatPattern {
-            brim_m: 0.085 + 0.03 * dice.unit(),
-            crown_m: 0.10 + 0.03 * dice.unit(),
-            bend_m: 0.0,
-            felt: if straw {
-                [0.42, 0.33, 0.16]
-            } else {
-                [0.10, 0.08, 0.06]
-            },
-        });
-    }
-    wardrobe
-}
-
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-/// A stream of draws fixed by a seed and a role.
+/// Stable 64-bit FNV-1a hash of a role key string so reordering roles never shifts seeds.
+const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+/// A deterministic stream of draws fixed by a seed and a stable string role key.
 struct Dice(u64);
 
 impl Dice {
-    fn new(seed: u64, role: Role) -> Self {
-        Self(seed ^ ((role as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+    fn from_key(seed: u64, key: &str) -> Self {
+        let key_hash = fnv1a_64(key.as_bytes());
+        Self(seed ^ key_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15))
     }
 
     fn next(&mut self) -> u64 {
@@ -510,89 +521,166 @@ impl Dice {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_lines, reason = "explicit test fixture table")]
+    fn sample_role_table() -> RoleTable {
+        let mut table = RoleTable::default();
+        table.insert(RoleProfile {
+            id: RoleId::from("worker"),
+            department: None,
+            sex: SexPolicy::Any,
+            female_height_m: 1.64,
+            male_height_m: 1.77,
+            age_range: [20.0, 62.0],
+            muscle_range: [0.2, 0.7],
+            weight_range: [-0.4, 0.4],
+            weight_spread: true,
+            ancestry: AncestryMix::LocalWithVisitors {
+                local: [0.80, 0.08, 0.12],
+                visitor_chance: 0.15,
+            },
+            base_skin_roughness: 0.48,
+            max_skin_roughness: 0.68,
+            hair_feminine: vec![HairStyle::LowBun, HairStyle::HighPonytail],
+            hair_masculine: vec![HairStyle::ShortCrop, HairStyle::SweptMedium],
+            bald_age: 50.0,
+            bald_chance: 0.3,
+            beards_masculine: vec![BeardStyle::CleanShaven, BeardStyle::ShortBeard],
+            outfit: OutfitRule {
+                presets: vec![OutfitPreset::Commoner],
+                disable_cloak: true,
+                primary_palette: vec![
+                    [0.19, 0.16, 0.11],
+                    [0.085, 0.066, 0.045],
+                    [0.030, 0.050, 0.085],
+                    [0.115, 0.028, 0.022],
+                    [0.150, 0.115, 0.030],
+                    [0.040, 0.065, 0.035],
+                    [0.040, 0.038, 0.038],
+                ],
+                secondary_palette: vec![[0.085, 0.066, 0.045], [0.10, 0.09, 0.08]],
+                coat_palette: Vec::new(),
+                skirt_dye_chance: 0.0,
+                fixed_trim: None,
+                trim_from_primary: true,
+                dress_fabric: None,
+                leather_tan_range: Some([0.7, 1.2]),
+                metal_override: None,
+                wear_range: [0.30, 0.60],
+                ankle_boots: AnkleBootsPolicy::Always,
+                bare_hands: false,
+                hat: Some(HatRule {
+                    chance: 0.5,
+                    brim_m: [0.085, 0.115],
+                    crown_m: [0.10, 0.13],
+                    felt_palette: vec![[0.42, 0.33, 0.16], [0.10, 0.08, 0.06]],
+                }),
+            },
+            stoop_bias: 0.03,
+        });
+        table.insert(RoleProfile {
+            id: RoleId::from("technician"),
+            department: Some("engineering".to_owned()),
+            sex: SexPolicy::Any,
+            female_height_m: 1.65,
+            male_height_m: 1.78,
+            age_range: [22.0, 52.0],
+            muscle_range: [0.1, 0.6],
+            weight_range: [-0.45, 0.45],
+            weight_spread: true,
+            ancestry: AncestryMix::Cosmopolitan,
+            base_skin_roughness: 0.42,
+            max_skin_roughness: 0.60,
+            hair_feminine: vec![HairStyle::LowBun, HairStyle::SidePartBob],
+            hair_masculine: vec![HairStyle::ShortCrop],
+            bald_age: 42.0,
+            bald_chance: 0.25,
+            beards_masculine: vec![BeardStyle::CleanShaven, BeardStyle::LightStubble],
+            outfit: OutfitRule {
+                presets: vec![OutfitPreset::CrewHarness],
+                disable_cloak: true,
+                primary_palette: vec![[0.050, 0.056, 0.064], [0.038, 0.040, 0.045]],
+                secondary_palette: Vec::new(),
+                coat_palette: Vec::new(),
+                skirt_dye_chance: 0.0,
+                fixed_trim: Some([0.46, 0.105, 0.012]),
+                trim_from_primary: false,
+                dress_fabric: None,
+                leather_tan_range: None,
+                metal_override: Some(MetalKind::ForgedSteel),
+                wear_range: [0.25, 0.50],
+                ankle_boots: AnkleBootsPolicy::KeepPreset,
+                bare_hands: false,
+                hat: None,
+            },
+            stoop_bias: 0.0,
+        });
+        table.insert(RoleProfile {
+            id: RoleId::from("engineer"),
+            department: Some("engineering".to_owned()),
+            outfit: OutfitRule {
+                bare_hands: true,
+                ..table.get("technician").expect("technician").outfit.clone()
+            },
+            ..table.get("technician").expect("technician").clone()
+        });
+        table
+    }
+
     #[test]
     fn a_seed_and_a_role_always_give_the_same_person() {
-        for role in Role::ALL {
-            assert_eq!(Person::cast(7, role), Person::cast(7, role));
+        let table = sample_role_table();
+        for role in ["worker", "technician", "engineer"] {
+            assert_eq!(table.cast(7, role), table.cast(7, role));
         }
-        assert_ne!(Person::cast(7, Role::Farmer), Person::cast(8, Role::Farmer));
+        assert_ne!(table.cast(7, "worker"), table.cast(8, "worker"));
+        assert!(table.cast(7, "missing_role").is_none());
     }
 
     #[test]
-    fn people_stay_inside_what_the_body_can_be() {
-        for seed in 0..200 {
-            for role in Role::ALL {
-                let person = Person::cast(seed, role);
-                let body = person.spec.phenotype;
-                assert!(
-                    (1.50..=1.96).contains(&body.height_m),
-                    "height {}",
-                    body.height_m
-                );
-                assert!((19.0..=78.0).contains(&body.age), "age {}", body.age);
-                assert!(body.sex.abs() >= 0.6, "sex {} reads as neither", body.sex);
-                let total: f32 = body.ancestry.iter().sum();
-                assert!((total - 1.0).abs() < 1e-3);
-                assert!((0.85..=1.5).contains(&person.gait.walk_speed));
-            }
-        }
+    fn role_table_round_trips_json_and_ron_and_respects_hand_policy() {
+        let table = sample_role_table();
+        let json = serde_json::to_string(&table).expect("serialize JSON RoleTable");
+        let loaded_json: RoleTable =
+            serde_json::from_str(&json).expect("deserialize JSON RoleTable");
+        assert_eq!(table, loaded_json);
+
+        let ron = ron::to_string(&table).expect("serialize RON RoleTable");
+        let loaded_ron: RoleTable = ron::from_str(&ron).expect("deserialize RON RoleTable");
+        assert_eq!(table, loaded_ron);
+
+        let eng = loaded_ron.cast(42, "engineer").expect("engineer");
+        let tech = loaded_ron.cast(42, "technician").expect("technician");
+        assert_eq!(eng.wardrobe.hands, HandStyle::None);
+        assert_eq!(tech.wardrobe.hands, HandStyle::WorkGloves);
+        assert_eq!(tech.wardrobe.trim_color, [0.46, 0.105, 0.012]);
+        assert_eq!(eng.wardrobe.cloak, CloakStyle::None);
     }
 
     #[test]
-    fn a_role_is_recognisable_by_its_clothes_and_years() {
-        for seed in 0..50 {
-            assert!(Person::cast(seed, Role::Elder).spec.phenotype.age >= 58.0);
-            assert!(Person::cast(seed, Role::Villager).spec.phenotype.sex > 0.0);
-            assert!(Person::cast(seed, Role::Guard).spec.phenotype.sex < 0.0);
-            for role in Role::ALL {
-                assert_eq!(Person::cast(seed, role).wardrobe.cloak, CloakStyle::None);
-            }
+    fn people_stay_inside_physical_bounds_and_vary_across_seeds() {
+        let table = sample_role_table();
+        let mut heights = Vec::new();
+        let mut dyes = std::collections::BTreeSet::new();
+        for seed in 0..80 {
+            let person = table.cast(seed, "worker").expect("worker");
+            let body = person.spec.phenotype;
+            assert!((1.50..=1.96).contains(&body.height_m));
+            assert!((20.0..=62.0).contains(&body.age));
+            assert!(body.sex.abs() >= 0.6);
+            let total: f32 = body.ancestry.iter().sum();
+            assert!((total - 1.0).abs() < 1e-3);
+            assert!((0.85..=1.5).contains(&person.gait.walk_speed));
+            heights.push(body.height_m);
+            dyes.insert(format!("{:?}", person.wardrobe.primary_dye));
         }
-    }
-
-    #[test]
-    fn a_crew_wears_its_department_and_its_suit() {
-        for seed in 0..40 {
-            for role in Role::CREW {
-                let person = Person::cast(seed, role);
-                assert_eq!(person, Person::cast(seed, role));
-                let body = person.spec.phenotype;
-                assert!((1.50..=1.96).contains(&body.height_m));
-                assert!((22.0..=58.0).contains(&body.age), "age {}", body.age);
-                assert!(body.sex.abs() >= 0.6);
-                assert!((body.ancestry.iter().sum::<f32>() - 1.0).abs() < 1e-3);
-                assert_eq!(
-                    Some(person.wardrobe.trim_color),
-                    role.department().map(Department::colour)
-                );
-                assert_eq!(
-                    person.wardrobe.torso,
-                    ashlar_people_wardrobe::TorsoStyle::Jumpsuit
-                );
-                assert_eq!(person.wardrobe.cloak, CloakStyle::None);
-            }
-        }
-        // The village is cast as it was.
-        assert!(Role::ALL.iter().all(|role| !role.is_crew()));
-    }
-
-    #[test]
-    fn a_street_of_people_is_not_one_person() {
-        let heights: Vec<f32> = (0..40)
-            .map(|seed| Person::cast(seed, Role::Farmer).spec.phenotype.height_m)
-            .collect();
-        let (low, high) = heights.iter().fold((f32::MAX, f32::MIN), |(low, high), h| {
-            (low.min(*h), high.max(*h))
-        });
+        let (low, high) = heights
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), h| (lo.min(*h), hi.max(*h)));
         assert!(high - low > 0.12, "heights span only {}", high - low);
-        let dyes: std::collections::BTreeSet<String> = (0..40)
-            .map(|seed| {
-                format!(
-                    "{:?}",
-                    Person::cast(seed, Role::Farmer).wardrobe.primary_dye
-                )
-            })
-            .collect();
-        assert!(dyes.len() >= 6, "only {} dyes in forty farmers", dyes.len());
+        assert!(
+            dyes.len() >= 6,
+            "only {} dyes in eighty workers",
+            dyes.len()
+        );
     }
 }

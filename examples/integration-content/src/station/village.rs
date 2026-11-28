@@ -18,16 +18,13 @@ use anyhow::{Context, Result, bail, ensure};
 use ashlar::furnish::{FurnishRoom, RoomKind};
 use ashlar::glam::{DVec2, DVec3};
 use ashlar_people_life::{
-    Activity::{
-        self, Adjust, Chat, Cook, Dine, Guard, Housework, Inspect, Mend, Operate, Read, Rest,
-        Sleep, Tend, Watch,
-    },
-    Place, Resident, Routine, Spot, Task, Tool, Village,
+    ActivityId, Place, Resident, Routine, Spot, Task, Tool, Village,
     Where::{Anywhere, Work},
 };
 use ashlar_showcase::scifi::station::{bridge, engineering, galley};
 
 use super::Section;
+use crate::cast_tables::station_activities;
 
 /// The village's file, under the game's assets.
 pub const VILLAGE_FILE: &str = "station/people/station.village.ron";
@@ -63,12 +60,12 @@ const OFF_LIMITS: [&str; 3] = ["collar", "airlock", "head"];
 /// stand against a wall, how far its face is from where it was placed.
 struct Fitting {
     id: &'static str,
-    doing: &'static [Activity],
+    doing: &'static [&'static str],
     depth: f64,
     stand: f64,
 }
 
-const fn fitting(id: &'static str, doing: &'static [Activity], depth: f64) -> Fitting {
+const fn fitting(id: &'static str, doing: &'static [&'static str], depth: f64) -> Fitting {
     Fitting {
         id,
         doing,
@@ -79,7 +76,7 @@ const fn fitting(id: &'static str, doing: &'static [Activity], depth: f64) -> Fi
 
 /// A fitting whose spot has a tool laid before it: stood at further off, so the hands come
 /// down for the tool on open deck and not under the fitting.
-const fn with_tool(id: &'static str, doing: &'static [Activity], depth: f64) -> Fitting {
+const fn with_tool(id: &'static str, doing: &'static [&'static str], depth: f64) -> Fitting {
     Fitting {
         id,
         doing,
@@ -105,43 +102,47 @@ fn fittings(place: &str) -> Vec<Fitting> {
         "the bridge" => vec![
             // The two consoles either side of the helm face its seats, and are worked from
             // them; these three are worked standing.
-            fitting("console-bridge-1", &[Operate], CONSOLE),
-            fitting("console-bridge-4", &[Operate], CONSOLE),
-            fitting("console-bridge-5", &[Operate], CONSOLE),
+            fitting("console-bridge-1", &["operate"], CONSOLE),
+            fitting("console-bridge-4", &["operate"], CONSOLE),
+            fitting("console-bridge-5", &["operate"], CONSOLE),
         ],
         "the galley" => vec![
-            fitting("counter-galley-1", &[Cook], galley::COUNTER[1]),
-            fitting("oven-galley-1", &[Cook], galley::OVEN[2]),
-            fitting("counter-galley-2", &[Cook], galley::COUNTER[1]),
+            fitting("counter-galley-1", &["cook"], galley::COUNTER[1]),
+            fitting("oven-galley-1", &["cook"], galley::OVEN[2]),
+            fitting("counter-galley-2", &["cook"], galley::COUNTER[1]),
         ],
         // Looked over shelf by shelf, up to the top one, with nothing in hand: a tool laid
         // here would be the hab's twenty-sixth loose file, one more than its share.
         "the stores" => vec![
-            fitting("stores/rack-1", &[Inspect], RACK),
-            fitting("stores/rack-2", &[Inspect], RACK),
-            fitting("stores/rack-3", &[Inspect], RACK),
+            fitting("stores/rack-1", &["inspect"], RACK),
+            fitting("stores/rack-2", &["inspect"], RACK),
+            fitting("stores/rack-3", &["inspect"], RACK),
         ],
         "engineering" => vec![
-            fitting("console-engineering-1", &[Adjust], CONSOLE),
-            with_tool("engineering/generator-1", &[Mend], GENERATOR),
-            fitting("engineering/generator-2", &[Mend, Adjust], GENERATOR),
-            fitting("manifold-1", &[Adjust], 0.45),
-            fitting("bench-engineering", &[Adjust, Mend], engineering::BENCH[0]),
+            fitting("console-engineering-1", &["adjust"], CONSOLE),
+            with_tool("engineering/generator-1", &["mend"], GENERATOR),
+            fitting("engineering/generator-2", &["mend", "adjust"], GENERATOR),
+            fitting("manifold-1", &["adjust"], 0.45),
+            fitting(
+                "bench-engineering",
+                &["adjust", "mend"],
+                engineering::BENCH[0],
+            ),
         ],
         // The racks behind the pallet bay are reached over it, and crates stand before the
         // one at the airlock's end; only the east rack is stood at. The bay is looked over
         // from its north side.
         "the dock" => vec![
-            with_tool("pallet-dock-1", &[Inspect], PALLET_HALF),
-            with_tool("dock/rack-1", &[Read], RACK),
-            fitting("console-dock-1", &[Operate], CONSOLE),
+            with_tool("pallet-dock-1", &["inspect"], PALLET_HALF),
+            with_tool("dock/rack-1", &["read"], RACK),
+            fitting("console-dock-1", &["operate"], CONSOLE),
         ],
-        "the corridor" => vec![fitting("corridor/panel", &[Adjust], 0.19)],
+        "the corridor" => vec![fitting("corridor/panel", &["adjust"], 0.19)],
         // The seed benches along the north wall, where the samples are potted on; the racks'
         // aisles are too narrow to lay a tray down in.
         "hydroponics" => vec![
-            with_tool("bench-hydro-2", &[Tend], SEED_BENCH),
-            fitting("bench-hydro-3", &[Tend], SEED_BENCH),
+            with_tool("bench-hydro-2", &["tend"], SEED_BENCH),
+            fitting("bench-hydro-3", &["tend"], SEED_BENCH),
         ],
         _ => Vec::new(),
     }
@@ -274,9 +275,11 @@ fn placed(sections: &[Section], id: &str) -> Result<(DVec2, DVec2)> {
 
 /// A spot in front of a fitting: `depth` out from where it stands and `STAND_OFF` more,
 /// facing it.
-fn before(at: DVec2, face: DVec2, depth: f64, stand: f64, doing: &[Activity]) -> Spot {
+fn before(at: DVec2, face: DVec2, depth: f64, stand: f64, doing: &[&str]) -> Spot {
     let feet = at + face * (depth + stand);
     Spot::new(flat(feet), flat(-face), doing)
+        .at_height(0.0)
+        .on_storey(0)
 }
 
 #[allow(
@@ -414,11 +417,11 @@ pub fn places(
         places.push(Place {
             name: format!("cabin {}", ["one", "two"][number - 1]),
             node,
-            spots: vec![Spot::new(
-                flat(stand),
-                flat(-face),
-                &[Sleep, Housework, Rest],
-            )],
+            spots: vec![
+                Spot::new(flat(stand), flat(-face), &["sleep", "housework", "rest"])
+                    .at_height(0.0)
+                    .on_storey(0),
+            ],
             tools: Vec::new(),
         });
     }
@@ -464,17 +467,22 @@ pub fn places(
         Spot::new(
             flat(chart - DVec2::new(bridge::CHART[0] * 0.5 + STAND_OFF - 0.05, 0.0)),
             [1.0, 0.0],
-            &[Guard],
+            &["guard"],
         )
-        .by(west),
+        .by(west)
+        .at_height(0.0)
+        .on_storey(0),
     );
     // The north viewport is in the north wall; one looks out of it from a stride in.
     let (north, _) = placed(sections, "viewport-bridge-view-north")?;
     let look = north - DVec2::new(0.0, 0.75);
     let near = ways.nearest(look, &round);
-    the_bridge
-        .spots
-        .push(Spot::new(flat(look), [0.0, 1.0], &[Watch]).by(near));
+    the_bridge.spots.push(
+        Spot::new(flat(look), [0.0, 1.0], &["watch"])
+            .by(near)
+            .at_height(0.0)
+            .on_storey(0),
+    );
     places.push(the_bridge);
 
     // The mess: the crew stand at the north ends of its two tables at a meal, and talk by
@@ -490,21 +498,25 @@ pub fn places(
         let end = at + DVec2::new(0.0, 0.8 + 0.35);
         for side in [-1.0, 0.0, 1.0] {
             let feet = end + DVec2::new(side * 0.5, 0.25 * (1.0 - side * side));
-            mess.push(Spot::new(
-                flat(feet),
-                flat(DVec2::new(-side * 0.3, -1.0)),
-                &[Dine],
-            ));
+            mess.push(
+                Spot::new(flat(feet), flat(DVec2::new(-side * 0.3, -1.0)), &["dine"])
+                    .at_height(0.0)
+                    .on_storey(0),
+            );
         }
     }
     let (screen, face) = placed(sections, "screen-mess-1")?;
     let talk = screen + face * 1.6;
     for (dx, dz) in [(0.0, 0.0), (0.7, 0.55), (0.7, -0.55)] {
-        mess.push(Spot::new(
-            flat(talk + DVec2::new(dx, dz)),
-            flat(DVec2::new(-dx, -dz).normalize_or(-face)),
-            &[Chat, Rest],
-        ));
+        mess.push(
+            Spot::new(
+                flat(talk + DVec2::new(dx, dz)),
+                flat(DVec2::new(-dx, -dz).normalize_or(-face)),
+                &["chat", "rest"],
+            )
+            .at_height(0.0)
+            .on_storey(0),
+        );
     }
     places.push(Place {
         name: "the mess".to_owned(),
@@ -558,7 +570,14 @@ pub fn places(
         for (bay, face) in [(-0.6, s_face), (0.65, n_face)] {
             let feet = DVec2::new(s_at.x + bay, aisle);
             hydro.push(
-                Spot::new(flat(feet), flat(DVec2::new(0.0, -face.y.signum())), &[Tend]).by(end),
+                Spot::new(
+                    flat(feet),
+                    flat(DVec2::new(0.0, -face.y.signum())),
+                    &["tend"],
+                )
+                .by(end)
+                .at_height(0.0)
+                .on_storey(0),
             );
         }
     }
@@ -592,7 +611,12 @@ pub fn places(
         // The scanner is laid at the first, which is stood at further from the rail.
         let stand = if k == 1 { TOOL_STAND_OFF } else { 0.45 };
         let feet = reactor + out * (engineering::RING + stand);
-        gallery.push(Spot::new(flat(feet), flat(-out), &[Inspect]).by(ring[usize::from(k)]));
+        gallery.push(
+            Spot::new(flat(feet), flat(-out), &["inspect"])
+                .by(ring[usize::from(k)])
+                .at_height(0.0)
+                .on_storey(0),
+        );
     }
     places.push(Place {
         name: "the reactor".to_owned(),
@@ -615,8 +639,12 @@ pub fn places(
     // The viewport is in the north wall; one looks out of it from a stride in.
     let (view, _) = placed(sections, "viewport-dock-view")?;
     let look = view - DVec2::new(0.0, 0.8);
-    dock.spots
-        .push(Spot::new(flat(look), [0.0, 1.0], &[Watch]).by(middle));
+    dock.spots.push(
+        Spot::new(flat(look), [0.0, 1.0], &["watch"])
+            .by(middle)
+            .at_height(0.0)
+            .on_storey(0),
+    );
     places.push(dock);
 
     Ok((ways.nodes, ways.links, ways.narrows, places))
@@ -703,7 +731,7 @@ const DINNER: [f32; 2] = [18.75, 19.25];
 const MEAL: [f32; 2] = [35.0, 50.0];
 
 fn meal(hours: [f32; 2]) -> Task {
-    Task::new(Dine, Anywhere, hours, MEAL).must()
+    Task::new("dine", Anywhere, hours, MEAL).must()
 }
 
 /// The officer of the day watch: on the bridge from six to the evening, at the chart table
@@ -713,13 +741,13 @@ fn day_watch() -> Routine {
         wake: 5.25,
         bed: 22.0,
         tasks: vec![
-            Task::new(Dine, Anywhere, [5.5, 5.75], [25.0, 30.0]).must(),
-            Task::new(Guard, Work, [5.75, 18.5], [90.0, 180.0]).weight(10.0),
-            Task::new(Operate, Work, [5.75, 18.5], [40.0, 80.0]).weight(5.0),
+            Task::new("dine", Anywhere, [5.5, 5.75], [25.0, 30.0]).must(),
+            Task::new("guard", Work, [5.75, 18.5], [90.0, 180.0]).weight(10.0),
+            Task::new("operate", Work, [5.75, 18.5], [40.0, 80.0]).weight(5.0),
             meal(OFFICERS_LUNCH),
             meal(DINNER),
-            Task::new(Chat, Anywhere, [19.5, 21.5], [40.0, 90.0]).weight(4.0),
-            Task::new(Watch, Anywhere, [19.5, 21.5], [20.0, 40.0]).weight(2.0),
+            Task::new("chat", Anywhere, [19.5, 21.5], [40.0, 90.0]).weight(4.0),
+            Task::new("watch", Anywhere, [19.5, 21.5], [20.0, 40.0]).weight(2.0),
         ],
     }
 }
@@ -731,11 +759,11 @@ fn night_watch() -> Routine {
         wake: 16.5,
         bed: 7.75,
         tasks: vec![
-            Task::new(Dine, Anywhere, [17.0, 17.25], [25.0, 30.0]).must(),
-            Task::new(Guard, Work, [17.75, 6.75], [90.0, 180.0]).weight(10.0),
-            Task::new(Operate, Work, [17.75, 6.75], [40.0, 80.0]).weight(5.0),
-            Task::new(Dine, Anywhere, [0.25, 0.5], MEAL).must(),
-            Task::new(Dine, Anywhere, [6.75, 7.0], [25.0, 35.0]).must(),
+            Task::new("dine", Anywhere, [17.0, 17.25], [25.0, 30.0]).must(),
+            Task::new("guard", Work, [17.75, 6.75], [90.0, 180.0]).weight(10.0),
+            Task::new("operate", Work, [17.75, 6.75], [40.0, 80.0]).weight(5.0),
+            Task::new("dine", Anywhere, [0.25, 0.5], MEAL).must(),
+            Task::new("dine", Anywhere, [6.75, 7.0], [25.0, 35.0]).must(),
         ],
     }
 }
@@ -748,13 +776,13 @@ fn engineer() -> Routine {
         bed: 22.0,
         tasks: vec![
             meal(BREAKFAST),
-            Task::new(Mend, Work, [6.5, 17.5], [60.0, 120.0]).weight(5.0),
-            Task::new(Adjust, Work, [6.5, 17.5], [40.0, 90.0]).weight(4.0),
-            Task::new(Inspect, Work, [6.5, 17.5], [30.0, 60.0]).weight(3.0),
-            Task::new(Operate, Work, [11.5, 11.75], [130.0, 150.0]).must(),
-            Task::new(Dine, Anywhere, [14.0, 14.5], MEAL).must(),
+            Task::new("mend", Work, [6.5, 17.5], [60.0, 120.0]).weight(5.0),
+            Task::new("adjust", Work, [6.5, 17.5], [40.0, 90.0]).weight(4.0),
+            Task::new("inspect", Work, [6.5, 17.5], [30.0, 60.0]).weight(3.0),
+            Task::new("operate", Work, [11.5, 11.75], [130.0, 150.0]).must(),
+            Task::new("dine", Anywhere, [14.0, 14.5], MEAL).must(),
             meal(DINNER),
-            Task::new(Chat, Anywhere, [19.5, 21.5], [40.0, 90.0]).weight(4.0),
+            Task::new("chat", Anywhere, [19.5, 21.5], [40.0, 90.0]).weight(4.0),
         ],
     }
 }
@@ -766,13 +794,13 @@ fn reactor_night() -> Routine {
         wake: 16.75,
         bed: 8.75,
         tasks: vec![
-            Task::new(Dine, Anywhere, [17.0, 17.25], [25.0, 30.0]).must(),
-            Task::new(Inspect, Work, [17.75, 7.5], [40.0, 90.0]).weight(5.0),
-            Task::new(Adjust, Work, [17.75, 7.5], [40.0, 80.0]).weight(4.0),
-            Task::new(Mend, Work, [17.75, 7.5], [40.0, 80.0]).weight(2.0),
-            Task::new(Operate, Work, [0.0, 0.25], [80.0, 95.0]).must(),
-            Task::new(Dine, Anywhere, [1.75, 2.0], MEAL).must(),
-            Task::new(Dine, Anywhere, [7.5, 7.75], [25.0, 35.0]).must(),
+            Task::new("dine", Anywhere, [17.0, 17.25], [25.0, 30.0]).must(),
+            Task::new("inspect", Work, [17.75, 7.5], [40.0, 90.0]).weight(5.0),
+            Task::new("adjust", Work, [17.75, 7.5], [40.0, 80.0]).weight(4.0),
+            Task::new("mend", Work, [17.75, 7.5], [40.0, 80.0]).weight(2.0),
+            Task::new("operate", Work, [0.0, 0.25], [80.0, 95.0]).must(),
+            Task::new("dine", Anywhere, [1.75, 2.0], MEAL).must(),
+            Task::new("dine", Anywhere, [7.5, 7.75], [25.0, 35.0]).must(),
         ],
     }
 }
@@ -784,12 +812,12 @@ fn botanist() -> Routine {
         bed: 22.25,
         tasks: vec![
             meal(BREAKFAST),
-            Task::new(Tend, Work, [7.0, 17.75], [60.0, 150.0]).weight(8.0),
-            Task::new(Inspect, Work, [8.0, 17.0], [20.0, 40.0]).weight(1.0),
+            Task::new("tend", Work, [7.0, 17.75], [60.0, 150.0]).weight(8.0),
+            Task::new("inspect", Work, [8.0, 17.0], [20.0, 40.0]).weight(1.0),
             meal(LUNCH),
             meal(DINNER),
-            Task::new(Chat, Anywhere, [19.5, 21.75], [40.0, 90.0]).weight(4.0),
-            Task::new(Watch, Anywhere, [19.5, 21.75], [20.0, 40.0]).weight(2.0),
+            Task::new("chat", Anywhere, [19.5, 21.75], [40.0, 90.0]).weight(4.0),
+            Task::new("watch", Anywhere, [19.5, 21.75], [20.0, 40.0]).weight(2.0),
         ],
     }
 }
@@ -802,13 +830,13 @@ fn medic() -> Routine {
         bed: 22.5,
         tasks: vec![
             meal(BREAKFAST),
-            Task::new(Inspect, Work, [7.5, 17.5], [40.0, 80.0]).weight(4.0),
-            Task::new(Read, Work, [7.5, 17.5], [30.0, 60.0]).weight(3.0),
-            Task::new(Tend, Work, [9.0, 16.0], [40.0, 80.0]).weight(1.5),
+            Task::new("inspect", Work, [7.5, 17.5], [40.0, 80.0]).weight(4.0),
+            Task::new("read", Work, [7.5, 17.5], [30.0, 60.0]).weight(3.0),
+            Task::new("tend", Work, [9.0, 16.0], [40.0, 80.0]).weight(1.5),
             meal(LUNCH),
             meal(DINNER),
-            Task::new(Chat, Anywhere, [19.5, 22.0], [40.0, 90.0]).weight(4.0),
-            Task::new(Watch, Anywhere, [19.5, 22.0], [20.0, 40.0]).weight(2.0),
+            Task::new("chat", Anywhere, [19.5, 22.0], [40.0, 90.0]).weight(4.0),
+            Task::new("watch", Anywhere, [19.5, 22.0], [20.0, 40.0]).weight(2.0),
         ],
     }
 }
@@ -819,15 +847,15 @@ fn cook() -> Routine {
         wake: 4.5,
         bed: 21.5,
         tasks: vec![
-            Task::new(Cook, Work, [4.75, 5.0], [55.0, 65.0]).must(),
-            Task::new(Dine, Anywhere, [6.5, 6.75], MEAL).must(),
-            Task::new(Read, Work, [7.5, 10.0], [30.0, 60.0]).weight(3.0),
-            Task::new(Inspect, Work, [7.5, 10.0], [30.0, 60.0]).weight(2.0),
-            Task::new(Cook, Work, [10.75, 11.0], [70.0, 85.0]).must(),
-            Task::new(Dine, Anywhere, [13.0, 13.25], MEAL).must(),
-            Task::new(Cook, Work, [16.75, 17.0], [80.0, 95.0]).must(),
-            Task::new(Dine, Anywhere, [19.25, 19.5], MEAL).must(),
-            Task::new(Chat, Anywhere, [19.75, 21.25], [30.0, 60.0]).weight(3.0),
+            Task::new("cook", Work, [4.75, 5.0], [55.0, 65.0]).must(),
+            Task::new("dine", Anywhere, [6.5, 6.75], MEAL).must(),
+            Task::new("read", Work, [7.5, 10.0], [30.0, 60.0]).weight(3.0),
+            Task::new("inspect", Work, [7.5, 10.0], [30.0, 60.0]).weight(2.0),
+            Task::new("cook", Work, [10.75, 11.0], [70.0, 85.0]).must(),
+            Task::new("dine", Anywhere, [13.0, 13.25], MEAL).must(),
+            Task::new("cook", Work, [16.75, 17.0], [80.0, 95.0]).must(),
+            Task::new("dine", Anywhere, [19.25, 19.5], MEAL).must(),
+            Task::new("chat", Anywhere, [19.75, 21.25], [30.0, 60.0]).weight(3.0),
         ],
     }
 }
@@ -839,13 +867,13 @@ fn dock_hand() -> Routine {
         bed: 22.0,
         tasks: vec![
             meal(BREAKFAST),
-            Task::new(Inspect, Work, [7.0, 17.5], [40.0, 90.0]).weight(4.0),
-            Task::new(Read, Work, [7.0, 17.5], [30.0, 60.0]).weight(3.0),
-            Task::new(Operate, Work, [7.0, 17.5], [30.0, 60.0]).weight(2.0),
+            Task::new("inspect", Work, [7.0, 17.5], [40.0, 90.0]).weight(4.0),
+            Task::new("read", Work, [7.0, 17.5], [30.0, 60.0]).weight(3.0),
+            Task::new("operate", Work, [7.0, 17.5], [30.0, 60.0]).weight(2.0),
             meal(LUNCH),
             meal(DINNER),
-            Task::new(Chat, Anywhere, [19.5, 21.5], [40.0, 90.0]).weight(4.0),
-            Task::new(Watch, Anywhere, [19.5, 21.5], [20.0, 40.0]).weight(2.0),
+            Task::new("chat", Anywhere, [19.5, 21.5], [40.0, 90.0]).weight(4.0),
+            Task::new("watch", Anywhere, [19.5, 21.5], [20.0, 40.0]).weight(2.0),
         ],
     }
 }
@@ -890,14 +918,19 @@ pub fn village(
             stopping: None,
         });
     }
+    let node_count = nodes.len();
     Ok(Village {
         seconds_per_hour: SECONDS_PER_HOUR,
         nodes,
+        node_heights: vec![0.0; node_count],
+        node_storeys: vec![Some(0); node_count],
         ways,
         narrows,
         places,
         residents,
         keep_right: Some(KEEP_RIGHT),
+        activities: station_activities(),
+        indoor_activity: Some(ActivityId::from("housework")),
     })
 }
 
@@ -913,7 +946,7 @@ pub struct Laid {
     /// The place's name.
     pub place: &'static str,
     /// The work it is for.
-    pub doing: Activity,
+    pub doing: &'static str,
     /// What the kit's `scifi:hand-tool` is asked for.
     pub tool: &'static str,
     /// The id the station places it by, which the game finds it by.
@@ -924,31 +957,31 @@ pub struct Laid {
 pub const TOOLS: [Laid; 5] = [
     Laid {
         place: "engineering",
-        doing: Mend,
+        doing: "mend",
         tool: "torque-driver",
         id: "tool-engineering-driver",
     },
     Laid {
         place: "the reactor",
-        doing: Inspect,
+        doing: "inspect",
         tool: "scanner",
         id: "tool-reactor-scanner",
     },
     Laid {
         place: "hydroponics",
-        doing: Tend,
+        doing: "tend",
         tool: "sample-tray",
         id: "tool-hydro-tray",
     },
     Laid {
         place: "the dock",
-        doing: Inspect,
+        doing: "inspect",
         tool: "scanner",
         id: "tool-dock-scanner",
     },
     Laid {
         place: "the dock",
-        doing: Read,
+        doing: "read",
         tool: "datapad",
         id: "tool-dock-pad",
     },
@@ -969,11 +1002,11 @@ pub fn grip_of(tool: &str) -> ([f32; 3], bool) {
 /// The take each tool's work is done in, which says which hand works furthest from the
 /// chest.
 #[must_use]
-pub const fn work_take(doing: Activity) -> &'static str {
+pub fn work_take(doing: &str) -> &'static str {
     match doing {
-        Mend => "crouch-panel",
-        Inspect => "inspect-up",
-        Tend => "tend-rack",
+        "mend" => "crouch-panel",
+        "inspect" => "inspect-up",
+        "tend" => "tend-rack",
         _ => "read-pad",
     }
 }
@@ -993,16 +1026,17 @@ pub fn tool_spots(places: &mut [Place]) -> Result<Vec<(usize, u16)>> {
         let spot = places[index]
             .spots
             .iter()
-            .position(|s| s.doing.contains(&laid.doing))
+            .position(|s| s.doing.iter().any(|a| a.is(laid.doing)))
             .with_context(|| format!("{} has nowhere to {:?}", laid.place, laid.doing))?;
         let spot = u16::try_from(spot)?;
         let (grip, both_hands) = grip_of(laid.tool);
         places[index].tools.push(Tool {
-            doing: laid.doing,
+            doing: ActivityId::from(laid.doing),
             thing: laid.id.to_owned(),
             spot: Some(spot),
             grip,
             both_hands,
+            socket: None,
         });
         out.push((index, spot));
     }

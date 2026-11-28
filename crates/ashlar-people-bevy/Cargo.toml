@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Live interactive studio preview spawning & real-time XPBD cloth simulation.
+# Off by default so games linking `ashlar-people-bevy` never pull skin/wardrobe/material generators.
+preview = ["dep:ashlar-people-skin", "dep:ashlar-people-wardrobe", "dep:ashlar-material"]
+
 [dependencies]
 bevy = { workspace = true, features = [
     "bevy_asset",
@@ -17,13 +23,22 @@ bevy = { workspace = true, features = [
     "bevy_color",
     "bevy_core_pipeline",
     "bevy_log",
+    "ktx2",
+    "zstd_rust",
 ] }
+ashlar-bevy.workspace = true
 ashlar-people.workspace = true
 ashlar-people-anim.workspace = true
+ashlar-material = { workspace = true, optional = true }
+ashlar-people-skin = { workspace = true, optional = true }
+ashlar-people-wardrobe = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
 ashlar-people = { workspace = true, features = ["encode"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["noop"] }
+naga = { workspace = true, features = ["wgsl-out"] }
+bevy = { workspace = true, features = ["default"] }
 
 [lints]
 workspace = true

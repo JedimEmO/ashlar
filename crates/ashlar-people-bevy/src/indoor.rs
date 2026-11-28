@@ -1,16 +1,16 @@
-//! The light that has gone round a room, on the people in it.
+//! Unified room bounce lighting for people, driven directly by `ashlar-bevy`'s
+//! [`AshlarInteriorLight`].
 //!
-//! A game that lights its rooms with a bounce on its walls, as `ashlar-bevy`'s
-//! `AshlarInteriorLight` does, leaves the people in those rooms with only the light of
-//! their fixtures, and they draw darker than the walls beside them. [`PeopleIndoorLight`]
-//! is the same light for people. While it is there every person's material is given it,
-//! and their plain parts, a buckle, a boot, and their merged meshes further off, are drawn
-//! in an [`IndoorMaterial`] twin of their standard one so they can have it too. Without it
-//! nothing is touched, and people draw as they always did.
+//! Reacts only when [`AshlarInteriorLight`] changes or a new material arrives
+//! (`AssetEvent::Added`), eliminating per-frame full-store material scans, and stores
+//! [`IndoorMaterial`] twins via [`Weak<StrongHandle>`] so unloaded materials are freed.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
+use ashlar_bevy::prelude::AshlarInteriorLight;
 use bevy::{
+    asset::StrongHandle,
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
 };
@@ -20,47 +20,61 @@ use crate::{
     dress::PersonPart,
 };
 
-/// The light that has gone round the room people stand in: linear RGB, cd/m², on their
-/// diffuse albedo under its occlusion, as the walls round them receive it. A game inserts
-/// it where its people stand indoors and keeps it as its rooms' light; zero adds nothing.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
-pub struct PeopleIndoorLight {
-    /// The light, linear RGB, cd/m².
-    pub bounce: [f32; 3],
-}
-
-impl PeopleIndoorLight {
-    fn uniform(self) -> Vec4 {
-        let [r, g, b] = self.bounce.map(|lane| lane.max(0.0));
-        Vec4::new(r, g, b, 0.0)
-    }
-}
-
-/// A material extension that carries the room's light.
+/// A material extension that carries the room's bounce light inside its packed UBO.
 trait Indoor: MaterialExtension {
     fn indoor(&mut self) -> &mut Vec4;
     fn indoor_now(&self) -> Vec4;
 }
 
-macro_rules! indoor {
-    ($($extension:ty),*) => {$(
-        impl Indoor for $extension {
-            fn indoor(&mut self) -> &mut Vec4 {
-                &mut self.indoor
-            }
-            fn indoor_now(&self) -> Vec4 {
-                self.indoor
-            }
-        }
-    )*};
+impl Indoor for SkinExtension {
+    fn indoor(&mut self) -> &mut Vec4 {
+        &mut self.uniform.indoor
+    }
+    fn indoor_now(&self) -> Vec4 {
+        self.uniform.indoor
+    }
 }
-indoor!(
-    SkinExtension,
-    HairExtension,
-    EyeExtension,
-    ClothExtension,
-    IndoorExtension
-);
+
+impl Indoor for HairExtension {
+    fn indoor(&mut self) -> &mut Vec4 {
+        &mut self.uniform.indoor
+    }
+    fn indoor_now(&self) -> Vec4 {
+        self.uniform.indoor
+    }
+}
+
+impl Indoor for EyeExtension {
+    fn indoor(&mut self) -> &mut Vec4 {
+        &mut self.uniform.indoor
+    }
+    fn indoor_now(&self) -> Vec4 {
+        self.uniform.indoor
+    }
+}
+
+impl Indoor for ClothExtension {
+    fn indoor(&mut self) -> &mut Vec4 {
+        &mut self.uniform.indoor
+    }
+    fn indoor_now(&self) -> Vec4 {
+        self.uniform.indoor
+    }
+}
+
+impl Indoor for IndoorExtension {
+    fn indoor(&mut self) -> &mut Vec4 {
+        &mut self.uniform.indoor
+    }
+    fn indoor_now(&self) -> Vec4 {
+        self.uniform.indoor
+    }
+}
+
+fn bounce_uniform(light: &AshlarInteriorLight) -> Vec4 {
+    let [r, g, b] = light.bounce.map(|lane| lane.max(0.0));
+    Vec4::new(r, g, b, 0.0)
+}
 
 pub(crate) struct IndoorPlugin;
 
@@ -77,36 +91,65 @@ impl Plugin for IndoorPlugin {
                 write::<IndoorExtension>,
             )
                 .chain()
-                .run_if(resource_exists::<PeopleIndoorLight>),
+                .run_if(resource_exists::<AshlarInteriorLight>),
         );
     }
 }
 
-/// Writes the light into every material of one kind whose value differs. Only those are
-/// touched, since a touched material is prepared again on the GPU.
+/// Writes [`AshlarInteriorLight`] into materials of type `E` ONLY when the resource
+/// changed or a brand-new material asset was added (`AssetEvent::Added`).
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
 fn write<E: Indoor>(
-    light: Res<PeopleIndoorLight>,
+    light: Res<AshlarInteriorLight>,
+    mut events: MessageReader<AssetEvent<ExtendedMaterial<StandardMaterial, E>>>,
     mut materials: ResMut<Assets<ExtendedMaterial<StandardMaterial, E>>>,
 ) {
-    let wanted = light.uniform();
-    let behind: Vec<_> = materials
-        .iter()
-        .filter(|(_, material)| material.extension.indoor_now() != wanted)
-        .map(|(id, _)| id)
-        .collect();
-    for id in behind {
-        if let Some(mut material) = materials.get_mut(id) {
+    let wanted = bounce_uniform(&light);
+    if light.is_changed() {
+        events.clear();
+        let behind: Vec<_> = materials
+            .iter()
+            .filter(|(_, material)| material.extension.indoor_now() != wanted)
+            .map(|(id, _)| id)
+            .collect();
+        for id in behind {
+            if let Some(mut material) = materials.get_mut(id) {
+                *material.extension.indoor() = wanted;
+            }
+        }
+        return;
+    }
+    for event in events.read() {
+        if let AssetEvent::Added { id } = event
+            && let Some(material) = materials.get(*id)
+            && material.extension.indoor_now() != wanted
+            && let Some(mut material) = materials.get_mut(*id)
+        {
             *material.extension.indoor() = wanted;
         }
     }
 }
 
-/// The [`IndoorMaterial`] made for each standard material of a person's.
+/// Weak-handle cache of [`IndoorMaterial`] twins created for plain `StandardMaterial` parts,
+/// so despawned garments/people release GPU materials instead of leaking forever.
 #[derive(Resource, Default)]
-struct Twins(HashMap<AssetId<StandardMaterial>, Handle<IndoorMaterial>>);
+struct Twins(HashMap<AssetId<StandardMaterial>, Weak<StrongHandle>>);
+
+impl Twins {
+    fn get(&self, id: AssetId<StandardMaterial>) -> Option<Handle<IndoorMaterial>> {
+        self.0.get(&id).and_then(Weak::upgrade).map(Handle::Strong)
+    }
+
+    fn insert(&mut self, id: AssetId<StandardMaterial>, handle: &Handle<IndoorMaterial>) {
+        self.0.retain(|_, weak| weak.strong_count() > 0);
+        if let Handle::Strong(strong) = handle {
+            self.0.insert(id, Arc::downgrade(strong));
+        }
+    }
+}
 
 /// Draws each plain part of a person, and each of their merged meshes, in an
-/// [`IndoorMaterial`] twin of its standard material.
+/// [`IndoorMaterial`] twin of its standard material when [`AshlarInteriorLight`] is active.
 #[allow(
     clippy::needless_pass_by_value,
     clippy::type_complexity,
@@ -114,6 +157,7 @@ struct Twins(HashMap<AssetId<StandardMaterial>, Handle<IndoorMaterial>>);
 )]
 fn twin_plain_parts(
     mut commands: Commands,
+    light: Res<AshlarInteriorLight>,
     parts: Query<
         (
             Entity,
@@ -127,6 +171,7 @@ fn twin_plain_parts(
     mut indoor: ResMut<Assets<IndoorMaterial>>,
     mut twins: ResMut<Twins>,
 ) {
+    let wanted = bounce_uniform(&light);
     for (entity, material, name, part) in &parts {
         let merged = name.is_some_and(|name| name.as_str().starts_with("far:"));
         if !part && !merged {
@@ -135,19 +180,21 @@ fn twin_plain_parts(
         let Some(base) = standard.get(&material.0) else {
             continue;
         };
-        let twin = twins
-            .0
-            .entry(material.0.id())
-            .or_insert_with(|| {
-                indoor.add(ExtendedMaterial {
-                    base: base.clone(),
-                    extension: IndoorExtension::default(),
-                })
-            })
-            .clone();
+        let twin = if let Some(existing) = twins.get(material.0.id()) {
+            existing
+        } else {
+            let mut ext = IndoorExtension::default();
+            ext.uniform.indoor = wanted;
+            let handle = indoor.add(ExtendedMaterial {
+                base: base.clone(),
+                extension: ext,
+            });
+            twins.insert(material.0.id(), &handle);
+            handle
+        };
         commands
             .entity(entity)
-            .remove::<MeshMaterial3d<StandardMaterial>>()
-            .insert(MeshMaterial3d(twin));
+            .try_remove::<MeshMaterial3d<StandardMaterial>>()
+            .try_insert(MeshMaterial3d(twin));
     }
 }

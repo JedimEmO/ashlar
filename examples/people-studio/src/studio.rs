@@ -16,7 +16,7 @@ use bevy::{
     ui::IsDefaultUiCamera,
 };
 
-use ashlar_people_bake::{STUDIO_FILL_DIRECTION, STUDIO_KEY_DIRECTION, STUDIO_RIM_DIRECTION};
+use ashlar_people_bevy::{STUDIO_FILL_DIRECTION, STUDIO_KEY_DIRECTION, STUDIO_RIM_DIRECTION};
 
 use crate::OrbitCamera;
 

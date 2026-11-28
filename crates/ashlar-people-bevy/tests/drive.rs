@@ -81,7 +81,7 @@ fn clips() -> PersonClips {
     for (name, speed) in [("walk", STRIDE), ("idle", 0.0)] {
         set.insert(Clip::new(name, vec![pose.clone(); 8], speed, true).expect("it has poses"));
     }
-    PersonClips(set)
+    PersonClips::from_set(&set)
 }
 
 fn app() -> (App, Entity) {

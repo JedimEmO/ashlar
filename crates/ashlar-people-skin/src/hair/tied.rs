@@ -39,10 +39,16 @@ impl HairGroomBuilder {
                         * self.clip_scale
                         * drop.powf(1.28);
                     p.z += 0.008 * size * drop * az.cos();
-                    let (p, _) = self
+                    let raw_p = p;
+                    let (p, projected_n) = self
                         .hull
-                        .project_outside(p, 0.0025 * size * self.clip_scale);
-                    spine.push((p, normal));
+                        .project_outside(raw_p, 0.0025 * size * self.clip_scale);
+                    let final_n = if p.distance_squared(raw_p) > 1e-10 {
+                        projected_n
+                    } else {
+                        normal
+                    };
+                    spine.push((p, final_n));
                 }
                 self.ribbon(&spine, (0.016 + 0.003 * noise) * size, u32::from(layer > 0));
             }
@@ -173,10 +179,14 @@ impl HairGroomBuilder {
                         .normalize_or(Vec3::X);
                     (axis + normal * radius, normal)
                 };
-                let (safe, _) = self
-                    .hull
-                    .project_outside(tie + offset * volume, 0.0015 * volume);
-                spine.push((safe, normal));
+                let raw_p = tie + offset * volume;
+                let (safe, pushed_n) = self.hull.project_outside(raw_p, 0.0015 * volume);
+                let out_n = if safe.distance_squared(raw_p) > 1e-10 {
+                    pushed_n
+                } else {
+                    normal
+                };
+                spine.push((safe, out_n));
             }
             self.ribbon(
                 &spine,

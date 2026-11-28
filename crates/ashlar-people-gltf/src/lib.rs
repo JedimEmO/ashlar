@@ -219,20 +219,129 @@ impl BinBuilder {
         )
     }
 
-    fn push_u32_indices(&mut self, indices: &[u32]) -> json::Index<json::Accessor> {
-        let mut raw = Vec::with_capacity(indices.len() * 4);
-        for &i in indices {
-            raw.extend_from_slice(&i.to_le_bytes());
+    fn push_indices(
+        &mut self,
+        indices: &[u32],
+        vertex_count: usize,
+    ) -> json::Index<json::Accessor> {
+        if u16::try_from(vertex_count).is_ok() {
+            let mut raw = Vec::with_capacity(indices.len() * 2);
+            for &i in indices {
+                raw.extend_from_slice(&(i as u16).to_le_bytes());
+            }
+            let view = self.push_view(&raw, Some(json::buffer::Target::ElementArrayBuffer));
+            self.push_accessor(
+                view,
+                indices.len(),
+                json::accessor::GenericComponentType(json::accessor::ComponentType::U16),
+                json::accessor::Type::Scalar,
+                None,
+                None,
+            )
+        } else {
+            let mut raw = Vec::with_capacity(indices.len() * 4);
+            for &i in indices {
+                raw.extend_from_slice(&i.to_le_bytes());
+            }
+            let view = self.push_view(&raw, Some(json::buffer::Target::ElementArrayBuffer));
+            self.push_accessor(
+                view,
+                indices.len(),
+                json::accessor::GenericComponentType(json::accessor::ComponentType::U32),
+                json::accessor::Type::Scalar,
+                None,
+                None,
+            )
         }
-        let view = self.push_view(&raw, Some(json::buffer::Target::ElementArrayBuffer));
-        self.push_accessor(
-            view,
-            indices.len(),
-            json::accessor::GenericComponentType(json::accessor::ComponentType::U32),
-            json::accessor::Type::Scalar,
-            None,
-            None,
-        )
+    }
+
+    /// Push a sparse glTF 2.0 Vec3 morph target accessor storing only non-zero
+    /// vertex deltas (`accessor.sparse`), dramatically shrinking `.glb` size.
+    fn push_sparse_vec3_accessor(
+        &mut self,
+        values: &[Vec3],
+        include_bounds: bool,
+    ) -> json::Index<json::Accessor> {
+        let mut nonzero: Vec<(u32, Vec3)> = Vec::new();
+        let mut min_v = Vec3::ZERO;
+        let mut max_v = Vec3::ZERO;
+        for (i, &v) in values.iter().enumerate() {
+            if v.length_squared() > 1e-12 {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                nonzero.push((i as u32, v));
+            }
+        }
+        // Fall back to dense when >40% of vertices move or zero vertices move.
+        if nonzero.is_empty() || nonzero.len() * 5 > values.len() * 2 {
+            return self.push_vec3_accessor(
+                values,
+                Some(json::buffer::Target::ArrayBuffer),
+                include_bounds,
+            );
+        }
+        let use_u16 = u16::try_from(values.len()).is_ok();
+        let mut idx_raw = Vec::with_capacity(nonzero.len() * if use_u16 { 2 } else { 4 });
+        let mut val_raw = Vec::with_capacity(nonzero.len() * 12);
+        for &(vi, v) in &nonzero {
+            if use_u16 {
+                idx_raw.extend_from_slice(&(vi as u16).to_le_bytes());
+            } else {
+                idx_raw.extend_from_slice(&vi.to_le_bytes());
+            }
+            val_raw.extend_from_slice(&v.x.to_le_bytes());
+            val_raw.extend_from_slice(&v.y.to_le_bytes());
+            val_raw.extend_from_slice(&v.z.to_le_bytes());
+        }
+        let idx_view = self.push_view(&idx_raw, None);
+        let val_view = self.push_view(&val_raw, None);
+        let (min, max) = if include_bounds {
+            (
+                Some(json::Value::from(vec![min_v.x, min_v.y, min_v.z])),
+                Some(json::Value::from(vec![max_v.x, max_v.y, max_v.z])),
+            )
+        } else {
+            (None, None)
+        };
+        let acc_idx = self.accessors.len();
+        self.accessors.push(json::Accessor {
+            buffer_view: None,
+            byte_offset: None,
+            count: USize64::from(values.len()),
+            component_type: Valid(json::accessor::GenericComponentType(
+                json::accessor::ComponentType::F32,
+            )),
+            extensions: None,
+            extras: None,
+            type_: Valid(json::accessor::Type::Vec3),
+            min,
+            max,
+            name: None,
+            normalized: false,
+            sparse: Some(json::accessor::sparse::Sparse {
+                count: USize64::from(nonzero.len()),
+                indices: json::accessor::sparse::Indices {
+                    buffer_view: idx_view,
+                    byte_offset: USize64::from(0usize),
+                    component_type: Valid(json::accessor::IndexComponentType(if use_u16 {
+                        json::accessor::ComponentType::U16
+                    } else {
+                        json::accessor::ComponentType::U32
+                    })),
+                    extensions: None,
+                    extras: None,
+                },
+                values: json::accessor::sparse::Values {
+                    buffer_view: val_view,
+                    byte_offset: USize64::from(0usize),
+                    extensions: None,
+                    extras: None,
+                },
+                extensions: None,
+                extras: None,
+            }),
+        });
+        json::Index::new(acc_idx as u32)
     }
 
     fn push_mat4_accessor(&mut self, mats: &[Mat4]) -> json::Index<json::Accessor> {
@@ -349,22 +458,30 @@ pub fn export_glb_with_catalog(
             Ok(tex_idx)
         };
 
+    // Clamp-to-edge sampler for non-tiling character/portrait atlas textures.
+    let mut samplers: Vec<json::texture::Sampler> = vec![json::texture::Sampler {
+        wrap_s: Valid(json::texture::WrappingMode::ClampToEdge),
+        wrap_t: Valid(json::texture::WrappingMode::ClampToEdge),
+        ..Default::default()
+    }];
+    let clamp_sampler = Some(json::Index::new(0));
+
     let skin_tex_ids = if let Some(st) = extras.skin_textures {
         Some((
-            push_png_texture(&st.albedo, None)?,
-            push_png_texture(&st.normal, None)?,
-            push_png_texture(&st.orm, None)?,
+            push_png_texture(&st.albedo, clamp_sampler)?,
+            push_png_texture(&st.normal, clamp_sampler)?,
+            push_png_texture(&st.orm, clamp_sampler)?,
         ))
     } else {
         None
     };
     let eye_tex_id = extras
         .eye_texture
-        .map(|img| push_png_texture(img, None))
+        .map(|img| push_png_texture(img, clamp_sampler))
         .transpose()?;
     let hair_tex_id = extras
         .hair_texture
-        .map(|img| push_png_texture(img, None))
+        .map(|img| push_png_texture(img, clamp_sampler))
         .transpose()?;
 
     // Portrait cards have different alpha layouts from the scalp coverage beneath them.
@@ -381,7 +498,8 @@ pub fn export_glb_with_catalog(
         "hair:beard_cards" => Some("hair:beard_cards"),
         _ => None,
     };
-    let mut portrait_maps = BTreeMap::new();
+    let mut portrait_maps: BTreeMap<&'static str, (TextureIndex, Option<TextureIndex>)> =
+        BTreeMap::new();
     let appearance = &equipped.character.spec.appearance;
     for key in extras
         .extra_skinned_meshes
@@ -389,24 +507,37 @@ pub fn export_glb_with_catalog(
         .filter_map(|mesh| atlas_key(&mesh.material))
     {
         if let std::collections::btree_map::Entry::Vacant(entry) = portrait_maps.entry(key) {
-            let atlas = match key {
+            let (albedo, normal) = match key {
                 "hair:strand_atlas" => {
-                    ashlar_people_skin::generate_hair_card_atlas(appearance, 1024).albedo
+                    let set = ashlar_people_skin::generate_hair_card_atlas(appearance, 1024);
+                    (set.albedo, Some(set.normal))
                 }
                 "hair:beard_cards" => {
-                    ashlar_people_skin::generate_beard_card_atlas(appearance, 1024).albedo
+                    let set = ashlar_people_skin::generate_beard_card_atlas(appearance, 1024);
+                    (set.albedo, Some(set.normal))
                 }
-                "hair:eyebrows" => ashlar_people_skin::generate_eyebrow_texture(appearance, 512),
-                "anatomy:eyelashes" => {
-                    ashlar_people_skin::generate_eyelash_texture(appearance, 512)
+                "hair:eyebrows" => (
+                    ashlar_people_skin::generate_eyebrow_texture(appearance, 512),
+                    None,
+                ),
+                "anatomy:eyelashes" => (
+                    ashlar_people_skin::generate_eyelash_texture(appearance, 512),
+                    None,
+                ),
+                _ => {
+                    let set = ashlar_people_skin::generate_beard_texture(appearance, 512);
+                    (set.albedo, Some(set.normal))
                 }
-                _ => ashlar_people_skin::generate_beard_texture(appearance, 512).albedo,
             };
-            entry.insert(push_png_texture(&atlas, None)?);
+            let alb_id = push_png_texture(&albedo, clamp_sampler)?;
+            let norm_id = normal
+                .as_ref()
+                .map(|n| push_png_texture(n, clamp_sampler))
+                .transpose()?;
+            entry.insert((alb_id, norm_id));
         }
     }
 
-    let mut samplers: Vec<json::texture::Sampler> = Vec::new();
     let mut baked = Vec::new();
     let mut equipment_indices = Vec::new();
     for (binding, resolution) in equipped
@@ -428,6 +559,7 @@ pub fn export_glb_with_catalog(
             continue;
         }
         let set = catalog.synthesize(binding, resolution);
+        let wrap_s = Valid(json::texture::WrappingMode::Repeat);
         let wrap_t = Valid(if binding.repeats_v() {
             json::texture::WrappingMode::Repeat
         } else {
@@ -435,9 +567,10 @@ pub fn export_glb_with_catalog(
         });
         let index = samplers
             .iter()
-            .position(|s| s.wrap_t == wrap_t)
+            .position(|s| s.wrap_s == wrap_s && s.wrap_t == wrap_t)
             .unwrap_or_else(|| {
                 samplers.push(json::texture::Sampler {
+                    wrap_s,
                     wrap_t,
                     ..Default::default()
                 });
@@ -533,10 +666,17 @@ pub fn export_glb_with_catalog(
                 None,
                 false,
             )
-        } else if let Some(tex) = atlas_key(binding).and_then(|key| portrait_maps.get(key)) {
+        } else if let Some(&(tex, norm)) = atlas_key(binding).and_then(|key| portrait_maps.get(key))
+        {
             (
-                Some(tex_info(*tex)),
-                None,
+                Some(tex_info(tex)),
+                norm.map(|n| json::material::NormalTexture {
+                    index: n,
+                    scale: 1.0,
+                    tex_coord: 0,
+                    extensions: None,
+                    extras: None,
+                }),
                 None,
                 None,
                 [1.; 4],
@@ -621,8 +761,10 @@ pub fn export_glb_with_catalog(
 
     for (i, bone) in bones.iter().enumerate() {
         let node_idx = json::Index::new(i as u32);
-        if let Some(parent) = bone.parent {
-            bone_children[parent as usize].push(node_idx);
+        if let Some(parent) = bone.parent
+            && let Some(slot) = bone_children.get_mut(parent as usize)
+        {
+            slot.push(node_idx);
         } else {
             root_bone_nodes.push(node_idx);
         }
@@ -634,20 +776,43 @@ pub fn export_glb_with_catalog(
         });
     }
 
-    // 2. Skin asset (inverse bind matrices + joint node list).
-    let ibm_accessor = bin.push_mat4_accessor(&equipped.character.skeleton.inverse_bind_matrices());
-    let joint_indices: Vec<json::Index<json::Node>> = (0..bones.len())
-        .map(|i| json::Index::new(i as u32))
-        .collect();
-    let skin_idx = json::Index::new(0);
-    let skins = vec![json::Skin {
-        extensions: None,
-        extras: None,
-        inverse_bind_matrices: Some(ibm_accessor),
-        joints: joint_indices,
-        name: Some("humanoid_skeleton".into()),
-        skeleton: root_bone_nodes.first().copied(),
-    }];
+    // 2. Skin asset (inverse bind matrices + joint node list, guarded for empty skeletons).
+    let (skins, skin_idx) = if bones.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let ibm_accessor =
+            bin.push_mat4_accessor(&equipped.character.skeleton.inverse_bind_matrices());
+        let joint_indices: Vec<json::Index<json::Node>> = (0..bones.len())
+            .map(|i| json::Index::new(i as u32))
+            .collect();
+        (
+            vec![json::Skin {
+                extensions: None,
+                extras: None,
+                inverse_bind_matrices: Some(ibm_accessor),
+                joints: joint_indices,
+                name: Some("skeleton".into()),
+                skeleton: root_bone_nodes.first().copied(),
+            }],
+            Some(json::Index::new(0)),
+        )
+    };
+
+    // 2b. Export every solved socket (standard and custom) as an empty node under its parent bone.
+    for socket in equipped.character.sockets.all() {
+        let node_idx = json::Index::new(nodes.len() as u32);
+        nodes.push(json::Node {
+            name: Some(socket.name.clone()),
+            translation: Some(socket.local_translation.to_array()),
+            rotation: Some(json::scene::UnitQuaternion(
+                socket.local_rotation.to_array(),
+            )),
+            ..Default::default()
+        });
+        if let Some(children) = bone_children.get_mut(socket.parent_bone as usize) {
+            children.push(node_idx);
+        }
+    }
 
     // Helper: add a skinned BakedMesh + mesh node.
     let mut scene_roots: Vec<json::Index<json::Node>> = Vec::new();
@@ -686,7 +851,7 @@ pub fn export_glb_with_catalog(
             bin.push_u16x4_accessor(&mesh.joint_indices, Some(json::buffer::Target::ArrayBuffer));
         let joint_wt_acc =
             bin.push_f32x4_accessor(&mesh.joint_weights, Some(json::buffer::Target::ArrayBuffer));
-        let idx_acc = bin.push_u32_indices(&mesh.indices);
+        let idx_acc = bin.push_indices(&mesh.indices, mesh.positions.len());
 
         let mut attributes = BTreeMap::new();
         attributes.insert(Valid(json::mesh::Semantic::Positions), pos_acc);
@@ -699,16 +864,8 @@ pub fn export_glb_with_catalog(
         let mut targets = Vec::with_capacity(mesh.morph_targets.len());
         let mut target_names = Vec::with_capacity(mesh.morph_targets.len());
         for mt in &mesh.morph_targets {
-            let dp = bin.push_vec3_accessor(
-                &mt.position_deltas,
-                Some(json::buffer::Target::ArrayBuffer),
-                true,
-            );
-            let dn = bin.push_vec3_accessor(
-                &mt.normal_deltas,
-                Some(json::buffer::Target::ArrayBuffer),
-                false,
-            );
+            let dp = bin.push_sparse_vec3_accessor(&mt.position_deltas, true);
+            let dn = bin.push_sparse_vec3_accessor(&mt.normal_deltas, false);
             targets.push(json::mesh::MorphTarget {
                 positions: Some(dp),
                 normals: Some(dn),
@@ -725,7 +882,7 @@ pub fn export_glb_with_catalog(
         let mesh_extras = if target_names.is_empty() {
             None
         } else {
-            let val = serde_json_target_names(&target_names);
+            let val = serde_json::json!({ "targetNames": target_names }).to_string();
             json::extras::RawValue::from_string(val).ok()
         };
 
@@ -754,7 +911,7 @@ pub fn export_glb_with_catalog(
         nodes.push(json::Node {
             name: Some(mesh.name.clone()),
             mesh: Some(mesh_idx),
-            skin: Some(skin_idx),
+            skin: skin_idx,
             ..Default::default()
         });
         scene_roots.push(node_idx);
@@ -789,7 +946,7 @@ pub fn export_glb_with_catalog(
             bin.push_vec4_accessor(&att.tangents, Some(json::buffer::Target::ArrayBuffer));
         let uv_acc =
             bin.push_vec2_accessor(&att.uvs, scale, Some(json::buffer::Target::ArrayBuffer));
-        let idx_acc = bin.push_u32_indices(&att.indices);
+        let idx_acc = bin.push_indices(&att.indices, att.positions.len());
 
         let mut attributes = BTreeMap::new();
         attributes.insert(Valid(json::mesh::Semantic::Positions), pos_acc);
@@ -901,26 +1058,6 @@ pub fn export_glb_with_catalog(
     Ok(glb)
 }
 
-fn serde_json_target_names(names: &[String]) -> String {
-    let mut s = String::from("{\"targetNames\":[");
-    for (i, n) in names.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('"');
-        for ch in n.chars() {
-            match ch {
-                '"' => s.push_str("\\\""),
-                '\\' => s.push_str("\\\\"),
-                c => s.push(c),
-            }
-        }
-        s.push('"');
-    }
-    s.push_str("]}");
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use ashlar_people::{CharacterSpec, build_synthetic_pack};
@@ -969,7 +1106,7 @@ mod tests {
             equipped.character.body_mesh.morph_targets.len()
         );
 
-        // Verify sword is parented under hand_r bone node.
+        // Verify sword AND exported socket empty node are parented under hand_r bone node.
         let hand_r = parsed
             .nodes()
             .find(|n| n.name() == Some("hand_r"))
@@ -979,6 +1116,17 @@ mod tests {
                 .children()
                 .any(|c| c.name() == Some("steel_longsword")),
             "longsword must be a child of hand_r"
+        );
+        assert!(
+            hand_r
+                .children()
+                .any(|c| c.name() == Some("socket_hand_grip_r")),
+            "socket_hand_grip_r must be exported as an empty node under hand_r"
+        );
+        // Synthetic mesh has < 65,536 verts so indices narrow to U16.
+        assert_eq!(
+            prim.indices().expect("indices").data_type(),
+            gltf::accessor::DataType::U16
         );
     }
 
@@ -1082,18 +1230,21 @@ mod tests {
         let glb = export_glb_with_extras(&equipped, &extras).expect("export canonical glb");
         let parsed = gltf::Gltf::from_slice(&glb).expect("parse canonical glb");
         assert_eq!(parsed.skins().next().expect("skin").joints().count(), 53);
-        // Skin, eyes and base hair, five PBR equipment bindings, then the
-        // lashes, brows, hair locks and optional beard layers.
-        let beard_maps = extra_meshes
+        // Skin (3), eye (1) and base hair (1), five PBR equipment bindings (3*5),
+        // then lashes (1), brows (1), hair card atlas (albedo+normal = 2), and
+        // any distinct beard card/mesh layers (albedo+normal = 2 each).
+        let beard_keys: std::collections::BTreeSet<&str> = extra_meshes
             .iter()
-            .filter(|m| {
-                matches!(
-                    m.material.material.as_str(),
-                    "hair:beard" | "hair:beard_cards"
-                )
+            .filter_map(|m| match m.material.material.as_str() {
+                "hair:beard" => Some("hair:beard"),
+                "hair:beard_cards" => Some("hair:beard_cards"),
+                _ => None,
             })
-            .count();
-        assert_eq!(parsed.images().count(), 5 + 3 * 5 + 3 + beard_maps);
+            .collect();
+        assert_eq!(
+            parsed.images().count(),
+            5 + 3 * 5 + 4 + 2 * beard_keys.len()
+        );
         for name in ["anatomy:eyelashes", "hair:eyebrows"] {
             let material = parsed
                 .materials()
@@ -1112,13 +1263,16 @@ mod tests {
             .meshes()
             .find(|m| m.name() == Some("human_body"))
             .expect("human_body");
+        let prim = body.primitives().next().expect("prim");
+        assert!(prim.morph_targets().count() >= 20);
+        // Morph targets on canonical LOD0 should use glTF sparse accessors for compact files.
+        let sparse_targets = prim
+            .morph_targets()
+            .filter(|t| t.positions().and_then(|a| a.sparse()).is_some())
+            .count();
         assert!(
-            body.primitives()
-                .next()
-                .expect("prim")
-                .morph_targets()
-                .count()
-                >= 20
+            sparse_targets > 0,
+            "morph targets should use sparse accessors"
         );
     }
 }

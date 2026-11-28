@@ -1,24 +1,25 @@
-//! Doors and gates that open for people who walk up to them.
+//! Doors and gates that open for people who walk up to them, respecting ECS locks.
 
 use ashlar_bevy::prelude::AshlarJoint;
 use ashlar_people_bevy::{DrivePeople, PersonDrive};
 use bevy::prelude::*;
 
+/// Marker component placed on an [`AshlarJoint`] entity to prevent NPCs from automatically
+/// opening it in passing (e.g. locked bulkheads, airlocks, or player-only rooms).
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DoorLocked;
+
 /// Opens the doors and gates driven people walk up to, and shuts them after them.
 ///
-/// A door is a joint of a building that shuts and closes a doorway; a gate is one whose
-/// id ends in a name that starts with `gate`. A lid or a shutter is neither, and nobody
-/// opens one in passing. A door the player left open is left open.
-///
-/// It does not depend on a plan of the day: anybody with a
-/// [`PersonDrive`] who is seen opens a door.
+/// A door is an [`AshlarJoint`] that shuts and closes a portal (`!joint.closes.is_empty()`)
+/// or whose leaf name starts with `gate`. Doors carrying [`DoorLocked`] or rejected by
+/// `passes` are never opened by passersby.
 pub struct OpenDoorsPlugin {
     /// A door opens for somebody who comes within this many metres of its pivot.
     pub opens: f32,
     /// And shuts again when nobody is within this many.
     pub shuts: f32,
-    /// Whether the door whose joint has this id is one people open in passing: an
-    /// airlock's, which a panel cycles, is not. Every door is, by default.
+    /// Whether the door whose joint has this id is one people open in passing.
     pub passes: fn(&str) -> bool,
 }
 
@@ -43,7 +44,6 @@ impl Plugin for OpenDoorsPlugin {
     }
 }
 
-/// How near somebody comes before a door opens, and how far off before it shuts.
 #[derive(Resource, Clone, Copy, Debug)]
 struct DoorReach {
     opens: f32,
@@ -51,8 +51,6 @@ struct DoorReach {
     passes: fn(&str) -> bool,
 }
 
-/// On a door or a gate a person has opened, so it is shut after them and one the player
-/// left open is not.
 #[derive(Component, Clone, Copy, Debug)]
 struct HeldOpen;
 
@@ -64,16 +62,20 @@ fn hold_doors(
     mut commands: Commands,
     reach: Res<DoorReach>,
     people: Query<(&Transform, &Visibility), With<PersonDrive>>,
-    mut joints: Query<(Entity, &mut AshlarJoint, &GlobalTransform, Has<HeldOpen>)>,
+    mut joints: Query<(
+        Entity,
+        &mut AshlarJoint,
+        &GlobalTransform,
+        Has<HeldOpen>,
+        Has<DoorLocked>,
+    )>,
 ) {
     let about: Vec<Vec3> = people
         .iter()
         .filter(|(_, visibility)| **visibility != Visibility::Hidden)
         .map(|(transform, _)| transform.translation)
         .collect();
-    for (entity, mut joint, at, held) in &mut joints {
-        // A door shuts a doorway, and a gate says what it is. A chest's lid and a
-        // shutter are hinges too, and nobody opens those in passing.
+    for (entity, mut joint, at, held, locked) in &mut joints {
         let name = joint
             .id
             .rsplit_once('/')
@@ -82,6 +84,13 @@ fn hold_doors(
             || (joint.closes.is_empty() && !name.starts_with("gate"))
             || !(reach.passes)(&joint.id)
         {
+            continue;
+        }
+        if locked {
+            if held {
+                joint.close();
+                commands.entity(entity).remove::<HeldOpen>();
+            }
             continue;
         }
         let pivot = at.translation();
@@ -99,5 +108,15 @@ fn hold_doors(
             joint.close();
             commands.entity(entity).remove::<HeldOpen>();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_door_marker_is_zero_sized() {
+        assert_eq!(std::mem::size_of::<DoorLocked>(), 0);
     }
 }

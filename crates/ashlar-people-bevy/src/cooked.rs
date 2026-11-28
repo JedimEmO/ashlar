@@ -13,13 +13,14 @@ use ashlar_people::{
     cooked::{
         BODY_EXTENSION, CookedAlpha, CookedBody, CookedBone, CookedClip, CookedDistant,
         CookedDrawn, CookedError, CookedGarment, CookedHead, CookedImage, CookedMaterial,
-        CookedMesh, CookedPart, CookedSocket, CookedStandard, GARMENT_EXTENSION, HEAD_EXTENSION,
-        MapEncoding, MaterialKind, PERSON_EXTENSION, PersonRecipe, Shown,
+        CookedMesh, CookedMotionBank, CookedPart, CookedSocket, CookedStandard, GARMENT_EXTENSION,
+        HEAD_EXTENSION, MOTION_EXTENSION, MapEncoding, MaterialKind, PERSON_EXTENSION,
+        PersonRecipe, Shown,
     },
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-use ashlar_people_anim::{self as anim, Clip, ClipSet, Pose};
+use ashlar_people_anim::{self as anim, Clip, MotionBank, Pose};
 use bevy::{
     asset::{AssetLoader, LoadContext, ParseAssetPathError, RenderAssetUsages, io::Reader},
     ecs::system::SystemParam,
@@ -31,7 +32,9 @@ use bevy::{
     },
     pbr::ExtendedMaterial,
     prelude::*,
-    render::render_resource::{Extent3d, Face, TextureDimension, TextureFormat},
+    render::render_resource::{
+        AstcBlock, AstcChannel, Extent3d, Face, TextureDimension, TextureFormat,
+    },
 };
 
 use crate::{
@@ -51,9 +54,23 @@ pub struct PersonAsset {
     /// The head, cut for that body.
     #[dependency]
     pub head: Handle<HeadAsset>,
+    /// Optional shared `.motion` bank referenced by the recipe.
+    #[dependency]
+    pub motion_bank: Option<Handle<MotionBankAsset>>,
     /// The garments, in the order they are put on.
     #[dependency]
     pub garments: Vec<Handle<GarmentAsset>>,
+}
+
+/// A shared `.motion` animation bank loaded as a Bevy asset.
+#[derive(Asset, TypePath, Debug, Clone)]
+pub struct MotionBankAsset {
+    /// Skeleton fit hash (0 when skeleton-independent).
+    pub fits: u64,
+    /// Bone names matching track indices.
+    pub bones: Vec<String>,
+    /// Shared compressed motion bank.
+    pub clips: Arc<MotionBank>,
 }
 
 /// A cooked body as a Bevy asset, its meshes, maps and materials loaded as labelled assets.
@@ -63,7 +80,7 @@ pub struct BodyAsset {
     pub(crate) sockets: Vec<CookedSocket>,
     pub(crate) parts: Vec<Drawable>,
     pub(crate) inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
-    pub(crate) clips: ClipSet,
+    pub(crate) clips: Arc<MotionBank>,
     fit: u64,
     /// The skin below the neck past street detail, a piece a region.
     pub(crate) distant: Vec<CookedDistant>,
@@ -85,14 +102,14 @@ pub struct BodyFeet {
 }
 
 impl BodyFeet {
-    /// Measures `bones` and works out the feet of each of `clips`.
+    /// Measures `bones` and works out the feet of each clip in `bank`.
     #[must_use]
-    pub fn of(bones: &[CookedBone], clips: &ClipSet) -> Option<Self> {
+    pub fn of(bones: &[CookedBone], bank: &MotionBank) -> Option<Self> {
         let rig = anim::Rig::from_cooked(bones)?;
-        let contacts = clips
+        let contacts = bank
             .clips()
             .iter()
-            .map(|clip| (clip.name.clone(), anim::Contacts::of(&rig, clip)))
+            .map(|clip| (clip.name.clone(), anim::Contacts::of_compressed(&rig, clip)))
             .collect();
         Some(Self {
             rig,
@@ -102,9 +119,9 @@ impl BodyFeet {
 }
 
 impl BodyAsset {
-    /// The clips the body plays.
+    /// The compressed motion bank the body plays.
     #[must_use]
-    pub const fn clips(&self) -> &ClipSet {
+    pub fn clips(&self) -> &MotionBank {
         &self.clips
     }
 
@@ -255,6 +272,12 @@ impl AssetLoader for PersonLoader {
         let recipe = PersonRecipe::from_bytes(&bytes)?;
         let body = context.path().resolve_embed_str(&recipe.body)?;
         let head = context.path().resolve_embed_str(&recipe.head)?;
+        let motion_bank = if let Some(bank) = &recipe.motion_bank {
+            let path = context.path().resolve_embed_str(bank)?;
+            Some(context.load(path))
+        } else {
+            None
+        };
         let mut garments = Vec::with_capacity(recipe.garments.len());
         for garment in &recipe.garments {
             let path = context.path().resolve_embed_str(garment)?;
@@ -263,12 +286,44 @@ impl AssetLoader for PersonLoader {
         Ok(PersonAsset {
             body: context.load(body),
             head: context.load(head),
+            motion_bank,
             garments,
         })
     }
 
     fn extensions(&self) -> &[&str] {
         &[PERSON_EXTENSION]
+    }
+}
+
+/// Reads shared `.motion` animation bank files.
+#[derive(Default, TypePath)]
+pub struct MotionBankLoader;
+
+impl AssetLoader for MotionBankLoader {
+    type Asset = MotionBankAsset;
+    type Settings = ();
+    type Error = PersonLoadError;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _settings: &(),
+        _context: &mut LoadContext<'_>,
+    ) -> Result<MotionBankAsset, PersonLoadError> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        let bank = CookedMotionBank::from_bytes(&bytes)?;
+        let clips = Arc::new(MotionBank::from_cooked(&bank));
+        Ok(MotionBankAsset {
+            fits: bank.fits,
+            bones: bank.bones,
+            clips,
+        })
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &[MOTION_EXTENSION]
     }
 }
 
@@ -300,10 +355,7 @@ impl AssetLoader for BodyLoader {
                     .collect::<Vec<_>>(),
             ),
         );
-        let mut clips = ClipSet::default();
-        for clip in body.clips.iter().filter_map(clip_of) {
-            clips.insert(clip);
-        }
+        let clips = Arc::new(MotionBank::from_cooked_clips(&body.clips));
         let skin_base = body
             .drawn
             .parts
@@ -317,7 +369,7 @@ impl AssetLoader for BodyLoader {
         let feet = BodyFeet::of(&body.bones, &clips).map(Arc::new);
         Ok(BodyAsset {
             feet,
-            parts: drawables(body.drawn, context),
+            parts: drawables(body.drawn, context)?,
             bones: body.bones,
             sockets: body.sockets,
             inverse_bindposes,
@@ -364,13 +416,15 @@ impl AssetLoader for HeadLoader {
                 params: Vec4::from_array(params),
             })
         });
-        let skin_map = skin.parts.first().and_then(|part| {
-            let material = skin.materials.get(part.material as usize)?;
-            let image = skin
-                .images
-                .get(material.base.base_color_texture? as usize)?;
-            Some(context.add_labeled_asset("skin-map".to_owned(), image_of(image)))
-        });
+        let skin_map = if let Some(part) = skin.parts.first()
+            && let Some(material) = skin.materials.get(part.material as usize)
+            && let Some(tex_idx) = material.base.base_color_texture
+            && let Some(image) = skin.images.get(tex_idx as usize)
+        {
+            Some(load_image(image, "skin-map", context)?)
+        } else {
+            None
+        };
         let meshes: Vec<(Handle<Mesh>, u32)> = skin
             .meshes
             .iter()
@@ -385,7 +439,7 @@ impl AssetLoader for HeadLoader {
         Ok(HeadAsset {
             fits: head.fits,
             morph_names: head.morph_names,
-            parts: drawables(head.drawn.only(|part| !is_skin(part)), context),
+            parts: drawables(head.drawn.only(|part| !is_skin(part)), context)?,
             skin: skin
                 .parts
                 .into_iter()
@@ -424,7 +478,7 @@ impl AssetLoader for GarmentLoader {
         reader.read_to_end(&mut bytes).await?;
         let garment = CookedGarment::from_bytes(&bytes)?;
         Ok(GarmentAsset {
-            parts: drawables(garment.drawn, context),
+            parts: drawables(garment.drawn, context)?,
             slot: garment.slot,
             fits: garment.fits,
             covers: garment.covers,
@@ -438,15 +492,28 @@ impl AssetLoader for GarmentLoader {
     }
 }
 
+fn load_image(
+    image: &CookedImage,
+    label: &str,
+    context: &mut LoadContext<'_>,
+) -> Result<Handle<Image>, PersonLoadError> {
+    if let Some(rel) = &image.external_path {
+        let path = context.path().resolve_embed_str(rel)?;
+        return Ok(context.load(path));
+    }
+    Ok(context.add_labeled_asset(label.to_owned(), image_of(image)))
+}
+
 /// The parts of `drawn`, each with its mesh and material added to the load as labelled
-/// assets: `image3`, `material1`, `mesh0`.
-fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable> {
-    let images: Vec<Handle<Image>> = drawn
-        .images
-        .iter()
-        .enumerate()
-        .map(|(index, image)| context.add_labeled_asset(format!("image{index}"), image_of(image)))
-        .collect();
+/// assets (`image3`, `material1`, `mesh0`) or loaded via external `.ktx2` references.
+fn drawables(
+    drawn: CookedDrawn,
+    context: &mut LoadContext<'_>,
+) -> Result<Vec<Drawable>, PersonLoadError> {
+    let mut images = Vec::with_capacity(drawn.images.len());
+    for (index, image) in drawn.images.iter().enumerate() {
+        images.push(load_image(image, &format!("image{index}"), context)?);
+    }
     let materials: Vec<AnyMaterial> = drawn
         .materials
         .iter()
@@ -466,7 +533,7 @@ fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable>
             )
         })
         .collect();
-    drawn
+    Ok(drawn
         .parts
         .into_iter()
         .map(|part| {
@@ -484,7 +551,7 @@ fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable>
                 part,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// How many triangles a cooked mesh has.
@@ -558,6 +625,15 @@ fn image_of(cooked: &CookedImage) -> Image {
         (MapEncoding::Rgba8, false) => TextureFormat::Rgba8Unorm,
         (MapEncoding::Bc7, true) => TextureFormat::Bc7RgbaUnormSrgb,
         (MapEncoding::Bc7, false) => TextureFormat::Bc7RgbaUnorm,
+        (MapEncoding::Bc5, _) => TextureFormat::Bc5RgUnorm,
+        (MapEncoding::Astc4x4, true) => TextureFormat::Astc {
+            block: AstcBlock::B4x4,
+            channel: AstcChannel::UnormSrgb,
+        },
+        (MapEncoding::Astc4x4, false) => TextureFormat::Astc {
+            block: AstcBlock::B4x4,
+            channel: AstcChannel::Unorm,
+        },
     };
     // `Image::new` wants the first level alone and checks its length; the levels after
     // it go in with the count.
@@ -733,41 +809,28 @@ fn material_of(
             label,
             ExtendedMaterial {
                 base,
-                extension: SkinExtension {
-                    indoor: Vec4::ZERO,
-                    params: Vec4::from_array(params),
-                },
+                extension: SkinExtension::new(Vec4::from_array(params)),
             },
         )),
         MaterialKind::Hair { params, tint } => AnyMaterial::Hair(context.add_labeled_asset(
             label,
             ExtendedMaterial {
                 base,
-                extension: HairExtension {
-                    indoor: Vec4::ZERO,
-                    params: Vec4::from_array(params),
-                    tint: Vec4::from_array(tint),
-                },
+                extension: HairExtension::new(Vec4::from_array(params), Vec4::from_array(tint)),
             },
         )),
         MaterialKind::Eye { params } => AnyMaterial::Eye(context.add_labeled_asset(
             label,
             ExtendedMaterial {
                 base,
-                extension: EyeExtension {
-                    indoor: Vec4::ZERO,
-                    params: Vec4::from_array(params),
-                },
+                extension: EyeExtension::new(Vec4::from_array(params)),
             },
         )),
         MaterialKind::Cloth { params } => AnyMaterial::Cloth(context.add_labeled_asset(
             label,
             ExtendedMaterial {
                 base,
-                extension: ClothExtension {
-                    indoor: Vec4::ZERO,
-                    params: Vec4::from_array(params),
-                },
+                extension: ClothExtension::new(Vec4::from_array(params)),
             },
         )),
     }

@@ -6,8 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-glam.workspace = true
+ashlar-material.workspace = true
 ashlar-people.workspace = true
+ashlar-surface.workspace = true
+glam.workspace = true
 serde.workspace = true
 
 [lints]

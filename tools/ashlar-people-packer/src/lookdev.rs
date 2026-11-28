@@ -14,13 +14,71 @@ use ashlar_people_skin::{
     CanonicalSkinCache, HairStyle, MaterialSynthCatalog, PbrTextureSet, PortraitMeshes, RgbaImage,
     generate_beard_card_atlas, generate_beard_texture, generate_eye_texture,
     generate_eyebrow_texture, generate_eyelash_texture, generate_hair_card_atlas,
-    generate_hair_textures, generate_preintegrated_sss_lut, generate_skin_textures_cached,
+    generate_hair_textures, generate_skin_textures_cached,
 };
 use ashlar_people_wardrobe::{
     ClothSimState, EquipmentLoadout, EquippedCharacter, OutfitPreset, WardrobeSpec,
     assemble_wardrobe, posed_cloth_capsules, rest_cloth_capsules, rest_pose_capsules,
 };
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+
+/// Local Penner pre-integrated SSS LUT used only by the offline CPU lookdev renderer.
+fn build_cpu_sss_lut(size: u32) -> RgbaImage {
+    const SKIN_GAUSSIANS: [(f32, [f32; 3]); 6] = [
+        (0.0064, [0.233, 0.455, 0.649]),
+        (0.0484, [0.100, 0.336, 0.344]),
+        (0.1870, [0.118, 0.198, 0.000]),
+        (0.5670, [0.113, 0.007, 0.007]),
+        (1.9900, [0.358, 0.004, 0.000]),
+        (7.4100, [0.078, 0.000, 0.000]),
+    ];
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    let steps = 48_i32;
+    let inv_size = 1.0 / (size.max(2) - 1) as f32;
+    for y in 0..size {
+        let v = (y as f32) * inv_size;
+        let radius_mm = 1.0 / (0.005 + v * 0.16);
+        for x in 0..size {
+            let u = (x as f32) * inv_size;
+            let theta = (u * 2.0 - 1.0).clamp(-1.0, 1.0).acos();
+            let mut num = [0.0_f32; 3];
+            let mut den = [0.0_f32; 3];
+            for s in -steps..=steps {
+                let phi = (s as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+                let dist_mm = 2.0 * radius_mm * (phi * 0.5).abs().sin();
+                let r2 = dist_mm * dist_mm;
+                let mut profile = [0.0_f32; 3];
+                for &(var, weight) in &SKIN_GAUSSIANS {
+                    let g = (-r2 / (2.0 * var)).exp() / (2.0 * std::f32::consts::PI * var).sqrt();
+                    profile[0] += weight[0] * g;
+                    profile[1] += weight[1] * g;
+                    profile[2] += weight[2] * g;
+                }
+                let n_dot_l = (theta + phi).cos().max(0.0);
+                for c in 0..3 {
+                    num[c] += profile[c] * n_dot_l;
+                    den[c] += profile[c];
+                }
+            }
+            let idx = ((y * size + x) * 4) as usize;
+            for c in 0..3 {
+                let val = if den[c] > 1e-8 {
+                    (num[c] / den[c]).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                data[idx + c] = (val * 255.0).round() as u8;
+            }
+            data[idx + 3] = 255;
+        }
+    }
+    RgbaImage {
+        width: size,
+        height: size,
+        is_srgb: false,
+        data,
+    }
+}
 
 /// Camera framing preset for headless look-dev renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -156,13 +214,20 @@ fn eval_pose_skin_matrices(skeleton: &FittedSkeleton, pose: LookdevPose) -> Vec<
 }
 
 fn apply_skin_to_mesh(mesh: &mut BakedMesh, skin_mats: &[Mat4]) {
+    let has_tangents = mesh.tangents.len() == mesh.positions.len();
     for i in 0..mesh.positions.len() {
         let p = mesh.positions[i];
         let n = mesh.normals[i];
+        let t = if has_tangents {
+            mesh.tangents[i]
+        } else {
+            glam::Vec4::X
+        };
         let ji = mesh.joint_indices[i];
         let jw = mesh.joint_weights[i];
         let mut ap = Vec3::ZERO;
         let mut an = Vec3::ZERO;
+        let mut at = Vec3::ZERO;
         for k in 0..4 {
             let w = jw[k];
             if w > 1e-6
@@ -170,10 +235,19 @@ fn apply_skin_to_mesh(mesh: &mut BakedMesh, skin_mats: &[Mat4]) {
             {
                 ap += m.transform_point3(p) * w;
                 an += m.transform_vector3(n) * w;
+                if has_tangents {
+                    at += m.transform_vector3(t.truncate()) * w;
+                }
             }
         }
         mesh.positions[i] = ap;
-        mesh.normals[i] = an.normalize_or(n);
+        let skinned_n = an.normalize_or(n);
+        mesh.normals[i] = skinned_n;
+        if has_tangents {
+            // Re-orthogonalize skinned tangent against skinned normal, preserving handedness.
+            let ortho = (at - skinned_n * at.dot(skinned_n)).normalize_or(t.truncate());
+            mesh.tangents[i] = ortho.extend(t.w);
+        }
     }
 }
 
@@ -417,7 +491,7 @@ pub fn render_review_view(
         spec.phenotype.age,
         spec.seed,
     );
-    let sss_lut = generate_preintegrated_sss_lut(128);
+    let sss_lut = build_cpu_sss_lut(128);
     let eye_tex = generate_eye_texture(&spec.appearance, 512);
     let lash_tex = generate_eyelash_texture(&spec.appearance, 512);
     let brow_tex = generate_eyebrow_texture(&spec.appearance, 512);

@@ -8,10 +8,10 @@
 //! played does not change: without the flag there is nobody here.
 
 use ashlar_people_bevy::{Motion, PersonClips, PersonDrive};
-use ashlar_people_life_bevy::{Footing, life::Activity};
+use ashlar_people_life_bevy::{Footing, life::ActivityId};
 use bevy::prelude::*;
 
-use crate::{colliders::Collisions, landmarks::GREEN};
+use crate::{colliders::Collisions, landmarks::GREEN, place::Place};
 
 /// How many people the crowd is, beside the hamlet's own.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,16 +102,68 @@ const WALK: f32 = 24.0;
 /// little on legs whose walk is faster or slower.
 const PACE: f32 = 1.3;
 
-/// Where the crowd's `index`th person is put: a walker on the road for an even index,
-/// a stander on the green for an odd one. Neither depends on how many there are, so a
-/// crowd of fifty is the first fifty of a crowd of two hundred.
+/// Where the crowd's `index`th person is put in the settlement: a walker on the road for
+/// an even index, a stander on the green for an odd one. Neither depends on how many there
+/// are, so a crowd of fifty is the first fifty of a crowd of two hundred.
 #[must_use]
 pub fn place(index: usize) -> Extra {
+    place_in(index, Place::Settlement)
+}
+
+/// Where the crowd's `index`th person is put for `place` (settlement roads/green or
+/// station corridor/bays).
+#[must_use]
+pub fn place_in(index: usize, place: Place) -> Extra {
+    const BAYS: [([f32; 2], [f32; 2]); 8] = [
+        ([2.8, -2.4], [0.0, -1.0]),
+        ([4.4, -2.4], [0.0, -1.0]),
+        ([17.6, -2.4], [1.0, 0.0]),
+        ([21.0, 2.6], [0.0, 1.0]),
+        ([30.0, -1.0], [1.0, 0.0]),
+        ([30.0, 1.0], [1.0, 0.0]),
+        ([-2.0, -1.2], [-1.0, 0.0]),
+        ([11.0, 0.45], [-1.0, 0.0]),
+    ];
     #[allow(
         clippy::cast_precision_loss,
         reason = "an index of a few hundred people"
     )]
     let n = index as f32;
+    if place == Place::Station {
+        if index.is_multiple_of(2) {
+            // Walkers along the station corridor spine (z = ±0.45 m, x in 1..25 m).
+            let lane = if (index / 2).is_multiple_of(2) {
+                0.42
+            } else {
+                -0.42
+            };
+            let span = 8.0_f32;
+            let x = 1.5 + (n * 2.3) % 16.0;
+            return Extra {
+                from: Vec2::new(x, lane),
+                to: Some(Vec2::new(x + span, lane)),
+                offset: (n * 1.9) % (2.0 * span),
+                clip: "idle",
+                facing: None,
+            };
+        }
+        // Standers distributed inside the station mess, bridge, and works bays.
+        let slot = index / 2;
+        let (base, dir) = BAYS[slot % BAYS.len()];
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "a handful of station crowd rings"
+        )]
+        let ring = (slot / BAYS.len()) as f32;
+        let jitter = Vec2::new((ring * 0.7).sin() * 0.45, (ring * 1.1).cos() * 0.45);
+        return Extra {
+            from: Vec2::from(base) + jitter,
+            to: None,
+            offset: (n * 1.37) % 10.0,
+            clip: STANDING[slot % STANDING.len()],
+            facing: Some(Vec2::from(dir)),
+        };
+    }
     if index.is_multiple_of(2) {
         // Along the road east of the spawn, in lanes either side of its crown.
         let lane = [-2.6, -1.4, 1.4, 2.6][(index / 2) % 4];
@@ -181,6 +233,7 @@ pub fn drive_crowd(
         reason = "seconds of play fit an f32"
     )]
     let t = clock.map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
+    let idle = ActivityId::idle();
     for (extra, mut drive, clips) in &mut people {
         let (at, facing, motion) = if let Some(to) = extra.to {
             let walked = extra.offset + t * PACE;
@@ -209,9 +262,7 @@ pub fn drive_crowd(
                 },
             )
         };
-        let height = ground
-            .as_ref()
-            .and_then(|ground| ground.height(at, Activity::Idle));
+        let height = ground.as_ref().and_then(|ground| ground.height(at, &idle));
         drive.seen = height.is_some();
         drive.at = Vec3::new(at.x, height.unwrap_or(drive.at.y), at.y);
         drive.facing = facing;

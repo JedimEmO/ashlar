@@ -1,33 +1,54 @@
-//! Compact binary `.bodypack` format for canonical parametric humanoids.
+//! Open-schema binary `.bodypack` format (v3) for arbitrary parametric
+//! character packs (humanoids, stylized characters, non-humanoid species,
+//! robots, and legacy MakeHuman/ANNY v2 packs).
 //!
-//! Layout:
-//! - Magic: `b"MHPK"` (4 bytes)
-//! - Format version: `u32` LE (currently `1`)
+//! # Layout (v3)
+//! - Magic: `b"ASHBDPK\0\0\0\0\0"` (12 bytes)
+//! - Format version: `u32` LE (`3`)
 //! - Compression flag: `u8` (`0` = raw, `1` = zstd)
 //! - BLAKE3 digest of uncompressed payload (32 bytes)
-//! - Uncompressed payload length: `u32` LE
-//! - Payload bytes (little-endian deterministic binary layout)
+//! - Uncompressed payload length: `u32` LE (bounded by [`MAX_BODYPACK_BYTES`])
+//! - Payload:
+//!   - `manifest_len: u32` LE + UTF-8 RON manifest (schema, bones, regions,
+//!     sockets, landmarks, sliders, head-swap & height policies)
+//!   - `binary_len: u32` LE + deterministic LE binary geometry & morph tables
+//!
+//! Legacy `.bodypack` v2 files (`b"MHPK"`, version 2) are decoded with the same
+//! bounded-allocation and BLAKE3 integrity guarantees and upgraded in memory to
+//! the v3 open schema via [`upgrade_v2_to_v3`].
 //!
 //! Runtime decoding uses pure-Rust `ruzstd` so game binaries never pull C zstd.
 //! Writing compressed packs is gated behind the `encode` feature.
 
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::mask::BodyRegion;
+use crate::{
+    MAX_JOINTS,
+    hero_rig::infer_bone_role,
+    mask::{BodyRegion, MAX_REGIONS, RegionDef},
+    material::PbrFallback,
+};
 
-/// File magic header for `.bodypack` archives.
+/// File magic header for `.bodypack` v3 open-schema archives.
+pub const BODY_PACK_V3_MAGIC: [u8; 12] = *b"ASHBDPK\0\0\0\0\0";
+/// Legacy magic header for `.bodypack` v2 archives (`MHPK`).
 pub const BODY_PACK_MAGIC: [u8; 4] = *b"MHPK";
 /// Current `.bodypack` binary format version.
-pub const BODY_PACK_VERSION: u32 = 2;
+pub const BODY_PACK_VERSION: u32 = 3;
+/// Legacy v2 `.bodypack` format version still accepted on read.
+pub const BODY_PACK_V2_VERSION: u32 = 2;
+/// Hard upper bound on decompressed `.bodypack` payload size (256 MiB) to
+/// prevent decompression-bomb OOMs on untrusted inputs.
+pub const MAX_BODYPACK_BYTES: usize = 256 * 1024 * 1024;
 
-/// Errors returned when decoding or encoding a `.bodypack` archive.
+/// Errors returned when decoding, validating, or encoding a `.bodypack` archive.
 #[derive(Debug, Error)]
 pub enum PackError {
-    /// Header magic did not match `MHPK`.
+    /// Header magic did not match `ASHBDPK` (v3) or `MHPK` (legacy v2).
     #[error("invalid .bodypack magic header")]
     InvalidMagic,
     /// Format version is unsupported.
@@ -39,55 +60,607 @@ pub enum PackError {
     /// Stored BLAKE3 digest did not match decoded payload.
     #[error("corrupted .bodypack payload: BLAKE3 checksum mismatch")]
     ChecksumMismatch,
-    /// Decompression failed.
+    /// Decompression failed or exceeded [`MAX_BODYPACK_BYTES`].
     #[error("failed to decompress .bodypack payload: {0}")]
     Decompress(String),
-    /// Truncated or invalid binary stream.
+    /// Truncated, oversized, or structurally invalid archive.
     #[error("malformed .bodypack payload: {0}")]
     Malformed(String),
 }
 
-/// Complete canonical parametric humanoid core loaded from a `.bodypack`.
+/// Semantic bone role used by retargeting, IK, look-at, twist solvers, and
+/// procedural accessories across arbitrary skeletons.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BoneRole {
+    /// Character ground/root node.
+    Root,
+    /// Pelvis / hips center of mass.
+    Pelvis,
+    /// Spine chain segment (`0` = lowest lumbar, `1` = mid, `2` = chest/upper).
+    Spine(u8),
+    /// Neck chain segment (`0` = base).
+    Neck(u8),
+    /// Cranium / head bone.
+    Head,
+    /// Mandible / jaw hinge.
+    Jaw,
+    /// Left eyeball pivot.
+    EyeLeft,
+    /// Right eyeball pivot.
+    EyeRight,
+    /// Left clavicle / shoulder girdle.
+    ClavicleLeft,
+    /// Right clavicle / shoulder girdle.
+    ClavicleRight,
+    /// Left upper arm / humerus.
+    UpperArmLeft,
+    /// Right upper arm / humerus.
+    UpperArmRight,
+    /// Left forearm / radius-ulna.
+    LowerArmLeft,
+    /// Right forearm / radius-ulna.
+    LowerArmRight,
+    /// Left hand / wrist.
+    HandLeft,
+    /// Right hand / wrist.
+    HandRight,
+    /// Left thigh / femur.
+    ThighLeft,
+    /// Right thigh / femur.
+    ThighRight,
+    /// Left shin / tibia.
+    CalfLeft,
+    /// Right shin / tibia.
+    CalfRight,
+    /// Left ankle / foot.
+    FootLeft,
+    /// Right ankle / foot.
+    FootRight,
+    /// Left ball / toe segment.
+    ToeLeft,
+    /// Right ball / toe segment.
+    ToeRight,
+    /// Roll/twist helper bone driven automatically from its [`TwistDriver`].
+    Twist,
+    /// Articulated digit (`finger`: `0` = thumb .. `4` = pinky; `phalanx`: `0..=2`).
+    Finger {
+        /// `true` for left hand, `false` for right.
+        left: bool,
+        /// Finger index (`0` = thumb .. `4` = pinky).
+        finger: u8,
+        /// Phalanx index (`0` = proximal, `1` = intermediate, `2` = distal).
+        phalanx: u8,
+    },
+    /// Tail chain segment (`0` = root).
+    Tail(u8),
+    /// Wing chain segment.
+    Wing {
+        /// `true` for left wing, `false` for right.
+        left: bool,
+        /// Segment index (`0` = proximal).
+        segment: u8,
+    },
+    /// Articulated ear segment (e.g. animal / fantasy ears).
+    Ear {
+        /// `true` for left ear, `false` for right.
+        left: bool,
+        /// Segment index.
+        segment: u8,
+    },
+    /// Arbitrary additional limb segment (quadruped legs, extra arms, tentacles).
+    Limb {
+        /// Pack-defined limb identifier.
+        id: String,
+        /// Segment index (`0` = proximal).
+        segment: u8,
+    },
+    /// Any custom semantic role declared by a pack.
+    Custom(String),
+}
+
+/// Rule driving a twist/roll helper bone from another bone's axial twist.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TwistDriver {
+    /// Skeleton bone index whose axial twist drives this twist bone.
+    pub source_bone: u16,
+    /// Fraction of axial twist applied (`0.0..=1.0`, typically `0.5`).
+    pub weight: f32,
+}
+
+/// Declarative mapping from a named slider parameter to pack morph targets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SliderDef {
+    /// Slider name (e.g. `"ear_length"`, `"snout_depth"`, `"face.jaw_width"`).
+    pub name: String,
+    /// Minimum slider value.
+    pub min: f32,
+    /// Maximum slider value.
+    pub max: f32,
+    /// Default slider value when unspecified.
+    #[serde(default)]
+    pub default: f32,
+    /// How this slider maps to pack morph targets.
+    pub rule: SliderRule,
+}
+
+/// How a [`SliderDef`] maps its numeric value onto pack morph targets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SliderRule {
+    /// Direct signed weight on a single morph target (`weight = value + bias`).
+    Direct {
+        /// Morph target name in [`BodyPack::morphs`].
+        target: String,
+        /// Optional resting bias added to `value`.
+        #[serde(default)]
+        bias: f32,
+    },
+    /// Positive values drive `pos`, negative values drive `neg`.
+    Bipolar {
+        /// Morph target for positive values.
+        pos: String,
+        /// Morph target for negative values.
+        neg: String,
+        /// Optional resting offset added before splitting sign (e.g. `+0.3` for neutral eyes).
+        #[serde(default)]
+        bias: f32,
+    },
+}
+
+/// Pack-declared policy for swapping one character's head onto another body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HeadSwapSpec {
+    /// Pack region indices belonging to the swappable head + neck assembly.
+    pub head_regions: Vec<u16>,
+    /// Bone index anchoring the head shift (optional; defaults to `BoneRole::Head`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_bone: Option<u16>,
+    /// Distance past the first held ring along the neck that remains 100% body shape (metres).
+    pub held_m: f32,
+    /// Distance along the neck where the shape becomes 100% head shape (metres).
+    pub free_m: f32,
+}
+
+/// How a pack normalizes character height and ground contact during evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum HeightPolicy {
+    /// Scale the deformed mesh so its vertical span equals `spec.phenotype.height_m`
+    /// clamped to `[min_m, max_m]`, and shift min-Y to `0.0`.
+    Normalize {
+        /// Minimum allowed target height in metres.
+        min_m: f32,
+        /// Maximum allowed target height in metres.
+        max_m: f32,
+    },
+    /// Keep the pack's authored physical dimensions, optionally grounding min-Y at `0.0`.
+    PreserveAuthored {
+        /// When `true`, shifts min-Y to `0.0`.
+        ground_y: bool,
+    },
+}
+
+impl Default for HeightPolicy {
+    fn default() -> Self {
+        Self::Normalize {
+            min_m: 0.5,
+            max_m: 3.0,
+        }
+    }
+}
+
+/// How runtime expression morph targets transfer onto an [`AuxSubmeshTemplate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuxMorphPolicy {
+    /// Transfer every runtime morph target whose sparse deltas touch this aux mesh.
+    #[default]
+    PackMatched,
+    /// Keep this aux mesh rigid (no runtime morph targets).
+    None,
+}
+
+/// Complete canonical parametric character pack loaded from a `.bodypack`.
 #[derive(Clone, Debug)]
 pub struct BodyPack {
-    /// Human-readable pack identifier (e.g. `"makehuman-hm08-anny"` or `"synthetic-v1"`).
+    /// Human-readable pack identifier (e.g. `"makehuman-hm08-anny-v3"` or `"stylized-fox-v1"`).
     pub name: String,
     /// License metadata string (e.g. `"CC0-1.0 AND Apache-2.0"`).
     pub license: String,
-    /// Canonical neutral rest mesh (quads or triangles).
+    /// Canonical neutral rest mesh (topological cage + optional split-seam UV pool).
     pub mesh: CanonicalMesh,
-    /// Sparse quantized morph targets (identity phenotypes, `ARKit` expressions, correctives).
+    /// Pack-declared region table (indexed by `CanonicalMesh::face_region_ids`).
+    pub regions: Vec<RegionDef>,
+    /// Sparse quantized morph targets (identity phenotypes, expressions, correctives).
     pub morphs: Vec<MorphTargetDef>,
-    /// Landmark-driven skeleton definition.
+    /// Landmark-driven skeleton definition (supporting arbitrary non-identity bind poses).
     pub bones: Vec<BoneTemplate>,
-    /// Canonical equipment attachment sockets.
+    /// Canonical and pack-declared equipment attachment sockets.
     pub sockets: Vec<SocketTemplate>,
     /// Auto-fitted capsule collider definitions.
     pub colliders: Vec<ColliderTemplate>,
-    /// Optional left & right eyeball landmark definitions (from `helper-l/r-eye`).
+    /// Optional left & right eyeball landmark definitions.
     pub eyes: Option<[EyeTemplate; 2]>,
-    /// Optional auxiliary canonical submeshes sharing `mesh.positions` (e.g. teeth, tongue).
+    /// Auxiliary canonical submeshes sharing `mesh.positions` (e.g. teeth, tongue, eyes, claws).
     pub aux_submeshes: Vec<AuxSubmeshTemplate>,
+    /// Pack-declared named anatomical landmarks (e.g. `"eye_l"`, `"mouth_center"`, `"scalp_crown"`).
+    pub landmarks: BTreeMap<String, LandmarkRule>,
+    /// Pack-declared custom slider definitions.
+    pub sliders: Vec<SliderDef>,
+    /// Optional head-swap seam specification for shared-body character composition.
+    pub head_swap: Option<HeadSwapSpec>,
+    /// Height normalization & grounding policy.
+    pub height_policy: HeightPolicy,
+}
+
+impl BodyPack {
+    /// Look up a pack region index by name.
+    #[must_use]
+    pub fn region_index(&self, name: &str) -> Option<u16> {
+        self.regions
+            .iter()
+            .position(|r| r.name == name)
+            .map(|i| i as u16)
+    }
+
+    /// Look up a bone index by semantic [`BoneRole`].
+    #[must_use]
+    pub fn bone_by_role(&self, role: &BoneRole) -> Option<u16> {
+        self.bones
+            .iter()
+            .position(|b| b.role.as_ref() == Some(role))
+            .map(|i| i as u16)
+    }
+
+    /// Evaluate a pack-declared named landmark on `positions`, if present.
+    #[must_use]
+    pub fn landmark(&self, name: &str, positions: &[Vec3]) -> Option<Vec3> {
+        self.landmarks
+            .get(name)
+            .map(|rule| rule.evaluate(positions))
+    }
+
+    /// Verify every index bound, array length, float finiteness, bone hierarchy
+    /// acyclicity, and region/morph/aux invariant.
+    #[allow(clippy::too_many_lines)]
+    pub fn validate(&self) -> Result<(), PackError> {
+        let m = &self.mesh;
+        let v_count = m.positions.len();
+        let q_count = m.quads.len();
+
+        if m.uvs.len() != v_count
+            || m.joint_indices.len() != v_count
+            || m.joint_weights.len() != v_count
+        {
+            return Err(PackError::Malformed(
+                "canonical mesh vertex attribute arrays have unequal lengths".into(),
+            ));
+        }
+        if m.face_regions.len() != q_count {
+            return Err(PackError::Malformed(
+                "quad count does not match face_regions count".into(),
+            ));
+        }
+        if !m.face_region_ids.is_empty() && m.face_region_ids.len() != q_count {
+            return Err(PackError::Malformed(
+                "quad count does not match face_region_ids count".into(),
+            ));
+        }
+        if !m.face_uvs.is_empty() && m.face_uvs.len() != q_count {
+            return Err(PackError::Malformed(
+                "quad count does not match face_uvs count".into(),
+            ));
+        }
+        if self.regions.len() > MAX_REGIONS {
+            return Err(PackError::Malformed(format!(
+                "region count {} exceeds MAX_REGIONS ({MAX_REGIONS})",
+                self.regions.len()
+            )));
+        }
+        if self.bones.len() > MAX_JOINTS {
+            return Err(PackError::Malformed(format!(
+                "bone count {} exceeds MAX_JOINTS ({MAX_JOINTS})",
+                self.bones.len()
+            )));
+        }
+
+        // Finite vertex data & valid joint indices.
+        let b_count = self.bones.len();
+        for (i, &p) in m.positions.iter().enumerate() {
+            if !p.is_finite() {
+                return Err(PackError::Malformed(format!("non-finite position at {i}")));
+            }
+        }
+        for (i, &uv) in m.uvs.iter().enumerate() {
+            if !uv.is_finite() {
+                return Err(PackError::Malformed(format!("non-finite uv at {i}")));
+            }
+        }
+        for (i, &uv) in m.uv_pool.iter().enumerate() {
+            if !uv.is_finite() {
+                return Err(PackError::Malformed(format!("non-finite uv_pool at {i}")));
+            }
+        }
+        for (i, (&ji, &jw)) in m.joint_indices.iter().zip(&m.joint_weights).enumerate() {
+            for k in 0..4 {
+                if !jw[k].is_finite() {
+                    return Err(PackError::Malformed(format!(
+                        "non-finite joint weight at vertex {i}"
+                    )));
+                }
+                if jw[k] > 0.0 && b_count > 0 && usize::from(ji[k]) >= b_count {
+                    return Err(PackError::Malformed(format!(
+                        "joint index {} out of range ({b_count}) at vertex {i}",
+                        ji[k]
+                    )));
+                }
+            }
+        }
+        for (fi, &q) in m.quads.iter().enumerate() {
+            for &vi in &q {
+                if (vi as usize) >= v_count {
+                    return Err(PackError::Malformed(format!(
+                        "quad {fi} references vertex {vi} >= {v_count}"
+                    )));
+                }
+            }
+        }
+        for (fi, &fq) in m.face_uvs.iter().enumerate() {
+            for &ui in &fq {
+                if (ui as usize) >= m.uv_pool.len() {
+                    return Err(PackError::Malformed(format!(
+                        "face_uvs[{fi}] references uv {ui} >= {}",
+                        m.uv_pool.len()
+                    )));
+                }
+            }
+        }
+        if !self.regions.is_empty() {
+            for (fi, &rid) in m.face_region_ids.iter().enumerate() {
+                if usize::from(rid) >= self.regions.len() {
+                    return Err(PackError::Malformed(format!(
+                        "face_region_ids[{fi}] = {rid} >= {}",
+                        self.regions.len()
+                    )));
+                }
+            }
+        }
+
+        // Bones: topological parent-before-child order guarantees acyclicity and valid parents.
+        for (bi, bone) in self.bones.iter().enumerate() {
+            if let Some(p) = bone.parent
+                && usize::from(p) >= bi
+            {
+                return Err(PackError::Malformed(format!(
+                    "bone {bi} ({}) has invalid or non-topological parent {p}",
+                    bone.name
+                )));
+            }
+            if !bone.world_bind_rotation.is_finite()
+                || bone.world_bind_rotation.length_squared() < 1e-6
+            {
+                return Err(PackError::Malformed(format!(
+                    "bone {bi} ({}) has invalid bind rotation",
+                    bone.name
+                )));
+            }
+            if let Some(tw) = bone.twist
+                && (usize::from(tw.source_bone) >= b_count || !tw.weight.is_finite())
+            {
+                return Err(PackError::Malformed(format!(
+                    "bone {bi} ({}) has invalid twist driver",
+                    bone.name
+                )));
+            }
+            validate_landmark(&bone.head, v_count, "bone.head")?;
+            validate_landmark(&bone.tail, v_count, "bone.tail")?;
+        }
+
+        // Morphs
+        for morph in &self.morphs {
+            if !morph.scale.is_finite() || morph.scale < 0.0 {
+                return Err(PackError::Malformed(format!(
+                    "morph {} has invalid scale {}",
+                    morph.name, morph.scale
+                )));
+            }
+            for &d in &morph.deltas {
+                if (d.vertex as usize) >= v_count {
+                    return Err(PackError::Malformed(format!(
+                        "morph {} references vertex {} >= {v_count}",
+                        morph.name, d.vertex
+                    )));
+                }
+            }
+        }
+
+        // Sockets
+        for sock in &self.sockets {
+            if b_count > 0 && usize::from(sock.parent_bone) >= b_count {
+                return Err(PackError::Malformed(format!(
+                    "socket {} parent_bone {} >= {b_count}",
+                    sock.name, sock.parent_bone
+                )));
+            }
+            validate_landmark(&sock.origin, v_count, "socket.origin")?;
+            validate_landmark(&sock.frame.forward_target, v_count, "socket.forward_target")?;
+            if !sock.frame.up_hint.is_finite() {
+                return Err(PackError::Malformed(format!(
+                    "socket {} has non-finite up_hint",
+                    sock.name
+                )));
+            }
+        }
+
+        // Colliders
+        for col in &self.colliders {
+            if b_count > 0 && usize::from(col.bone) >= b_count {
+                return Err(PackError::Malformed(format!(
+                    "collider {} bone {} >= {b_count}",
+                    col.name, col.bone
+                )));
+            }
+            for &v in &col.sample_vertices {
+                if (v as usize) >= v_count {
+                    return Err(PackError::Malformed(format!(
+                        "collider {} references vertex {v} >= {v_count}",
+                        col.name
+                    )));
+                }
+            }
+        }
+
+        // Eyes
+        if let Some(eyes) = &self.eyes {
+            for (ei, eye) in eyes.iter().enumerate() {
+                if b_count > 0 && usize::from(eye.bone) >= b_count {
+                    return Err(PackError::Malformed(format!(
+                        "eye[{ei}] bone {} >= {b_count}",
+                        eye.bone
+                    )));
+                }
+                for &v in &eye.vertices {
+                    if (v as usize) >= v_count {
+                        return Err(PackError::Malformed(format!(
+                            "eye[{ei}] references vertex {v} >= {v_count}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Auxiliary submeshes
+        for aux in &self.aux_submeshes {
+            if let Some(b) = aux.default_bone
+                && b_count > 0
+                && usize::from(b) >= b_count
+            {
+                return Err(PackError::Malformed(format!(
+                    "aux {} default_bone {b} >= {b_count}",
+                    aux.name
+                )));
+            }
+            if !aux.face_uvs.is_empty() && aux.face_uvs.len() != aux.quads.len() {
+                return Err(PackError::Malformed(format!(
+                    "aux {} face_uvs length mismatch",
+                    aux.name
+                )));
+            }
+            for &q in &aux.quads {
+                for &vi in &q {
+                    if (vi as usize) >= v_count {
+                        return Err(PackError::Malformed(format!(
+                            "aux {} references vertex {vi} >= {v_count}",
+                            aux.name
+                        )));
+                    }
+                }
+            }
+            for &fq in &aux.face_uvs {
+                for &ui in &fq {
+                    if (ui as usize) >= m.uv_pool.len() {
+                        return Err(PackError::Malformed(format!(
+                            "aux {} face_uvs references uv {ui} >= {}",
+                            aux.name,
+                            m.uv_pool.len()
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Named landmarks
+        for (name, rule) in &self.landmarks {
+            validate_landmark(rule, v_count, name)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_landmark(rule: &LandmarkRule, v_count: usize, label: &str) -> Result<(), PackError> {
+    if !rule.offset.is_finite() {
+        return Err(PackError::Malformed(format!(
+            "landmark {label} has non-finite offset"
+        )));
+    }
+    for &v in &rule.vertices {
+        if (v as usize) >= v_count {
+            return Err(PackError::Malformed(format!(
+                "landmark {label} references vertex {v} >= {v_count}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Landmark rule computing an eyeball's deformed center and radius.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EyeTemplate {
-    /// Parent skeleton bone index (typically `head`).
+    /// Parent skeleton bone index (typically `eye_l`/`eye_r` or `head`).
     pub bone: u16,
     /// Canonical vertex indices belonging to the eyeball helper sphere.
     pub vertices: Vec<u32>,
 }
 
-/// Auxiliary anatomical submesh sharing `CanonicalMesh::positions` (teeth, tongue).
+/// Auxiliary anatomical submesh sharing `CanonicalMesh::positions` (teeth,
+/// tongue, horns, claws, eyes).
 #[derive(Clone, Debug)]
 pub struct AuxSubmeshTemplate {
-    /// Submesh name (e.g. `"teeth"`, `"tongue"`).
+    /// Submesh name (e.g. `"teeth"`, `"tongue"`, `"eye_l"`, `"eye_r"`).
     pub name: String,
     /// Material key (e.g. `"anatomy:teeth"`, `"anatomy:tongue"`).
     pub material_key: String,
     /// Quad indices referencing `CanonicalMesh::positions`.
     pub quads: Vec<[u32; 4]>,
+    /// Optional per-quad corner indices into `CanonicalMesh::uv_pool` (preserves UV seams).
+    pub face_uvs: Vec<[u32; 4]>,
+    /// Default fallback bone when vertex weights sum to zero (`None` falls back to `Head` or `0`).
+    pub default_bone: Option<u16>,
+    /// Optional Z recess in metres (e.g. `0.002` for closed-mouth teeth clearance).
+    pub recess_z: f32,
+    /// PBR fallback material properties.
+    pub fallback: PbrFallback,
+    /// Whether runtime expression morph targets transfer onto this submesh.
+    pub morph_policy: AuxMorphPolicy,
+}
+
+impl AuxSubmeshTemplate {
+    /// Create an auxiliary submesh with explicit material fallback and defaults
+    /// for recess/morph policy.
+    pub fn simple(
+        name: impl Into<String>,
+        material_key: impl Into<String>,
+        quads: Vec<[u32; 4]>,
+    ) -> Self {
+        let name = name.into();
+        let is_teeth = name.contains("teeth");
+        Self {
+            name,
+            material_key: material_key.into(),
+            quads,
+            face_uvs: Vec::new(),
+            default_bone: None,
+            recess_z: if is_teeth { 0.002 } else { 0.0 },
+            fallback: if is_teeth {
+                PbrFallback {
+                    base_color: [0.78, 0.70, 0.50, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.16,
+                    ior: 1.5,
+                    clearcoat: 0.65,
+                    clearcoat_roughness: 0.08,
+                }
+            } else {
+                PbrFallback {
+                    base_color: [0.46, 0.16, 0.15, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.28,
+                    ior: 1.4,
+                    clearcoat: 0.45,
+                    clearcoat_roughness: 0.14,
+                }
+            },
+            morph_policy: AuxMorphPolicy::PackMatched,
+        }
+    }
 }
 
 /// Canonical neutral base cage (topology shared by all morphs and garments).
@@ -95,12 +668,20 @@ pub struct AuxSubmeshTemplate {
 pub struct CanonicalMesh {
     /// Neutral rest positions (Y-up, +Z forward, metres; feet at `y = 0`).
     pub positions: Vec<Vec3>,
-    /// Canonical UV0 coordinates.
+    /// Per-vertex fallback UV0 coordinates (one per topological vertex).
     pub uvs: Vec<Vec2>,
+    /// Split-seam UV pool (non-empty for `.bodypack` v3 packs; preserves UV
+    /// seams cleanly without cross-island smearing).
+    pub uv_pool: Vec<Vec2>,
+    /// Per-quad corner indices into [`Self::uv_pool`]. Empty only on legacy v2
+    /// packs that had 1 UV per vertex.
+    pub face_uvs: Vec<[u32; 4]>,
     /// Quad indices (`[a, b, c, d]`, CCW). Degenerate quads (`c == d`) are triangles.
     pub quads: Vec<[u32; 4]>,
-    /// One [`BodyRegion`] tag per quad face.
+    /// Standard humanoid [`BodyRegion`] tag per quad face (legacy / humanoid convenience).
     pub face_regions: Vec<BodyRegion>,
+    /// Pack-declared region index per quad face (indexes `BodyPack::regions`).
+    pub face_region_ids: Vec<u16>,
     /// Per-vertex skinning joint indices (up to 4 influences).
     pub joint_indices: Vec<[u16; 4]>,
     /// Per-vertex skinning joint weights (normalized to sum to 1.0).
@@ -113,7 +694,7 @@ pub struct CanonicalMesh {
 pub enum MorphCategory {
     /// Baked once on CPU during character generation (phenotypes, facial sculpt).
     Identity = 0,
-    /// Preserved as live GPU / glTF runtime morph target (`ARKit` 52 facial shapes).
+    /// Preserved as live GPU / glTF runtime morph target (`ARKit` / facial shapes).
     Expression = 1,
     /// Pose-space corrective shape (shoulders, elbows, knees, hips).
     Corrective = 2,
@@ -155,7 +736,8 @@ pub struct MorphTargetDef {
 }
 
 impl MorphTargetDef {
-    /// Quantize dense vertex deltas into a compact [`MorphTargetDef`].
+    /// Quantize dense vertex deltas into a compact [`MorphTargetDef`], skipping
+    /// any non-finite inputs cleanly so NaN/Inf deltas never corrupt the target.
     pub fn from_dense(
         name: impl Into<String>,
         category: MorphCategory,
@@ -164,13 +746,16 @@ impl MorphTargetDef {
     ) -> Self {
         let mut max_abs = 0.0_f32;
         for &d in dense_deltas {
+            if !d.is_finite() {
+                continue;
+            }
             max_abs = max_abs.max(d.x.abs()).max(d.y.abs()).max(d.z.abs());
         }
         let scale = if max_abs > epsilon { max_abs } else { 1.0 };
         let inv = f32::from(i16::MAX) / scale;
         let mut deltas = Vec::new();
         for (idx, &d) in dense_deltas.iter().enumerate() {
-            if d.length_squared() > epsilon * epsilon {
+            if d.is_finite() && d.length_squared() > epsilon * epsilon {
                 let qx = (d.x * inv).round().clamp(-32767.0, 32767.0) as i16;
                 let qy = (d.y * inv).round().clamp(-32767.0, 32767.0) as i16;
                 let qz = (d.z * inv).round().clamp(-32767.0, 32767.0) as i16;
@@ -203,11 +788,12 @@ impl MorphTargetDef {
 }
 
 /// Rule computing a 3D landmark position from deformed mesh vertices.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LandmarkRule {
     /// Canonical vertex indices averaged to locate the landmark.
     pub vertices: Vec<u32>,
     /// Optional fixed offset (metres) added after averaging.
+    #[serde(default)]
     pub offset: Vec3,
 }
 
@@ -234,19 +820,33 @@ impl LandmarkRule {
 }
 
 /// Template describing one bone in the auto-fitted skeleton.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoneTemplate {
-    /// Standardized humanoid bone name (e.g. `"hips"`, `"spine_01"`, `"hand_r"`).
+    /// Bone name (e.g. `"pelvis"`, `"spine_01"`, `"tail_01"`).
     pub name: String,
-    /// Parent bone index (`None` for root).
+    /// Parent bone index (`None` for root; must be `< bone_index`).
     pub parent: Option<u16>,
     /// Landmark rule computing the joint head (pivot) position.
     pub head: LandmarkRule,
-    /// Landmark rule computing the joint tail (used to orient bone length/colliders).
+    /// Landmark rule computing the joint tail (used for bone length & colliders).
     pub tail: LandmarkRule,
+    /// World-space rest-pose orientation of this bone (`Quat::IDENTITY` for
+    /// axis-aligned bind rigs; non-identity for Mixamo/Rigify/UE/VRM/glTF rigs).
+    #[serde(default = "default_identity_quat")]
+    pub world_bind_rotation: Quat,
+    /// Optional semantic role for retargeting, IK, look-at, and accessories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<BoneRole>,
+    /// Optional twist-bone driver rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twist: Option<TwistDriver>,
 }
 
-/// Canonical equipment attachment socket identifiers.
+fn default_identity_quat() -> Quat {
+    Quat::IDENTITY
+}
+
+/// Canonical humanoid equipment attachment socket identifiers.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SocketId {
@@ -287,28 +887,40 @@ pub enum SocketId {
 }
 
 impl SocketId {
+    /// All 17 standard humanoid socket IDs.
+    pub const ALL: [Self; 17] = [
+        Self::HandGripR,
+        Self::HandGripL,
+        Self::ForearmShieldL,
+        Self::ForearmShieldR,
+        Self::BackPrimary,
+        Self::BackSecondary,
+        Self::BackPack,
+        Self::HipLeft,
+        Self::HipRight,
+        Self::BeltFront,
+        Self::BeltBack,
+        Self::HeadCrown,
+        Self::FaceVisor,
+        Self::NeckPendant,
+        Self::ShoulderL,
+        Self::ShoulderR,
+        Self::ChestEmblem,
+    ];
+
     /// Convert raw `u8` tag into a [`SocketId`].
     pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::HandGripR),
-            1 => Some(Self::HandGripL),
-            2 => Some(Self::ForearmShieldL),
-            3 => Some(Self::ForearmShieldR),
-            4 => Some(Self::BackPrimary),
-            5 => Some(Self::BackSecondary),
-            6 => Some(Self::BackPack),
-            7 => Some(Self::HipLeft),
-            8 => Some(Self::HipRight),
-            9 => Some(Self::BeltFront),
-            10 => Some(Self::BeltBack),
-            11 => Some(Self::HeadCrown),
-            12 => Some(Self::FaceVisor),
-            13 => Some(Self::NeckPendant),
-            14 => Some(Self::ShoulderL),
-            15 => Some(Self::ShoulderR),
-            16 => Some(Self::ChestEmblem),
-            _ => None,
-        }
+        Self::ALL.get(usize::from(v)).copied()
+    }
+
+    /// Look up a standard [`SocketId`] by its canonical node name (with or
+    /// without `"socket_"` prefix).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let bare = name.strip_prefix("socket_").unwrap_or(name);
+        Self::ALL.into_iter().find(|id| {
+            id.node_name() == name || id.node_name().strip_prefix("socket_") == Some(bare)
+        })
     }
 
     /// Canonical glTF/Bevy node name for this socket.
@@ -336,7 +948,7 @@ impl SocketId {
 }
 
 /// Orientation rule for a socket frame computed from body landmarks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrameRule {
     /// Forward (+Z) hint landmark (direction from origin to this landmark).
     pub forward_target: LandmarkRule,
@@ -344,11 +956,15 @@ pub struct FrameRule {
     pub up_hint: Vec3,
 }
 
-/// Template defining one landmark-anchored rigid attachment socket.
-#[derive(Clone, Debug)]
+/// Template defining one landmark-anchored rigid attachment socket (either a
+/// standard humanoid [`SocketId`] or any custom pack-declared socket name).
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SocketTemplate {
-    /// Canonical socket identifier.
-    pub id: SocketId,
+    /// Pack-unique socket name (e.g. `"socket_hand_grip_r"`, `"socket_horn_l"`).
+    pub name: String,
+    /// Optional standard humanoid [`SocketId`] alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<SocketId>,
     /// Skeleton bone index this socket attaches to.
     pub parent_bone: u16,
     /// Surface/joint landmark computing the socket's rest-pose world origin.
@@ -357,8 +973,44 @@ pub struct SocketTemplate {
     pub frame: FrameRule,
 }
 
+impl SocketTemplate {
+    /// Construct a socket template for a standard humanoid [`SocketId`].
+    pub fn standard(
+        id: SocketId,
+        parent_bone: u16,
+        origin: LandmarkRule,
+        frame: FrameRule,
+    ) -> Self {
+        Self {
+            name: id.node_name().to_owned(),
+            id: Some(id),
+            parent_bone,
+            origin,
+            frame,
+        }
+    }
+
+    /// Construct an arbitrary pack-declared named socket template.
+    pub fn named(
+        name: impl Into<String>,
+        parent_bone: u16,
+        origin: LandmarkRule,
+        frame: FrameRule,
+    ) -> Self {
+        let name = name.into();
+        let id = SocketId::from_name(&name);
+        Self {
+            name,
+            id,
+            parent_bone,
+            origin,
+            frame,
+        }
+    }
+}
+
 /// Template defining an auto-fitted body capsule collider along a bone segment.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ColliderTemplate {
     /// Human-readable collider name (e.g. `"torso_upper"`, `"thigh_l"`).
     pub name: String,
@@ -369,15 +1021,75 @@ pub struct ColliderTemplate {
 }
 
 // ============================================================================
-// Binary Serialization (`.bodypack` v1)
+// Binary Serialization (`.bodypack` v3 + hardened legacy v2 reader)
 // ============================================================================
 
-/// Encode an [`BodyPack`] into deterministic `.bodypack` binary bytes.
+/// RON manifest embedded at the start of a `.bodypack` v3 payload.
+#[derive(Serialize, Deserialize)]
+struct PackManifestV3 {
+    name: String,
+    license: String,
+    #[serde(default)]
+    regions: Vec<RegionDef>,
+    #[serde(default)]
+    bones: Vec<BoneTemplate>,
+    #[serde(default)]
+    sockets: Vec<SocketTemplate>,
+    #[serde(default)]
+    colliders: Vec<ColliderTemplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eyes: Option<[EyeTemplate; 2]>,
+    #[serde(default)]
+    landmarks: BTreeMap<String, LandmarkRule>,
+    #[serde(default)]
+    sliders: Vec<SliderDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_swap: Option<HeadSwapSpec>,
+    #[serde(default)]
+    height_policy: HeightPolicy,
+    #[serde(default)]
+    morphs: Vec<MorphMetaV3>,
+    #[serde(default)]
+    aux_submeshes: Vec<AuxMetaV3>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MorphMetaV3 {
+    name: String,
+    category: MorphCategory,
+    scale: f32,
+    delta_count: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AuxMetaV3 {
+    name: String,
+    material_key: String,
+    quad_count: u32,
+    has_face_uvs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_bone: Option<u16>,
+    #[serde(default)]
+    recess_z: f32,
+    #[serde(default)]
+    fallback: PbrFallback,
+    #[serde(default)]
+    morph_policy: AuxMorphPolicy,
+}
+
+/// Encode a [`BodyPack`] into deterministic `.bodypack` v3 binary bytes.
 ///
-/// Pass `compress = true` (requires the `encode` feature) to Zstandard-compress
-/// the payload; otherwise writes an uncompressed `.bodypack` readable anywhere.
+/// Validates the pack before writing. Pass `compress = true` (requires the
+/// `encode` feature) to Zstandard-compress the payload.
 pub fn encode_body_pack(pack: &BodyPack, compress: bool) -> Result<Vec<u8>, PackError> {
-    let raw = serialize_payload(pack);
+    pack.validate()?;
+    let raw = serialize_v3_payload(pack)?;
+    if raw.len() > MAX_BODYPACK_BYTES {
+        return Err(PackError::Malformed(format!(
+            "encoded payload {} bytes exceeds MAX_BODYPACK_BYTES ({MAX_BODYPACK_BYTES})",
+            raw.len()
+        )));
+    }
     let digest = blake3::hash(&raw);
 
     let (comp_tag, body) = if compress {
@@ -395,8 +1107,8 @@ pub fn encode_body_pack(pack: &BodyPack, compress: bool) -> Result<Vec<u8>, Pack
         (0u8, raw.clone())
     };
 
-    let mut out = Vec::with_capacity(4 + 4 + 1 + 32 + 4 + body.len());
-    out.extend_from_slice(&BODY_PACK_MAGIC);
+    let mut out = Vec::with_capacity(BODY_PACK_V3_MAGIC.len() + 4 + 1 + 32 + 4 + body.len());
+    out.extend_from_slice(&BODY_PACK_V3_MAGIC);
     out.extend_from_slice(&BODY_PACK_VERSION.to_le_bytes());
     out.push(comp_tag);
     out.extend_from_slice(digest.as_bytes());
@@ -405,180 +1117,504 @@ pub fn encode_body_pack(pack: &BodyPack, compress: bool) -> Result<Vec<u8>, Pack
     Ok(out)
 }
 
-/// Decode and integrity-check a `.bodypack` binary archive (pure Rust).
+/// Decode and integrity-check a `.bodypack` v3 (or legacy v2) binary archive.
+///
+/// Enforces [`MAX_BODYPACK_BYTES`], bounded zstd streaming, BLAKE3 verification
+/// prior to parsing, checked capacities, and full structural validation.
 pub fn decode_body_pack(bytes: &[u8]) -> Result<BodyPack, PackError> {
-    if bytes.len() < 45 {
-        return Err(PackError::Malformed("file shorter than header".into()));
+    if bytes.len() >= 12 && bytes[0..12] == BODY_PACK_V3_MAGIC {
+        decode_v3(bytes)
+    } else if bytes.len() >= 4 && bytes[0..4] == BODY_PACK_MAGIC {
+        decode_v2(bytes)
+    } else {
+        Err(PackError::InvalidMagic)
     }
-    if bytes[0..4] != BODY_PACK_MAGIC {
-        return Err(PackError::InvalidMagic);
+}
+
+fn decompress_verified(
+    comp_tag: u8,
+    expected_hash: &[u8],
+    uncompressed_len: usize,
+    payload_slice: &[u8],
+) -> Result<Vec<u8>, PackError> {
+    if uncompressed_len > MAX_BODYPACK_BYTES {
+        return Err(PackError::Malformed(format!(
+            "declared uncompressed length {uncompressed_len} exceeds limit {MAX_BODYPACK_BYTES}"
+        )));
+    }
+    let raw: Vec<u8> = match comp_tag {
+        0 => {
+            if payload_slice.len() != uncompressed_len {
+                return Err(PackError::Malformed(format!(
+                    "raw payload length mismatch: got {}, header says {uncompressed_len}",
+                    payload_slice.len()
+                )));
+            }
+            payload_slice.to_vec()
+        }
+        1 => {
+            let stream = ruzstd::decoding::StreamingDecoder::new(payload_slice)
+                .map_err(|e| PackError::Decompress(format!("{e:?}")))?;
+            // Cap initial allocation to avoid trusting a crafted header prior to reading.
+            let mut decoded = Vec::with_capacity(uncompressed_len.min(1024 * 1024));
+            let limit = (uncompressed_len as u64).saturating_add(1);
+            stream
+                .take(limit)
+                .read_to_end(&mut decoded)
+                .map_err(|e| PackError::Decompress(e.to_string()))?;
+            if decoded.len() != uncompressed_len {
+                return Err(PackError::Malformed(format!(
+                    "uncompressed length mismatch: got {}, header says {uncompressed_len}",
+                    decoded.len()
+                )));
+            }
+            decoded
+        }
+        other => return Err(PackError::UnsupportedCompression(other)),
+    };
+    let actual_hash = blake3::hash(&raw);
+    if actual_hash.as_bytes() != expected_hash {
+        return Err(PackError::ChecksumMismatch);
+    }
+    Ok(raw)
+}
+
+fn decode_v3(bytes: &[u8]) -> Result<BodyPack, PackError> {
+    const HEADER: usize = 12 + 4 + 1 + 32 + 4;
+    if bytes.len() < HEADER {
+        return Err(PackError::Malformed("file shorter than v3 header".into()));
+    }
+    let version = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if version != BODY_PACK_VERSION {
+        return Err(PackError::UnsupportedVersion(version));
+    }
+    let comp_tag = bytes[16];
+    let expected_hash = &bytes[17..49];
+    let uncompressed_len =
+        u32::from_le_bytes([bytes[49], bytes[50], bytes[51], bytes[52]]) as usize;
+    let raw = decompress_verified(comp_tag, expected_hash, uncompressed_len, &bytes[HEADER..])?;
+    let pack = deserialize_v3_payload(&raw)?;
+    pack.validate()?;
+    Ok(pack)
+}
+
+fn decode_v2(bytes: &[u8]) -> Result<BodyPack, PackError> {
+    const HEADER: usize = 4 + 4 + 1 + 32 + 4;
+    if bytes.len() < HEADER {
+        return Err(PackError::Malformed("file shorter than v2 header".into()));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != BODY_PACK_VERSION {
+    if version != BODY_PACK_V2_VERSION {
         return Err(PackError::UnsupportedVersion(version));
     }
     let comp_tag = bytes[8];
     let expected_hash = &bytes[9..41];
     let uncompressed_len =
         u32::from_le_bytes([bytes[41], bytes[42], bytes[43], bytes[44]]) as usize;
-    let payload_slice = &bytes[45..];
-
-    let raw: Vec<u8> = match comp_tag {
-        0 => payload_slice.to_vec(),
-        1 => {
-            let mut stream = ruzstd::decoding::StreamingDecoder::new(payload_slice)
-                .map_err(|e| PackError::Decompress(format!("{e:?}")))?;
-            let mut decoded = Vec::with_capacity(uncompressed_len);
-            stream
-                .read_to_end(&mut decoded)
-                .map_err(|e| PackError::Decompress(e.to_string()))?;
-            decoded
-        }
-        other => return Err(PackError::UnsupportedCompression(other)),
-    };
-
-    if raw.len() != uncompressed_len {
-        return Err(PackError::Malformed(format!(
-            "uncompressed length mismatch: got {}, header says {uncompressed_len}",
-            raw.len()
-        )));
-    }
-    let actual_hash = blake3::hash(&raw);
-    if actual_hash.as_bytes() != expected_hash {
-        return Err(PackError::ChecksumMismatch);
-    }
-
-    deserialize_payload(&raw)
+    let raw = decompress_verified(comp_tag, expected_hash, uncompressed_len, &bytes[HEADER..])?;
+    let mut pack = deserialize_v2_payload(&raw)?;
+    upgrade_v2_to_v3(&mut pack);
+    pack.validate()?;
+    Ok(pack)
 }
 
-fn write_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    buf.extend_from_slice(bytes);
+#[allow(clippy::too_many_lines)]
+fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
+    let manifest = PackManifestV3 {
+        name: pack.name.clone(),
+        license: pack.license.clone(),
+        regions: pack.regions.clone(),
+        bones: pack.bones.clone(),
+        sockets: pack.sockets.clone(),
+        colliders: pack.colliders.clone(),
+        eyes: pack.eyes.clone(),
+        landmarks: pack.landmarks.clone(),
+        sliders: pack.sliders.clone(),
+        head_swap: pack.head_swap.clone(),
+        height_policy: pack.height_policy,
+        morphs: pack
+            .morphs
+            .iter()
+            .map(|m| MorphMetaV3 {
+                name: m.name.clone(),
+                category: m.category,
+                scale: m.scale,
+                delta_count: m.deltas.len() as u32,
+            })
+            .collect(),
+        aux_submeshes: pack
+            .aux_submeshes
+            .iter()
+            .map(|a| AuxMetaV3 {
+                name: a.name.clone(),
+                material_key: a.material_key.clone(),
+                quad_count: a.quads.len() as u32,
+                has_face_uvs: !a.face_uvs.is_empty(),
+                default_bone: a.default_bone,
+                recess_z: a.recess_z,
+                fallback: a.fallback,
+                morph_policy: a.morph_policy,
+            })
+            .collect(),
+    };
+    let manifest_text =
+        ron::to_string(&manifest).map_err(|e| PackError::Malformed(e.to_string()))?;
+
+    let mut bin = Vec::new();
+    let m = &pack.mesh;
+    bin.extend_from_slice(&(m.positions.len() as u32).to_le_bytes());
+    for &p in &m.positions {
+        write_vec3(&mut bin, p);
+    }
+    for &uv in &m.uvs {
+        bin.extend_from_slice(&uv.x.to_le_bytes());
+        bin.extend_from_slice(&uv.y.to_le_bytes());
+    }
+    for &ji in &m.joint_indices {
+        for j in ji {
+            bin.extend_from_slice(&j.to_le_bytes());
+        }
+    }
+    for &jw in &m.joint_weights {
+        for w in jw {
+            bin.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    bin.extend_from_slice(&(m.uv_pool.len() as u32).to_le_bytes());
+    for &uv in &m.uv_pool {
+        bin.extend_from_slice(&uv.x.to_le_bytes());
+        bin.extend_from_slice(&uv.y.to_le_bytes());
+    }
+    bin.extend_from_slice(&(m.quads.len() as u32).to_le_bytes());
+    for &q in &m.quads {
+        for idx in q {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    bin.push(u8::from(!m.face_uvs.is_empty()));
+    for &fq in &m.face_uvs {
+        for idx in fq {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    for &r in &m.face_regions {
+        bin.push(r as u8);
+    }
+    bin.push(u8::from(!m.face_region_ids.is_empty()));
+    for &rid in &m.face_region_ids {
+        bin.extend_from_slice(&rid.to_le_bytes());
+    }
+
+    // Morph sparse deltas
+    for morph in &pack.morphs {
+        for d in &morph.deltas {
+            bin.extend_from_slice(&d.vertex.to_le_bytes());
+            bin.extend_from_slice(&d.d[0].to_le_bytes());
+            bin.extend_from_slice(&d.d[1].to_le_bytes());
+            bin.extend_from_slice(&d.d[2].to_le_bytes());
+        }
+    }
+
+    // Aux submesh quads & optional face_uvs
+    for aux in &pack.aux_submeshes {
+        for &q in &aux.quads {
+            for idx in q {
+                bin.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        for &fq in &aux.face_uvs {
+            for idx in fq {
+                bin.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+    }
+
+    let mut payload = Vec::with_capacity(8 + manifest_text.len() + bin.len());
+    payload.extend_from_slice(&(manifest_text.len() as u32).to_le_bytes());
+    payload.extend_from_slice(manifest_text.as_bytes());
+    payload.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&bin);
+    Ok(payload)
+}
+
+#[allow(clippy::too_many_lines)]
+fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
+    let mut top = Reader::new(raw);
+    let manifest_len = top.u32()? as usize;
+    let manifest_bytes = top.take(manifest_len)?;
+    let manifest_str = std::str::from_utf8(manifest_bytes)
+        .map_err(|e| PackError::Malformed(format!("invalid manifest UTF-8: {e}")))?;
+    let manifest: PackManifestV3 = ron::from_str(manifest_str)
+        .map_err(|e| PackError::Malformed(format!("invalid v3 manifest RON: {e}")))?;
+    let bin_len = top.u32()? as usize;
+    let bin_bytes = top.take(bin_len)?;
+    if top.remaining() != 0 {
+        return Err(PackError::Malformed(
+            "trailing bytes after v3 payload".into(),
+        ));
+    }
+
+    let mut r = Reader::new(bin_bytes);
+    let v_count = r.u32()? as usize;
+    r.require_bytes(v_count, 12 + 8 + 8 + 16)?;
+    let mut positions = Vec::with_capacity(v_count);
+    for _ in 0..v_count {
+        positions.push(r.vec3()?);
+    }
+    let mut uvs = Vec::with_capacity(v_count);
+    for _ in 0..v_count {
+        uvs.push(Vec2::new(r.f32()?, r.f32()?));
+    }
+    let mut joint_indices = Vec::with_capacity(v_count);
+    for _ in 0..v_count {
+        joint_indices.push([r.u16()?, r.u16()?, r.u16()?, r.u16()?]);
+    }
+    let mut joint_weights = Vec::with_capacity(v_count);
+    for _ in 0..v_count {
+        joint_weights.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
+    }
+
+    let uv_pool_len = r.u32()? as usize;
+    r.require_bytes(uv_pool_len, 8)?;
+    let mut uv_pool = Vec::with_capacity(uv_pool_len);
+    for _ in 0..uv_pool_len {
+        uv_pool.push(Vec2::new(r.f32()?, r.f32()?));
+    }
+
+    let q_count = r.u32()? as usize;
+    r.require_bytes(q_count, 16)?;
+    let mut quads = Vec::with_capacity(q_count);
+    for _ in 0..q_count {
+        quads.push([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
+    }
+    let has_face_uvs = r.u8()? != 0;
+    let face_uvs = if has_face_uvs {
+        r.require_bytes(q_count, 16)?;
+        let mut out = Vec::with_capacity(q_count);
+        for _ in 0..q_count {
+            out.push([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    r.require_bytes(q_count, 1)?;
+    let mut face_regions = Vec::with_capacity(q_count);
+    for _ in 0..q_count {
+        let tag = r.u8()?;
+        let region = BodyRegion::from_u8(tag)
+            .ok_or_else(|| PackError::Malformed(format!("invalid body region {tag}")))?;
+        face_regions.push(region);
+    }
+    let has_region_ids = r.u8()? != 0;
+    let face_region_ids = if has_region_ids {
+        r.require_bytes(q_count, 2)?;
+        let mut out = Vec::with_capacity(q_count);
+        for _ in 0..q_count {
+            out.push(r.u16()?);
+        }
+        out
+    } else {
+        face_regions
+            .iter()
+            .map(|&reg| u16::from(reg as u8))
+            .collect()
+    };
+
+    let mut morphs = Vec::with_capacity(manifest.morphs.len());
+    for meta in manifest.morphs {
+        let d_count = meta.delta_count as usize;
+        r.require_bytes(d_count, 10)?;
+        let mut deltas = Vec::with_capacity(d_count);
+        for _ in 0..d_count {
+            deltas.push(SparseDelta {
+                vertex: r.u32()?,
+                d: [r.i16()?, r.i16()?, r.i16()?],
+            });
+        }
+        morphs.push(MorphTargetDef {
+            name: meta.name,
+            category: meta.category,
+            scale: meta.scale,
+            deltas,
+        });
+    }
+
+    let mut aux_submeshes = Vec::with_capacity(manifest.aux_submeshes.len());
+    for meta in manifest.aux_submeshes {
+        let qn = meta.quad_count as usize;
+        r.require_bytes(qn, 16)?;
+        let mut aux_quads = Vec::with_capacity(qn);
+        for _ in 0..qn {
+            aux_quads.push([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
+        }
+        let aux_face_uvs = if meta.has_face_uvs {
+            r.require_bytes(qn, 16)?;
+            let mut u = Vec::with_capacity(qn);
+            for _ in 0..qn {
+                u.push([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
+            }
+            u
+        } else {
+            Vec::new()
+        };
+        aux_submeshes.push(AuxSubmeshTemplate {
+            name: meta.name,
+            material_key: meta.material_key,
+            quads: aux_quads,
+            face_uvs: aux_face_uvs,
+            default_bone: meta.default_bone,
+            recess_z: meta.recess_z,
+            fallback: meta.fallback,
+            morph_policy: meta.morph_policy,
+        });
+    }
+
+    if r.remaining() != 0 {
+        return Err(PackError::Malformed(
+            "trailing bytes in v3 binary table".into(),
+        ));
+    }
+
+    Ok(BodyPack {
+        name: manifest.name,
+        license: manifest.license,
+        mesh: CanonicalMesh {
+            positions,
+            uvs,
+            uv_pool,
+            face_uvs,
+            quads,
+            face_regions,
+            face_region_ids,
+            joint_indices,
+            joint_weights,
+        },
+        regions: manifest.regions,
+        morphs,
+        bones: manifest.bones,
+        sockets: manifest.sockets,
+        colliders: manifest.colliders,
+        eyes: manifest.eyes,
+        aux_submeshes,
+        landmarks: manifest.landmarks,
+        sliders: manifest.sliders,
+        head_swap: manifest.head_swap,
+        height_policy: manifest.height_policy,
+    })
+}
+
+/// Upgrade an in-memory legacy `.bodypack` v2 structure with v3 open-schema
+/// metadata (regions, semantic bone roles, named sockets, anatomical landmarks,
+/// head-swap seam rules, and declarative humanoid sliders).
+pub fn upgrade_v2_to_v3(pack: &mut BodyPack) {
+    if pack.regions.is_empty() {
+        pack.regions = RegionDef::standard_humanoid();
+    }
+    if pack.mesh.face_region_ids.len() != pack.mesh.quads.len() {
+        pack.mesh.face_region_ids = pack
+            .mesh
+            .face_regions
+            .iter()
+            .map(|&r| u16::from(r as u8))
+            .collect();
+    }
+    for bone in &mut pack.bones {
+        if bone.role.is_none() {
+            bone.role = infer_bone_role(&bone.name);
+        }
+    }
+    if pack.head_swap.is_none() {
+        let head_bone = pack.bone_by_role(&BoneRole::Head);
+        pack.head_swap = Some(HeadSwapSpec {
+            head_regions: vec![
+                u16::from(BodyRegion::Scalp as u8),
+                u16::from(BodyRegion::Face as u8),
+                u16::from(BodyRegion::Ears as u8),
+                u16::from(BodyRegion::Neck as u8),
+            ],
+            head_bone,
+            held_m: 0.015,
+            free_m: 0.07,
+        });
+    }
+    populate_standard_landmarks(pack);
+}
+
+/// Populate standard anatomical landmarks (`eye_l`, `eye_r`, `head`, `pelvis`,
+/// `scalp_crown`, `mouth_center`) from existing bone, eye, aux, and region data
+/// when not explicitly provided by a pack manifest.
+pub fn populate_standard_landmarks(pack: &mut BodyPack) {
+    if let Some([left, right]) = &pack.eyes {
+        pack.landmarks
+            .entry("eye_l".into())
+            .or_insert_with(|| LandmarkRule {
+                vertices: left.vertices.clone(),
+                offset: Vec3::ZERO,
+            });
+        pack.landmarks
+            .entry("eye_r".into())
+            .or_insert_with(|| LandmarkRule {
+                vertices: right.vertices.clone(),
+                offset: Vec3::ZERO,
+            });
+    }
+    if let Some(head_idx) = pack.bone_by_role(&BoneRole::Head) {
+        let head_rule = pack.bones[head_idx as usize].head.clone();
+        pack.landmarks.entry("head".into()).or_insert(head_rule);
+    }
+    if let Some(pelvis_idx) = pack.bone_by_role(&BoneRole::Pelvis) {
+        let pelvis_rule = pack.bones[pelvis_idx as usize].head.clone();
+        pack.landmarks.entry("pelvis".into()).or_insert(pelvis_rule);
+    }
+    if !pack.landmarks.contains_key("scalp_crown") {
+        let mut best: Option<(u32, f32)> = None;
+        for (quad, &region) in pack.mesh.quads.iter().zip(&pack.mesh.face_regions) {
+            if region == BodyRegion::Scalp {
+                for &vi in quad {
+                    if let Some(p) = pack.mesh.positions.get(vi as usize)
+                        && best.is_none_or(|(_, y)| p.y > y)
+                    {
+                        best = Some((vi, p.y));
+                    }
+                }
+            }
+        }
+        if let Some((vi, _)) = best {
+            pack.landmarks.insert(
+                "scalp_crown".into(),
+                LandmarkRule {
+                    vertices: vec![vi],
+                    offset: Vec3::ZERO,
+                },
+            );
+        }
+    }
+    if !pack.landmarks.contains_key("mouth_center")
+        && let Some(teeth) = pack
+            .aux_submeshes
+            .iter()
+            .find(|a| a.name.contains("teeth") || a.name.contains("tongue"))
+    {
+        let mut verts: Vec<u32> = teeth.quads.iter().flatten().copied().collect();
+        verts.sort_unstable();
+        verts.dedup();
+        if !verts.is_empty() {
+            pack.landmarks.insert(
+                "mouth_center".into(),
+                LandmarkRule {
+                    vertices: verts,
+                    offset: Vec3::ZERO,
+                },
+            );
+        }
+    }
 }
 
 fn write_vec3(buf: &mut Vec<u8>, v: Vec3) {
     buf.extend_from_slice(&v.x.to_le_bytes());
     buf.extend_from_slice(&v.y.to_le_bytes());
     buf.extend_from_slice(&v.z.to_le_bytes());
-}
-
-fn write_landmark(buf: &mut Vec<u8>, rule: &LandmarkRule) {
-    buf.extend_from_slice(&(rule.vertices.len() as u32).to_le_bytes());
-    for &v in &rule.vertices {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    write_vec3(buf, rule.offset);
-}
-
-fn serialize_payload(pack: &BodyPack) -> Vec<u8> {
-    let mut b = Vec::new();
-    write_str(&mut b, &pack.name);
-    write_str(&mut b, &pack.license);
-
-    // CanonicalMesh
-    let m = &pack.mesh;
-    b.extend_from_slice(&(m.positions.len() as u32).to_le_bytes());
-    for &p in &m.positions {
-        write_vec3(&mut b, p);
-    }
-    for &uv in &m.uvs {
-        b.extend_from_slice(&uv.x.to_le_bytes());
-        b.extend_from_slice(&uv.y.to_le_bytes());
-    }
-    for &ji in &m.joint_indices {
-        for j in ji {
-            b.extend_from_slice(&j.to_le_bytes());
-        }
-    }
-    for &jw in &m.joint_weights {
-        for w in jw {
-            b.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-    b.extend_from_slice(&(m.quads.len() as u32).to_le_bytes());
-    for &q in &m.quads {
-        for idx in q {
-            b.extend_from_slice(&idx.to_le_bytes());
-        }
-    }
-    for &r in &m.face_regions {
-        b.push(r as u8);
-    }
-
-    // Morphs
-    b.extend_from_slice(&(pack.morphs.len() as u32).to_le_bytes());
-    for morph in &pack.morphs {
-        write_str(&mut b, &morph.name);
-        b.push(morph.category as u8);
-        b.extend_from_slice(&morph.scale.to_le_bytes());
-        b.extend_from_slice(&(morph.deltas.len() as u32).to_le_bytes());
-        for d in &morph.deltas {
-            b.extend_from_slice(&d.vertex.to_le_bytes());
-            b.extend_from_slice(&d.d[0].to_le_bytes());
-            b.extend_from_slice(&d.d[1].to_le_bytes());
-            b.extend_from_slice(&d.d[2].to_le_bytes());
-        }
-    }
-
-    // Bones
-    b.extend_from_slice(&(pack.bones.len() as u32).to_le_bytes());
-    for bone in &pack.bones {
-        write_str(&mut b, &bone.name);
-        b.extend_from_slice(&bone.parent.unwrap_or(u16::MAX).to_le_bytes());
-        write_landmark(&mut b, &bone.head);
-        write_landmark(&mut b, &bone.tail);
-    }
-
-    // Sockets
-    b.extend_from_slice(&(pack.sockets.len() as u32).to_le_bytes());
-    for sock in &pack.sockets {
-        b.push(sock.id as u8);
-        b.extend_from_slice(&sock.parent_bone.to_le_bytes());
-        write_landmark(&mut b, &sock.origin);
-        write_landmark(&mut b, &sock.frame.forward_target);
-        write_vec3(&mut b, sock.frame.up_hint);
-    }
-
-    // Colliders
-    b.extend_from_slice(&(pack.colliders.len() as u32).to_le_bytes());
-    for col in &pack.colliders {
-        write_str(&mut b, &col.name);
-        b.extend_from_slice(&col.bone.to_le_bytes());
-        b.extend_from_slice(&(col.sample_vertices.len() as u32).to_le_bytes());
-        for &v in &col.sample_vertices {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    // Eyes (optional pair: left, right)
-    if let Some([left, right]) = &pack.eyes {
-        b.push(1);
-        for eye in [left, right] {
-            b.extend_from_slice(&eye.bone.to_le_bytes());
-            b.extend_from_slice(&(eye.vertices.len() as u32).to_le_bytes());
-            for &v in &eye.vertices {
-                b.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    } else {
-        b.push(0);
-    }
-
-    // Auxiliary submeshes (teeth, tongue)
-    b.extend_from_slice(&(pack.aux_submeshes.len() as u32).to_le_bytes());
-    for aux in &pack.aux_submeshes {
-        write_str(&mut b, &aux.name);
-        write_str(&mut b, &aux.material_key);
-        b.extend_from_slice(&(aux.quads.len() as u32).to_le_bytes());
-        for &q in &aux.quads {
-            for idx in q {
-                b.extend_from_slice(&idx.to_le_bytes());
-            }
-        }
-    }
-
-    b
 }
 
 struct Reader<'a> {
@@ -589,6 +1625,23 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn require_bytes(&self, count: usize, elem_bytes: usize) -> Result<(), PackError> {
+        let need = count
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| PackError::Malformed("element byte count overflow".into()))?;
+        if need > self.remaining() {
+            return Err(PackError::Malformed(format!(
+                "truncated stream: need {need} bytes, only {} remaining",
+                self.remaining()
+            )));
+        }
+        Ok(())
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], PackError> {
@@ -642,6 +1695,7 @@ impl<'a> Reader<'a> {
 
     fn landmark(&mut self) -> Result<LandmarkRule, PackError> {
         let n = self.u32()? as usize;
+        self.require_bytes(n, 4)?;
         let mut vertices = Vec::with_capacity(n);
         for _ in 0..n {
             vertices.push(self.u32()?);
@@ -652,12 +1706,13 @@ impl<'a> Reader<'a> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
+fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
     let mut r = Reader::new(raw);
     let name = r.string()?;
     let license = r.string()?;
 
     let v_count = r.u32()? as usize;
+    r.require_bytes(v_count, 12 + 8 + 8 + 16)?;
     let mut positions = Vec::with_capacity(v_count);
     for _ in 0..v_count {
         positions.push(r.vec3()?);
@@ -676,6 +1731,7 @@ fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
     }
 
     let q_count = r.u32()? as usize;
+    r.require_bytes(q_count, 16 + 1)?;
     let mut quads = Vec::with_capacity(q_count);
     for _ in 0..q_count {
         quads.push([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
@@ -689,12 +1745,14 @@ fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
     }
 
     let m_count = r.u32()? as usize;
+    r.require_bytes(m_count, 13)?;
     let mut morphs = Vec::with_capacity(m_count);
     for _ in 0..m_count {
         let m_name = r.string()?;
         let category = MorphCategory::from_u8(r.u8()?)?;
         let scale = r.f32()?;
         let d_count = r.u32()? as usize;
+        r.require_bytes(d_count, 10)?;
         let mut deltas = Vec::with_capacity(d_count);
         for _ in 0..d_count {
             deltas.push(SparseDelta {
@@ -711,6 +1769,7 @@ fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
     }
 
     let b_count = r.u32()? as usize;
+    r.require_bytes(b_count, 38)?;
     let mut bones = Vec::with_capacity(b_count);
     for _ in 0..b_count {
         let b_name = r.string()?;
@@ -722,15 +1781,20 @@ fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         };
         let head = r.landmark()?;
         let tail = r.landmark()?;
+        let role = infer_bone_role(&b_name);
         bones.push(BoneTemplate {
             name: b_name,
             parent,
             head,
             tail,
+            world_bind_rotation: Quat::IDENTITY,
+            role,
+            twist: None,
         });
     }
 
     let s_count = r.u32()? as usize;
+    r.require_bytes(s_count, 47)?;
     let mut sockets = Vec::with_capacity(s_count);
     for _ in 0..s_count {
         let tag = r.u8()?;
@@ -740,23 +1804,25 @@ fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         let origin = r.landmark()?;
         let forward_target = r.landmark()?;
         let up_hint = r.vec3()?;
-        sockets.push(SocketTemplate {
+        sockets.push(SocketTemplate::standard(
             id,
             parent_bone,
             origin,
-            frame: FrameRule {
+            FrameRule {
                 forward_target,
                 up_hint,
             },
-        });
+        ));
     }
 
     let c_count = r.u32()? as usize;
+    r.require_bytes(c_count, 10)?;
     let mut colliders = Vec::with_capacity(c_count);
     for _ in 0..c_count {
         let c_name = r.string()?;
         let bone = r.u16()?;
         let sample_count = r.u32()? as usize;
+        r.require_bytes(sample_count, 4)?;
         let mut sample_vertices = Vec::with_capacity(sample_count);
         for _ in 0..sample_count {
             sample_vertices.push(r.u32()?);
@@ -774,6 +1840,7 @@ fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         for _ in 0..2 {
             let bone = r.u16()?;
             let vn = r.u32()? as usize;
+            r.require_bytes(vn, 4)?;
             let mut vertices = Vec::with_capacity(vn);
             for _ in 0..vn {
                 vertices.push(r.u32()?);
@@ -792,38 +1859,56 @@ fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
     };
 
     let aux_count = r.u32()? as usize;
+    r.require_bytes(aux_count, 12)?;
     let mut aux_submeshes = Vec::with_capacity(aux_count);
     for _ in 0..aux_count {
         let aux_name = r.string()?;
         let material_key = r.string()?;
         let qn = r.u32()? as usize;
+        r.require_bytes(qn, 16)?;
         let mut aux_quads = Vec::with_capacity(qn);
         for _ in 0..qn {
             aux_quads.push([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
         }
-        aux_submeshes.push(AuxSubmeshTemplate {
-            name: aux_name,
+        aux_submeshes.push(AuxSubmeshTemplate::simple(
+            aux_name,
             material_key,
-            quads: aux_quads,
-        });
+            aux_quads,
+        ));
     }
 
+    if r.remaining() != 0 {
+        return Err(PackError::Malformed("trailing bytes in v2 payload".into()));
+    }
+
+    let face_region_ids = face_regions
+        .iter()
+        .map(|&reg| u16::from(reg as u8))
+        .collect();
     Ok(BodyPack {
         name,
         license,
         mesh: CanonicalMesh {
             positions,
             uvs,
+            uv_pool: Vec::new(),
+            face_uvs: Vec::new(),
             quads,
             face_regions,
+            face_region_ids,
             joint_indices,
             joint_weights,
         },
+        regions: RegionDef::standard_humanoid(),
         morphs,
         bones,
         sockets,
         colliders,
         eyes,
         aux_submeshes,
+        landmarks: BTreeMap::new(),
+        sliders: Vec::new(),
+        head_swap: None,
+        height_policy: HeightPolicy::default(),
     })
 }

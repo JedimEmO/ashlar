@@ -1,32 +1,33 @@
-//! CPU character baking pipeline: morph evaluation, Catmull-Clark LOD0
-//! subdivision, landmark skeleton fitting, eye/mouth extraction, socket &
-//! collider solving, `BodyRegionMask` culling, and `MikkTSpace` tangents.
+//! CPU character evaluation pipeline: pack-declared slider & morph evaluation,
+//! split-seam UV emission, Catmull-Clark LOD0 subdivision with exact linear
+//! morph stencils, arbitrary-orientation skeleton fitting (`HeroRig` twist/eye/
+//! jaw support), named socket & collider solving, region culling, and
+//! `MikkTSpace` tangents.
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use thiserror::Error;
 
 use crate::{
     MAX_JOINTS, MAX_MORPH_TARGETS,
-    mask::{BodyRegion, BodyRegionMask},
+    hero_rig::ensure_hero_rig,
+    mask::{BodyRegion, BodyRegionMask, RegionSet},
     material::{MaterialBinding, MaterialParam, PbrFallback},
-    pack::{AuxSubmeshTemplate, BodyPack, EyeTemplate, MorphCategory, SocketId},
-    spec::{CharacterSpec, LodLevel},
-    subdiv::{MorphSource, subdivide_catmull_clark},
+    pack::{
+        AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BoneRole, EyeTemplate, HeightPolicy,
+        MorphCategory, SliderRule, SocketId, TwistDriver,
+    },
+    spec::{CharacterSpec, LodLevel, RigProfile},
+    subdiv::{MorphSource, SubdividedCage, subdivide_catmull_clark_split_uv},
 };
 
 /// Errors produced during character evaluation.
 #[derive(Debug, Error)]
 pub enum EvalError {
-    /// An outfit references a recipe missing from its registry.
-    #[error("no equipment recipe {key:?} registered for slot {slot}")]
-    UnknownEquipmentRecipe {
-        /// Wardrobe slot requesting the recipe.
-        slot: String,
-        /// Missing registry key.
-        key: String,
-    },
     /// Pack exceeded Bevy's hard-coded `MAX_JOINTS` limit.
     #[error("skeleton has {0} bones, exceeding MAX_JOINTS ({MAX_JOINTS})")]
     TooManyBones(usize),
@@ -35,12 +36,12 @@ pub enum EvalError {
         "character has {0} runtime morph targets, exceeding MAX_MORPH_TARGETS ({MAX_MORPH_TARGETS})"
     )]
     TooManyMorphTargets(usize),
-    /// Canonical mesh had mismatched attribute array lengths.
+    /// Canonical mesh or skeleton failed validation.
     #[error("canonical mesh attribute mismatch: {0}")]
     InvalidCanonicalMesh(String),
 }
 
-/// Baked triangle mesh ready for Bevy upload or glTF export.
+/// Baked triangle mesh ready for Bevy upload, cooking, or glTF export.
 #[derive(Clone, Debug)]
 pub struct BakedMesh {
     /// Human-readable mesh name.
@@ -68,7 +69,7 @@ pub struct BakedMesh {
 /// One live runtime morph target (dense position + normal deltas per vertex).
 #[derive(Clone, Debug)]
 pub struct RuntimeMorphTarget {
-    /// Standardized `ARKit` / corrective target name.
+    /// Standardized `ARKit` / corrective / custom target name.
     pub name: String,
     /// Position delta per mesh vertex.
     pub position_deltas: Vec<Vec3>,
@@ -79,7 +80,7 @@ pub struct RuntimeMorphTarget {
 /// One auto-fitted bone in the character's rest skeleton.
 #[derive(Clone, Debug)]
 pub struct FittedBone {
-    /// Standardized bone name.
+    /// Bone name.
     pub name: String,
     /// Parent bone index (`None` for root).
     pub parent: Option<u16>,
@@ -87,15 +88,21 @@ pub struct FittedBone {
     pub world_position: Vec3,
     /// World-space tail position (for bone length and collider alignment).
     pub world_tail: Vec3,
-    /// Rest-pose translation relative to parent bone.
+    /// World-space rest orientation (`Quat::IDENTITY` for axis-aligned bind rigs).
+    pub world_rotation: Quat,
+    /// Rest-pose translation relative to parent bone's frame.
     pub local_translation: Vec3,
-    /// Rest-pose rotation relative to parent bone (identity in bind pose).
+    /// Rest-pose rotation relative to parent bone's frame.
     pub local_rotation: Quat,
-    /// Inverse bind matrix (`Mat4::from_translation(-world_position)` for identity bind orientation).
+    /// Inverse bind matrix (`Mat4::from_rotation_translation(world_rotation, world_position).inverse()`).
     pub inverse_bind_matrix: Mat4,
+    /// Optional semantic bone role from the `.bodypack`.
+    pub role: Option<BoneRole>,
+    /// Optional twist-bone driver rule.
+    pub twist: Option<TwistDriver>,
 }
 
-/// Complete auto-fitted humanoid skeleton.
+/// Complete auto-fitted skeleton.
 #[derive(Clone, Debug)]
 pub struct FittedSkeleton {
     /// Bones in topological parent-before-child order.
@@ -103,11 +110,19 @@ pub struct FittedSkeleton {
 }
 
 impl FittedSkeleton {
-    /// Look up a bone index by canonical name.
+    /// Look up a bone index by exact name.
     pub fn find_bone(&self, name: &str) -> Option<u16> {
         self.bones
             .iter()
             .position(|b| b.name == name)
+            .map(|i| i as u16)
+    }
+
+    /// Look up a bone index by semantic [`BoneRole`].
+    pub fn find_role(&self, role: &BoneRole) -> Option<u16> {
+        self.bones
+            .iter()
+            .position(|b| b.role.as_ref() == Some(role))
             .map(|i| i as u16)
     }
 
@@ -128,11 +143,13 @@ impl FittedSkeleton {
     }
 }
 
-/// Solved transform for one canonical equipment attachment socket.
-#[derive(Clone, Copy, Debug)]
+/// Solved transform for one attachment socket (canonical or pack-declared).
+#[derive(Clone, Debug)]
 pub struct SolvedSocket {
-    /// Canonical socket identifier.
-    pub id: SocketId,
+    /// Pack-unique socket node name (e.g. `"socket_hand_grip_r"`, `"socket_horn_l"`).
+    pub name: String,
+    /// Optional canonical humanoid [`SocketId`] alias.
+    pub id: Option<SocketId>,
     /// Parent bone index this socket rides on.
     pub parent_bone: u16,
     /// Rest-pose world translation.
@@ -148,14 +165,28 @@ pub struct SolvedSocket {
 /// Table of all solved sockets on a generated character.
 #[derive(Clone, Debug, Default)]
 pub struct SocketTable {
-    /// Sockets indexed by [`SocketId`].
+    /// Standard humanoid sockets indexed by [`SocketId`].
     pub sockets: BTreeMap<SocketId, SolvedSocket>,
+    /// All sockets (standard and custom pack-declared) indexed by socket name.
+    pub named: BTreeMap<String, SolvedSocket>,
 }
 
 impl SocketTable {
-    /// Retrieve a solved socket by ID.
+    /// Retrieve a solved standard humanoid socket by [`SocketId`].
     pub fn get(&self, id: SocketId) -> Option<&SolvedSocket> {
         self.sockets.get(&id)
+    }
+
+    /// Retrieve any solved socket by name (with or without `"socket_"` prefix).
+    pub fn by_name(&self, name: &str) -> Option<&SolvedSocket> {
+        self.named
+            .get(name)
+            .or_else(|| self.named.get(&format!("socket_{name}")))
+    }
+
+    /// Iterate over every solved socket (standard and custom) in deterministic name order.
+    pub fn all(&self) -> impl Iterator<Item = &SolvedSocket> {
+        self.named.values()
     }
 }
 
@@ -181,11 +212,11 @@ pub struct EyeAnchor {
     pub center: Vec3,
     /// Fitted eyeball sphere radius in metres.
     pub radius: f32,
-    /// Parent skeleton bone index (`head`).
+    /// Parent skeleton bone index (`eye_l`/`eye_r` under `HeroRig`, or `head`).
     pub bone: u16,
 }
 
-/// Output of baking a [`CharacterSpec`] against an [`BodyPack`].
+/// Output of baking a [`CharacterSpec`] against a [`BodyPack`].
 #[derive(Clone, Debug)]
 pub struct GeneratedCharacter {
     /// Input specification.
@@ -196,7 +227,9 @@ pub struct GeneratedCharacter {
     pub body_mesh: BakedMesh,
     /// The region of each triangle of `body_mesh`, in the order of its indices.
     pub body_regions: Vec<BodyRegion>,
-    /// Auxiliary anatomical meshes (e.g. teeth, tongue) deformed with the body.
+    /// Pack-declared region index of each triangle of `body_mesh`.
+    pub body_region_ids: Vec<u16>,
+    /// Auxiliary anatomical meshes (e.g. teeth, tongue, eyes, claws) deformed with the body.
     pub aux_meshes: Vec<BakedMesh>,
     /// Solved left & right eyeball anchors (`[left, right]`) if defined by the pack.
     pub eyes: Option<[EyeAnchor; 2]>,
@@ -211,9 +244,15 @@ pub struct GeneratedCharacter {
 }
 
 /// Highest-impact `ARKit` expressions kept on high-poly `Lod0Hero` meshes (~53k verts)
-/// so the GPU morph storage slab stays (~52 MiB) well under wgpu's 128 MiB binding limit.
+/// so the GPU morph storage slab stays well under wgpu's 128 MiB binding limit while
+/// preserving jaw, tongue, lip, eye-gaze, and brow fidelity.
 const HERO_CORE_ARKIT: &[&str] = &[
     "jawOpen",
+    "jawForward",
+    "jawLeft",
+    "jawRight",
+    "mouthClose",
+    "tongueOut",
     "mouthSmileLeft",
     "mouthSmileRight",
     "mouthFrownLeft",
@@ -226,7 +265,17 @@ const HERO_CORE_ARKIT: &[&str] = &[
     "eyeWideRight",
     "eyeSquintLeft",
     "eyeSquintRight",
+    "eyeLookUpLeft",
+    "eyeLookUpRight",
+    "eyeLookDownLeft",
+    "eyeLookDownRight",
+    "eyeLookInLeft",
+    "eyeLookInRight",
+    "eyeLookOutLeft",
+    "eyeLookOutRight",
     "browInnerUp",
+    "browOuterUpLeft",
+    "browOuterUpRight",
     "browDownLeft",
     "browDownRight",
     "cheekPuff",
@@ -236,19 +285,11 @@ const HERO_CORE_ARKIT: &[&str] = &[
     "noseSneerRight",
 ];
 
-/// How far the teeth are set back from where the pack places them, in metres.
-const TEETH_RECESS_M: f32 = 0.002;
-
 /// Share of `face.eye_size_incr` applied when `FaceSculptSpec::eye_size` is 0.
 const NEUTRAL_EYE_SIZE: f32 = 0.3;
 
-/// How far up the neck past the first ring of vertices from where it meets the shoulders,
-/// in metres, another person's head leaves the body's neck as it is, so the edge and the
-/// normals along it are the body's.
+/// Default neck-blend distances when a pack has no explicit `head_swap` spec.
 const NECK_HELD_M: f32 = 0.015;
-
-/// How far up the neck another person's head has its own shape whole: about the line of
-/// the jaw at the front and the base of the skull behind.
 const NECK_FREE_M: f32 = 0.07;
 
 /// Bake a [`CharacterSpec`] against `pack`, culling faces matching `hidden_regions`.
@@ -257,41 +298,54 @@ pub fn generate_character(
     spec: &CharacterSpec,
     hidden_regions: BodyRegionMask,
 ) -> Result<GeneratedCharacter, EvalError> {
-    generate(pack, spec, None, hidden_regions)
+    generate(pack, spec, None, hidden_regions, None)
+}
+
+/// Bake a [`CharacterSpec`] against `pack`, culling faces matching an open
+/// pack-declared [`RegionSet`].
+pub fn generate_character_with_region_set(
+    pack: &BodyPack,
+    spec: &CharacterSpec,
+    hidden_region_set: RegionSet,
+) -> Result<GeneratedCharacter, EvalError> {
+    generate(
+        pack,
+        spec,
+        None,
+        BodyRegionMask::NONE,
+        Some(hidden_region_set),
+    )
 }
 
 /// Bake the body `body` describes with the head of the person `head` describes on it.
 ///
-/// The head and the neck, [`BodyRegionMask::HEAD_AND_NECK`], are the shape `head` gives
-/// them at the body's height, with the teeth, the tongue and the eyes in it, set where the
-/// body's head is. Down the neck that shape gives way to the body's, which it is wholly
-/// where the neck meets the shoulders: the vertices there, and the normals and tangents
-/// of the skin along that edge, are the body's own. The rest of the body, the skeleton,
-/// the sockets and the colliders are what [`generate_character`] makes of `body`, so
-/// anything cut for that body fits.
-///
-/// The result's `spec` is `head`'s, at the body's height and with its rig and detail,
-/// so the maps made from it are the head's person's.
-///
-/// # Errors
-///
-/// As [`generate_character`].
+/// The head and neck regions declared by `pack.head_swap` (or
+/// [`BodyRegionMask::HEAD_AND_NECK`]) take the shape `head` gives them at the
+/// body's height, set where the body's head is, blending smoothly down the neck
+/// into the body. Vertices held to the body keep the exact normals and tangents
+/// of the plain body on both `Lod1Gameplay` and `Lod0Hero`.
 pub fn generate_character_with_head(
     pack: &BodyPack,
     body: &CharacterSpec,
     head: &CharacterSpec,
     hidden_regions: BodyRegionMask,
 ) -> Result<GeneratedCharacter, EvalError> {
-    generate(pack, body, Some(head), hidden_regions)
+    generate(pack, body, Some(head), hidden_regions, None)
 }
 
-/// The rest positions `spec` gives the pack's vertices, standing on the ground at its
-/// height, and the scale that height took.
-fn deform(pack: &BodyPack, spec: &CharacterSpec) -> (Vec<Vec3>, f32) {
+/// Deformed rest positions, height scale, and any resting expression morph
+/// weights that were baked via `spec.sculpt_overrides`.
+struct DeformedRest {
+    positions: Vec<Vec3>,
+    height_scale: f32,
+    baked_expr_weights: BTreeMap<String, f32>,
+}
+
+fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
     let cm = &pack.mesh;
-    // 1. Evaluate identity morphs (plus explicit resting sculpt_overrides) into deformed positions.
     let mut deformed = cm.positions.clone();
-    let weights = resolve_identity_weights(spec);
+    let weights = resolve_identity_weights(pack, spec);
+    let mut baked_expr_weights = BTreeMap::new();
     for morph in &pack.morphs {
         let is_override = spec.sculpt_overrides.contains_key(morph.name.as_str());
         if morph.category != MorphCategory::Identity && !is_override {
@@ -300,6 +354,9 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> (Vec<Vec3>, f32) {
         if let Some(&w) = weights.get(morph.name.as_str())
             && w.abs() > 1e-5
         {
+            if morph.category != MorphCategory::Identity {
+                baked_expr_weights.insert(morph.name.clone(), w);
+            }
             for &delta in &morph.deltas {
                 if let Some(pos) = deformed.get_mut(delta.vertex as usize) {
                     *pos += morph.decode_delta(delta) * w;
@@ -308,54 +365,90 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> (Vec<Vec3>, f32) {
         }
     }
 
-    // 2. Apply subtle deterministic anatomical asymmetry.
     if spec.phenotype.asymmetry > 1e-4 {
         apply_subtle_asymmetry(&mut deformed, spec.seed, spec.phenotype.asymmetry);
     }
 
-    // 3. Scale cleanly to target standing height (measured on body vertices) and ground at y = 0.
-    let height_scale =
-        normalize_height_and_ground(&mut deformed, &cm.quads, spec.phenotype.height_m);
+    let height_scale = apply_height_policy(
+        &mut deformed,
+        &cm.quads,
+        pack.height_policy,
+        spec.phenotype.height_m,
+    );
 
     crate::figure::fit_missing_targets(pack, spec, &mut deformed);
-    (deformed, height_scale)
+    DeformedRest {
+        positions: deformed,
+        height_scale,
+        baked_expr_weights,
+    }
 }
 
-/// Puts the head and neck `theirs` gives the pack's vertices onto `deformed`, with their
-/// head where `deformed` has its own, giving way down the neck to `deformed` as it is.
-/// Returns how much of each vertex is the head's, as [`head_reach`] has it.
-fn put_head(pack: &BodyPack, deformed: &mut [Vec3], theirs: &CharacterSpec) -> Vec<f32> {
-    let (shape, _) = deform(pack, theirs);
-    let shift = pack
-        .bones
-        .iter()
-        .find(|bone| bone.name == "head")
+/// Puts the head and neck `theirs` gives the pack's vertices onto `deformed`,
+/// returning `(reach, head_height_scale, head_baked_expr_weights)`.
+fn put_head(
+    pack: &BodyPack,
+    deformed: &mut [Vec3],
+    theirs: &CharacterSpec,
+) -> (Vec<f32>, f32, BTreeMap<String, f32>) {
+    let head_rest = deform(pack, theirs);
+    let head_bone_idx = pack
+        .head_swap
+        .as_ref()
+        .and_then(|hs| hs.head_bone)
+        .or_else(|| pack.bone_by_role(&BoneRole::Head))
+        .or_else(|| {
+            pack.bones
+                .iter()
+                .position(|b| b.name == "head")
+                .map(|i| i as u16)
+        });
+    let shift = head_bone_idx
+        .and_then(|idx| pack.bones.get(idx as usize))
         .map_or(Vec3::ZERO, |bone| {
-            bone.head.evaluate(&shape) - bone.head.evaluate(deformed)
+            bone.head.evaluate(&head_rest.positions) - bone.head.evaluate(deformed)
         });
     let reach = head_reach(pack, deformed);
-    for ((position, theirs), reach) in deformed.iter_mut().zip(&shape).zip(&reach) {
-        if *reach > 0.0 {
-            *position += (*theirs - shift - *position) * *reach;
+    for ((position, target), &r) in deformed.iter_mut().zip(&head_rest.positions).zip(&reach) {
+        if r > 0.0 {
+            *position += (*target - shift - *position) * r;
         }
     }
-    reach
+    (reach, head_rest.height_scale, head_rest.baked_expr_weights)
 }
 
-/// How much each of the pack's vertices is the head's: 0 on the body, along the edge where
-/// the neck meets it and on the ring next to that, rising to 1 by [`NECK_FREE_M`] up the
-/// neck, measured over the skin. A vertex on no face of the skin, a tooth or an eye, is
-/// as much the head's as the nearest that is.
+/// How much each canonical vertex takes the head's shape (`0.0` on body & neck
+/// collar edge + 1-ring + `held_m`, smoothstepping to `1.0` at `free_m`).
+#[allow(clippy::too_many_lines)]
 fn head_reach(pack: &BodyPack, positions: &[Vec3]) -> Vec<f32> {
     use std::{cmp::Reverse, collections::BinaryHeap};
 
     let cm = &pack.mesh;
     let count = positions.len();
+    let (held_m, free_m, head_set) = if let Some(hs) = &pack.head_swap {
+        let mut set = RegionSet::NONE;
+        for &r in &hs.head_regions {
+            set = set.with(r);
+        }
+        (hs.held_m, hs.free_m.max(hs.held_m + 1e-4), Some(set))
+    } else {
+        (NECK_HELD_M, NECK_FREE_M, None)
+    };
+
     let mut in_head = vec![false; count];
     let mut on_body = vec![false; count];
     let mut edges: Vec<Vec<u32>> = vec![Vec::new(); count];
-    for (quad, region) in cm.quads.iter().zip(&cm.face_regions) {
-        let head = BodyRegionMask::HEAD_AND_NECK.contains(*region);
+    for (fi, quad) in cm.quads.iter().enumerate() {
+        let face_in_head = if let Some(set) = head_set {
+            let rid = cm
+                .face_region_ids
+                .get(fi)
+                .copied()
+                .unwrap_or_else(|| u16::from(cm.face_regions[fi] as u8));
+            set.contains(rid)
+        } else {
+            BodyRegionMask::HEAD_AND_NECK.contains(cm.face_regions[fi])
+        };
         let corners: &[u32] = if quad[2] == quad[3] {
             &quad[..3]
         } else {
@@ -365,10 +458,10 @@ fn head_reach(pack: &BodyPack, positions: &[Vec3]) -> Vec<f32> {
             let Some(slot) = in_head.get_mut(vertex as usize) else {
                 continue;
             };
-            if head {
+            if face_in_head {
                 *slot = true;
                 let next = corners[(at + 1) % corners.len()];
-                if (next as usize) < count {
+                if (next as usize) < count && next != vertex {
                     edges[vertex as usize].push(next);
                     edges[next as usize].push(vertex);
                 }
@@ -377,10 +470,11 @@ fn head_reach(pack: &BodyPack, positions: &[Vec3]) -> Vec<f32> {
             }
         }
     }
+    for adj in &mut edges {
+        adj.sort_unstable();
+        adj.dedup();
+    }
 
-    // Distances over the head's skin from the edge it shares with the body and the ring of
-    // vertices next to it, which stay where they are: the normals along the edge are
-    // made of the faces on either side of it.
     let mut distance = vec![f32::INFINITY; count];
     let mut queue = BinaryHeap::new();
     for vertex in 0..count {
@@ -411,22 +505,61 @@ fn head_reach(pack: &BodyPack, positions: &[Vec3]) -> Vec<f32> {
             if !in_head[vertex] || on_body[vertex] {
                 return 0.0;
             }
-            let t =
-                ((distance[vertex] - NECK_HELD_M) / (NECK_FREE_M - NECK_HELD_M)).clamp(0.0, 1.0);
+            let t = ((distance[vertex] - held_m) / (free_m - held_m)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         })
         .collect();
 
-    // The teeth, the tongue and the eyes follow the skin nearest them.
-    let skin: Vec<usize> = (0..count)
-        .filter(|&vertex| in_head[vertex] || on_body[vertex])
-        .collect();
+    // Helper vertices (teeth, tongue, eyes) follow the nearest skin vertex via a
+    // 3D spatial hash grid instead of an O(V_helper * V_skin) brute-force scan.
+    let cell_size = 0.03_f32;
+    let inv_cell = 1.0 / cell_size;
+    let cell_of = |p: Vec3| -> [i32; 3] {
+        [
+            (p.x * inv_cell).floor() as i32,
+            (p.y * inv_cell).floor() as i32,
+            (p.z * inv_cell).floor() as i32,
+        ]
+    };
+    let mut skin_verts = Vec::new();
+    let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    for vertex in 0..count {
+        if in_head[vertex] || on_body[vertex] {
+            skin_verts.push(vertex);
+            grid.entry(cell_of(positions[vertex]))
+                .or_default()
+                .push(vertex);
+        }
+    }
     for vertex in 0..count {
         if in_head[vertex] || on_body[vertex] {
             continue;
         }
         let here = positions[vertex];
-        if let Some(&nearest) = skin.iter().min_by(|&&a, &&b| {
+        let [cx, cy, cz] = cell_of(here);
+        let mut best: Option<(usize, f32)> = None;
+        for radius in [1_i32, 2, 4] {
+            for dx in -radius..=radius {
+                for dy in -radius..=radius {
+                    for dz in -radius..=radius {
+                        if let Some(bucket) = grid.get(&[cx + dx, cy + dy, cz + dz]) {
+                            for &sv in bucket {
+                                let d2 = positions[sv].distance_squared(here);
+                                if best.is_none_or(|(_, bd)| d2 < bd) {
+                                    best = Some((sv, d2));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        if let Some((nearest, _)) = best {
+            reach[vertex] = reach[nearest];
+        } else if let Some(&nearest) = skin_verts.iter().min_by(|&&a, &&b| {
             positions[a]
                 .distance_squared(here)
                 .total_cmp(&positions[b].distance_squared(here))
@@ -437,13 +570,309 @@ fn head_reach(pack: &BodyPack, positions: &[Vec3]) -> Vec<f32> {
     reach
 }
 
+/// Rest skin mesh intermediate built from surviving quads (reused cleanly for
+/// both primary output and single-pass plain-body neck-seam reference).
+struct RestSkinMesh {
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    tangents: Vec<Vec4>,
+    uvs: Vec<Vec2>,
+    joint_indices: Vec<[u16; 4]>,
+    joint_weights: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+    body_regions: Vec<BodyRegion>,
+    body_region_ids: Vec<u16>,
+    /// Maps each render vertex -> subdivided/working topological vertex index.
+    render_to_work: Vec<u32>,
+    /// Deterministic `(work_topo_idx, uv_slot_or_dup_id)` key invariant between
+    /// plain body and head-swapped body (zero bitwise float dependence).
+    render_keys: Vec<(u32, u32)>,
+    /// Welded surface topology before UV-seam splitting (for seamless morph normals).
+    welded_indices: Vec<u32>,
+    welded_count: usize,
+    welded_normals: Vec<Vec3>,
+    cut_from: Vec<u32>,
+    subdiv: Option<SubdividedCage>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_rest_skin_mesh(
+    pack: &BodyPack,
+    deformed: &[Vec3],
+    lod: LodLevel,
+    surviving_quads: &[[u32; 4]],
+    surviving_regions: &[BodyRegion],
+    surviving_region_ids: &[u16],
+    surviving_face_uvs: &[[u32; 4]],
+) -> RestSkinMesh {
+    let cm = &pack.mesh;
+    let has_split_uvs = !cm.uv_pool.is_empty() && surviving_face_uvs.len() == surviving_quads.len();
+
+    let subdiv = if lod == LodLevel::Lod0Hero && !surviving_quads.is_empty() {
+        Some(subdivide_catmull_clark_split_uv(
+            deformed,
+            &cm.uvs,
+            &cm.uv_pool,
+            if has_split_uvs {
+                surviving_face_uvs
+            } else {
+                &[]
+            },
+            &cm.joint_indices,
+            &cm.joint_weights,
+            surviving_quads,
+            surviving_regions,
+            surviving_region_ids,
+        ))
+    } else {
+        None
+    };
+
+    let (
+        work_positions,
+        work_uvs,
+        work_uv_pool,
+        work_face_uvs,
+        work_joints,
+        work_weights,
+        work_quads,
+        work_regions,
+        work_region_ids,
+    ): (
+        &[Vec3],
+        &[Vec2],
+        &[Vec2],
+        &[[u32; 4]],
+        &[[u16; 4]],
+        &[[f32; 4]],
+        &[[u32; 4]],
+        &[BodyRegion],
+        &[u16],
+    ) = if let Some(sub) = &subdiv {
+        (
+            &sub.positions,
+            &sub.uvs,
+            &sub.uv_pool,
+            &sub.face_uvs,
+            &sub.joint_indices,
+            &sub.joint_weights,
+            &sub.quads,
+            &sub.face_regions,
+            &sub.face_region_ids,
+        )
+    } else {
+        (
+            deformed,
+            &cm.uvs,
+            &cm.uv_pool,
+            if has_split_uvs {
+                surviving_face_uvs
+            } else {
+                &[]
+            },
+            &cm.joint_indices,
+            &cm.joint_weights,
+            surviving_quads,
+            surviving_regions,
+            surviving_region_ids,
+        )
+    };
+
+    let split_active = !work_uv_pool.is_empty() && work_face_uvs.len() == work_quads.len();
+
+    // First build the welded topological triangle mesh (continuous normals across UV seams).
+    let mut topo_to_welded: Vec<Option<u32>> = vec![None; work_positions.len()];
+    let mut welded_positions = Vec::with_capacity(work_positions.len());
+    let mut welded_indices = Vec::with_capacity(work_quads.len() * 6);
+    let mut body_regions = Vec::with_capacity(work_quads.len() * 2);
+    let mut body_region_ids = Vec::with_capacity(work_quads.len() * 2);
+
+    let mut get_welded = |work_idx: u32| -> u32 {
+        if let Some(w) = topo_to_welded[work_idx as usize] {
+            return w;
+        }
+        let w = welded_positions.len() as u32;
+        topo_to_welded[work_idx as usize] = Some(w);
+        welded_positions.push(work_positions[work_idx as usize]);
+        w
+    };
+
+    for (fi, &quad) in work_quads.iter().enumerate() {
+        let wa = get_welded(quad[0]);
+        let wb = get_welded(quad[1]);
+        let wc = get_welded(quad[2]);
+        welded_indices.extend_from_slice(&[wa, wb, wc]);
+        body_regions.push(work_regions[fi]);
+        body_region_ids.push(work_region_ids[fi]);
+        if quad[2] != quad[3] {
+            let wd = get_welded(quad[3]);
+            welded_indices.extend_from_slice(&[wa, wc, wd]);
+            body_regions.push(work_regions[fi]);
+            body_region_ids.push(work_region_ids[fi]);
+        }
+    }
+    let welded_normals = compute_smooth_normals(&welded_positions, &welded_indices);
+    let welded_count = welded_positions.len();
+
+    if split_active {
+        // Native `.bodypack` v3 path: split vertices strictly by `(work_topo_idx, uv_idx)`.
+        // Zero heuristic seam repair needed!
+        let mut pair_to_render: HashMap<(u32, u32), u32> =
+            HashMap::with_capacity(welded_count + welded_count / 8);
+        let mut positions = Vec::with_capacity(welded_count);
+        let mut normals = Vec::with_capacity(welded_count);
+        let mut uvs = Vec::with_capacity(welded_count);
+        let mut joint_indices = Vec::with_capacity(welded_count);
+        let mut joint_weights = Vec::with_capacity(welded_count);
+        let mut render_to_work = Vec::with_capacity(welded_count);
+        let mut render_keys = Vec::with_capacity(welded_count);
+        let mut cut_from = Vec::with_capacity(welded_count);
+        let mut indices = Vec::with_capacity(welded_indices.len());
+
+        let mut get_render = |work_idx: u32, uv_idx: u32| -> u32 {
+            let key = (work_idx, uv_idx);
+            if let Some(&r) = pair_to_render.get(&key) {
+                return r;
+            }
+            let r = positions.len() as u32;
+            pair_to_render.insert(key, r);
+            let w_idx = topo_to_welded[work_idx as usize].unwrap_or(0);
+            positions.push(work_positions[work_idx as usize]);
+            normals.push(welded_normals[w_idx as usize]);
+            uvs.push(work_uv_pool[uv_idx as usize]);
+            joint_indices.push(work_joints[work_idx as usize]);
+            joint_weights.push(normalize_weights(work_weights[work_idx as usize]));
+            render_to_work.push(work_idx);
+            render_keys.push(key);
+            cut_from.push(w_idx);
+            r
+        };
+
+        for (fi, &quad) in work_quads.iter().enumerate() {
+            let fq = work_face_uvs[fi];
+            let a = get_render(quad[0], fq[0]);
+            let b = get_render(quad[1], fq[1]);
+            let c = get_render(quad[2], fq[2]);
+            indices.extend_from_slice(&[a, b, c]);
+            if quad[2] != quad[3] {
+                let d = get_render(quad[3], fq[3]);
+                indices.extend_from_slice(&[a, c, d]);
+            }
+        }
+        let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+        return RestSkinMesh {
+            positions,
+            normals,
+            tangents,
+            uvs,
+            joint_indices,
+            joint_weights,
+            indices,
+            body_regions,
+            body_region_ids,
+            render_to_work,
+            render_keys,
+            welded_indices,
+            welded_count,
+            welded_normals,
+            cut_from,
+            subdiv,
+        };
+    }
+
+    // Legacy v2 fallback path (1 UV per vertex -> heuristic seam_repair).
+    let mut positions = welded_positions;
+    let mut normals = welded_normals.clone();
+    let mut uvs = vec![Vec2::ZERO; welded_count];
+    let mut joint_indices = vec![[0u16; 4]; welded_count];
+    let mut joint_weights = vec![[1.0, 0.0, 0.0, 0.0]; welded_count];
+    let mut render_to_work = vec![0u32; welded_count];
+    let mut render_keys = vec![(0u32, 0u32); welded_count];
+    let mut cut_from: Vec<u32> = (0..welded_count as u32).collect();
+
+    for (work_idx, opt_w) in topo_to_welded.iter().enumerate() {
+        if let Some(w) = *opt_w {
+            let wi = w as usize;
+            uvs[wi] = work_uvs[work_idx];
+            joint_indices[wi] = work_joints[work_idx];
+            joint_weights[wi] = normalize_weights(work_weights[work_idx]);
+            render_to_work[wi] = work_idx as u32;
+            render_keys[wi] = (work_idx as u32, 0);
+        }
+    }
+
+    let mut indices = welded_indices.clone();
+    let max_density = seam_density_bound(&positions, &uvs, &indices);
+    let on_seam = seam_vertices(&positions, &uvs, &indices, max_density);
+    for (tri_idx, tri) in indices.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let corners = tri.map(|i| (positions[i as usize], uvs[i as usize]));
+        let stray = tri.map(|i| on_seam[i as usize]);
+        let Some(moved) = seam_repair(corners, stray, max_density) else {
+            continue;
+        };
+        for (slot, target_uv) in moved.into_iter().enumerate() {
+            let Some(target_uv) = target_uv else {
+                continue;
+            };
+            let orig = tri[slot] as usize;
+            let dup_idx = positions.len() as u32;
+            positions.push(positions[orig]);
+            normals.push(normals[orig]);
+            uvs.push(target_uv);
+            joint_indices.push(joint_indices[orig]);
+            joint_weights.push(joint_weights[orig]);
+            let work = render_to_work[orig];
+            render_to_work.push(work);
+            // Deterministic seam-duplicate key using `(work_topo_idx, 1 + tri_idx * 3 + slot)`.
+            render_keys.push((work, 1 + (tri_idx as u32) * 3 + (slot as u32)));
+            cut_from.push(cut_from[orig]);
+            tri[slot] = dup_idx;
+        }
+    }
+    let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+    RestSkinMesh {
+        positions,
+        normals,
+        tangents,
+        uvs,
+        joint_indices,
+        joint_weights,
+        indices,
+        body_regions,
+        body_region_ids,
+        render_to_work,
+        render_keys,
+        welded_indices,
+        welded_count,
+        welded_normals,
+        cut_from,
+        subdiv,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn generate(
-    pack: &BodyPack,
+    base_pack: &BodyPack,
     spec: &CharacterSpec,
     head: Option<&CharacterSpec>,
     hidden_regions: BodyRegionMask,
+    hidden_region_set: Option<RegionSet>,
 ) -> Result<GeneratedCharacter, EvalError> {
+    // Honor RigProfile::HeroRig by ensuring twist/jaw/eye bones exist when requested.
+    let pack: Cow<'_, BodyPack> = if spec.rig == RigProfile::HeroRig
+        && !base_pack
+            .bones
+            .iter()
+            .any(|b| b.role == Some(BoneRole::Twist))
+    {
+        let mut upgraded = base_pack.clone();
+        ensure_hero_rig(&mut upgraded);
+        Cow::Owned(upgraded)
+    } else {
+        Cow::Borrowed(base_pack)
+    };
+    let pack = pack.as_ref();
+
     let cm = &pack.mesh;
     let v_count = cm.positions.len();
     if cm.uvs.len() != v_count
@@ -463,264 +892,216 @@ fn generate(
         return Err(EvalError::TooManyBones(pack.bones.len()));
     }
 
-    // 1 to 3. Identity morphs, asymmetry, height and the figure's own fit.
-    let (mut deformed, height_scale) = deform(pack, spec);
+    // 1 to 3. Identity morphs, asymmetry, height and figure fitting for the body.
+    let body_rest = deform(pack, spec);
+    let body_positions = body_rest.positions;
+    let mut deformed = body_positions.clone();
 
-    // 4. Solve landmark-driven skeleton, sockets, colliders, and eye anchors. The skeleton
-    //    is the body's, whoever's head it carries; the eyes are where the head has them.
-    let skeleton = fit_skeleton(pack, &deformed);
+    // 4. Solve landmark-driven skeleton, sockets, and colliders on the body.
+    let skeleton = fit_skeleton(pack, &deformed)?;
     let sockets = fit_sockets(pack, &deformed, &skeleton);
     let colliders = fit_colliders(pack, &deformed, &skeleton);
-    // With another's head, the body as it is and how much of each vertex is the head's.
-    let mut kept = None;
-    let spec = &match head {
-        Some(head) if head != spec => {
-            let mut theirs = head.clone();
-            theirs.phenotype.height_m = spec.phenotype.height_m;
-            theirs.rig = spec.rig;
-            theirs.lod = spec.lod;
-            let reach = put_head(pack, &mut deformed, &theirs);
-            kept = Some((reach, generate(pack, spec, None, hidden_regions)?));
-            theirs
-        }
-        _ => spec.clone(),
+
+    // Optional head swap: check whether the head spec genuinely differs on head-shaping fields.
+    let head_differs = head.is_some_and(|h| {
+        let mut norm_h = h.clone();
+        norm_h.phenotype.height_m = spec.phenotype.height_m;
+        norm_h.rig = spec.rig;
+        norm_h.lod = spec.lod;
+        norm_h != *spec
+    });
+
+    let (active_spec, head_reach_opt, morph_height_scale, baked_expr_weights) = if head_differs {
+        let h = head.expect("head_differs implies head is Some");
+        let mut theirs = h.clone();
+        theirs.phenotype.height_m = spec.phenotype.height_m;
+        theirs.rig = spec.rig;
+        theirs.lod = spec.lod;
+        let (reach, head_scale, head_baked) = put_head(pack, &mut deformed, &theirs);
+        (theirs, Some(reach), head_scale, head_baked)
+    } else if let Some(h) = head {
+        let mut theirs = h.clone();
+        theirs.phenotype.height_m = spec.phenotype.height_m;
+        theirs.rig = spec.rig;
+        theirs.lod = spec.lod;
+        (
+            theirs,
+            None,
+            body_rest.height_scale,
+            body_rest.baked_expr_weights,
+        )
+    } else {
+        (
+            spec.clone(),
+            None,
+            body_rest.height_scale,
+            body_rest.baked_expr_weights,
+        )
     };
+
     let eyes = pack
         .eyes
         .as_ref()
         .map(|[l, r]| [fit_eye(l, &deformed), fit_eye(r, &deformed)]);
 
-    // 5. Optional Catmull-Clark 1-level subdivision for Lod0Hero on surviving (unculled) quads.
+    // 5. Filter surviving (unculled) quads by RegionSet or legacy BodyRegionMask.
     let mut surviving_quads = Vec::with_capacity(cm.quads.len());
     let mut surviving_regions = Vec::with_capacity(cm.quads.len());
-    for (&q, &r) in cm.quads.iter().zip(&cm.face_regions) {
-        if !hidden_regions.contains(r) {
+    let mut surviving_region_ids = Vec::with_capacity(cm.quads.len());
+    let mut surviving_face_uvs = Vec::with_capacity(cm.face_uvs.len());
+    let has_face_uvs = cm.face_uvs.len() == cm.quads.len();
+
+    for (fi, (&q, &r)) in cm.quads.iter().zip(&cm.face_regions).enumerate() {
+        let rid = cm
+            .face_region_ids
+            .get(fi)
+            .copied()
+            .unwrap_or_else(|| u16::from(r as u8));
+        let culled = if let Some(set) = hidden_region_set {
+            set.contains(rid)
+        } else {
+            hidden_regions.contains(r)
+        };
+        if !culled {
             surviving_quads.push(q);
             surviving_regions.push(r);
+            surviving_region_ids.push(rid);
+            if has_face_uvs {
+                surviving_face_uvs.push(cm.face_uvs[fi]);
+            }
         }
     }
 
-    let (
-        work_positions,
-        work_uvs,
-        work_joint_ids,
-        work_joint_wts,
-        work_quads,
-        work_regions,
-        morph_sources,
-    ) = if spec.lod == LodLevel::Lod0Hero && !surviving_quads.is_empty() {
-        let sub = subdivide_catmull_clark(
-            &deformed,
-            &cm.uvs,
-            &cm.joint_indices,
-            &cm.joint_weights,
+    // 6-7. Build rest skin mesh (split-seam natively or legacy seam_repair) + normals/tangents.
+    let mut skin = build_rest_skin_mesh(
+        pack,
+        &deformed,
+        active_spec.lod,
+        &surviving_quads,
+        &surviving_regions,
+        &surviving_region_ids,
+        &surviving_face_uvs,
+    );
+
+    // Where another's head leaves the body as it is, copy normals & tangents from
+    // the plain body by deterministic `(work_topo_idx, uv_key)` (works on BOTH
+    // Lod1Gameplay and Lod0Hero without bitwise float matching and without re-running morphs!).
+    if let Some(reach) = &head_reach_opt {
+        let plain = build_rest_skin_mesh(
+            pack,
+            &body_positions,
+            active_spec.lod,
             &surviving_quads,
             &surviving_regions,
+            &surviving_region_ids,
+            &surviving_face_uvs,
         );
-        (
-            sub.positions,
-            sub.uvs,
-            sub.joint_indices,
-            sub.joint_weights,
-            sub.quads,
-            sub.face_regions,
-            Some(sub.morph_sources),
-        )
-    } else {
-        (
-            deformed.clone(),
-            cm.uvs.clone(),
-            cm.joint_indices.clone(),
-            cm.joint_weights.clone(),
-            surviving_quads,
-            surviving_regions,
-            None,
-        )
-    };
-
-    // 6. Compact active vertices & triangulate quads.
-    let mut old_to_new: Vec<Option<u32>> = vec![None; work_positions.len()];
-    let mut new_positions = Vec::with_capacity(work_positions.len());
-    let mut new_uvs = Vec::with_capacity(work_positions.len());
-    let mut new_joint_indices = Vec::with_capacity(work_positions.len());
-    let mut new_joint_weights = Vec::with_capacity(work_positions.len());
-    let mut new_to_old: Vec<u32> = Vec::with_capacity(work_positions.len());
-    let mut indices = Vec::with_capacity(work_quads.len() * 6);
-
-    let mut map_vert = |old_idx: u32| -> u32 {
-        if let Some(existing) = old_to_new[old_idx as usize] {
-            return existing;
+        let mut plain_by_key: HashMap<(u32, u32), (Vec3, Vec4)> =
+            HashMap::with_capacity(plain.positions.len());
+        for (vi, &k) in plain.render_keys.iter().enumerate() {
+            plain_by_key
+                .entry(k)
+                .or_insert((plain.normals[vi], plain.tangents[vi]));
         }
-        let new_idx = new_positions.len() as u32;
-        old_to_new[old_idx as usize] = Some(new_idx);
-        new_to_old.push(old_idx);
-        new_positions.push(work_positions[old_idx as usize]);
-        new_uvs.push(work_uvs[old_idx as usize]);
-        new_joint_indices.push(work_joint_ids[old_idx as usize]);
-        new_joint_weights.push(normalize_weights(work_joint_wts[old_idx as usize]));
-        new_idx
-    };
-
-    let mut body_regions = Vec::with_capacity(work_quads.len() * 2);
-    for (&quad, &region) in work_quads.iter().zip(&work_regions) {
-        let a = map_vert(quad[0]);
-        let b = map_vert(quad[1]);
-        let c = map_vert(quad[2]);
-        indices.extend_from_slice(&[a, b, c]);
-        body_regions.push(region);
-        if quad[2] != quad[3] {
-            let d = map_vert(quad[3]);
-            indices.extend_from_slice(&[a, c, d]);
-            body_regions.push(region);
-        }
-    }
-
-    // 7. Compute smooth welded normals BEFORE repairing UV-seam triangles so normals
-    //    stay 100% seamless across neck/back-of-head UV island boundaries.
-    let mut normals = compute_smooth_normals(&new_positions, &indices);
-    // The skin as one surface, before the seams are cut: a shape's normals are worked out
-    // over it, as these are, and each vertex cut off a seam is the one it was cut from.
-    let welded = (indices.clone(), new_positions.len(), normals.clone());
-    let mut cut_from: Vec<u32> = (0..new_positions.len() as u32).collect();
-
-    // Repair faces that reach across a UV seam (the hm08 neck, jaw and ear seams): give
-    // each stray corner its own vertex on the island of the others, so no face draws
-    // a strip of the atlas across the skin in Bevy, glTF or the offline look-dev.
-    let max_density = seam_density_bound(&new_positions, &new_uvs, &indices);
-    let on_seam = seam_vertices(&new_positions, &new_uvs, &indices, max_density);
-    for tri in indices.as_chunks_mut::<3>().0 {
-        let corners = tri.map(|i| (new_positions[i as usize], new_uvs[i as usize]));
-        let stray = tri.map(|i| on_seam[i as usize]);
-        let Some(moved) = seam_repair(corners, stray, max_density) else {
-            continue;
-        };
-        for (slot, target_uv) in moved.into_iter().enumerate() {
-            let Some(target_uv) = target_uv else {
-                continue;
-            };
-            let orig = tri[slot] as usize;
-            let dup_idx = new_positions.len() as u32;
-            new_positions.push(new_positions[orig]);
-            normals.push(normals[orig]);
-            new_uvs.push(target_uv);
-            new_joint_indices.push(new_joint_indices[orig]);
-            new_joint_weights.push(new_joint_weights[orig]);
-            new_to_old.push(new_to_old[orig]);
-            cut_from.push(cut_from[orig]);
-            tri[slot] = dup_idx;
-        }
-    }
-
-    let mut tangents = compute_mikktspace_tangents(&new_positions, &normals, &new_uvs, &indices);
-
-    // Where another's head leaves the body as it is, the skin is the body's in every
-    // respect: its normals and tangents are taken from the body as it is, so they do not
-    // hang on how MikkTSpace weighs the faces round a vertex.
-    if let Some((reach, plain)) = &kept {
-        let key = |p: Vec3, uv: Vec2| [p.x, p.y, p.z, uv.x, uv.y].map(f32::to_bits);
-        let body = &plain.body_mesh;
-        let mut as_it_is = std::collections::HashMap::new();
-        for (vertex, (&p, &uv)) in body.positions.iter().zip(&body.uvs).enumerate() {
-            as_it_is
-                .entry(key(p, uv))
-                .or_insert((body.normals[vertex], body.tangents[vertex]));
+        let mut plain_by_work: HashMap<u32, (Vec3, Vec4)> =
+            HashMap::with_capacity(plain.positions.len());
+        for (vi, &w) in plain.render_to_work.iter().enumerate() {
+            plain_by_work
+                .entry(w)
+                .or_insert((plain.normals[vi], plain.tangents[vi]));
         }
         let held_at = |canonical: u32| reach.get(canonical as usize).is_some_and(|r| *r == 0.0);
-        for (vertex, &work) in new_to_old.iter().enumerate() {
-            let is_held = match &morph_sources {
+        for (vi, (&work, &rkey)) in skin
+            .render_to_work
+            .iter()
+            .zip(&skin.render_keys)
+            .enumerate()
+        {
+            let is_held = match &skin.subdiv {
                 None => held_at(work),
-                Some(sources) => match sources[work as usize] {
+                Some(sub) => match sub.morph_sources[work as usize] {
                     MorphSource::Vertex(v) => held_at(v),
                     MorphSource::Edge(a, b) => held_at(a) && held_at(b),
                     MorphSource::Face(q) => q.iter().all(|&v| held_at(v)),
                 },
             };
-            if let Some(&(normal, tangent)) = is_held
-                .then(|| as_it_is.get(&key(new_positions[vertex], new_uvs[vertex])))
-                .flatten()
+            if is_held
+                && let Some(&(normal, tangent)) =
+                    plain_by_key.get(&rkey).or_else(|| plain_by_work.get(&work))
             {
-                normals[vertex] = normal;
-                tangents[vertex] = tangent;
+                skin.normals[vi] = normal;
+                skin.tangents[vi] = tangent;
             }
         }
     }
 
     // 8. Transfer runtime Expression & Corrective morph targets onto surviving/subdivided vertices.
+    let filter_hero = active_spec.lod == LodLevel::Lod0Hero && skin.positions.len() > 20_000;
     let mut morph_targets = Vec::new();
     let mut coarse_scratch = vec![Vec3::ZERO; v_count];
     for morph in &pack.morphs {
         if morph.category == MorphCategory::Identity {
             continue;
         }
-        if spec.lod == LodLevel::Lod0Hero
-            && new_positions.len() > 20_000
-            && !HERO_CORE_ARKIT.contains(&morph.name.as_str())
-        {
+        if filter_hero && !HERO_CORE_ARKIT.contains(&morph.name.as_str()) {
             continue;
         }
+        // Avoid double-applying resting sculpt_overrides baked into rest positions
+        // (e.g. AdultBase's eyeBlinkLeft = 0.036 -> runtime 1.0 reaches 1.0, not 1.036).
+        let baked_w = baked_expr_weights
+            .get(morph.name.as_str())
+            .copied()
+            .unwrap_or(0.0);
+        let remaining_scale = if baked_w > 0.0 && baked_w < 1.0 {
+            1.0 - baked_w
+        } else {
+            1.0
+        };
+        let delta_scale = morph_height_scale * remaining_scale;
+
         coarse_scratch.fill(Vec3::ZERO);
         for &delta in &morph.deltas {
             if let Some(slot) = coarse_scratch.get_mut(delta.vertex as usize) {
-                *slot = morph.decode_delta(delta) * height_scale;
+                *slot = morph.decode_delta(delta) * delta_scale;
             }
         }
 
-        let mut pos_deltas = vec![Vec3::ZERO; new_positions.len()];
-        let mut any_hit = false;
-        if let Some(sources) = &morph_sources {
-            for (new_idx, &work_idx) in new_to_old.iter().enumerate() {
-                let d = match sources[work_idx as usize] {
-                    MorphSource::Vertex(v) => coarse_scratch[v as usize],
-                    MorphSource::Edge(a, b) => {
-                        (coarse_scratch[a as usize] + coarse_scratch[b as usize]) * 0.5
-                    }
-                    MorphSource::Face(q) => {
-                        if q[2] == q[3] {
-                            (coarse_scratch[q[0] as usize]
-                                + coarse_scratch[q[1] as usize]
-                                + coarse_scratch[q[2] as usize])
-                                / 3.0
-                        } else {
-                            (coarse_scratch[q[0] as usize]
-                                + coarse_scratch[q[1] as usize]
-                                + coarse_scratch[q[2] as usize]
-                                + coarse_scratch[q[3] as usize])
-                                * 0.25
-                        }
-                    }
-                };
-                if d.length_squared() > 1e-10 {
-                    pos_deltas[new_idx] = d;
-                    any_hit = true;
-                }
-            }
+        // Subdivide deltas with the exact Catmull-Clark linear stencil on Lod0Hero.
+        let work_deltas: Cow<'_, [Vec3]> = if let Some(sub) = &skin.subdiv {
+            Cow::Owned(sub.apply_morph_stencil(&coarse_scratch))
         } else {
-            for (new_idx, &old_idx) in new_to_old.iter().enumerate() {
-                let d = coarse_scratch[old_idx as usize];
-                if d.length_squared() > 1e-10 {
-                    pos_deltas[new_idx] = d;
-                    any_hit = true;
-                }
+            Cow::Borrowed(&coarse_scratch)
+        };
+
+        let mut pos_deltas = vec![Vec3::ZERO; skin.positions.len()];
+        let mut any_hit = false;
+        for (render_idx, &work_idx) in skin.render_to_work.iter().enumerate() {
+            let d = work_deltas[work_idx as usize];
+            if d.length_squared() > 1e-10 {
+                pos_deltas[render_idx] = d;
+                any_hit = true;
             }
         }
 
-        // Over the skin as one surface: worked out over the faces left after the seams are
-        // cut, a vertex on a seam has the faces of one side only, and its normal turns by
-        // up to the whole way round under any shape at all, however little it moves it.
+        // Compute morph normal deltas over the continuous welded surface, then map
+        // to split-seam render vertices via `cut_from`.
         let normal_deltas = if any_hit {
-            let (welded_indices, welded_count, welded_normals) = &welded;
-            let morphed_pos: Vec<Vec3> = new_positions[..*welded_count]
+            let mut welded_morphed = vec![Vec3::ZERO; skin.welded_count];
+            let mut welded_set = vec![false; skin.welded_count];
+            for (vi, &w_idx) in skin.cut_from.iter().enumerate() {
+                let wi = w_idx as usize;
+                if !welded_set[wi] {
+                    welded_morphed[wi] = skin.positions[vi] + pos_deltas[vi];
+                    welded_set[wi] = true;
+                }
+            }
+            let morphed_normals = compute_smooth_normals(&welded_morphed, &skin.welded_indices);
+            skin.cut_from
                 .iter()
-                .zip(&pos_deltas)
-                .map(|(&p, &d)| p + d)
-                .collect();
-            let morphed_normals = compute_smooth_normals(&morphed_pos, welded_indices);
-            cut_from
-                .iter()
-                .map(|&from| morphed_normals[from as usize] - welded_normals[from as usize])
+                .map(|&from| morphed_normals[from as usize] - skin.welded_normals[from as usize])
                 .collect()
         } else {
-            vec![Vec3::ZERO; new_positions.len()]
+            vec![Vec3::ZERO; skin.positions.len()]
         };
 
         morph_targets.push(RuntimeMorphTarget {
@@ -737,45 +1118,58 @@ fn generate(
     let skin_material = MaterialBinding::new(
         "skin:human",
         PbrFallback {
-            base_color: spec.appearance.skin_albedo_linear(),
+            base_color: active_spec.appearance.skin_albedo_linear(),
             metallic: 0.0,
-            roughness: spec.appearance.skin_roughness.clamp(0.25, 0.85),
+            roughness: active_spec.appearance.skin_roughness.clamp(0.25, 0.85),
             ior: 1.4,
             clearcoat: 0.05,
             clearcoat_roughness: 0.45,
         },
     )
-    .with_param("melanin", MaterialParam::Float(spec.appearance.melanin))
+    .with_param(
+        "melanin",
+        MaterialParam::Float(active_spec.appearance.melanin),
+    )
     .with_param(
         "hemoglobin",
-        MaterialParam::Float(spec.appearance.hemoglobin),
+        MaterialParam::Float(active_spec.appearance.hemoglobin),
     );
 
     let body_mesh = BakedMesh {
         name: "human_body".into(),
-        positions: new_positions,
-        normals,
-        tangents,
-        uvs: new_uvs,
-        indices,
-        joint_indices: new_joint_indices,
-        joint_weights: new_joint_weights,
+        positions: skin.positions,
+        normals: skin.normals,
+        tangents: skin.tangents,
+        uvs: skin.uvs,
+        indices: skin.indices,
+        joint_indices: skin.joint_indices,
+        joint_weights: skin.joint_weights,
         morph_targets,
         material: skin_material,
     };
 
-    // 9. Build auxiliary anatomical submeshes (teeth, tongue), with the shapes that move them.
+    // 9. Build auxiliary anatomical submeshes with consistent morph filtering.
     let aux_meshes: Vec<BakedMesh> = pack
         .aux_submeshes
         .iter()
-        .map(|aux| build_aux_mesh(aux, pack, &deformed, &skeleton, height_scale))
+        .map(|aux| {
+            build_aux_mesh(
+                aux,
+                pack,
+                &deformed,
+                &skeleton,
+                morph_height_scale,
+                filter_hero,
+            )
+        })
         .collect();
 
     Ok(GeneratedCharacter {
-        spec: spec.clone(),
+        spec: active_spec,
         deformed_canonical_positions: deformed,
         body_mesh,
-        body_regions,
+        body_regions: skin.body_regions,
+        body_region_ids: skin.body_region_ids,
         aux_meshes,
         eyes,
         skeleton,
@@ -785,8 +1179,7 @@ fn generate(
     })
 }
 
-/// The least a shape must move a part of the mouth to be kept on it, in metres. The
-/// pack's `mouthFunnel` moves the front teeth by a tenth of a millimetre.
+/// The least a shape must move an auxiliary submesh to be kept on it, in metres.
 const AUX_SHAPE_LEAST_M: f32 = 0.0005;
 
 fn build_aux_mesh(
@@ -795,78 +1188,86 @@ fn build_aux_mesh(
     deformed: &[Vec3],
     skeleton: &FittedSkeleton,
     height_scale: f32,
+    filter_hero: bool,
 ) -> BakedMesh {
     let cm = &pack.mesh;
-    let head_bone = skeleton.find_any_bone(&["head", "neck_01"]).unwrap_or(0);
-    let mut remap: Vec<Option<u32>> = vec![None; deformed.len()];
+    let fallback_bone = aux
+        .default_bone
+        .or_else(|| skeleton.find_role(&BoneRole::Head))
+        .or_else(|| skeleton.find_any_bone(&["head", "neck_01"]))
+        .unwrap_or(0);
+    let has_split_uvs = !cm.uv_pool.is_empty() && aux.face_uvs.len() == aux.quads.len();
+
+    let mut pair_to_new: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut new_to_canon: Vec<u32> = Vec::new();
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
     let mut joint_indices = Vec::new();
     let mut joint_weights = Vec::new();
     let mut indices = Vec::with_capacity(aux.quads.len() * 6);
 
-    let mut get_v = |old: u32| -> u32 {
-        if let Some(n) = remap[old as usize] {
+    let mut get_v = |old: u32, uv_idx: u32| -> u32 {
+        let key = (old, uv_idx);
+        if let Some(&n) = pair_to_new.get(&key) {
             return n;
         }
         let n = positions.len() as u32;
-        remap[old as usize] = Some(n);
+        pair_to_new.insert(key, n);
+        new_to_canon.push(old);
         positions.push(deformed[old as usize]);
-        uvs.push(cm.uvs[old as usize]);
+        uvs.push(if has_split_uvs {
+            cm.uv_pool[uv_idx as usize]
+        } else {
+            cm.uvs[old as usize]
+        });
         let w = cm.joint_weights[old as usize];
         let sum: f32 = w.iter().sum();
         if sum > 1e-4 {
             joint_indices.push(cm.joint_indices[old as usize]);
             joint_weights.push(normalize_weights(w));
         } else {
-            joint_indices.push([head_bone, 0, 0, 0]);
+            joint_indices.push([fallback_bone, 0, 0, 0]);
             joint_weights.push([1.0, 0.0, 0.0, 0.0]);
         }
         n
     };
 
-    for &q in &aux.quads {
-        let a = get_v(q[0]);
-        let b = get_v(q[1]);
-        let c = get_v(q[2]);
+    for (fi, &q) in aux.quads.iter().enumerate() {
+        let fq = if has_split_uvs {
+            aux.face_uvs[fi]
+        } else {
+            [0; 4]
+        };
+        let a = get_v(q[0], fq[0]);
+        let b = get_v(q[1], fq[1]);
+        let c = get_v(q[2], fq[2]);
         indices.extend_from_slice(&[a, b, c]);
         if q[2] != q[3] {
-            let d = get_v(q[3]);
+            let d = get_v(q[3], fq[3]);
             indices.extend_from_slice(&[a, c, d]);
         }
     }
 
-    // On a closed mouth the front teeth sit flush behind the lips and show through
-    // the seam between them as a pale line. Two millimetres back, they clear it.
-    if aux.name.contains("teeth") {
+    if aux.recess_z.abs() > 1e-7 {
         for position in &mut positions {
-            position.z -= TEETH_RECESS_M;
+            position.z -= aux.recess_z;
         }
     }
 
     let normals = compute_smooth_normals(&positions, &indices);
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
 
-    let morph_targets = aux_shapes(pack, &remap, &positions, &normals, &indices, height_scale);
-
-    let fallback = if aux.name.contains("teeth") {
-        PbrFallback {
-            base_color: [0.78, 0.70, 0.50, 1.0],
-            metallic: 0.0,
-            roughness: 0.16,
-            ior: 1.5,
-            clearcoat: 0.65,
-            clearcoat_roughness: 0.08,
-        }
-    } else {
-        PbrFallback {
-            base_color: [0.46, 0.16, 0.15, 1.0],
-            metallic: 0.0,
-            roughness: 0.28,
-            ior: 1.4,
-            clearcoat: 0.45,
-            clearcoat_roughness: 0.14,
-        }
+    let morph_targets = match aux.morph_policy {
+        AuxMorphPolicy::PackMatched => aux_shapes(
+            pack,
+            &new_to_canon,
+            &positions,
+            &normals,
+            &indices,
+            height_scale,
+            filter_hero,
+        ),
+        AuxMorphPolicy::None => Vec::new(),
     };
 
     BakedMesh {
@@ -879,34 +1280,42 @@ fn build_aux_mesh(
         joint_indices,
         joint_weights,
         morph_targets,
-        material: MaterialBinding::new(aux.material_key.clone(), fallback),
+        material: MaterialBinding::new(aux.material_key.clone(), aux.fallback),
     }
 }
 
-/// The pack's shapes on a part of the mouth whose vertices are `remap`'s: the lower teeth
-/// and the tongue drop with the jaw, and the upper teeth stay with the skull. They are
-/// scaled as the skin's are, and a shape that moves the part by less than
-/// [`AUX_SHAPE_LEAST_M`] is left off it.
 fn aux_shapes(
     pack: &BodyPack,
-    remap: &[Option<u32>],
+    new_to_canon: &[u32],
     positions: &[Vec3],
     normals: &[Vec3],
     indices: &[u32],
     height_scale: f32,
+    filter_hero: bool,
 ) -> Vec<RuntimeMorphTarget> {
+    // Map canonical vertex -> list of split render vertices in this aux mesh.
+    let mut canon_to_new: HashMap<u32, Vec<usize>> = HashMap::with_capacity(new_to_canon.len());
+    for (render_idx, &canon_idx) in new_to_canon.iter().enumerate() {
+        canon_to_new.entry(canon_idx).or_default().push(render_idx);
+    }
+
     let mut morph_targets = Vec::new();
     for morph in &pack.morphs {
         if morph.category == MorphCategory::Identity {
             continue;
         }
+        if filter_hero && !HERO_CORE_ARKIT.contains(&morph.name.as_str()) {
+            continue;
+        }
         let mut position_deltas = vec![Vec3::ZERO; positions.len()];
         let mut most = 0.0_f32;
         for &delta in &morph.deltas {
-            if let Some(Some(vertex)) = remap.get(delta.vertex as usize) {
+            if let Some(targets) = canon_to_new.get(&delta.vertex) {
                 let moved = morph.decode_delta(delta) * height_scale;
                 most = most.max(moved.length());
-                position_deltas[*vertex as usize] = moved;
+                for &v in targets {
+                    position_deltas[v] = moved;
+                }
             }
         }
         if most < AUX_SHAPE_LEAST_M {
@@ -963,14 +1372,43 @@ fn fit_eye(tpl: &EyeTemplate, deformed: &[Vec3]) -> EyeAnchor {
     }
 }
 
-/// Resolve both simple synthetic phenotype names AND full `MakeHuman`/ANNY
-/// multi-dimensional macro phenotype targets (`macro.*` + `sculpt.*`).
+/// Resolve pack-declared custom sliders, synthetic phenotype names, and
+/// MakeHuman/ANNY multi-dimensional macro/face/figure targets.
 #[allow(clippy::too_many_lines)]
-fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
+fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<String, f32> {
     let mut map = BTreeMap::new();
     let p = &spec.phenotype;
 
-    // 1. Simple synthetic names (preserved for synthetic-humanoid-v1)
+    // 0. Pack-declared open-schema sliders (`pack.sliders` + `spec.sliders`).
+    for slider in &pack.sliders {
+        let raw = spec
+            .sliders
+            .get(slider.name.as_str())
+            .copied()
+            .unwrap_or(slider.default);
+        if !raw.is_finite() {
+            continue;
+        }
+        let val = raw.clamp(slider.min, slider.max);
+        match &slider.rule {
+            SliderRule::Direct { target, bias } => {
+                let w = val + *bias;
+                if w.abs() > 1e-5 {
+                    *map.entry(target.clone()).or_insert(0.0) += w;
+                }
+            }
+            SliderRule::Bipolar { pos, neg, bias } => {
+                let w = val + *bias;
+                if w > 1e-5 {
+                    *map.entry(pos.clone()).or_insert(0.0) += w;
+                } else if w < -1e-5 {
+                    *map.entry(neg.clone()).or_insert(0.0) += -w;
+                }
+            }
+        }
+    }
+
+    // 1. Simple synthetic names (preserved for synthetic-humanoid)
     map.insert("phenotype.weight".into(), p.weight.clamp(-1.0, 1.0));
     map.insert("phenotype.muscle".into(), p.muscle.clamp(-1.0, 1.0));
     map.insert("phenotype.sex".into(), p.sex.clamp(-1.0, 1.0));
@@ -982,12 +1420,9 @@ fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
     );
     map.insert("phenotype.hip_width".into(), p.hip_width.clamp(-1.0, 1.0));
 
-    // 2. MakeHuman / ANNY continuous macrodetails cube:
-    //    sex: -1 = male (1.0), +1 = female (1.0)
+    // 2. MakeHuman / ANNY continuous macrodetails cube (only active if pack carries `macro.*`).
     let w_female = f32::midpoint(p.sex, 1.0).clamp(0.0, 1.0);
     let w_male = 1.0 - w_female;
-
-    //    age: child (12y) <-> young (26y) <-> old (78y)
     let (w_child, w_young, w_old) = if p.age <= 26.0 {
         let t = ((p.age - 12.0) / 14.0).clamp(0.0, 1.0);
         (1.0 - t, t, 0.0)
@@ -995,8 +1430,6 @@ fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
         let t = ((p.age - 26.0) / 52.0).clamp(0.0, 1.0);
         (0.0, 1.0 - t, t)
     };
-
-    //    ancestry normalized
     let a_sum =
         (p.ancestry[0].max(0.0) + p.ancestry[1].max(0.0) + p.ancestry[2].max(0.0)).max(1e-5);
     let ancestries = [
@@ -1024,7 +1457,6 @@ fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
         }
     }
 
-    //    muscle (-1..1 -> min / average / max) & weight (-1..1 -> min / average / max)
     let m = p.muscle.clamp(-1.0, 1.0);
     let (musc_lo, musc_mid, musc_hi) = if m < 0.0 {
         (-m, 1.0 + m, 0.0)
@@ -1082,7 +1514,7 @@ fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
         }
     }
 
-    // 3. Regional body & facial sculpt targets (positive -> *_incr, negative -> *_decr)
+    // 3. Regional body & facial sculpt targets
     let mut push_pair = |val: f32, pos_name: &str, neg_name: &str| {
         let clamped = val.clamp(-1.5, 1.5);
         if clamped > 1e-4 {
@@ -1111,7 +1543,6 @@ fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
         "face.cheek_height_decr",
     );
     push_pair(f.cupids_bow, "face.cupids_bow_incr", "face.cupids_bow_decr");
-
     push_pair(f.face_width, "face.face_width_incr", "face.face_width_decr");
     push_pair(f.jaw_width, "face.jaw_width_incr", "face.jaw_width_decr");
     push_pair(
@@ -1141,9 +1572,6 @@ fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
         "face.nose_bridge_incr",
         "face.nose_bridge_decr",
     );
-    // The pack's neutral eye opening is narrow for an adult: the iris fills more
-    // than half its width, where two fifths is usual. A resting share of the
-    // enlarging morph puts `eye_size` 0 at the ordinary proportion.
     push_pair(
         f.eye_size + NEUTRAL_EYE_SIZE,
         "face.eye_size_incr",
@@ -1158,8 +1586,18 @@ fn resolve_identity_weights(spec: &CharacterSpec) -> BTreeMap<String, f32> {
         "face.mouth_width_decr",
     );
 
+    // Explicit direct slider names in `spec.sliders` can also drive morphs directly
+    // if no `SliderDef` claimed them.
+    for (k, &v) in &spec.sliders {
+        if v.is_finite() && !pack.sliders.iter().any(|s| s.name == *k) {
+            map.insert(k.clone(), v.clamp(-2.0, 2.0));
+        }
+    }
+
     for (k, &v) in &spec.sculpt_overrides {
-        map.insert(k.clone(), v.clamp(-2.0, 2.0));
+        if v.is_finite() {
+            map.insert(k.clone(), v.clamp(-2.0, 2.0));
+        }
     }
     map
 }
@@ -1176,9 +1614,10 @@ fn apply_subtle_asymmetry(positions: &mut [Vec3], seed: u64, amount: f32) {
     }
 }
 
-fn normalize_height_and_ground(
+fn apply_height_policy(
     positions: &mut [Vec3],
     body_quads: &[[u32; 4]],
+    policy: HeightPolicy,
     target_height_m: f32,
 ) -> f32 {
     if positions.is_empty() {
@@ -1201,47 +1640,91 @@ fn normalize_height_and_ground(
             }
         }
     }
-    let current_height = (max_y - min_y).max(0.1);
-    let scale = target_height_m.clamp(0.5, 3.0) / current_height;
-    for p in positions.iter_mut() {
-        p.y -= min_y;
-        *p *= scale;
+    if !min_y.is_finite() || !max_y.is_finite() {
+        return 1.0;
     }
-    scale
+    match policy {
+        HeightPolicy::Normalize { min_m, max_m } => {
+            let current_height = (max_y - min_y).max(0.1);
+            let scale = target_height_m.clamp(min_m, max_m) / current_height;
+            for p in positions.iter_mut() {
+                p.y -= min_y;
+                *p *= scale;
+            }
+            scale
+        }
+        HeightPolicy::PreserveAuthored { ground_y } => {
+            if ground_y {
+                for p in positions.iter_mut() {
+                    p.y -= min_y;
+                }
+            }
+            1.0
+        }
+    }
 }
 
-fn fit_skeleton(pack: &BodyPack, deformed: &[Vec3]) -> FittedSkeleton {
+fn fit_skeleton(pack: &BodyPack, deformed: &[Vec3]) -> Result<FittedSkeleton, EvalError> {
     let mut world_heads = Vec::with_capacity(pack.bones.len());
     let mut world_tails = Vec::with_capacity(pack.bones.len());
-    for bone in &pack.bones {
+    let mut world_rots = Vec::with_capacity(pack.bones.len());
+    for (idx, bone) in pack.bones.iter().enumerate() {
+        if let Some(p) = bone.parent
+            && usize::from(p) >= idx
+        {
+            return Err(EvalError::InvalidCanonicalMesh(format!(
+                "bone {idx} ({}) has invalid or non-topological parent {p}",
+                bone.name
+            )));
+        }
         world_heads.push(bone.head.evaluate(deformed));
         world_tails.push(bone.tail.evaluate(deformed));
+        let rot = if bone.world_bind_rotation.is_finite()
+            && bone.world_bind_rotation.length_squared() > 1e-6
+        {
+            bone.world_bind_rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        world_rots.push(rot);
     }
 
     let mut bones = Vec::with_capacity(pack.bones.len());
     for (idx, tpl) in pack.bones.iter().enumerate() {
         let world_pos = world_heads[idx];
         let world_tail = world_tails[idx];
-        let local_translation = match tpl.parent {
-            Some(p) => world_pos - world_heads[p as usize],
-            None => world_pos,
+        let world_rot = world_rots[idx];
+        let (local_translation, local_rotation) = match tpl.parent {
+            Some(p) => {
+                let p_idx = usize::from(p);
+                let inv_parent = world_rots[p_idx].inverse();
+                (
+                    inv_parent * (world_pos - world_heads[p_idx]),
+                    (inv_parent * world_rot).normalize(),
+                )
+            }
+            None => (world_pos, world_rot),
         };
-        let inverse_bind_matrix = Mat4::from_translation(-world_pos);
+        let inverse_bind_matrix = Mat4::from_rotation_translation(world_rot, world_pos).inverse();
         bones.push(FittedBone {
             name: tpl.name.clone(),
             parent: tpl.parent,
             world_position: world_pos,
             world_tail,
+            world_rotation: world_rot,
             local_translation,
-            local_rotation: Quat::IDENTITY,
+            local_rotation,
             inverse_bind_matrix,
+            role: tpl.role.clone(),
+            twist: tpl.twist,
         });
     }
-    FittedSkeleton { bones }
+    Ok(FittedSkeleton { bones })
 }
 
 fn fit_sockets(pack: &BodyPack, deformed: &[Vec3], skeleton: &FittedSkeleton) -> SocketTable {
     let mut sockets = BTreeMap::new();
+    let mut named = BTreeMap::new();
     for tpl in &pack.sockets {
         let Some(parent_bone) = skeleton.bones.get(tpl.parent_bone as usize) else {
             continue;
@@ -1263,27 +1746,35 @@ fn fit_sockets(pack: &BodyPack, deformed: &[Vec3], skeleton: &FittedSkeleton) ->
         let x_axis = if x_raw.length_squared() > 1e-8 {
             x_raw.normalize()
         } else {
-            Vec3::X
+            let fallback_up = if z_axis.x.abs() < 0.9 {
+                Vec3::X
+            } else {
+                Vec3::Y
+            };
+            fallback_up.cross(z_axis).normalize()
         };
         let y_axis = z_axis.cross(x_axis).normalize();
         let world_rot = Quat::from_mat3(&Mat3::from_cols(x_axis, y_axis, z_axis)).normalize();
 
-        let local_translation = origin - parent_bone.world_position;
-        let local_rotation = world_rot;
+        let inv_parent = parent_bone.world_rotation.inverse();
+        let local_translation = inv_parent * (origin - parent_bone.world_position);
+        let local_rotation = (inv_parent * world_rot).normalize();
 
-        sockets.insert(
-            tpl.id,
-            SolvedSocket {
-                id: tpl.id,
-                parent_bone: tpl.parent_bone,
-                world_translation: origin,
-                world_rotation: world_rot,
-                local_translation,
-                local_rotation,
-            },
-        );
+        let solved = SolvedSocket {
+            name: tpl.name.clone(),
+            id: tpl.id,
+            parent_bone: tpl.parent_bone,
+            world_translation: origin,
+            world_rotation: world_rot,
+            local_translation,
+            local_rotation,
+        };
+        if let Some(id) = tpl.id {
+            sockets.insert(id, solved.clone());
+        }
+        named.insert(tpl.name.clone(), solved);
     }
-    SocketTable { sockets }
+    SocketTable { sockets, named }
 }
 
 fn fit_colliders(
@@ -1375,10 +1866,6 @@ fn uv_density(a: (Vec3, Vec2), b: (Vec3, Vec2)) -> f32 {
 }
 
 /// The most texture an edge may cover per metre before it counts as crossing a seam.
-///
-/// Islands differ in scale, the face being the densest, but an edge that jumps
-/// between islands covers many times more than any of them. Three times the 90th
-/// percentile sits between the two.
 #[must_use]
 pub fn seam_density_bound(positions: &[Vec3], uvs: &[Vec2], indices: &[u32]) -> f32 {
     let mut densities: Vec<f32> = indices
@@ -1402,21 +1889,14 @@ pub fn seam_density_bound(positions: &[Vec3], uvs: &[Vec2], indices: &[u32]) -> 
     *percentile * 3.0
 }
 
-/// Whether a face covers more than `max_density` of UV per metre along any edge, as
-/// only a face reaching across a UV seam does. See [`seam_density_bound`].
+/// Whether a face covers more than `max_density` of UV per metre along any edge.
 #[must_use]
 pub fn crosses_uv_seam(corners: [(Vec3, Vec2); 3], max_density: f32) -> bool {
     (0..3).any(|i| uv_density(corners[i], corners[(i + 1) % 3]) > max_density)
 }
 
-/// Marks the vertices that lie on a UV seam and so carry a UV that belongs to no island.
-///
-/// The pack keeps one UV per vertex. A vertex on a seam has one per side, and the
-/// pack stores a blend of them: a point between the islands, or in the middle of one.
-/// Most edges leaving such a vertex cover more than `max_density` of UV per metre;
-/// its neighbours beside the seam have only the few edges that lead to it.
+/// Legacy v2 seam-vertex detector (only invoked on legacy v2 packs lacking `face_uvs`).
 fn seam_vertices(positions: &[Vec3], uvs: &[Vec2], indices: &[u32], max_density: f32) -> Vec<bool> {
-    // Per vertex: edges over the bound, and all edges.
     let mut edges = vec![(0u32, 0u32); positions.len()];
     for tri in indices.as_chunks::<3>().0 {
         for slot in 0..3 {
@@ -1431,13 +1911,7 @@ fn seam_vertices(positions: &[Vec3], uvs: &[Vec2], indices: &[u32], max_density:
     edges.iter().map(|&(over, all)| over * 2 > all).collect()
 }
 
-/// New UVs for the corners of a face that reaches across a UV seam, or `None` if it does not.
-///
-/// Such a face spans the atlas and draws whatever lies between: a streak of lip or
-/// hair colour on the jaw. Its corners marked `stray` (see [`seam_vertices`]) carry no
-/// usable UV and take one from the corners that do. With none marked, the corner
-/// facing the soundest edge is the one on the other island. In every case the face
-/// ends up sampling one spot of skin.
+/// Legacy v2 seam repair for packs that stored only 1 UV per vertex.
 fn seam_repair(
     corners: [(Vec3, Vec2); 3],
     stray: [bool; 3],
@@ -1466,9 +1940,7 @@ fn seam_repair(
                 moved[second] = Some(anchor);
             }
         }
-        // All three are placed, or none is: go by the edges alone.
         _ => {
-            // Edge `i` runs from corner `i` to the next and faces corner `i + 2`.
             let densities = [0, 1, 2].map(|i| uv_density(corners[i], corners[(i + 1) % 3]));
             let sound = densities
                 .iter()
@@ -1548,9 +2020,6 @@ pub fn compute_mikktspace_tangents(
     let _ = bevy_mikktspace::generate_tangents(&mut helper);
     for (t, &n) in helper.tangents.iter_mut().zip(normals) {
         let xyz = Vec3::new(t.x, t.y, t.z);
-        // Where the UVs of a face collapse, MikkTSpace hands back +X whatever the
-        // surface faces. A tangent along the normal leaves no bitangent, and the
-        // normal-mapped surface shades black.
         let along_normal = xyz.normalize_or_zero().dot(n).abs() > 0.9;
         if xyz.length_squared() < 1e-6 || !xyz.is_finite() || along_normal {
             let fallback = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
@@ -1565,7 +2034,6 @@ pub fn compute_mikktspace_tangents(
 mod tests {
     use super::*;
 
-    /// Two corners 5 mm apart on one island; `stray_uv` places the third.
     fn face_with_third_corner_at(stray_uv: Vec2) -> [(Vec3, Vec2); 3] {
         [
             (Vec3::ZERO, Vec2::new(0.5, 0.5)),
@@ -1579,9 +2047,7 @@ mod tests {
     #[test]
     fn a_corner_on_another_island_moves_onto_the_sound_edge() {
         let corners = face_with_third_corner_at(Vec2::new(0.6, 0.5));
-
         let moved = seam_repair(corners, PLACED, 3.0);
-
         assert_eq!(moved, Some([None, None, Some(Vec2::new(0.5025, 0.5))]));
     }
 
@@ -1589,21 +2055,15 @@ mod tests {
     fn a_face_with_no_sound_edge_collapses_onto_its_first_corner() {
         let mut corners = face_with_third_corner_at(Vec2::new(0.6, 0.5));
         corners[1].1 = Vec2::new(0.7, 0.2);
-
         let moved = seam_repair(corners, PLACED, 3.0);
-
         let first = Some(Vec2::new(0.5, 0.5));
         assert_eq!(moved, Some([None, first, first]));
     }
 
     #[test]
     fn seam_corners_take_the_uv_of_the_one_placed_corner() {
-        // The first two corners lie on a seam and agree with each other; the edge
-        // between them looks sound, but it is the third corner that is right.
         let corners = face_with_third_corner_at(Vec2::new(0.6, 0.5));
-
         let moved = seam_repair(corners, [true, true, false], 3.0);
-
         let placed = Some(Vec2::new(0.6, 0.5));
         assert_eq!(moved, Some([placed, placed, None]));
     }
@@ -1611,22 +2071,18 @@ mod tests {
     #[test]
     fn a_seam_corner_moves_between_two_placed_corners() {
         let corners = face_with_third_corner_at(Vec2::new(0.6, 0.5));
-
         let moved = seam_repair(corners, [false, false, true], 3.0);
-
         assert_eq!(moved, Some([None, None, Some(Vec2::new(0.5025, 0.5))]));
     }
 
     #[test]
     fn an_evenly_mapped_face_is_left_alone() {
         let corners = face_with_third_corner_at(Vec2::new(0.5, 0.505));
-
         assert_eq!(seam_repair(corners, PLACED, 3.0), None);
     }
 
     #[test]
     fn a_vertex_with_mostly_stretched_edges_is_on_a_seam() {
-        // A fan of four faces round vertex 0, whose UV is far from its neighbours'.
         let ring = [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y];
         let mut positions = vec![Vec3::ZERO];
         let mut uvs = vec![Vec2::new(0.9, 0.9)];
@@ -1635,15 +2091,12 @@ mod tests {
             uvs.push(Vec2::splat(0.5) + offset * 0.01);
         }
         let indices = [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1];
-
         let on_seam = seam_vertices(&positions, &uvs, &indices, 3.0);
-
         assert_eq!(on_seam, [true, false, false, false, false]);
     }
 
     #[test]
     fn the_density_bound_ignores_a_few_seam_faces() {
-        // Twenty faces at one UV unit per metre and one that jumps across the atlas.
         let mut positions = Vec::new();
         let mut uvs = Vec::new();
         for _ in 0..20 {
@@ -1653,21 +2106,16 @@ mod tests {
         positions.extend([Vec3::ZERO, Vec3::X * 0.01, Vec3::Y * 0.01]);
         uvs.extend([Vec2::ZERO, Vec2::X * 0.01, Vec2::new(0.9, 0.9)]);
         let indices: Vec<u32> = (0..positions.len() as u32).collect();
-
         let bound = seam_density_bound(&positions, &uvs, &indices);
-
         assert!((bound - 3.0).abs() < 0.01, "bound was {bound}");
     }
 
     #[test]
     fn collapsed_uvs_still_get_a_tangent_across_the_surface() {
-        // A triangle facing +X whose three corners share one UV.
         let positions = [Vec3::ZERO, Vec3::Y, Vec3::Z];
         let normals = [Vec3::X; 3];
         let uvs = [Vec2::splat(0.5); 3];
-
         let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &[0, 1, 2]);
-
         for tangent in tangents {
             let along_normal = tangent.truncate().dot(Vec3::X).abs();
             assert!(
@@ -1678,22 +2126,16 @@ mod tests {
         }
     }
 
-    /// The pack the game cooks people from, where it has been made. It is not in the
-    /// repository; without it the tests that need its teeth and its seams say so and pass.
     fn canonical_pack() -> Option<BodyPack> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/people/canonical.bodypack");
         match std::fs::read(path) {
             Ok(bytes) => Some(crate::decode_body_pack(&bytes).expect("the pack decodes")),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("no canonical.bodypack: run `ashlar-people-packer` to make one");
-                None
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => panic!("reading the pack: {err}"),
         }
     }
 
-    /// Each of `shape`'s position deltas on `mesh`, by vertex, or zero where it has none.
     fn moved_by(mesh: &BakedMesh, shape: &str) -> Vec<Vec3> {
         mesh.morph_targets
             .iter()
@@ -1732,7 +2174,6 @@ mod tests {
                 let (moved, still): (Vec<usize>, Vec<usize>) =
                     (0..jaw.len()).partition(|&v| jaw[v].length() > 1e-4);
                 if part.name.contains("teeth") {
-                    // The lower row moves and the upper does not.
                     assert!(
                         moved.len() * 3 > jaw.len() && still.len() * 3 > jaw.len(),
                         "{}: {} of {} move",
@@ -1750,8 +2191,6 @@ mod tests {
                 } else {
                     assert_eq!(still.len(), 0, "the whole tongue moves with the jaw");
                 }
-                // By about what the skin nearest them moves, for most of them: the tips
-                // of the lower teeth are nearest the upper lip, which stays.
                 let mut ratios: Vec<f32> = moved
                     .iter()
                     .map(|&v| {
@@ -1798,7 +2237,6 @@ mod tests {
                 }
             }
         }
-        // A blink moves nothing below the eyes, so no normal there turns with it.
         let blink = skin
             .morph_targets
             .iter()
@@ -1814,5 +2252,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hero_rig_adds_twist_jaw_and_eye_bones_on_canonical_pack() {
+        let Some(pack) = canonical_pack() else {
+            return;
+        };
+        let spec = CharacterSpec {
+            rig: RigProfile::HeroRig,
+            ..Default::default()
+        };
+        let ch = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("hero rig bakes");
+        assert!(ch.skeleton.find_role(&BoneRole::Jaw).is_some());
+        assert!(ch.skeleton.find_role(&BoneRole::EyeLeft).is_some());
+        assert!(ch.skeleton.find_role(&BoneRole::EyeRight).is_some());
+        let twist_count = ch
+            .skeleton
+            .bones
+            .iter()
+            .filter(|b| b.role == Some(BoneRole::Twist))
+            .count();
+        assert_eq!(twist_count, 8, "expected 8 limb twist bones");
+        // Verify twist weights actually transferred onto the mesh.
+        let has_twist_weight = ch
+            .body_mesh
+            .joint_indices
+            .iter()
+            .zip(&ch.body_mesh.joint_weights)
+            .any(|(ji, jw)| {
+                ji.iter().zip(jw).any(|(&j, &w)| {
+                    w > 0.01 && ch.skeleton.bones[usize::from(j)].role == Some(BoneRole::Twist)
+                })
+            });
+        assert!(
+            has_twist_weight,
+            "expected vertices weighted to twist bones"
+        );
+    }
+
+    #[test]
+    fn head_swap_preserves_body_normals_and_tangents_on_lod0_hero() {
+        let pack = crate::build_synthetic_pack();
+        let body = CharacterSpec {
+            lod: LodLevel::Lod0Hero,
+            ..Default::default()
+        };
+        let mut head = CharacterSpec::random(42);
+        head.lod = LodLevel::Lod0Hero;
+        let plain = generate_character(&pack, &body, BodyRegionMask::NONE).expect("plain lod0");
+        let swapped = generate_character_with_head(&pack, &body, &head, BodyRegionMask::NONE)
+            .expect("swap lod0");
+        assert_eq!(
+            plain.body_mesh.positions.len(),
+            swapped.body_mesh.positions.len()
+        );
+        // Lower-body vertices must have identical normals and tangents.
+        let mut checked = 0usize;
+        for i in 0..plain.body_mesh.positions.len() {
+            if plain.body_mesh.positions[i].y < 1.2 {
+                assert_eq!(plain.body_mesh.normals[i], swapped.body_mesh.normals[i]);
+                assert_eq!(plain.body_mesh.tangents[i], swapped.body_mesh.tangents[i]);
+                checked += 1;
+            }
+        }
+        assert!(checked > 100);
     }
 }

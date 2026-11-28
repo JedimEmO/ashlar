@@ -1,28 +1,18 @@
-//! Presence by distance: a world can have many more people in it than are spawned.
+//! Presence by 3D distance: a world can have many more people in it than are spawned.
 //!
-//! A person far from the camera, or one nobody has seen for a while, need hold nothing:
-//! no skeleton, no parts, and no meshes, maps or clips but what somebody nearer holds of
-//! the same files. Put a [`PersonNear`] on their root in place of a [`PersonFile`]. Their
-//! driver goes on writing their [`PersonDrive`] wherever they are, spawned or not, and the
-//! library asks for their recipe once they are within
-//! [`PresenceSettings::within`] of the camera people are seen from and seen, and takes them
-//! away again once they are past [`PresenceSettings::beyond`] or have not been seen for
-//! [`PresenceSettings::unseen_for`] seconds. It asks for a few people a frame at most, and
-//! spawns a few at most, so a crowd coming into range does not come in one frame.
-//!
-//! Where somebody is, and whether they are seen, is the driver's to say. The library
-//! knows no plan of a day.
-//!
-//! What they wear is kept while they are away: one whose [`Outfit`] was changed in play
-//! comes back in it, by the paths of its garments.
+//! A person far from the active camera, or one nobody has seen for a while, holds nothing:
+//! no skeleton, no parts, no close-up head, and no meshes/maps/clips. Put a [`PersonNear`]
+//! on their root in place of a [`PersonFile`].
+
+use std::collections::HashSet;
 
 use bevy::{asset::AssetPath, prelude::*};
 
 use crate::{
-    AshlarPerson, PersonAnimation, PersonClips, PersonDrive, PersonLevel, Posed,
+    AshlarPerson, CloseUp, PersonAnimation, PersonClips, PersonDrive, PersonLevel, Posed,
     dress::{
         Dressing, FromRecipe, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead,
-        PersonSpawned, Wearing,
+        PersonMotionBank, PersonSpawned, Wearing,
     },
     drive::DrivePeople,
     levels::PeopleView,
@@ -31,11 +21,9 @@ use crate::{
 /// How near somebody is spawned, and how many come in a frame.
 #[derive(Resource, Clone, Debug, PartialEq)]
 pub struct PresenceSettings {
-    /// A person seen within this many metres of the camera, along the ground, is asked
-    /// for.
+    /// A person seen within this many metres (3D) of the active camera is asked for.
     pub within: f32,
-    /// One past this many is taken away. The gap keeps a person at the edge from coming
-    /// and going.
+    /// One past this many metres (3D) is taken away. The gap prevents edge thrashing.
     pub beyond: f32,
     /// One not seen for this many seconds is taken away too: indoors, asleep, away.
     pub unseen_for: f32,
@@ -44,8 +32,6 @@ pub struct PresenceSettings {
 }
 
 impl Default for PresenceSettings {
-    /// Asked for within 80 m and taken away past 90 m, where a person at 1080 pixels high
-    /// is a little over twenty pixels tall; away after ten seconds unseen; two a frame.
     fn default() -> Self {
         Self {
             within: 80.0,
@@ -117,15 +103,16 @@ impl Plugin for PresencePlugin {
     }
 }
 
-/// Where people are seen from: the [`PeopleView`], or the first 3D camera.
+/// Where people are seen from: the active [`PeopleView`] camera (or headless `PeopleView`
+/// without a `Camera` component in tests), or the first active 3D camera.
 fn eye(
-    marked: &Query<&GlobalTransform, With<PeopleView>>,
+    marked: &Query<(&GlobalTransform, Option<&Camera>), With<PeopleView>>,
     any: &Query<(&GlobalTransform, &Camera), With<Camera3d>>,
 ) -> Option<Vec3> {
     marked
         .iter()
-        .next()
-        .map(GlobalTransform::translation)
+        .find(|(_, camera)| camera.is_none_or(|c| c.is_active))
+        .map(|(tf, _)| tf.translation())
         .or_else(|| {
             any.iter()
                 .find(|(_, camera)| camera.is_active)
@@ -146,7 +133,7 @@ fn call_near(
     settings: Res<PresenceSettings>,
     server: Res<AssetServer>,
     (marked, any): (
-        Query<&GlobalTransform, With<PeopleView>>,
+        Query<(&GlobalTransform, Option<&Camera>), With<PeopleView>>,
         Query<(&GlobalTransform, &Camera), With<Camera3d>>,
     ),
     mut people: Query<(
@@ -161,11 +148,12 @@ fn call_near(
     )>,
     recipes: Res<Assets<crate::PersonAsset>>,
 ) {
-    // With no camera at all, everybody is near.
+    // With no active camera at all, everybody is near.
     let from = eye(&marked, &any);
     let mut calls = settings.per_frame;
     for (entity, mut near, drive, called, failed, wearing, outfit, recipe) in &mut people {
-        let distance = from.map_or(0.0, |from| from.xz().distance(drive.at.xz()));
+        // Full 3D distance so multi-storey towers/decks don't spawn people vertically far away.
+        let distance = from.map_or(0.0, |from| from.distance(drive.at));
         if drive.seen {
             near.unseen = 0.0;
         } else {
@@ -183,9 +171,8 @@ fn call_near(
             calls -= 1;
             commands
                 .entity(entity)
-                .insert(PersonFile(server.load(near.recipe.clone())));
+                .try_insert(PersonFile(server.load(near.recipe.clone())));
         } else if !now && (called || failed) {
-            // Their outfit is kept when it is not their recipe's.
             let theirs = recipe
                 .and_then(|recipe| recipes.get(recipe.0))
                 .map(|recipe| &recipe.garments);
@@ -204,13 +191,25 @@ fn call_near(
 }
 
 /// Takes a spawned person away, leaving their root with what the game and their driver put
-/// on it.
+/// on it. Deduplicates entities and uses `try_despawn` so parent/child overlap cannot panic,
+/// and evicts [`CloseUp`] so unloaded people drop close-up head assets too.
 fn take_away(commands: &mut Commands, person: Entity, wearing: Option<&Wearing>) {
+    let mut seen = HashSet::new();
     for spawned in wearing.into_iter().flat_map(Wearing::everything) {
-        commands.entity(spawned).despawn();
+        if seen.insert(spawned) {
+            commands.entity(spawned).try_despawn();
+        }
     }
     commands.entity(person).remove::<(
-        (PersonFile, PersonBody, PersonHead, Outfit, FromRecipe),
+        (
+            PersonFile,
+            PersonBody,
+            PersonHead,
+            PersonMotionBank,
+            CloseUp,
+            Outfit,
+            FromRecipe,
+        ),
         (Wearing, PersonSpawned, PersonFailed, Dressing),
         (
             AshlarPerson,
@@ -225,19 +224,15 @@ fn take_away(commands: &mut Commands, person: Entity, wearing: Option<&Wearing>)
     )>();
 }
 
-/// The people [`spawn_bodies`](crate::dress::spawn_bodies) may spawn this frame: as many as
-/// it likes of those who are not [`PersonNear`], and [`PresenceSettings::per_frame`] of
-/// those who are.
+/// The people [`spawn_bodies`](crate::dress::spawn_bodies) may spawn this frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpawnBudget(pub(crate) usize);
 
 impl SpawnBudget {
-    /// The budget for a frame.
     pub(crate) fn of(settings: Option<&PresenceSettings>) -> Self {
         Self(settings.map_or(usize::MAX, |settings| settings.per_frame))
     }
 
-    /// Whether one more who is near may come in, taking it from the budget.
     pub(crate) fn take(&mut self, near: bool) -> bool {
         if !near {
             return true;

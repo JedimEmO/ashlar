@@ -147,9 +147,26 @@ fn the_pure_crates_link_no_bevy_and_no_solid_kernel() {
         "ashlar-organic",
         "ashlar-terrain",
         "ashlar-world",
+        // All pure people data, geometry, synthesis, animation, navigation, life, scene,
+        // and offline cooking crates must remain 100% Bevy-free and manifold-free.
+        "ashlar-people",
+        "ashlar-people-anim",
+        "ashlar-people-skin",
+        "ashlar-people-wardrobe",
+        "ashlar-people-cast",
+        "ashlar-people-gltf",
+        "ashlar-people-bake",
+        "ashlar-people-nav",
+        "ashlar-people-life",
+        "ashlar-people-scene",
     ] {
         let names = tree(package, "normal", &[]);
         let engine: Vec<&String> = names.iter().filter(|name| name.contains("bevy")).collect();
+        // `bevy_mikktspace` is the pure-Rust MikkTSpace geometry crate, not the Bevy engine.
+        let engine: Vec<&String> = engine
+            .into_iter()
+            .filter(|name| name.as_str() != "bevy_mikktspace")
+            .collect();
         assert!(
             engine.is_empty(),
             "{package} is a pure crate and depends on {engine:?}"
@@ -163,4 +180,38 @@ fn the_pure_crates_link_no_bevy_and_no_solid_kernel() {
             "{package} is a pure crate and depends on {kernel:?}"
         );
     }
+}
+
+#[test]
+fn people_game_adapter_links_no_content_crates_and_building_only_games_pay_no_people_tax() {
+    // Default-feature `ashlar-people-bevy` is strictly a runtime loader/player: no skin,
+    // wardrobe, baker, material graph engine, or solid kernel.
+    let people_game = tree("ashlar-people-bevy", "normal", &[]);
+    for absent in [
+        "ashlar-people-bake",
+        "ashlar-people-skin",
+        "ashlar-people-wardrobe",
+        "ashlar-people-cast",
+        "ashlar-material",
+        "ashlar-manifold",
+    ] {
+        assert!(
+            !people_game.contains(absent),
+            "ashlar-people-bevy with default features pulls {absent}"
+        );
+    }
+    // Opt-in `preview` feature unlocks live studio synthesis.
+    let preview = tree("ashlar-people-bevy", "normal", &["--features", "preview"]);
+    assert!(preview.contains("ashlar-people-skin") && preview.contains("ashlar-people-wardrobe"));
+
+    // Building-only games linking `ashlar-bevy` must never pull any `ashlar-people*` crate.
+    let building_only = tree("ashlar-bevy", "normal", &[]);
+    let people: Vec<&String> = building_only
+        .iter()
+        .filter(|name| name.starts_with("ashlar-people"))
+        .collect();
+    assert!(
+        people.is_empty(),
+        "ashlar-bevy with default features pulls people crates {people:?}"
+    );
 }

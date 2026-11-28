@@ -1,4 +1,6 @@
-//! Starting a scene once its people are there, and playing it on them each frame.
+//! Starting a scene once its people are there (preloading close-up heads during wait),
+//! playing it deterministically, arbitrating multi-scene camera views without clobbering,
+//! and guaranteeing complete cleanup on end/stop/fail.
 
 use std::collections::BTreeMap;
 
@@ -7,7 +9,7 @@ use ashlar_people_bevy::{
     PersonFailed,
 };
 use ashlar_people_scene::{
-    self as scene, Actor, ActorState, ClipFacts, Gaze, Script, Staged, Start,
+    self as scene, Actor, ActorState, ClipFacts, Gaze, Script, Staged, Start, View,
 };
 use bevy::prelude::*;
 
@@ -16,21 +18,16 @@ use crate::{
     StageOf,
 };
 
-/// A scene that plays: its plan, and who it holds.
 #[derive(Debug)]
 pub(crate) struct Playing {
-    /// The scene as planned, again each time a role is lost.
     pub(crate) staged: Staged,
     script: Script,
     actors: BTreeMap<String, Actor>,
     lost: BTreeMap<String, f32>,
-    /// The roles the scene holds, and their people.
     held: BTreeMap<String, Entity>,
-    /// The scene's clock when its cues were last sent.
     heard: f32,
 }
 
-/// The people a scene takes over: their drive, their claims and their clips.
 type People<'w, 's> = Query<
     'w,
     's,
@@ -42,7 +39,6 @@ type People<'w, 's> = Query<
     ),
 >;
 
-/// How somebody stands, as their driver last wrote it.
 fn start_of(drive: &PersonDrive) -> Start {
     Start {
         at: drive.at,
@@ -67,11 +63,8 @@ fn start_of(drive: &PersonDrive) -> Start {
     }
 }
 
-/// How far above the bone of the head a person's eyes are, metres.
 const EYES_ABOVE_HEAD: f32 = 0.09;
 
-/// How high `person`'s eyes are above their feet: their head's bone, as they stand, and a
-/// little above it. A person with no skeleton has the scene's own guess.
 fn eyes_of(person: Entity, bodies: &Query<&AshlarPerson>, places: &Query<&GlobalTransform>) -> f32 {
     let Ok(body) = bodies.get(person) else {
         return scene::EYES;
@@ -94,8 +87,6 @@ fn eyes_of(person: Entity, bodies: &Query<&AshlarPerson>, places: &Query<&Global
     }
 }
 
-/// Somebody as a scene casts them: how they stand, their walk, their clips and how high
-/// their eyes are. Their walk is the slowest of their looped clips that travel.
 fn actor_of(drive: &PersonDrive, clips: &PersonClips, eyes: f32) -> Actor {
     let gait = clips
         .0
@@ -126,7 +117,6 @@ fn actor_of(drive: &PersonDrive, clips: &PersonClips, eyes: f32) -> Actor {
     }
 }
 
-/// Writes `state` as a person's drive.
 fn write(drive: &mut PersonDrive, state: &ActorState) {
     let motion = match &state.motion {
         scene::Motion::Rest => Motion::Rest,
@@ -160,7 +150,6 @@ fn write(drive: &mut PersonDrive, state: &ActorState) {
     }
 }
 
-/// The aspect of the camera a scene frames for.
 fn aspect_of(cameras: &Query<&Camera, With<SceneCamera>>) -> f32 {
     cameras
         .iter()
@@ -169,12 +158,19 @@ fn aspect_of(cameras: &Query<&Camera, With<SceneCamera>>) -> f32 {
         .map_or(16.0 / 9.0, |size| size.x / size.y)
 }
 
-/// Starts each scene waiting whose script has loaded and whose people have come.
+/// Safely removes `(CloseUp, PersonFace)` even if `person` was despawned concurrently.
+fn cleanup_actor(person: Entity, commands: &mut Commands) {
+    if let Ok(mut entity_cmd) = commands.get_entity(person) {
+        entity_cmd.try_remove::<(CloseUp, PersonFace)>();
+    }
+}
+
+/// Starts each scene waiting whose script has loaded and whose people have come, preloading
+/// close-up head assets during `Waiting` to eliminate mid-cutscene pop-in.
 #[allow(
     clippy::too_many_lines,
     clippy::too_many_arguments,
-    reason = "one pass over a scene's roles: who is cast, who has come, who is put at their \
-              entrance, and the plan"
+    reason = "one pass over a scene's roles: head preload, entrance spawn, claims and planning"
 )]
 pub(crate) fn start_scenes<S: SceneStage>(
     time: Res<Time>,
@@ -194,22 +190,44 @@ pub(crate) fn start_scenes<S: SceneStage>(
         let Phase::Waiting(waited) = play.phase else {
             continue;
         };
-        let mut fail = |play: &mut ScenePlay, why: String, people: &mut People| {
-            for person in play.cast.values() {
-                if let Ok((_, mut claims, ..)) = people.get_mut(*person) {
-                    claims.release(&play.claim);
-                }
+
+        // Preload close-up head assets immediately while waiting so they are hot on frame 1!
+        if play.preloaded_heads.len() < play.close_ups.len() {
+            let to_load: Vec<(String, String)> = play
+                .close_ups
+                .iter()
+                .filter(|(role, _)| !play.preloaded_heads.contains_key(*role))
+                .map(|(role, path)| (role.clone(), path.clone()))
+                .collect();
+            for (role, path) in to_load {
+                play.preloaded_heads.insert(role, server.load(path));
             }
-            warn!("a scene could not be played: {why}");
-            events.write(SceneEvent {
-                scene: entity,
-                what: Happening::Failed(why),
-            });
-            play.phase = Phase::Over;
-        };
+        }
+
+        let mut fail =
+            |play: &mut ScenePlay, why: String, people: &mut People, commands: &mut Commands| {
+                for &person in play.cast.values() {
+                    if let Ok((_, mut claims, ..)) = people.get_mut(person) {
+                        claims.release(&play.claim);
+                    }
+                    cleanup_actor(person, commands);
+                }
+                play.preloaded_heads.clear();
+                warn!("a scene could not be played: {why}");
+                events.write(SceneEvent {
+                    scene: entity,
+                    what: Happening::Failed(why),
+                });
+                play.phase = Phase::Over;
+            };
         let Some(script) = scripts.get(&play.script).map(|asset| asset.0.clone()) else {
             if server.load_state(&play.script).is_failed() {
-                fail(&mut play, "its file did not load".to_owned(), &mut people);
+                fail(
+                    &mut play,
+                    "its file did not load".to_owned(),
+                    &mut people,
+                    &mut commands,
+                );
             }
             continue;
         };
@@ -218,6 +236,7 @@ pub(crate) fn start_scenes<S: SceneStage>(
                 &mut play,
                 "it was stopped before it began".to_owned(),
                 &mut people,
+                &mut commands,
             );
             continue;
         }
@@ -255,26 +274,24 @@ pub(crate) fn start_scenes<S: SceneStage>(
                 }
                 None => {
                     ready = false;
-                    // Put at their entrance, somebody far off is spawned there.
                     let enter = role
                         .enter
                         .as_deref()
                         .and_then(|enter| script.marks.get(enter));
                     if let Some(enter) = enter {
                         claims.claim(play.claim.clone(), play.priority);
-                        // Seen there, they are spawned there; but not before the ground
-                        // they stand on is known, or they would be drawn at a height
-                        // nobody knows.
-                        let at = Vec2::from(enter.at);
-                        let height = stage.ground(at).height(drive.at.y);
-                        drive.at = Vec3::new(at.x, height.unwrap_or(drive.at.y), at.y);
+                        let hint_y = enter.y.unwrap_or(drive.at.y);
+                        let height = stage
+                            .ground_3d(Vec3::new(enter.at[0], hint_y, enter.at[1]))
+                            .height(hint_y);
+                        drive.at = Vec3::new(enter.at[0], height.unwrap_or(hint_y), enter.at[1]);
                         drive.seen = height.is_some();
                     }
                 }
             }
         }
         if let Some(why) = missing {
-            fail(&mut play, why, &mut people);
+            fail(&mut play, why, &mut people, &mut commands);
             continue;
         }
         if !ready {
@@ -288,7 +305,7 @@ pub(crate) fn start_scenes<S: SceneStage>(
         let staged = match Staged::plan(&script, &actors, &BTreeMap::new(), &StageOf(&*stage)) {
             Ok(staged) => staged,
             Err(error) => {
-                fail(&mut play, error.to_string(), &mut people);
+                fail(&mut play, error.to_string(), &mut people, &mut commands);
                 continue;
             }
         };
@@ -303,7 +320,9 @@ pub(crate) fn start_scenes<S: SceneStage>(
             if let Ok((_, mut claims, ..)) = people.get_mut(person) {
                 claims.claim(play.claim.clone(), play.priority);
             }
-            if let Some(path) = play.close_ups.get(&role) {
+            if let Some(head) = play.preloaded_heads.get(&role).cloned() {
+                commands.entity(person).insert(CloseUp(head));
+            } else if let Some(path) = play.close_ups.get(&role) {
                 commands
                     .entity(person)
                     .insert(CloseUp(server.load(path.clone())));
@@ -325,7 +344,7 @@ pub(crate) fn start_scenes<S: SceneStage>(
     }
 }
 
-/// Lets everybody a scene holds go, where its drive last put them.
+/// Releases every actor a scene holds and guarantees `CloseUp`/`PersonFace` cleanup.
 fn let_go(
     playing: &mut Playing,
     claim: &str,
@@ -335,19 +354,17 @@ fn let_go(
     for (_, person) in std::mem::take(&mut playing.held) {
         if let Ok((_, mut claims, _)) = people.get_mut(person) {
             claims.release(claim);
-            commands
-                .entity(person)
-                .try_remove::<(CloseUp, PersonFace)>();
         }
+        cleanup_actor(person, commands);
     }
 }
 
-/// Plays each scene a frame on, and ends the ones that are over.
+/// Plays each scene a frame on, arbitrates [`SceneView`] across concurrent scenes by
+/// priority without clobbering, and cleans up finished scenes cleanly.
 #[allow(
     clippy::too_many_lines,
     clippy::too_many_arguments,
-    reason = "one frame of a scene: what was asked of it, who it lost, where everybody is, \
-              its cues and its end"
+    reason = "one frame over playing scenes: choices, claims, actors, camera arbitration and end"
 )]
 pub(crate) fn play_scenes<S: SceneStage>(
     time: Res<Time>,
@@ -364,7 +381,10 @@ pub(crate) fn play_scenes<S: SceneStage>(
     };
     let stage = StageOf(&*stage);
     let aspect = aspect_of(&cameras);
-    let mut seen = None;
+    // Highest-priority active scene with a camera wins `SceneView` (never clobbered by a
+    // lower-priority or non-camera scene ending).
+    let mut best_view: Option<(i32, Entity, View)> = None;
+
     for (entity, mut play) in &mut plays {
         let play = &mut *play;
         let Phase::Playing(playing) = &mut play.phase else {
@@ -376,9 +396,13 @@ pub(crate) fn play_scenes<S: SceneStage>(
                 what,
             });
         };
+        for (id, option) in play.choices.drain(..) {
+            say(Happening::Chosen { id, option });
+        }
         if play.asked == Some(Asked::Stop) {
             play.asked = None;
             let_go(playing, &play.claim, &mut people, &mut commands);
+            play.preloaded_heads.clear();
             say(Happening::Stopped);
             play.phase = Phase::Over;
             continue;
@@ -394,7 +418,6 @@ pub(crate) fn play_scenes<S: SceneStage>(
             say(Happening::Skipped);
         }
 
-        // Anybody something stronger has taken, or who is gone, is lost to the scene.
         let lost: Vec<String> = playing
             .held
             .iter()
@@ -412,10 +435,8 @@ pub(crate) fn play_scenes<S: SceneStage>(
             };
             if let Ok((_, mut claims, _)) = people.get_mut(person) {
                 claims.release(&play.claim);
-                commands
-                    .entity(person)
-                    .try_remove::<(CloseUp, PersonFace)>();
             }
+            cleanup_actor(person, &mut commands);
             say(Happening::Lost(role.clone()));
             if playing.script.role(&role).is_some_and(|role| role.optional) {
                 playing.lost.insert(role, play.clock);
@@ -429,6 +450,7 @@ pub(crate) fn play_scenes<S: SceneStage>(
         }
         if stopped {
             let_go(playing, &play.claim, &mut people, &mut commands);
+            play.preloaded_heads.clear();
             say(Happening::Stopped);
             play.phase = Phase::Over;
             continue;
@@ -454,9 +476,6 @@ pub(crate) fn play_scenes<S: SceneStage>(
                 }
             }
         }
-        if moment.camera.is_some() {
-            seen = moment.camera;
-        }
         if play.clock < playing.heard {
             playing.heard = play.clock;
         }
@@ -466,11 +485,24 @@ pub(crate) fn play_scenes<S: SceneStage>(
         playing.heard = play.clock;
         if play.clock >= playing.staged.length() {
             let_go(playing, &play.claim, &mut people, &mut commands);
+            play.preloaded_heads.clear();
             say(Happening::Ended);
             play.phase = Phase::Over;
-            seen = None;
+            // Do NOT clear `best_view` — another higher- or equal-priority active scene may
+            // still own the camera!
+            continue;
+        }
+        if let Some(cam) = moment.camera {
+            let wins = best_view.is_none_or(|(prio, prev_e, _)| {
+                play.priority > prio || (play.priority == prio && entity > prev_e)
+            });
+            if wins {
+                best_view = Some((play.priority, entity, cam));
+            }
         }
     }
+
+    let seen = best_view.map(|(_, _, cam)| cam);
     if view.0 != seen {
         view.0 = seen;
     }

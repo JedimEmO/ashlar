@@ -1,10 +1,10 @@
-//! A person standing at rest, and the pieces of that pose other poses borrow.
+//! A person standing at rest, and the resting hand/grip poses clips borrow.
 //!
 //! The bind pose holds the arms out with flat, spread hands and the feet apart. Standing
-//! at rest, the arms hang clear of the hips, the fingers curl and the feet come in under
-//! the hips. A motion model drives the body's large joints and leaves the fingers alone,
-//! so a retargeted clip takes its hands from here.
+//! at rest, the arms hang clear of the hips, the fingers and thumb curl naturally, and the
+//! feet come in under the hips.
 
+use ashlar_people::BoneRole;
 use glam::{Quat, Vec3};
 
 use crate::gait::Gait;
@@ -26,47 +26,57 @@ pub fn relaxed(rig: &Rig, gait: &Gait) -> Pose {
     spine(rig, &mut pose, 0.0, 0.0, gait.stoop);
     head(rig, &mut pose, 0.0, 0.4 * gait.stoop);
     for side in Side::BOTH {
-        let (ankle, foot, toes) = foot_on_path(rig, gait, side, Step::default());
+        let (ankle, foot, toes) = flat_foot(rig, gait, side);
         let knee_toward = Quat::from_rotation_y(side.sign() * gait.toe_out) * Vec3::Z;
         pose.place_foot(rig, side, ankle, foot, toes, knee_toward);
-        hang_arm(rig, &mut pose, side, Arm::default());
+        hang_arm(rig, &mut pose, side);
     }
+    rig.apply_twist_bones(&mut pose);
     pose
 }
 
-/// Curls the fingers of both hands as a resting hand holds them, leaving every other
-/// bone as it is. The wrist is not touched.
+/// Curls the fingers and thumbs of both hands as a resting hand holds them, leaving every
+/// other bone as it is. The wrist is not touched.
 pub fn curl_fingers(rig: &Rig, pose: &mut Pose) {
     for side in Side::BOTH {
-        let hand = rig.arm(side).end;
-        let Some(palm) = palm_normal(rig, hand) else {
-            continue;
-        };
-        for (bone, rotation) in pose.rotations.iter_mut().enumerate() {
-            if !descends_from(rig, bone, hand) {
-                continue;
-            }
-            if let Some((strength, joint)) = finger_joint(rig.name(bone)) {
-                let axis = rig.direction(bone).cross(palm).try_normalize();
-                *rotation = axis.map_or(Quat::IDENTITY, |axis| {
-                    Quat::from_axis_angle(axis, FINGER_CURL[joint] * strength)
-                });
-            }
-        }
+        apply_hand_grip(rig, pose, side, 0.0);
     }
 }
 
-/// A foot's place along its path.
-#[derive(Clone, Copy, Debug, Default)]
-struct Step {
-    /// Distance of the foot ahead of where it stands at rest.
-    forward: f32,
-    /// Height of the foot above the ground.
-    lift: f32,
-    /// Pitch of the foot in radians: negative with the toes up, positive with the heel up.
-    pitch: f32,
-    /// Pitch of the front of the foot, which stays flat while the heel rises off it.
-    toes: f32,
+/// Sets the finger and thumb curl on one hand: `grip = 0.0` is a relaxed resting hand,
+/// `grip = 1.0` is a closed grip around a tool handle or prop.
+pub fn apply_hand_grip(rig: &Rig, pose: &mut Pose, side: Side, grip: f32) {
+    let grip = grip.clamp(0.0, 1.0);
+    let hand = rig.arm(side).end;
+    let Some(palm) = palm_normal(rig, hand) else {
+        return;
+    };
+    for bone in 0..rig.len() {
+        if bone >= pose.rotations.len() || !descends_from(rig, bone, hand) {
+            continue;
+        }
+        if let Some((strength, joint, is_thumb)) = finger_joint(rig, bone) {
+            let bind_dir = rig.direction(bone);
+            let axis = if is_thumb {
+                // Thumb opposes across the palm rather than folding straight into the palm plane.
+                let across = Vec3::new(-side.sign(), -0.5, 0.3).normalize();
+                bind_dir.cross(across).try_normalize()
+            } else {
+                bind_dir.cross(palm).try_normalize()
+            };
+            let base = if is_thumb {
+                THUMB_CURL[joint]
+            } else {
+                FINGER_CURL[joint]
+            };
+            let angle = base * (strength + 1.55 * grip);
+            pose.rotations[bone] = axis.map_or(Quat::IDENTITY, |axis| {
+                let bind_w = rig.bind_world_rotation(bone);
+                let local_axis = (bind_w.inverse() * axis).normalize_or(Vec3::X);
+                Quat::from_axis_angle(local_axis, angle)
+            });
+        }
+    }
 }
 
 /// Distance between the two feet.
@@ -76,39 +86,27 @@ fn stance_width(rig: &Rig, gait: &Gait) -> f32 {
     (left - right).abs() * gait.stance_width
 }
 
-/// Turns a step into an ankle position and the rotations of the foot and its toes. The foot
-/// rocks over its heel while the toes are up and over its ball while the heel is up.
-fn foot_on_path(rig: &Rig, gait: &Gait, side: Side, step: Step) -> (Vec3, Quat, Quat) {
+/// Flat resting foot target for `side`.
+fn flat_foot(rig: &Rig, gait: &Gait, side: Side) -> (Vec3, Quat, Quat) {
     let leg = rig.leg(side);
-    let scale = rig.scale();
-    let ankle_height = rig.ankle_height();
     let outward = Quat::from_rotation_y(side.sign() * gait.toe_out);
-    let turned = outward * Quat::from_rotation_x(step.pitch);
-
-    let heel = Vec3::new(0.0, -ankle_height, -0.045 * scale);
-    let ball = leg
-        .tip
-        .map_or(Vec3::new(0.0, -ankle_height, 0.12 * scale), |tip| {
-            let to_ball = rig.bind(tip) - rig.bind(leg.end);
-            Vec3::new(0.0, -ankle_height, to_ball.z.max(0.06 * scale))
-        });
-    let pivot = if step.pitch >= 0.0 { ball } else { heel };
-    let flat = Vec3::new(
+    let ankle = Vec3::new(
         side.sign() * 0.5 * stance_width(rig, gait),
-        ankle_height,
-        rig.bind(leg.end).z + step.forward,
+        rig.ankle_height(),
+        rig.bind(leg.end).z,
     );
-    let ankle = flat + outward * pivot - turned * pivot + Vec3::Y * step.lift;
-    (ankle, turned, outward * Quat::from_rotation_x(step.toes))
+    (ankle, outward, outward)
 }
 
 /// Turns, tilts and bends the spine by the given totals, shared between its bones.
 fn spine(rig: &Rig, pose: &mut Pose, yaw: f32, roll: f32, pitch: f32) {
     let share = 1.0 / rig.spine.len().max(1) as f32;
     for &bone in &rig.spine {
-        pose.rotations[bone] = Quat::from_rotation_y(yaw * share)
+        let delta = Quat::from_rotation_y(yaw * share)
             * Quat::from_rotation_z(roll * share)
             * Quat::from_rotation_x(pitch * share);
+        let bind_w = rig.bind_world_rotation(bone);
+        pose.rotations[bone] = (bind_w.inverse() * delta * bind_w).normalize();
     }
 }
 
@@ -128,21 +126,6 @@ fn head(rig: &Rig, pose: &mut Pose, yaw: f32, pitch: f32) {
     pose.set_world(rig, head, level);
 }
 
-/// How one arm is held.
-#[derive(Clone, Copy, Debug, Default)]
-struct Arm {
-    /// Swing of the whole arm forward from hanging, in radians.
-    swing: f32,
-    /// Bend of the elbow beyond the slight bend of a hanging arm, in radians.
-    flex: f32,
-    /// Swing of the forearm across the body, in radians, for a gesture.
-    across: f32,
-    /// Turn of the forearm that brings the palm up, in radians.
-    palm_up: f32,
-    /// Extra curl of the fingers, where 0 is a relaxed hand and 1 a loose fist.
-    grip: f32,
-}
-
 /// Least and greatest lean of a hanging arm out from vertical, as a slope.
 const ARM_OUT_RANGE: (f32, f32) = (0.12, 0.32);
 /// Sideways gap between the hip joint and the wrist that keeps the hand off the thigh
@@ -154,9 +137,11 @@ const LEAN_SHARE: (f32, f32) = (1.15, 0.8);
 const FOREARM_TURN: f32 = 0.35;
 /// Curl of the three joints of a finger, knuckle first, in radians.
 const FINGER_CURL: [f32; 3] = [0.26, 0.40, 0.26];
+/// Curl of the three joints of the thumb, base first, in radians.
+const THUMB_CURL: [f32; 3] = [0.14, 0.20, 0.16];
 
-/// Hangs an arm at the side, clear of the hip, then swings and bends it.
-fn hang_arm(rig: &Rig, pose: &mut Pose, side: Side, arm: Arm) {
+/// Hangs an arm naturally at the side, clear of the hip, with relaxed wrist and fingers.
+fn hang_arm(rig: &Rig, pose: &mut Pose, side: Side) {
     let limb = rig.arm(side);
     let sign = side.sign();
     let shoulder = rig.bind(limb.upper);
@@ -166,32 +151,19 @@ fn hang_arm(rig: &Rig, pose: &mut Pose, side: Side, arm: Arm) {
     let lean = ((hip + HIP_CLEARANCE_M * rig.scale() - shoulder.x.abs()) / length.max(1e-3))
         .clamp(ARM_OUT_RANGE.0, ARM_OUT_RANGE.1);
 
-    let upper =
-        Quat::from_rotation_x(-arm.swing) * Vec3::new(sign * lean * LEAN_SHARE.0, -1.0, -0.05);
+    let upper = Vec3::new(sign * lean * LEAN_SHARE.0, -1.0, -0.05);
     pose.aim(rig, limb.upper, upper, 0.0);
-    let fore = Quat::from_rotation_y(-sign * arm.across)
-        * Quat::from_rotation_x(-(arm.swing + arm.flex))
-        * Vec3::new(sign * lean * LEAN_SHARE.1, -1.0, 0.24);
-    pose.aim(rig, limb.lower, fore, sign * (FOREARM_TURN - arm.palm_up));
+    let fore = Vec3::new(sign * lean * LEAN_SHARE.1, -1.0, 0.24);
+    pose.aim(rig, limb.lower, fore, sign * FOREARM_TURN);
 
-    let Some(palm) = palm_normal(rig, limb.end) else {
-        return;
-    };
-    let curl = |bone: usize, angle: f32| {
-        rig.direction(bone)
-            .cross(palm)
-            .try_normalize()
-            .map_or(Quat::IDENTITY, |axis| Quat::from_axis_angle(axis, angle))
-    };
-    pose.rotations[limb.end] = curl(limb.end, 0.10);
-    for (bone, rotation) in pose.rotations.iter_mut().enumerate() {
-        if !descends_from(rig, bone, limb.end) {
-            continue;
-        }
-        if let Some((strength, joint)) = finger_joint(rig.name(bone)) {
-            *rotation = curl(bone, FINGER_CURL[joint] * (strength + 1.6 * arm.grip));
-        }
+    if let Some(palm) = palm_normal(rig, limb.end)
+        && let Some(axis) = rig.direction(limb.end).cross(palm).try_normalize()
+    {
+        let bind_w = rig.bind_world_rotation(limb.end);
+        let local_axis = (bind_w.inverse() * axis).normalize_or(Vec3::X);
+        pose.rotations[limb.end] = Quat::from_axis_angle(local_axis, 0.10);
     }
+    apply_hand_grip(rig, pose, side, 0.0);
 }
 
 fn descends_from(rig: &Rig, mut bone: usize, ancestor: usize) -> bool {
@@ -204,18 +176,33 @@ fn descends_from(rig: &Rig, mut bone: usize, ancestor: usize) -> bool {
     false
 }
 
-/// How strongly a finger curls and which joint this is, for a bone such as `ring_02_l`.
-/// The outer fingers curl more than the index, as a resting hand does.
-fn finger_joint(name: &str) -> Option<(f32, usize)> {
+/// Strength, phalanx index (`0..=2`), and whether this bone is a thumb joint.
+fn finger_joint(rig: &Rig, bone: usize) -> Option<(f32, usize, bool)> {
+    if let Some(&BoneRole::Finger {
+        finger, phalanx, ..
+    }) = rig.role(bone)
+    {
+        let joint = usize::from(phalanx.min(2));
+        return match finger {
+            0 => Some((0.8, joint, true)),
+            1 => Some((0.7, joint, false)),
+            2 => Some((0.9, joint, false)),
+            3 => Some((1.05, joint, false)),
+            4 => Some((1.15, joint, false)),
+            _ => None,
+        };
+    }
+    let name = rig.name(bone);
     let base = name
         .strip_suffix("_l")
         .or_else(|| name.strip_suffix("_r"))?;
     let (finger, joint) = base.rsplit_once('_')?;
-    let strength = match finger {
-        "index" => 0.7,
-        "middle" => 0.9,
-        "ring" => 1.05,
-        "pinky" => 1.15,
+    let (strength, is_thumb) = match finger {
+        "thumb" => (0.8, true),
+        "index" => (0.7, false),
+        "middle" => (0.9, false),
+        "ring" => (1.05, false),
+        "pinky" => (1.15, false),
         _ => return None,
     };
     let joint = match joint {
@@ -224,25 +211,32 @@ fn finger_joint(name: &str) -> Option<(f32, usize)> {
         "03" => 2,
         _ => return None,
     };
-    Some((strength, joint))
+    Some((strength, joint, is_thumb))
 }
 
 /// Unit normal pointing out of the palm in the bind pose, from the spread of the knuckles.
 fn palm_normal(rig: &Rig, hand: usize) -> Option<Vec3> {
-    let knuckle = |finger: &str| {
+    let knuckle = |finger_idx: u8, fallback: &str| {
         (0..rig.len()).find(|&bone| {
             rig.parent(bone) == Some(hand)
-                && rig
+                && (matches!(
+                    rig.role(bone),
+                    Some(&BoneRole::Finger {
+                        finger,
+                        phalanx: 0,
+                        ..
+                    }) if finger == finger_idx
+                ) || rig
                     .name(bone)
                     .strip_suffix("_l")
                     .or_else(|| rig.name(bone).strip_suffix("_r"))
                     .and_then(|base| base.strip_suffix("_01"))
-                    == Some(finger)
+                    == Some(fallback))
         })
     };
     let origin = rig.bind(hand);
-    let index = rig.bind(knuckle("index")?) - origin;
-    let pinky = rig.bind(knuckle("pinky")?) - origin;
+    let index = rig.bind(knuckle(1, "index")?) - origin;
+    let pinky = rig.bind(knuckle(4, "pinky")?) - origin;
     let normal = index.cross(pinky).try_normalize()?;
     // The bind pose holds the palms facing the ground.
     Some(if normal.y > 0.0 { -normal } else { normal })
@@ -292,6 +286,23 @@ mod tests {
             for bone in [arm.upper, arm.lower, arm.end] {
                 assert_eq!(pose.rotations[bone], Quat::IDENTITY);
             }
+        }
+    }
+
+    #[test]
+    fn gripping_curls_fingers_stronger_than_resting() {
+        let rig = rig();
+        let mut rest = Pose::bind(&rig);
+        let mut fist = Pose::bind(&rig);
+        apply_hand_grip(&rig, &mut rest, Side::Right, 0.0);
+        apply_hand_grip(&rig, &mut fist, Side::Right, 1.0);
+        if let Some(idx) = rig.find("index_02_r") {
+            let rest_angle = rest.rotations[idx].to_axis_angle().1;
+            let fist_angle = fist.rotations[idx].to_axis_angle().1;
+            assert!(
+                fist_angle > rest_angle * 1.8,
+                "fist ({fist_angle:.2}) should curl much further than rest ({rest_angle:.2})"
+            );
         }
     }
 }

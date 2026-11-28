@@ -13,7 +13,7 @@ publish = false
 [features]
 default = []
 bc = ["ashlar-content/bc", "ashlar-people-bake/bc"]
-astc = ["ashlar-content/astc"]
+astc = ["ashlar-content/astc", "ashlar-people-bake/astc"]
 
 # The library is the content step as functions, so a tool or a test can cook
 # the settlement or read its numbers; the binary runs it into the game's
@@ -46,6 +46,8 @@ ashlar-people.workspace = true
 ashlar-people-bake.workspace = true
 ashlar-people-cast.workspace = true
 ashlar-people-life.workspace = true
+ashlar-people-nav.workspace = true
+ashlar-people-skin.workspace = true
 # The scenes' scripts, checked before they are written for the game, and the face's
 # shapes a scene moves, which are all a head cooked for close-ups keeps.
 ashlar-people-scene.workspace = true

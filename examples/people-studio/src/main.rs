@@ -22,16 +22,21 @@ mod motion;
 mod studio;
 mod ui;
 
-use std::{fs, io};
+use std::{
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex, mpsc},
+};
 
 use ashlar_people::{
     BakedMesh, BodyPack, CharacterSpec, LodLevel, build_synthetic_pack, decode_body_pack,
 };
-use ashlar_people_bake::{
+use ashlar_people_bevy::{
     AshlarPeopleWorkshopPlugin, CharacterMaterialStores, CharacterRenderAssets, ClothMaterial,
     ClothWind, ExpressionPreset, EyeMaterial, HairMaterial, PersonAnimation, SkinMaterial,
     StudioEnvironmentMap, spawn_equipped_character_styled,
 };
+use ashlar_people_cast::RoleTable;
 use ashlar_people_gltf::{ExportExtras, export_glb_with_catalog};
 use ashlar_people_skin::{
     CanonicalSkinCache, HairStyle, HairTextureSet, MaterialSynthCatalog, PortraitMeshes, RgbaImage,
@@ -50,9 +55,10 @@ use bevy::{
         RenderApp, RenderStartup, mesh::allocator::MeshAllocatorSettings, renderer::RenderDevice,
     },
 };
+use clap::Parser;
 use ui::{
     CreatorPanelRoot, CreatorTab, HeroPreset, SavedPreset, UiAction, cycle_beard,
-    default_studio_spec, spawn_creator_ui, sync_creator_ui,
+    default_studio_role_table, default_studio_spec, spawn_creator_ui, sync_creator_ui,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,10 +150,11 @@ impl WindMode {
 #[derive(Resource)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ViewerState {
-    pack: BodyPack,
-    skin_cache: CanonicalSkinCache,
-    equipment_registry: EquipmentRegistry,
+    pack: Arc<BodyPack>,
+    skin_cache: Arc<CanonicalSkinCache>,
+    equipment_registry: Arc<EquipmentRegistry>,
     material_catalog: MaterialSynthCatalog,
+    role_table: RoleTable,
     seed: u64,
     pub(crate) spec: CharacterSpec,
     pub(crate) hair_style: HairStyle,
@@ -167,6 +174,65 @@ pub(crate) struct ViewerState {
     current_extra_meshes: Vec<BakedMesh>,
     status_line: String,
 }
+
+/// CPU-only baked payload built off the main thread so slider edits never stall UI frames.
+struct BakedStudioPayload {
+    equipped: EquippedCharacter,
+    skin_tex: SkinTextureSet,
+    eye_tex: RgbaImage,
+    lash_tex: RgbaImage,
+    brow_tex: RgbaImage,
+    hair_tex: HairTextureSet,
+    beard_tex: HairTextureSet,
+    hair_card_tex: HairTextureSet,
+    beard_card_tex: HairTextureSet,
+    portrait: PortraitMeshes,
+}
+
+/// Debounce and background bake state for interactive studio edits.
+#[derive(Resource, Default)]
+struct PendingRebuild {
+    /// Time remaining before launching a debounced background bake.
+    debounce_secs: Option<f32>,
+    /// Generation counter so superseded background bakes are discarded cleanly.
+    generation: u64,
+    /// In-flight background bake worker channel (`Mutex` makes `Resource: Sync`).
+    in_flight: Option<(
+        u64,
+        Mutex<mpsc::Receiver<Result<BakedStudioPayload, String>>>,
+    )>,
+}
+
+/// Bundled Bevy asset stores for spawning characters without hitting Bevy's 16-param system limit.
+#[derive(bevy::ecs::system::SystemParam)]
+struct StudioStores<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    images: ResMut<'w, Assets<Image>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    skin_materials: ResMut<'w, Assets<SkinMaterial>>,
+    hair_materials: ResMut<'w, Assets<HairMaterial>>,
+    eye_materials: ResMut<'w, Assets<EyeMaterial>>,
+    cloth_materials: ResMut<'w, Assets<ClothMaterial>>,
+    ibp: ResMut<'w, Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
+}
+
+impl StudioStores<'_> {
+    fn as_material_stores(&mut self) -> CharacterMaterialStores<'_> {
+        CharacterMaterialStores {
+            meshes: &mut self.meshes,
+            images: &mut self.images,
+            standard: &mut self.materials,
+            skin: &mut self.skin_materials,
+            hair: &mut self.hair_materials,
+            eye: &mut self.eye_materials,
+            cloth: &mut self.cloth_materials,
+            inverse_bindposes: &mut self.ibp,
+        }
+    }
+}
+
+/// Interactive slider debounce window (seconds).
+const REBUILD_DEBOUNCE_SECS: f32 = 0.09;
 
 #[derive(Component, Clone, Copy)]
 pub(crate) struct OrbitCamera {
@@ -233,7 +299,9 @@ pub(crate) struct PendingUiActions(pub(crate) Vec<UiAction>);
 struct HudText;
 
 fn main() {
-    let capture = capture::CaptureRequest::from_args();
+    let cli = capture::StudioCli::parse();
+    let capture = cli.capture_request();
+    let clip_override = cli.clip_override();
     let mut app = App::new();
     if let Some(request) = capture {
         // Offscreen run: no window, render to an image, save it and exit.
@@ -264,8 +332,10 @@ fn main() {
             ..default()
         }));
     }
-    app.add_plugins(AshlarPeopleWorkshopPlugin)
+    app.insert_resource(cli)
+        .add_plugins(AshlarPeopleWorkshopPlugin::default())
         .init_resource::<PendingUiActions>()
+        .init_resource::<PendingRebuild>()
         .add_observer(on_ui_click)
         .add_observer(ui::on_slider_track_click)
         .add_systems(Startup, (setup_scene, motion::load_takes))
@@ -275,6 +345,7 @@ fn main() {
                 (
                     handle_controls,
                     handle_creator_ui,
+                    poll_background_rebuild,
                     motion::give_clips,
                     motion::hold_override,
                 )
@@ -285,7 +356,7 @@ fn main() {
                 ui::tint_hovered_buttons,
             ),
         );
-    if let Some(clip) = motion::ClipOverride::from_args() {
+    if let Some(clip) = clip_override {
         app.insert_resource(clip);
     }
     studio::configure(&mut app);
@@ -310,15 +381,16 @@ fn on_ui_click(
     mut pending: ResMut<PendingUiActions>,
 ) {
     if click.button == PointerButton::Primary
-        && let Ok(&action) = actions.get(click.entity)
+        && let Ok(action) = actions.get(click.entity)
     {
-        pending.0.push(action);
+        pending.0.push(action.clone());
         click.propagate(false);
     }
 }
 
-fn load_best_pack() -> (BodyPack, String) {
-    let path = "assets/people/canonical.bodypack";
+fn load_best_pack(custom: Option<&Path>) -> (BodyPack, String) {
+    let default_path = Path::new("assets/people/canonical.bodypack");
+    let path = custom.unwrap_or(default_path);
     let result = fs::read(path).and_then(|bytes| {
         decode_body_pack(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     });
@@ -329,19 +401,48 @@ fn load_best_pack() -> (BodyPack, String) {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => (
             build_synthetic_pack(),
-            "Using built-in synthetic pack (run ashlar-people-packer pack-anny for hm08)".into(),
+            "Using built-in synthetic pack (run ashlar-people-packer pack-anny or pass --pack)"
+                .into(),
         ),
         Err(err) => {
-            let message = format!("Using synthetic pack. Could not load {path}: {err}");
+            let message = format!(
+                "Using synthetic pack. Could not load {}: {err}",
+                path.display()
+            );
             warn!("{message}");
             (build_synthetic_pack(), message)
         }
     }
 }
 
+fn load_role_table(custom: Option<&Path>) -> RoleTable {
+    let Some(path) = custom else {
+        return default_studio_role_table();
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        warn!(
+            "Could not read cast table {}; using studio defaults",
+            path.display()
+        );
+        return default_studio_role_table();
+    };
+    if path.extension().is_some_and(|e| e == "json") {
+        serde_json::from_str(&text).unwrap_or_else(|err| {
+            warn!("Invalid JSON cast table {}: {err}", path.display());
+            default_studio_role_table()
+        })
+    } else {
+        ron::from_str(&text).unwrap_or_else(|err| {
+            warn!("Invalid RON cast table {}: {err}", path.display());
+            default_studio_role_table()
+        })
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn setup_scene(
     mut commands: Commands,
+    cli: Res<capture::StudioCli>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -353,12 +454,13 @@ fn setup_scene(
     mut cloth_wind: ResMut<ClothWind>,
     studio_env: Res<StudioEnvironmentMap>,
 ) {
-    let (pack, load_msg) = load_best_pack();
-    // Precompute 2048px UV cache + true 3D geometric cavity AO once at startup (~5× faster edits!).
-    let skin_cache = CanonicalSkinCache::build(&pack.mesh, SKIN_MAP_SIZE);
-    let equipment_registry = EquipmentRegistry::with_builtins();
+    let (pack, load_msg) = load_best_pack(cli.pack.as_deref());
+    let skin_cache = Arc::new(CanonicalSkinCache::build(&pack.mesh, SKIN_MAP_SIZE));
+    let pack = Arc::new(pack);
+    let equipment_registry = Arc::new(EquipmentRegistry::with_builtins());
     let material_catalog = MaterialSynthCatalog::with_builtins();
-    let (spec, initial_hair) = HeroPreset::Kliff.build();
+    let role_table = load_role_table(cli.cast_table.as_deref());
+    let (spec, initial_hair) = HeroPreset::Warden.build();
     let initial_wardrobe = OutfitPreset::Traveler.build();
     let initial_wind = WindMode::Breeze;
     cloth_wind.velocity = initial_wind.velocity();
@@ -402,6 +504,7 @@ fn setup_scene(
         skin_cache,
         equipment_registry,
         material_catalog,
+        role_table,
         seed: spec.seed,
         spec,
         hair_style: initial_hair,
@@ -454,96 +557,215 @@ fn apply_camera_preset(preset: CameraPreset, height_m: f32, cams: &mut Query<&mu
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn bake_studio_payload(
+    pack: &BodyPack,
+    skin_cache: &CanonicalSkinCache,
+    registry: &EquipmentRegistry,
+    spec: &CharacterSpec,
+    hair_style: HairStyle,
+    wardrobe: &WardrobeSpec,
+    extra_loadout: &EquipmentLoadout,
+) -> Result<BakedStudioPayload, String> {
+    let equipped = registry
+        .assemble_wardrobe(pack, spec, wardrobe, extra_loadout)
+        .map_err(|err| err.to_string())?;
+    let skin_tex = generate_skin_textures_cached(
+        skin_cache,
+        &spec.appearance,
+        equipped.character.eyes,
+        spec.phenotype.age,
+        spec.seed,
+    );
+    let eye_tex = generate_eye_texture(&spec.appearance, 1024);
+    let lash_tex = generate_eyelash_texture(&spec.appearance, 512);
+    let brow_tex = generate_eyebrow_texture(&spec.appearance, 512);
+    let hair_tex = generate_hair_textures(&spec.appearance, 512);
+    let beard_tex = generate_beard_texture(&spec.appearance, 512);
+    let hair_card_tex = generate_hair_card_atlas(&spec.appearance, 1024);
+    let beard_card_tex = generate_beard_card_atlas(&spec.appearance, 1024);
+    let portrait = PortraitMeshes::build(
+        &equipped.character,
+        &pack.mesh,
+        hair_style,
+        equipped.hair_clip_mode,
+    );
+    Ok(BakedStudioPayload {
+        equipped,
+        skin_tex,
+        eye_tex,
+        lash_tex,
+        brow_tex,
+        hair_tex,
+        beard_tex,
+        hair_card_tex,
+        beard_card_tex,
+        portrait,
+    })
+}
+
+fn apply_baked_payload(
+    state: &mut ViewerState,
+    commands: &mut Commands,
+    stores: &mut CharacterMaterialStores<'_>,
+    payload: BakedStudioPayload,
+) {
+    if let Some(old) = state.current_root.take() {
+        commands.entity(old).despawn();
+    }
+    let BakedStudioPayload {
+        equipped,
+        skin_tex,
+        eye_tex,
+        lash_tex,
+        brow_tex,
+        hair_tex,
+        beard_tex,
+        hair_card_tex,
+        beard_card_tex,
+        portrait,
+    } = payload;
+
+    let render_assets = CharacterRenderAssets {
+        skin_textures: Some(&skin_tex),
+        soft_hair_edges: true,
+        simulate_cloth: true,
+        garment_map_size: 1024,
+        standard_materials_only: false,
+        eye_texture: Some(&eye_tex),
+        eye_mesh: portrait.eyes.as_ref(),
+        eyelash_texture: Some(&lash_tex),
+        eyelash_mesh: portrait.lashes.as_ref(),
+        tear_meniscus_mesh: portrait.tears.as_ref(),
+        eyebrow_texture: Some(&brow_tex),
+        eyebrow_mesh: Some(&portrait.brows),
+        hair_textures: Some(&hair_tex),
+        hair_mesh: portrait.hair.as_ref(),
+        hair_card_textures: Some(&hair_card_tex),
+        hair_cards_mesh: portrait.hair_cards.as_ref(),
+        beard_textures: Some(&beard_tex),
+        beard_mesh: portrait.beard.as_ref(),
+        beard_card_textures: Some(&beard_card_tex),
+        beard_cards_mesh: portrait.beard_cards.as_ref(),
+        material_catalog: Some(&state.material_catalog),
+    };
+
+    let spawned = spawn_equipped_character_styled(
+        commands,
+        stores,
+        &equipped,
+        &render_assets,
+        Transform::IDENTITY,
+    );
+    commands.entity(spawned.root).insert(PersonAnimation {
+        playing: state.anim_mode != AnimMode::Paused,
+        clip: (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned()),
+        time: 0.0,
+        leaving: None,
+        look: Vec2::ZERO,
+        expression: state.expression,
+    });
+
+    state.current_root = Some(spawned.root);
+    state.current_equipped = Some(equipped);
+    state.current_skin_tex = Some(skin_tex);
+    state.current_eye_tex = Some(eye_tex);
+    state.current_hair_tex = Some(hair_tex);
+    state.current_extra_meshes = portrait.into_meshes();
+}
+
 fn rebuild_character(
     state: &mut ViewerState,
     commands: &mut Commands,
     stores: &mut CharacterMaterialStores<'_>,
 ) {
-    if let Some(old) = state.current_root.take() {
-        commands.entity(old).despawn();
-    }
     let extra_loadout = build_extra_loadout(state);
-    match state.equipment_registry.assemble_wardrobe(
+    match bake_studio_payload(
         &state.pack,
+        &state.skin_cache,
+        &state.equipment_registry,
         &state.spec,
+        state.hair_style,
         &state.wardrobe,
         &extra_loadout,
     ) {
-        Ok(equipped) => {
-            // Fast cached 2048px skin baker (3D cavity AO + 3-zone tones + beard/stubble + freckles)
-            let skin_tex = generate_skin_textures_cached(
-                &state.skin_cache,
-                &state.spec.appearance,
-                equipped.character.eyes,
-                state.spec.phenotype.age,
-                state.spec.seed,
-            );
-            let eye_tex = generate_eye_texture(&state.spec.appearance, 1024);
-            let lash_tex = generate_eyelash_texture(&state.spec.appearance, 512);
-            let brow_tex = generate_eyebrow_texture(&state.spec.appearance, 512);
-            let hair_tex = generate_hair_textures(&state.spec.appearance, 512);
-            let beard_tex = generate_beard_texture(&state.spec.appearance, 512);
-            // High-res 1024px rasterized-strand hair-card atlas + dedicated beard-card atlas
-            let hair_card_tex = generate_hair_card_atlas(&state.spec.appearance, 1024);
-            let beard_card_tex = generate_beard_card_atlas(&state.spec.appearance, 1024);
-
-            let portrait = PortraitMeshes::build(
-                &equipped.character,
-                &state.pack.mesh,
-                state.hair_style,
-                equipped.hair_clip_mode,
-            );
-
-            let render_assets = CharacterRenderAssets {
-                skin_textures: Some(&skin_tex),
-                soft_hair_edges: true,
-                simulate_cloth: true,
-                garment_map_size: 1024,
-                standard_materials_only: false,
-                eye_texture: Some(&eye_tex),
-                eye_mesh: portrait.eyes.as_ref(),
-                eyelash_texture: Some(&lash_tex),
-                eyelash_mesh: portrait.lashes.as_ref(),
-                tear_meniscus_mesh: portrait.tears.as_ref(),
-                eyebrow_texture: Some(&brow_tex),
-                eyebrow_mesh: Some(&portrait.brows),
-                hair_textures: Some(&hair_tex),
-                hair_mesh: portrait.hair.as_ref(),
-                hair_card_textures: Some(&hair_card_tex),
-                hair_cards_mesh: portrait.hair_cards.as_ref(),
-                beard_textures: Some(&beard_tex),
-                beard_mesh: portrait.beard.as_ref(),
-                beard_card_textures: Some(&beard_card_tex),
-                beard_cards_mesh: portrait.beard_cards.as_ref(),
-                material_catalog: Some(&state.material_catalog),
-            };
-
-            let spawned = spawn_equipped_character_styled(
-                commands,
-                stores,
-                &equipped,
-                &render_assets,
-                Transform::IDENTITY,
-            );
-            commands.entity(spawned.root).insert(PersonAnimation {
-                playing: state.anim_mode != AnimMode::Paused,
-                clip: (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned()),
-                time: 0.0,
-                leaving: None,
-                look: Vec2::ZERO,
-                expression: state.expression,
-            });
-
-            state.current_root = Some(spawned.root);
-            state.current_equipped = Some(equipped);
-            state.current_skin_tex = Some(skin_tex);
-            state.current_eye_tex = Some(eye_tex);
-            state.current_hair_tex = Some(hair_tex);
-            state.current_extra_meshes = portrait.into_meshes();
-        }
+        Ok(payload) => apply_baked_payload(state, commands, stores, payload),
         Err(err) => {
             state.status_line = format!("Build error: {err}");
+        }
+    }
+}
+
+fn launch_background_rebuild(state: &ViewerState, pending: &mut PendingRebuild) {
+    pending.generation = pending.generation.wrapping_add(1);
+    let generation = pending.generation;
+    let pack = Arc::clone(&state.pack);
+    let skin_cache = Arc::clone(&state.skin_cache);
+    let registry = Arc::clone(&state.equipment_registry);
+    let spec = state.spec.clone();
+    let hair_style = state.hair_style;
+    let wardrobe = state.wardrobe.clone();
+    let extra_loadout = build_extra_loadout(state);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = bake_studio_payload(
+            &pack,
+            &skin_cache,
+            &registry,
+            &spec,
+            hair_style,
+            &wardrobe,
+            &extra_loadout,
+        );
+        let _ = tx.send(result);
+    });
+    pending.in_flight = Some((generation, Mutex::new(rx)));
+}
+
+fn poll_background_rebuild(
+    time: Res<Time>,
+    mut pending: ResMut<PendingRebuild>,
+    mut state: ResMut<ViewerState>,
+    mut commands: Commands,
+    mut stores: StudioStores<'_>,
+) {
+    if let Some(remaining) = pending.debounce_secs.as_mut() {
+        *remaining -= time.delta_secs();
+        if *remaining <= 0.0 {
+            pending.debounce_secs = None;
+            launch_background_rebuild(&state, &mut pending);
+        }
+    }
+
+    let recv = {
+        let Some((generation, rx)) = pending.in_flight.as_ref() else {
+            return;
+        };
+        let generation = *generation;
+        let Ok(guard) = rx.lock() else {
+            pending.in_flight = None;
+            return;
+        };
+        (generation, guard.try_recv())
+    };
+    match recv {
+        (generation, Ok(result)) => {
+            pending.in_flight = None;
+            if generation != pending.generation {
+                return;
+            }
+            match result {
+                Ok(payload) => {
+                    let mut mat_stores = stores.as_material_stores();
+                    apply_baked_payload(&mut state, &mut commands, &mut mat_stores, payload);
+                }
+                Err(err) => {
+                    state.status_line = format!("Build error: {err}");
+                }
+            }
+        }
+        (_, Err(mpsc::TryRecvError::Empty)) => {}
+        (_, Err(mpsc::TryRecvError::Disconnected)) => {
+            pending.in_flight = None;
         }
     }
 }
@@ -619,16 +841,11 @@ fn load_json_preset(state: &mut ViewerState) -> bool {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_creator_ui(
     mut pending: ResMut<PendingUiActions>,
+    mut rebuild: ResMut<PendingRebuild>,
+    capturing: Option<Res<capture::CaptureRequest>>,
     mut state: ResMut<ViewerState>,
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut skin_materials: ResMut<Assets<SkinMaterial>>,
-    mut hair_materials: ResMut<Assets<HairMaterial>>,
-    mut eye_materials: ResMut<Assets<EyeMaterial>>,
-    mut cloth_materials: ResMut<Assets<ClothMaterial>>,
-    mut ibp: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
+    mut stores: StudioStores<'_>,
     mut cloth_wind: ResMut<ClothWind>,
     mut anims: Query<&mut PersonAnimation>,
     mut cams: Query<&mut OrbitCamera>,
@@ -637,6 +854,7 @@ fn handle_creator_ui(
         return;
     }
     let mut needs_rebuild = false;
+    let mut debounced = true;
     for action in pending.0.drain(..) {
         match action {
             UiAction::SelectTab(tab) => state.active_tab = tab,
@@ -659,15 +877,18 @@ fn handle_creator_ui(
                 );
                 state.status_line = format!("Adult {base:?} base");
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleHair => {
                 state.hair_style = state.hair_style.next();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleBeard => {
                 let b = cycle_beard(&mut state.spec);
                 state.status_line = format!("Facial hair: {}", b.label());
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::SetHairColor(rgb) => {
                 state.spec.appearance.hair_color = rgb;
@@ -681,6 +902,7 @@ fn handle_creator_ui(
                 state.wardrobe = preset.build();
                 state.status_line = format!("Equipped outfit preset: {preset:?}");
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::ToggleHat => {
                 state.wardrobe.hat = state
@@ -689,22 +911,27 @@ fn handle_creator_ui(
                     .is_none()
                     .then(ashlar_people_wardrobe::BrimHatPattern::default);
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleTorso => {
                 state.wardrobe.torso = state.wardrobe.torso.next();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleLegs => {
                 state.wardrobe.legs = state.wardrobe.legs.next();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleCloak => {
                 state.wardrobe.cloak = state.wardrobe.cloak.next();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleArmor => {
                 state.wardrobe.armor = state.wardrobe.armor.next();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleGuards => {
                 use ashlar_people_wardrobe::PauldronPattern;
@@ -715,19 +942,28 @@ fn handle_creator_ui(
                         PauldronPattern::heavy()
                     });
                     needs_rebuild = true;
+                    debounced = false;
                 }
             }
             UiAction::CycleBelt => {
                 state.wardrobe.belt = state.wardrobe.belt.next();
                 needs_rebuild = true;
+                debounced = false;
+            }
+            UiAction::CycleHands => {
+                state.wardrobe.hands = state.wardrobe.hands.next();
+                needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleFootwear => {
                 state.wardrobe.footwear = state.wardrobe.footwear.next();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleMetal => {
                 state.wardrobe.metal = state.wardrobe.metal.next();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleWind => {
                 state.wind_mode = state.wind_mode.next();
@@ -745,6 +981,7 @@ fn handle_creator_ui(
             UiAction::ToggleWeapons => {
                 state.show_weapons = !state.show_weapons;
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::ToggleLod => {
                 state.spec.lod = if state.spec.lod == LodLevel::Lod0Hero {
@@ -753,6 +990,7 @@ fn handle_creator_ui(
                     LodLevel::Lod0Hero
                 };
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::CycleCamera => {
                 state.camera_preset = state.camera_preset.next();
@@ -788,6 +1026,7 @@ fn handle_creator_ui(
                     state.spec.appearance.beard.label()
                 );
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::ResetSpec => {
                 state.spec = default_studio_spec();
@@ -795,6 +1034,7 @@ fn handle_creator_ui(
                 state.wardrobe = WardrobeSpec::default();
                 state.status_line = "Reset to studio baseline".into();
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::ApplyHeroPreset(preset) => {
                 let (spec, hair) = preset.build();
@@ -808,24 +1048,30 @@ fn handle_creator_ui(
                 );
                 state.status_line = format!("Loaded hero & outfit: {}", preset.label());
                 needs_rebuild = true;
+                debounced = false;
             }
             UiAction::ApplyCast(seed, role) => {
-                let person = ashlar_people_cast::Person::cast(seed, role);
-                state.spec = person.spec;
-                state.hair_style = person.hair;
-                state.wardrobe = person.wardrobe;
-                apply_camera_preset(
-                    state.camera_preset,
-                    state.spec.phenotype.height_m,
-                    &mut cams,
-                );
-                state.status_line = format!("Cast {role:?} from seed {seed}");
-                needs_rebuild = true;
+                if let Some(person) = state.role_table.cast(seed, &role) {
+                    state.spec = person.spec;
+                    state.hair_style = person.hair;
+                    state.wardrobe = person.wardrobe;
+                    apply_camera_preset(
+                        state.camera_preset,
+                        state.spec.phenotype.height_m,
+                        &mut cams,
+                    );
+                    state.status_line = format!("Cast {role} from seed {seed}");
+                    needs_rebuild = true;
+                    debounced = false;
+                } else {
+                    state.status_line = format!("Unknown role `{role}` in active RoleTable");
+                }
             }
             UiAction::SavePreset => save_json_preset(&mut state),
             UiAction::LoadPreset => {
                 if load_json_preset(&mut state) {
                     needs_rebuild = true;
+                    debounced = false;
                 }
             }
             UiAction::ExportGlb => export_current_glb(&mut state),
@@ -833,17 +1079,16 @@ fn handle_creator_ui(
     }
 
     if needs_rebuild {
-        let mut stores = CharacterMaterialStores {
-            meshes: &mut meshes,
-            images: &mut images,
-            standard: &mut materials,
-            skin: &mut skin_materials,
-            hair: &mut hair_materials,
-            eye: &mut eye_materials,
-            cloth: &mut cloth_materials,
-            inverse_bindposes: &mut ibp,
-        };
-        rebuild_character(&mut state, &mut commands, &mut stores);
+        if capturing.is_some() {
+            // Headless captures bake synchronously so settle frame counts remain deterministic.
+            let mut mat_stores = stores.as_material_stores();
+            rebuild_character(&mut state, &mut commands, &mut mat_stores);
+        } else if debounced {
+            rebuild.debounce_secs = Some(REBUILD_DEBOUNCE_SECS);
+        } else {
+            rebuild.debounce_secs = None;
+            launch_background_rebuild(&state, &mut rebuild);
+        }
     }
 }
 

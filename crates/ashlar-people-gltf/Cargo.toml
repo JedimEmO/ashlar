@@ -9,6 +9,7 @@ license.workspace = true
 glam.workspace = true
 gltf-json.workspace = true
 image.workspace = true
+serde_json.workspace = true
 ashlar-people.workspace = true
 ashlar-people-wardrobe.workspace = true
 ashlar-people-skin.workspace = true

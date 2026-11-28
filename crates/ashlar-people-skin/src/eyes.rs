@@ -2,39 +2,80 @@
 
 use std::f32::consts::{PI, TAU};
 
+use ashlar_material::bake::{Dither, Planes};
 use ashlar_people::{
-    AppearanceSpec, BakedMesh, BodyRegion, CanonicalMesh, EyeAnchor, FittedSkeleton,
+    AppearanceSpec, BakedMesh, BodyRegion, BoneRole, CanonicalMesh, EyeAnchor, FittedSkeleton,
     MaterialBinding, PbrFallback, RuntimeMorphTarget, compute_mikktspace_tangents,
     compute_smooth_normals,
 };
 use glam::{Vec2, Vec3};
 
 use crate::{
-    skin_tex::{linear_to_srgb_u8, value_noise_2d},
-    sss_lut::RgbaImage,
+    image::{RgbaImage, make_planes},
+    skin_tex::{hash2, linear_to_srgb_u8, value_noise_2d},
 };
 
-/// Iris radius in the eye texture's UV space: 11.7 mm across on a 24 mm eyeball.
-pub const IRIS_RADIUS_UV: f32 = 0.082;
+/// Iris radius in the eye texture's UV space (`sqrt(phi_iris / PI) * 0.495 ≈ 0.20`),
+/// dedicating ~6× more texel area to the iris than linear polar mapping while
+/// smoothly covering the entire sclera to the rear pole.
+pub const IRIS_RADIUS_UV: f32 = 0.20;
 
-/// Generate a procedural `size × size` sRGB eye texture (radial-fiber iris,
-/// pupil, collarette ring, crypts, dark limbus border, and veined sclera).
-///
-/// The front pole (`+Z`) maps to UV `(0.5, 0.5)`, with the iris occupying
-/// radius `0..=`[`IRIS_RADIUS_UV`] and sclera occupying the outer region.
+/// Seamless periodic 2D value noise in `angle` (integer period `ang_period` around `TAU`)
+/// and smooth along `radial`, eliminating the `atan2` `-π/+π` branch-cut seam.
+#[inline]
 #[allow(clippy::many_single_char_names)]
-pub fn generate_eye_texture(appearance: &AppearanceSpec, size: u32) -> RgbaImage {
+fn periodic_polar_noise(
+    angle: f32,
+    radial: f32,
+    ang_period: i32,
+    radial_freq: f32,
+    seed: i32,
+) -> f32 {
+    let p = ang_period.max(1);
+    let u = (angle / TAU).rem_euclid(1.0) * (p as f32);
+    let v = radial * radial_freq;
+    let ix = u.floor() as i32;
+    let iy = v.floor() as i32;
+    let fx = u - u.floor();
+    let fy = v - v.floor();
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let x0 = ix.rem_euclid(p);
+    let x1 = (ix + 1).rem_euclid(p);
+    let a = hash2(x0 + seed * 31, iy + seed * 17);
+    let b = hash2(x1 + seed * 31, iy + seed * 17);
+    let c = hash2(x0 + seed * 31, iy + 1 + seed * 17);
+    let d = hash2(x1 + seed * 31, iy + 1 + seed * 17);
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uy
+}
+
+/// Generate procedural `size × size` linear `f32` [`Planes`] for the eyeball
+/// (radial-fiber iris, pupil, collarette ring, crypts, limbus border, veined sclera).
+#[allow(clippy::many_single_char_names)]
+#[must_use]
+pub fn generate_eye_planes(appearance: &AppearanceSpec, size: u32) -> Planes {
     let w = size as usize;
     let h = size as usize;
-    let mut data = vec![0u8; w * h * 4];
-    // Convert intuitive eye_color tint to realistic deep biological iris stroma reflectance
+    let total = w * h;
+    let mut base_color = vec![[0.0_f32; 3]; total];
+    let normal = vec![[0.0_f32, 0.0, 1.0]; total];
+    let occlusion = vec![1.0_f32; total];
+    let roughness = vec![0.05_f32; total];
+    let metallic = vec![0.0_f32; total];
+
     let raw_e = Vec3::from_array(appearance.eye_color).clamp(Vec3::splat(0.03), Vec3::splat(0.90));
     let iris_base = Vec3::new(raw_e.x.powf(1.75), raw_e.y.powf(1.75), raw_e.z.powf(1.75))
         .clamp(Vec3::splat(0.02), Vec3::splat(0.45));
-    // Even a pale iris reflects well under half the light that reaches it. Brighter
-    // than that, it outshines the white of the eye and looks lit from within.
     let iris_inner = (iris_base * 1.5 + Vec3::new(0.08, 0.055, 0.015)).min(Vec3::splat(0.42));
     let limbus_col = iris_base * 0.14;
+
+    let iris_r = IRIS_RADIUS_UV;
+    let pupil_r = IRIS_RADIUS_UV * (0.026 / 0.082);
+    let pupil_feather = pupil_r * 0.17;
+    // Scale ratio from legacy linear polar radius (0.082) to packed sqrt polar radius (0.20).
+    let uv_scale = IRIS_RADIUS_UV / 0.082;
 
     for py in 0..h {
         let v = (py as f32 + 0.5) / (h as f32);
@@ -45,35 +86,25 @@ pub fn generate_eye_texture(appearance: &AppearanceSpec, size: u32) -> RgbaImage
             let r = (du * du + dv * dv).sqrt();
             let angle = dv.atan2(du);
 
-            // Anatomically accurate human iris & pupil radii in polar azimuthal UV space
-            // (fills eye opening naturally without wide-eyed doll stare!).
-            let iris_r = IRIS_RADIUS_UV;
-            let pupil_r = 0.026_f32;
-
             let col = if r < pupil_r {
-                // Deep optical black pupil with soft feathered iris-border transition
-                let edge = ((r - (pupil_r - 0.0045)) / 0.0045).clamp(0.0, 1.0);
+                let edge = ((r - (pupil_r - pupil_feather)) / pupil_feather).clamp(0.0, 1.0);
                 Vec3::splat(0.003).lerp(iris_inner * 0.42, edge * edge)
             } else if r < iris_r {
-                // Normalized radial coordinate across the iris (0 = pupil rim, 1 = limbus)
                 let t = (r - pupil_r) / (iris_r - pupil_r);
-                // Multi-scale radial collagen stroma fibers + subtle spiral twist
-                let twist = angle + (value_noise_2d(Vec2::new(angle * 7.0, t * 4.0)) - 0.5) * 0.08;
-                let fiber_a = value_noise_2d(Vec2::new(twist * 26.0, t * 5.0));
-                let fiber_b = value_noise_2d(Vec2::new(twist * 64.0 + 3.1, t * 12.0));
-                let fiber_c = value_noise_2d(Vec2::new(twist * 120.0 + 7.4, t * 18.0));
+                let twist = angle + (periodic_polar_noise(angle, t, 44, 4.0, 1) - 0.5) * 0.08;
+                let fiber_a = periodic_polar_noise(twist, t, 160, 5.0, 2);
+                let fiber_b = periodic_polar_noise(twist, t, 384, 12.0, 3);
+                let fiber_c = periodic_polar_noise(twist, t, 720, 18.0, 4);
                 let radial_streaks =
                     (fiber_a * 0.45 + fiber_b * 0.35 + fiber_c * 0.20).clamp(0.0, 1.0);
 
-                // Warm amber/gold central heterochromia & collarette ring around t = 0.24
                 let collarette = (-((t - 0.24) / 0.14).powi(2)).exp();
                 let ring_crest = (-((t - 0.34) / 0.06).powi(2)).exp() * (0.4 + 0.6 * fiber_b);
                 let mut c =
                     iris_base.lerp(iris_inner, (collarette * 0.82 + ring_crest * 0.35).min(1.0));
                 c *= 0.58 + 0.62 * radial_streaks;
 
-                // Subtle dark Fuchs' crypts & contraction furrows
-                let crypt = value_noise_2d(Vec2::new(angle * 15.0 + 9.0, t * 9.0));
+                let crypt = periodic_polar_noise(angle, t, 96, 9.0, 5);
                 if crypt < 0.34 {
                     c *= 0.60 + crypt;
                 }
@@ -81,65 +112,111 @@ pub fn generate_eye_texture(appearance: &AppearanceSpec, size: u32) -> RgbaImage
                     ((t * 18.0 * PI).sin() * 0.5 + 0.5).powi(4) * f32::from(u8::from(t > 0.52));
                 c *= 1.0 - furrow * 0.16;
 
-                // Crisp deep dark limbal ring near outer edge (t > 0.70)
                 let limbus = ((t - 0.68) / 0.32).clamp(0.0, 1.0).powf(1.8);
                 c.lerp(limbus_col, limbus * 0.92)
             } else {
-                // Calibrated off-white human sclera (linear 0.56 — never glowing white headlights!)
-                let t_sclera = ((r - iris_r) / 0.19).clamp(0.0, 1.0);
-                let limbus_fade = (1.0 - ((r - iris_r) / 0.011).clamp(0.0, 1.0)).powi(2);
+                let t_sclera = ((r - iris_r) / (0.28)).clamp(0.0, 1.0);
+                let limbus_fade =
+                    (1.0 - ((r - iris_r) / (0.011 * uv_scale)).clamp(0.0, 1.0)).powi(2);
                 let sclera_white = Vec3::new(0.58, 0.55, 0.52);
                 let corner_pink = Vec3::new(0.54, 0.28, 0.27);
                 let mut c = sclera_white.lerp(corner_pink, t_sclera * t_sclera * 0.58);
 
-                // Delicate branching capillary micro-veins toward inner/outer canthi
                 let h_band = (du.abs() / (r + 1e-4)).powi(2);
-                let vein_a = (value_noise_2d(Vec2::new(angle * 16.0, r * 54.0)) - 0.5).abs();
-                let vein_b = (value_noise_2d(Vec2::new(angle * 34.0 + 4.2, r * 88.0)) - 0.5).abs();
+                let vein_a = (periodic_polar_noise(angle, r, 96, 36.0, 7) - 0.5).abs();
+                let vein_b = (periodic_polar_noise(angle, r, 192, 60.0, 9) - 0.5).abs();
                 let vein = ((1.0 - (vein_a * 26.0).min(1.0)).powi(3) * 0.65
                     + (1.0 - (vein_b * 30.0).min(1.0)).powi(3) * 0.35)
                     * t_sclera
                     * (0.35 + 0.65 * h_band)
                     * 0.36;
                 c = c.lerp(Vec3::new(0.48, 0.10, 0.09), vein);
-                // Soft translucent limbus-to-sclera ring shadow
                 c.lerp(limbus_col * 1.15, limbus_fade * 0.54)
             };
 
-            // Deep arched upper-eyelid & eyelash cast shadow across upper eyeball + lower-lid AO
-            let lid_arch_y = 0.455 + (du * du) * 1.8;
-            let upper_shadow = ((lid_arch_y - v) / 0.092).clamp(0.0, 1.0);
+            // Upper-eyelid & lash cast shadow across the front hemisphere, mapped via linear polar `r_lin`.
+            let r_lin = (r / 0.495).powi(2) * 0.495;
+            let u_off_lin = if r > 1e-5 { du * (r_lin / r) } else { 0.0 };
+            let v_off_lin = if r > 1e-5 { dv * (r_lin / r) } else { 0.0 };
+            let v_lin = 0.5 + v_off_lin;
+            let lid_arch_y = 0.455 + (u_off_lin * u_off_lin) * 1.8;
+            let upper_shadow = ((lid_arch_y - v_lin) / 0.092).clamp(0.0, 1.0);
             let upper_ao = 1.0 - upper_shadow * upper_shadow * 0.72;
-            let lower_shadow = ((v - (0.548 - du * du * 1.4)) / 0.08).clamp(0.0, 1.0);
+            let lower_shadow =
+                ((v_lin - (0.548 - u_off_lin * u_off_lin * 1.4)) / 0.08).clamp(0.0, 1.0);
             let lower_ao = 1.0 - lower_shadow * lower_shadow * 0.30;
             let col = col * upper_ao * lower_ao;
 
-            let idx = (py * w + px) * 4;
-            data[idx] = linear_to_srgb_u8(col.x);
-            data[idx + 1] = linear_to_srgb_u8(col.y);
-            data[idx + 2] = linear_to_srgb_u8(col.z);
-            data[idx + 3] = 255;
+            base_color[py * w + px] = [
+                col.x.clamp(0.0, 1.0),
+                col.y.clamp(0.0, 1.0),
+                col.z.clamp(0.0, 1.0),
+            ];
         }
     }
 
+    make_planes(
+        size, 0.0, base_color, normal, occlusion, roughness, metallic, None,
+    )
+}
+
+/// Generate a procedural `size × size` sRGB eye texture (radial-fiber iris,
+/// pupil, collarette ring, crypts, dark limbus border, and veined sclera).
+///
+/// The front pole (`+Z`) maps to UV `(0.5, 0.5)`, with the iris occupying
+/// radius `0..=`[`IRIS_RADIUS_UV`] and sclera occupying the outer region.
+#[must_use]
+pub fn generate_eye_texture(appearance: &AppearanceSpec, size: u32) -> RgbaImage {
+    let planes = generate_eye_planes(appearance, size);
+    let encoded = planes.encode(Dither::Ordered);
     RgbaImage {
         width: size,
         height: size,
         is_srgb: true,
-        data,
+        data: encoded.base_color.mips[0].clone(),
     }
 }
 
 /// Build the inner sclera/concave-iris mesh for both left and right eyes,
-/// skinned rigidly to `eye.bone` (`head`).
+/// skinned to `eye.bone` (`head` on legacy rigs).
 pub fn build_eye_meshes(eyes: [EyeAnchor; 2]) -> BakedMesh {
+    build_eye_meshes_with_bones(eyes, [eyes[0].bone, eyes[1].bone])
+}
+
+/// Build the eyeball meshes using dedicated `EyeLeft` / `EyeRight` skeleton bones
+/// when present (`HeroRig` or Blender glTF rigs), falling back to `eye.bone`.
+#[must_use]
+pub fn build_eye_meshes_for_skeleton(eyes: [EyeAnchor; 2], skeleton: &FittedSkeleton) -> BakedMesh {
+    let left_bone = skeleton
+        .find_role(&BoneRole::EyeLeft)
+        .unwrap_or(eyes[0].bone);
+    let right_bone = skeleton
+        .find_role(&BoneRole::EyeRight)
+        .unwrap_or(eyes[1].bone);
+    let bones = [
+        if eyes[0].center.x >= 0.0 {
+            left_bone
+        } else {
+            right_bone
+        },
+        if eyes[1].center.x >= 0.0 {
+            left_bone
+        } else {
+            right_bone
+        },
+    ];
+    build_eye_meshes_with_bones(eyes, bones)
+}
+
+fn build_eye_meshes_with_bones(eyes: [EyeAnchor; 2], eye_bones: [u16; 2]) -> BakedMesh {
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
     let mut indices = Vec::new();
     let mut joint_indices = Vec::new();
     let mut joint_weights = Vec::new();
 
-    for eye in eyes {
+    for (mut eye, bone) in eyes.into_iter().zip(eye_bones) {
+        eye.bone = bone;
         append_eyeball_mesh(
             eye,
             &mut positions,
@@ -189,13 +266,14 @@ fn append_eyeball_mesh(
     let segs = 24usize;
     let base = positions.len() as u32;
 
-    // Polar UV sphere aligned along +Z (phi=0 at front iris center, phi=PI at rear pole)
+    // Polar UV sphere aligned along +Z (phi=0 at front iris center, phi=PI at rear pole).
+    // Sqrt radial projection packs ~6× more texel area into the front iris while
+    // mapping the sclera smoothly all the way to the rear pole without clamping.
     for r in 0..=rings {
         let vf = (r as f32) / (rings as f32);
         let phi = vf * PI;
         let sin_p = phi.sin();
         let cos_p = phi.cos();
-        // Slight realistic cornea bulge at the front iris pole
         let cornea_bulge = if cos_p > 0.78 {
             let t = (cos_p - 0.78) / 0.22;
             1.0 + 0.055 * t * t
@@ -203,8 +281,7 @@ fn append_eyeball_mesh(
             1.0
         };
         let rad = eye.radius * 1.00 * cornea_bulge;
-        // Azimuthal projection maps front hemisphere smoothly into UV [0..1]
-        let uv_r = (phi / PI) * 0.495;
+        let uv_r = vf.sqrt() * 0.495;
 
         for s in 0..=segs {
             let theta = ((s as f32) / (segs as f32)) * TAU;
@@ -569,7 +646,10 @@ pub fn build_tear_meniscus_meshes(eyes: [EyeAnchor; 2]) -> BakedMesh {
                     phi.sin() * theta.sin() * rz,
                 );
                 positions.push(car_center + d);
-                uvs.push(Vec2::new(0.5, 0.5));
+                uvs.push(Vec2::new(
+                    (s as f32) / (c_segs as f32),
+                    (r as f32) / (c_rings as f32),
+                ));
                 joint_indices.push([eye.bone, 0, 0, 0]);
                 joint_weights.push([1.0, 0.0, 0.0, 0.0]);
             }
@@ -687,6 +767,34 @@ pub fn build_eyebrow_meshes(
     appearance: &AppearanceSpec,
     sex: f32,
     seed: u64,
+) -> BakedMesh {
+    build_eyebrow_meshes_with_morphs(
+        canonical,
+        deformed_positions,
+        skeleton,
+        appearance,
+        sex,
+        seed,
+        None,
+    )
+}
+
+/// Build 2-layer eyebrow meshes and transfer facial brow morph targets from `body_mesh`
+/// when supplied, so eyebrows move in sync with `browDown*`, `browInnerUp`, and `browOuterUp*`.
+#[allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::many_single_char_names
+)]
+#[must_use]
+pub fn build_eyebrow_meshes_with_morphs(
+    canonical: &CanonicalMesh,
+    deformed_positions: &[Vec3],
+    skeleton: &FittedSkeleton,
+    appearance: &AppearanceSpec,
+    sex: f32,
+    seed: u64,
+    body_mesh: Option<&BakedMesh>,
 ) -> BakedMesh {
     let head_bone = skeleton.find_any_bone(&["head", "neck_01"]).unwrap_or(0);
 
@@ -834,6 +942,25 @@ pub fn build_eyebrow_meshes(
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
     let raw = Vec3::from_array(appearance.hair_color).clamp(Vec3::splat(0.02), Vec3::splat(0.95));
 
+    let morph_targets = body_mesh
+        .map(|body| {
+            transfer_nearest_morphs(
+                &positions,
+                body,
+                &[
+                    "browDownLeft",
+                    "browDownRight",
+                    "browInnerUp",
+                    "browOuterUpLeft",
+                    "browOuterUpRight",
+                    "eyeSquintLeft",
+                    "eyeSquintRight",
+                ],
+                0.025 * head_scale,
+            )
+        })
+        .unwrap_or_default();
+
     BakedMesh {
         name: "human_eyebrows".into(),
         positions,
@@ -843,7 +970,7 @@ pub fn build_eyebrow_meshes(
         indices,
         joint_indices,
         joint_weights,
-        morph_targets: Vec::new(),
+        morph_targets,
         material: MaterialBinding::new(
             "hair:eyebrows",
             PbrFallback {
@@ -856,4 +983,89 @@ pub fn build_eyebrow_meshes(
             },
         ),
     }
+}
+
+/// Transfer named [`RuntimeMorphTarget`] deltas from `body_mesh` onto an overlaid facial
+/// mesh (eyebrows or beard) by matching each target vertex to its nearest body vertex
+/// within `max_dist`.
+pub(crate) fn transfer_nearest_morphs(
+    positions: &[Vec3],
+    body_mesh: &BakedMesh,
+    target_names: &[&str],
+    max_dist: f32,
+) -> Vec<RuntimeMorphTarget> {
+    if positions.is_empty() || body_mesh.positions.is_empty() || body_mesh.morph_targets.is_empty()
+    {
+        return Vec::new();
+    }
+    let matching: Vec<&RuntimeMorphTarget> = body_mesh
+        .morph_targets
+        .iter()
+        .filter(|mt| target_names.contains(&mt.name.as_str()))
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
+    // Bounding box of target mesh + margin to filter body vertices quickly.
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &p in positions {
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let pad = Vec3::splat(max_dist.max(0.015));
+    let lo = bmin - pad;
+    let hi = bmax + pad;
+    let candidates: Vec<(usize, Vec3)> = body_mesh
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
+        })
+        .map(|(i, &p)| (i, p))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let max_d2 = max_dist * max_dist;
+    let nearest: Vec<Option<usize>> = positions
+        .iter()
+        .map(|&p| {
+            let mut best_idx = None;
+            let mut best_d2 = max_d2;
+            for &(bi, bp) in &candidates {
+                let d2 = p.distance_squared(bp);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = Some(bi);
+                }
+            }
+            best_idx
+        })
+        .collect();
+
+    let zero_n = vec![Vec3::ZERO; positions.len()];
+    let mut out = Vec::with_capacity(matching.len());
+    for mt in matching {
+        let mut pos_deltas = vec![Vec3::ZERO; positions.len()];
+        let mut any = false;
+        for (vi, &src) in nearest.iter().enumerate() {
+            if let Some(bi) = src
+                && let Some(&d) = mt.position_deltas.get(bi)
+                && d.length_squared() > 1e-10
+            {
+                pos_deltas[vi] = d;
+                any = true;
+            }
+        }
+        if any {
+            out.push(RuntimeMorphTarget {
+                name: mt.name.clone(),
+                position_deltas: pos_deltas,
+                normal_deltas: zero_n.clone(),
+            });
+        }
+    }
+    out
 }

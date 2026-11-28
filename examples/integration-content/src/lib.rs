@@ -44,6 +44,7 @@ use ashlar_content::{
 use ashlar_material::MaterialGraphLibrary;
 use ashlar_world::{GeneratedWorld, generate_world};
 
+pub mod cast_tables;
 pub mod houses;
 pub mod kit;
 pub mod palette;

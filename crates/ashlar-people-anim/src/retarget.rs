@@ -1,20 +1,16 @@
 //! Retargeting: a take from a motion model, played on a person's own skeleton.
 //!
 //! The take's skeleton is a T-pose of fixed proportions; a person's is whatever their
-//! body came out as, bound with the arms lowered. A joint's rotation in the take is how
-//! far it has turned from its rest, so each of our bones is first turned to where the
-//! take's bone rests and then by the take's rotation. That carries every joint's twist.
+//! body came out as, bound with the arms lowered (or any custom bind orientation).
 //!
-//! Proportions differ, so rotations alone leave the feet a little off the ground or
-//! through it. The legs are therefore solved again: each ankle goes where the take's
-//! ankle is, scaled by leg length, and the knee bends the way the take's knee does.
-//!
-//! The model does not move fingers. They take the curl of a resting hand.
+//! Resampling and loop closure run **before** final leg IK and twist-bone distribution so
+//! closing a loop never breaks ankle grounding or causes post-IK foot skate. When the take
+//! carries model-reported `foot_contacts`, those are resampled onto the clip as well.
 
 use glam::{Quat, Vec3};
 
 use crate::clip::{Clip, FRAMES_PER_SECOND};
-use crate::motion::{Joint, Motion};
+use crate::motion::{Frame, JOINTS, Joint, Motion};
 use crate::pose::Pose;
 use crate::rig::{Rig, Side};
 use crate::stand::curl_fingers;
@@ -38,18 +34,11 @@ pub struct Retarget {
     /// [`following`].
     pub shift: Vec3,
     /// Whether a clip played once travels: its path along the ground, straight ahead from
-    /// its first frame, is taken out of its poses and kept as [`Clip::travel`], as a loop's
-    /// steady travel is taken out and kept as its speed. Setting out from a stand and
-    /// coming to one travel so.
+    /// its first frame, is taken out of its poses and kept as [`Clip::travel`].
     pub travels: bool,
 }
 
 /// The point of a take's first frame that becomes the person's own place on the ground.
-///
-/// A take that stands has its hips over its feet, and either will do. One that sits does
-/// not: the feet are out in front of the hips. A clip of sitting down, of sitting and of
-/// getting up has to agree on one point for the three to follow each other where the
-/// person stands, and the feet are the point that does not move.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Anchor {
@@ -61,9 +50,6 @@ pub enum Anchor {
 }
 
 /// What is kept beside a take: what to make of it, and where it came from.
-///
-/// A take cannot be made again without the model and the machine it ran on, so the
-/// prompt, the seed and the model are written down next to it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Take {
     /// Name of the clip the take becomes.
@@ -72,21 +58,16 @@ pub struct Take {
     pub looped: bool,
     /// The part of the take to keep, as start and end in seconds.
     pub window: [f32; 2],
-    /// The point of its first frame that stands at the person's feet: the hips, unless
-    /// the sidecar says otherwise.
+    /// The point of its first frame that stands at the person's feet.
     #[serde(default, skip_serializing_if = "is_hips")]
     pub anchor: Anchor,
-    /// The take this one follows, if it is placed by where that one ends: its first
-    /// frame's hips stand where the other's last frame leaves them, so a fade from one into
-    /// the other does not slide the hips. Sitting follows sitting down, and getting up
-    /// follows sitting.
+    /// The take this one follows, if it is placed by where that one ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows: Option<String>,
-    /// The take whose `.npz` this clip is cut from, when it is not the one of its own name:
-    /// a walk's setting out and its stop are cut from the take of the walk.
+    /// The take whose `.npz` this clip is cut from, when it is not the one of its own name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
-    /// Whether the clip, played once, travels along the ground: see [`Retarget::travels`].
+    /// Whether the clip, played once, travels along the ground.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub travels: bool,
     /// The text the model was given.
@@ -108,7 +89,7 @@ pub struct Take {
 
 impl Anchor {
     /// Where the anchor is in `frame`, in the take's space.
-    fn of(self, frame: &crate::motion::Frame) -> Vec3 {
+    fn of(self, frame: &Frame) -> Vec3 {
         match self {
             Self::Hips => frame.positions[Joint::Hips as usize],
             Self::Feet => {
@@ -179,14 +160,7 @@ fn origin_of(motion: &Motion, how: &Retarget) -> Option<Vec3> {
 
 /// The [`Retarget::shift`] that places `motion`, kept and anchored by `how`, so that its
 /// first frame's hips stand where `after`, placed by `after_how`, leaves its hips in its
-/// last frame. Both are in their takes' own space, and every person's clips are scaled by
-/// the same leg length, so what agrees in the takes agrees on each person. Nothing when
-/// either keeps no frames.
-///
-/// A clip of sitting placed by its feet and one of sitting down placed by theirs do not
-/// agree where the hips are, since two takes do not sit the same distance behind their
-/// feet; the fade from one to the other slid the hips along the seat. Following moves the
-/// feet instead, which the feet's lock holds where they were put down.
+/// last frame (accounting for travel removal when `after_how` loops or travels).
 #[must_use]
 pub fn following(
     motion: &Motion,
@@ -196,21 +170,28 @@ pub fn following(
 ) -> Option<Vec3> {
     let hips = Joint::Hips as usize;
     let after_kept = kept(after, after_how);
-    let ends = after_kept.frames.last()?.positions[hips] - origin_of(after, after_how)?;
+    let after_first = after_kept.frames.first()?;
+    let after_last = after_kept.frames.last()?;
+    let after_origin = origin_of(after, after_how)?;
+    let carried_end = if after_how.looped {
+        let moved = after_last.positions[hips] - after_first.positions[hips];
+        after_origin + Vec3::new(moved.x, 0.0, moved.z)
+    } else if after_how.travels {
+        let (path, ahead) = on_its_way(&after_kept);
+        after_origin + ahead * path.last().copied().unwrap_or(0.0)
+    } else {
+        after_origin
+    };
+    let ends = after_last.positions[hips] - carried_end;
     let first = kept(motion, how).frames.first()?.clone();
     let starts = first.positions[hips];
-    // The origin that puts this take's first hips at `ends`, less where the anchor alone
-    // would put it.
     let origin = starts - ends;
     let anchor = how.anchor.of(&first);
     Some(Vec3::new(origin.x - anchor.x, 0.0, origin.z - anchor.z))
 }
 
 /// How far each hand of `motion`, kept as `how` keeps it, is from its chest over the take,
-/// left then right, each frame weighted by how fast the hands move there against the
-/// chest: [`Clip::reaches`] in the take's own space, for a step that has the take and no
-/// person's rig. A take's far hand comes out the same on every person when the two differ
-/// by a few centimetres or more.
+/// left then right, each frame weighted by how fast the hands move there against the chest.
 #[must_use]
 pub fn reaches_of(motion: &Motion, how: &Retarget) -> [f32; 2] {
     let kept = kept(motion, how);
@@ -245,18 +226,30 @@ pub fn reaches_of(motion: &Motion, how: &Retarget) -> [f32; 2] {
 }
 
 /// One of our bones, the take's joint that drives it, and that joint's child, which says
-/// where the take's bone points at rest. No child means the bone keeps its own direction.
+/// where the take's bone points at rest.
 struct Link {
     bone: usize,
     joint: Joint,
     toward: Option<Joint>,
 }
 
+/// Interpolate two motion-model frames at factor `t`.
+fn blend_frame(a: &Frame, b: &Frame, t: f32) -> Frame {
+    Frame {
+        rotations: std::array::from_fn(|j| a.rotations[j].slerp(b.rotations[j], t)),
+        positions: std::array::from_fn(|j| a.positions[j].lerp(b.positions[j], t)),
+    }
+}
+
 /// Plays `motion` on `rig` and returns the clip, or `None` when the window holds no frames.
+///
+/// Resamples the take and applies loop-closure in motion space **before** solving 2-bone
+/// leg IK and twist distribution, eliminating half-frame phase drift and post-IK loop-blend
+/// foot skating.
 #[must_use]
 #[allow(
     clippy::too_many_lines,
-    reason = "one pass over a take: its size, what travel is taken out of it, and each pose"
+    reason = "one pass over a take: resample & loop-close in take space, then solve FK+IK+twist"
 )]
 pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
     let cut;
@@ -284,7 +277,7 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
         })
         .fold(f32::MAX, f32::min);
 
-    // A loop travels in a straight line at a steady speed; that line is taken out.
+    // Exact duration of the take window.
     let seconds = motion.duration().max(1.0 / motion.fps);
     let hips = Joint::Hips as usize;
     let travel = if how.looped {
@@ -295,14 +288,68 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
     };
     let anchor = how.anchor.of(first) + how.shift;
     let origin = Vec3::new(anchor.x, 0.0, anchor.z);
-    // A clip played once that travels has its own path taken out: how far the hips have
-    // gone straight ahead, smoothed over a step either way so a step's rise and fall of
-    // pace stays in the poses as a loop's does.
+
     let (path, ahead) = if how.travels {
         on_its_way(motion)
     } else {
         (Vec::new(), Vec3::Z)
     };
+
+    // Resample source frames onto exact output 30 FPS times with travel removed, then close
+    // loops cleanly in motion space BEFORE leg IK!
+    let steps = (seconds * FRAMES_PER_SECOND).round().max(1.0) as usize;
+    let count = if how.looped { steps } else { steps + 1 };
+    let sample_motion_at = |time: f32| -> Frame {
+        let at = (time * motion.fps).clamp(0.0, (motion.frames.len() - 1) as f32);
+        let lower = at.floor() as usize;
+        let upper = (lower + 1).min(motion.frames.len() - 1);
+        let mut frame = blend_frame(&motion.frames[lower], &motion.frames[upper], at.fract());
+        let path_at = if path.is_empty() {
+            0.0
+        } else {
+            let p_lo = path[lower];
+            let p_hi = path[upper];
+            p_lo + (p_hi - p_lo) * at.fract()
+        };
+        let carried = origin + travel * time + ahead * path_at;
+        for p in &mut frame.positions {
+            p.x -= carried.x;
+            p.z -= carried.z;
+        }
+        frame
+    };
+
+    // Exact uniform time grid spanning `[0, seconds]` with zero half-frame phase drift.
+    let step_dt = if how.looped {
+        seconds / steps as f32
+    } else {
+        seconds / steps.max(1) as f32
+    };
+    let mut resampled: Vec<Frame> = (0..count)
+        .map(|idx| sample_motion_at(idx as f32 * step_dt))
+        .collect();
+
+    if how.looped && resampled.len() > 2 {
+        let end = sample_motion_at(seconds);
+        let start = resampled[0].clone();
+        let rot_fix: [Quat; JOINTS] =
+            std::array::from_fn(|j| (start.rotations[j] * end.rotations[j].inverse()).normalize());
+        let pos_fix: [Vec3; JOINTS] =
+            std::array::from_fn(|j| start.positions[j] - end.positions[j]);
+        let blend =
+            ((how.loop_blend * FRAMES_PER_SECOND).round() as usize).clamp(1, resampled.len() - 1);
+        let from = resampled.len() - blend;
+        for (step, frame) in resampled[from..].iter_mut().enumerate() {
+            let weight = (step + 1) as f32 / (blend + 1) as f32;
+            // Smoothstep easing so velocity across the seam is continuous too.
+            let w = weight * weight * (3.0 - 2.0 * weight);
+            for j in 0..JOINTS {
+                frame.rotations[j] =
+                    (Quat::IDENTITY.slerp(rot_fix[j], w) * frame.rotations[j]).normalize();
+                frame.positions[j] += pos_fix[j] * w;
+            }
+        }
+    }
 
     let links = links(rig);
     let corrections: Vec<Quat> = links
@@ -316,29 +363,21 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
         .collect();
 
     let pelvis_bind = rig.bind(rig.pelvis);
-    let posed: Vec<Pose> = motion
-        .frames
+    let frames: Vec<Pose> = resampled
         .iter()
-        .enumerate()
-        .map(|(index, frame)| {
-            let carried = origin
-                + travel * (index as f32 / motion.fps)
-                + ahead * path.get(index).copied().unwrap_or(0.0);
-            // A point of the take, in our character's space and at our size.
+        .map(|frame| {
             let place = |point: Vec3| {
-                let moved = (point - carried) * scale;
                 Vec3::new(
-                    moved.x + pelvis_bind.x,
+                    point.x * scale + pelvis_bind.x,
                     (point.y - source_ankle) * scale + rig.ankle_height(),
-                    moved.z + pelvis_bind.z,
+                    point.z * scale + pelvis_bind.z,
                 )
             };
             let mut pose = Pose::bind(rig);
-            let pelvis = (frame.positions[hips] - carried) * scale;
             pose.pelvis_offset = Vec3::new(
-                pelvis.x,
+                frame.positions[hips].x * scale,
                 place(frame.positions[hips]).y - pelvis_bind.y,
-                pelvis.z,
+                frame.positions[hips].z * scale,
             );
             for (link, correction) in links.iter().zip(&corrections) {
                 pose.set_world(
@@ -353,39 +392,54 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
                     Side::Right => (Joint::RightUpLeg, Joint::RightLeg, Joint::RightFoot),
                 };
                 let at = |joint: Joint| frame.positions[joint as usize];
-                // The knee bends away from the line from hip to ankle, as the take's does.
                 let straight = at(foot) - at(up);
                 let bend = (at(knee) - at(up)).reject_from(straight);
-                let toward = bend.try_normalize().unwrap_or(Vec3::Z);
+                let pelvis_fwd = (pose.world(rig, rig.pelvis) * Vec3::Z).normalize_or(Vec3::Z);
+                let toward = bend.try_normalize().unwrap_or(pelvis_fwd);
                 let leg = rig.leg(side);
                 let foot_turn = pose.world(rig, leg.end);
                 let toes_turn = leg.tip.map_or(foot_turn, |tip| pose.world(rig, tip));
                 pose.place_foot(rig, side, place(at(foot)), foot_turn, toes_turn, toward);
             }
             curl_fingers(rig, &mut pose);
+            rig.apply_twist_bones(&mut pose);
             pose
         })
         .collect();
 
-    let frames = resample(&posed, motion.fps, seconds, how);
-    let count = frames.len();
-    let clip = Clip::new(
+    // Resample model-reported foot contacts onto the output clip frame grid when available.
+    let resampled_contacts = motion.foot_contacts.as_ref().map(|src_contacts| {
+        (0..count)
+            .map(|idx| {
+                let t = idx as f32 * step_dt;
+                let src_idx =
+                    ((t * motion.fps).round() as usize).min(src_contacts.len().saturating_sub(1));
+                let c = src_contacts[src_idx];
+                [c[0] || c[1], c[2] || c[3]]
+            })
+            .collect::<Vec<[bool; 2]>>()
+    });
+
+    let mut clip = Clip::new(
         how.name.clone(),
         frames,
         travel.length() * scale,
         how.looped,
     )?;
-    if path.is_empty() {
-        return Some(clip);
+    if let Some(contacts) = resampled_contacts {
+        clip = clip.with_contacts(contacts);
     }
-    Some(clip.with_travel(at_poses(&path, motion.fps, count, scale)))
+    if !path.is_empty() {
+        clip = clip.with_travel(at_poses(&path, motion.fps, count, step_dt, scale));
+    }
+    Some(clip)
 }
 
 /// A take's path, sampled at its own rate, at a clip's `count` poses and at our size.
-fn at_poses(path: &[f32], fps: f32, count: usize, scale: f32) -> Vec<f32> {
+fn at_poses(path: &[f32], fps: f32, count: usize, step_dt: f32, scale: f32) -> Vec<f32> {
     (0..count)
         .map(|index| {
-            let at = (index as f32 / FRAMES_PER_SECOND * fps).clamp(0.0, (path.len() - 1) as f32);
+            let at = (index as f32 * step_dt * fps).clamp(0.0, (path.len() - 1) as f32);
             let lower = at.floor() as usize;
             let upper = (lower + 1).min(path.len() - 1);
             (path[lower] + (path[upper] - path[lower]) * at.fract()) * scale
@@ -409,8 +463,6 @@ fn on_its_way(motion: &Motion) -> (Vec<f32>, Vec3) {
         .map(|frame| (frame.positions[hips] - first.positions[hips]).dot(ahead))
         .collect();
     let reach = (motion.fps / 3.0).round().max(1.0) as usize;
-    // Past either end the path goes on at the pace it had there, so a clip that ends
-    // walking is not smoothed back towards where it was.
     let n = raw.len();
     let span = reach.min(n - 1).max(1);
     let pace_in = (raw[span.min(n - 1)] - raw[0]) / span as f32;
@@ -427,7 +479,6 @@ fn on_its_way(motion: &Motion) -> (Vec<f32>, Vec3) {
             window.iter().sum::<f32>() / window.len() as f32
         })
         .collect();
-    // From nought, and never back: the body does not step back as it sets out or stops.
     let start = smooth[0];
     let mut most = 0.0_f32;
     let path = smooth
@@ -440,44 +491,6 @@ fn on_its_way(motion: &Motion) -> (Vec<f32>, Vec3) {
     (path, ahead)
 }
 
-/// Poses at the take's own rate, as a clip's poses a fixed step apart. A loop is closed:
-/// where the take ends is not quite where it began, and the difference is taken out over
-/// the last stretch, so the pose one step past the end is the first.
-fn resample(posed: &[Pose], fps: f32, seconds: f32, how: &Retarget) -> Vec<Pose> {
-    let steps = (seconds * FRAMES_PER_SECOND).round().max(1.0) as usize;
-    let count = if how.looped { steps } else { steps + 1 };
-    let sample = |time: f32| {
-        let at = (time * fps).clamp(0.0, (posed.len() - 1) as f32);
-        let lower = at.floor() as usize;
-        posed[lower].blend(&posed[(lower + 1).min(posed.len() - 1)], at.fract())
-    };
-    let mut frames: Vec<Pose> = (0..count)
-        .map(|index| sample(index as f32 / FRAMES_PER_SECOND))
-        .collect();
-    if !how.looped || frames.len() <= 2 {
-        return frames;
-    }
-    let end = sample(seconds);
-    let start = frames[0].clone();
-    let fix: Vec<Quat> = start
-        .rotations
-        .iter()
-        .zip(&end.rotations)
-        .map(|(start, end)| *start * end.inverse())
-        .collect();
-    let shift = start.pelvis_offset - end.pelvis_offset;
-    let blend = ((how.loop_blend * FRAMES_PER_SECOND).round() as usize).clamp(1, frames.len() - 1);
-    let from = frames.len() - blend;
-    for (step, pose) in frames[from..].iter_mut().enumerate() {
-        let weight = (step + 1) as f32 / (blend + 1) as f32;
-        for (rotation, fix) in pose.rotations.iter_mut().zip(&fix) {
-            *rotation = (Quat::IDENTITY.slerp(*fix, weight) * *rotation).normalize();
-        }
-        pose.pelvis_offset += shift * weight;
-    }
-    frames
-}
-
 /// The bones the take drives, parents before children.
 fn links(rig: &Rig) -> Vec<Link> {
     let mut links = vec![Link {
@@ -485,8 +498,6 @@ fn links(rig: &Rig) -> Vec<Link> {
         joint: Joint::Hips,
         toward: None,
     }];
-    // The take has four spine joints and a person three or fewer. The lowest and the
-    // highest are matched and the middle takes the take's third.
     let spine = [Joint::Spine, Joint::Spine2, Joint::Spine3];
     let from = spine.len().saturating_sub(rig.spine.len());
     for (&bone, &joint) in rig.spine.iter().zip(&spine[from..]) {
@@ -551,8 +562,6 @@ fn links(rig: &Rig) -> Vec<Link> {
         link(Some(arm.end), hand, Some(hand_end));
         link(Some(leg.upper), up_leg, Some(lower_leg));
         link(Some(leg.lower), lower_leg, Some(foot));
-        // The take's foot rests flat and pointing forward, as ours does, so the foot and
-        // the toes take its turn as it is.
         link(Some(leg.end), foot, None);
         link(leg.tip, toes, None);
     }
@@ -607,7 +616,6 @@ mod tests {
         for side in Side::BOTH {
             let arm = rig.arm(side);
             let reach = pose.position(&rig, arm.lower) - pose.position(&rig, arm.upper);
-            // The take holds its arms straight out, turned with the hips by 0.1 rad.
             let level = reach.normalize();
             assert!(
                 level.y.abs() < 0.05,
@@ -651,7 +659,6 @@ mod tests {
     #[test]
     fn a_take_anchored_at_its_feet_puts_the_person_where_its_feet_are() {
         let rig = rig();
-        // A take that sits: the hips 0.3 m behind the feet.
         let mut take = walking(3);
         for frame in &mut take.frames {
             for (joint, position) in frame.positions.iter_mut().enumerate() {
@@ -686,9 +693,6 @@ mod tests {
     #[test]
     fn a_take_that_follows_another_starts_its_hips_where_the_other_leaves_them() {
         let rig = rig();
-        // Two takes that sit, by their feet, 0.4 m lower than standing: one that ends with
-        // the hips 0.3 m behind the feet, one with them 0.4 m behind all through. A take's
-        // first frame gives its bones' lengths, so both start alike.
         let is_foot = |joint: usize| {
             matches!(
                 crate::motion::tests::joint_at(joint),
@@ -731,7 +735,6 @@ mod tests {
             hips(&ends, last),
             hips(&starts, 0)
         );
-        // And the feet are 0.1 m of the take further out instead.
         let (thigh, calf) = rig.leg_lengths();
         let source =
             sit.rest_offset(Joint::LeftLeg).length() + sit.rest_offset(Joint::LeftFoot).length();

@@ -1003,7 +1003,7 @@ fn the_crew_walk_no_way_through_a_wall_or_a_fitting() {
 #[test]
 #[ignore = "cooks the station; run in release with `just slice-check`"]
 fn nobody_of_the_crew_walks_through_a_wall_or_a_fitting_in_a_week() {
-    use ashlar_people_life::{Activity, Life};
+    use ashlar_people_life::{ActivityId, Life};
     use integration_content::station::village;
     let village = village::village(sections(), |_| [1.3, 2.6], |name| name.len() as u64)
         .expect("the crew's village");
@@ -1020,7 +1020,7 @@ fn nobody_of_the_crew_walks_through_a_wall_or_a_fitting_in_a_week() {
             let time = start + f64::from(step) * 0.5;
             let moment = life.moment(resident, time);
             let at = moment.at;
-            let seen = moment.seen && moment.doing != Activity::Sleep;
+            let seen = moment.seen && !moment.doing.is(ActivityId::SLEEP);
             if let Some((before, was_seen)) = last
                 && seen
                 && was_seen

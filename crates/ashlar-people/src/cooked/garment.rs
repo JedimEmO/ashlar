@@ -2,28 +2,32 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{CookedDistant, CookedDrawn, CookedError, check_distant, read};
+use super::{
+    CookedDistant, CookedDrawn, CookedError, check_distant,
+    container::{BinaryTable, DistantManifest, DrawnManifest, open_container, write_container},
+};
 use crate::{BodyRegionMask, HairClipMode};
 
-/// The first four bytes of a cooked garment.
-pub const GARMENT_MAGIC: [u8; 4] = *b"APGM";
+/// The twelve bytes every cooked garment starts with (Ashlar container convention).
+pub const GARMENT_MAGIC: [u8; 12] = [
+    0xAB, b'A', b'S', b'H', b'P', b'G', b'A', b'R', 0x0D, 0x0A, 0x1A, 0x0A,
+];
 /// The version of the layout. A file of another version is refused.
 ///
-/// Up to version 1 a garment had no pieces for further off.
-pub const GARMENT_VERSION: u32 = 2;
+/// Version 3 moves to the unified Ashlar RON-manifest + `meshopt` binary-table container
+/// and carries explicit `layer_order` for inner-to-outer LOD standoff.
+pub const GARMENT_VERSION: u32 = 3;
 /// The extension a cooked garment is written under.
 pub const GARMENT_EXTENSION: &str = "garment";
 
 /// A garment cut to fit one body, ready to put on anybody of that body.
-///
-/// It is cut in the company of the rest of the wardrobe it was cooked with: a belt sits
-/// on the coat beneath it, trousers stop at the top of the boots, a cloak hangs over what
-/// was under it. Worn with that company it is the wardrobe as cooked; worn with another
-/// it is the same garment, and may sit a little off.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedGarment {
-    /// The slot it was cut for, such as `torso`, `legs` or `cloak`.
+    /// The slot it was cut for, such as `torso`, `legs`, `hands`, or `cloak`.
     pub slot: String,
+    /// Layer ordering index (0 = innermost, larger = worn over inner layers).
+    #[serde(default)]
+    pub layer_order: u8,
     /// The [`super::CookedBody::fit`] of the body it was cut for. It is put on nobody else.
     pub fits: u64,
     /// How many bones that body has.
@@ -38,12 +42,26 @@ pub struct CookedGarment {
     pub distant: Vec<CookedDistant>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct GarmentManifest {
+    slot: String,
+    #[serde(default)]
+    layer_order: u8,
+    fits: u64,
+    bones: u16,
+    covers: BodyRegionMask,
+    hair: HairClipMode,
+    drawn: DrawnManifest,
+    distant: Vec<DistantManifest>,
+}
+
 impl CookedGarment {
-    /// Checks that every index in the garment points at something.
+    /// Checks that every index, mesh stream, and image in the garment is valid.
     ///
     /// # Errors
     ///
-    /// [`CookedError::Index`] or [`CookedError::Map`] naming the first that does not.
+    /// [`CookedError::Index`], [`CookedError::Map`], [`CookedError::Name`], or
+    /// [`CookedError::Decode`].
     pub fn check(&self) -> Result<(), CookedError> {
         check_distant(&self.distant, usize::from(self.bones))?;
         self.drawn.check(usize::from(self.bones))
@@ -53,21 +71,42 @@ impl CookedGarment {
     ///
     /// # Errors
     ///
-    /// A [`CookedError`] when the bytes are not a cooked garment of this version, or when
-    /// an index in it points at nothing.
+    /// A [`CookedError`] when the bytes are not a cooked garment of this version, or fail
+    /// structural validation.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CookedError> {
-        let garment: Self = read(bytes, GARMENT_MAGIC, GARMENT_VERSION, "garment")?;
+        let (manifest, table): (GarmentManifest, _) =
+            open_container(bytes, &GARMENT_MAGIC, GARMENT_VERSION, "garment")?;
+        let garment = Self {
+            slot: manifest.slot,
+            layer_order: manifest.layer_order,
+            fits: manifest.fits,
+            bones: manifest.bones,
+            covers: manifest.covers,
+            hair: manifest.hair,
+            drawn: table.drawn(manifest.drawn, "garment")?,
+            distant: table.distant(manifest.distant, "garment")?,
+        };
         garment.check()?;
         Ok(garment)
     }
 
-    /// Writes the garment as the bytes of its file.
+    /// Writes the garment as the bytes of its unified Ashlar container file.
     ///
     /// # Errors
     ///
-    /// [`CookedError::Encode`] when the garment does not encode or compress.
-    #[cfg(feature = "encode")]
+    /// [`CookedError::Encode`] when the garment does not encode.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CookedError> {
-        super::write(self, GARMENT_MAGIC, GARMENT_VERSION)
+        let mut table = BinaryTable::default();
+        let manifest = GarmentManifest {
+            slot: self.slot.clone(),
+            layer_order: self.layer_order,
+            fits: self.fits,
+            bones: self.bones,
+            covers: self.covers,
+            hair: self.hair,
+            drawn: table.push_drawn(&self.drawn)?,
+            distant: table.push_distant(&self.distant)?,
+        };
+        write_container(&GARMENT_MAGIC, GARMENT_VERSION, &manifest, &table)
     }
 }

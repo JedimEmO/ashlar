@@ -19,17 +19,15 @@
 //! Without the files, because the content step had no body pack to make people from,
 //! the street is empty and the game says so once.
 
-use ashlar_bevy::anti_tiling::AshlarInteriorLight;
 use ashlar_bevy::prelude::{AshlarBuilding, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleIndoorLight, PeopleLevels,
-    PersonAsset, PersonDrive, PersonFailed, PersonFile, PersonLevel, PersonNear, PersonPart,
-    PersonSpawned, PresenceSettings,
+    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleLevels, PersonAsset, PersonDrive,
+    PersonFailed, PersonFile, PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
 };
 use ashlar_people_life_bevy::{
     CarryToolsPlugin, Footing, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin, Presence,
     VillageAsset, VillageLife, Villager,
-    life::{Activity, Life},
+    life::{ActivityId, Life},
 };
 use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude::*};
 
@@ -198,12 +196,12 @@ pub fn title(villager: &Villager) -> String {
 /// off a person is not drawn. A bench is not a floor: one who gets up from it does not
 /// step up onto its seat or its legs on their way.
 impl Footing for Collisions {
-    fn height(&self, at: Vec2, doing: Activity) -> Option<f32> {
+    fn height(&self, at: Vec2, doing: &ActivityId) -> Option<f32> {
         let Some(earth) = self.0.ground_at(at.x, at.y) else {
             return deck_at(&self.0, at);
         };
         // One who sits is on the seat, and the seat is not the floor.
-        if doing == Activity::Sit {
+        if doing.is("sit") {
             return Some(earth);
         }
         let bench = |(instance, _): &(String, String)| instance.contains("bench");
@@ -218,7 +216,7 @@ impl Footing for Collisions {
 /// The floor of a place with no ground under it, at `at`: the deck, or the top of what is
 /// laid on it there, a grating, within a few centimetres of it; `None` where nothing of the
 /// place has come in under the feet yet.
-fn deck_at(world: &crate::walk::CollisionWorld, at: Vec2) -> Option<f32> {
+pub(crate) fn deck_at(world: &crate::walk::CollisionWorld, at: Vec2) -> Option<f32> {
     let deck = world.deck()?;
     if !world.anything_below(at.x, deck + DECK_ABOVE, at.y, DECK_ABOVE + DECK_BELOW) {
         return None;
@@ -229,17 +227,6 @@ fn deck_at(world: &crate::walk::CollisionWorld, at: Vec2) -> Option<f32> {
             .filter(|top| (deck - DECK_ABOVE..=deck + DECK_ABOVE).contains(top))
             .unwrap_or(deck),
     )
-}
-
-/// The station's people get the light that has gone round its rooms, as its walls do: the
-/// shift's bounce, or the emergency red where the section's power is off. The settlement's
-/// people are out of doors, where the sky's ambient lights them, and indoors out of sight.
-fn light_people_as_rooms(
-    rooms: Option<Res<AshlarInteriorLight>>,
-    mut people: ResMut<PeopleIndoorLight>,
-) {
-    let bounce = rooms.map_or([0.0; 3], |rooms| rooms.bounce);
-    people.set_if_neq(PeopleIndoorLight { bounce });
 }
 
 /// Whether a door is one people open as they come to it: not the airlock's, which is only
@@ -259,13 +246,9 @@ pub fn plugin(app: &mut App) {
         .copied()
         .unwrap_or_default();
     app.insert_resource(Files::of(place));
-    if place == Place::Settlement {
-        app.add_plugins(crate::scenes::plugin);
-    } else {
-        // Everybody on the station is indoors, in the light its rooms' walls have.
-        app.init_resource::<PeopleIndoorLight>()
-            .add_systems(Update, light_people_as_rooms);
-    }
+    // Staged scenes work on both the settlement and the orbital station.
+    app.add_plugins(crate::scenes::plugin);
+    // `AshlarPeoplePlugin` reads `AshlarInteriorLight` directly for station indoor bounce.
     app.add_plugins((
         AshlarPeoplePlugin,
         LifePlugin::<Collisions>::new(settings()),
@@ -282,19 +265,17 @@ pub fn plugin(app: &mut App) {
     .init_resource::<Bystanders>()
     .init_resource::<Hamlet>()
     .init_resource::<LampsTended>()
-    .init_resource::<DressedForWeather>()
+    .insert_resource(DressedForWeather(place != Place::Settlement))
     .add_systems(Startup, call_village)
     .add_systems(
         Update,
         (
             call_people,
             fall_back_to_plain,
-            tend_lamps.before(crate::lights::light_streets),
-            shutter_lamps.after(tend_lamps),
             hold_loading
                 .after(hud::check_loading)
                 .before(crate::colliders::drive_walker),
-            (keep_time, notice_the_player, weather, dress_for_weather)
+            (keep_time, notice_the_player)
                 .chain()
                 .after(crate::colliders::drive_walker)
                 .before(DrivePeople::Write),
@@ -302,6 +283,20 @@ pub fn plugin(app: &mut App) {
             stand_in_the_way.after(DrivePeople::Apply),
         ),
     );
+    // Storm shelter, watch cloaks, and street lamps are settlement-only systems.
+    if place == Place::Settlement {
+        app.add_systems(
+            Update,
+            (
+                tend_lamps.before(crate::lights::light_streets),
+                shutter_lamps.after(tend_lamps),
+                (weather, dress_for_weather)
+                    .chain()
+                    .after(notice_the_player)
+                    .before(DrivePeople::Write),
+            ),
+        );
+    }
     app.add_systems(
         PostUpdate,
         count_people.after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
@@ -335,7 +330,12 @@ fn call_people(
     villages: Res<Assets<VillageAsset>>,
     assets: Res<AssetServer>,
     support: Option<Res<CompressedImageFormatSupport>>,
-    (crowd, model, files): (Option<Res<Crowd>>, Option<Res<crowd::Model>>, Res<Files>),
+    (crowd, model, files, place): (
+        Option<Res<Crowd>>,
+        Option<Res<crowd::Model>>,
+        Res<Files>,
+        Res<Place>,
+    ),
 ) {
     if village.0.is_some() || hamlet.empty {
         return;
@@ -380,7 +380,12 @@ fn call_people(
     // The crowd, when there is one, is the residents' recipes again, taken in turn; and a
     // model, when there is one, a resident's recipe again where it was asked for.
     let extras = (0..crowd.map_or(0, |crowd| crowd.0))
-        .map(|index| (names[index % names.len()].clone(), crowd::place(index)))
+        .map(|index| {
+            (
+                names[index % names.len()].clone(),
+                crowd::place_in(index, *place),
+            )
+        })
         .chain(model.map(|model| (model.name.clone(), model.extra())));
     for (name, extra) in extras {
         let name = &name;
@@ -665,10 +670,15 @@ fn count_people(
     *drawn = count;
 }
 
-/// To the walker a person in sight is a capsule from the shins to the shoulders.
+/// To the walker a person in sight (villager or crowd extra) is a capsule from the shins to
+/// the shoulders.
+#[allow(clippy::type_complexity)]
 fn stand_in_the_way(
     mut bystanders: ResMut<Bystanders>,
-    people: Query<(Entity, &Transform, &Visibility), With<Villager>>,
+    people: Query<
+        (Entity, &Transform, &Visibility),
+        Or<(With<Villager>, With<crate::crowd::Extra>)>,
+    >,
 ) {
     bystanders.0.clear();
     for (person, transform, visibility) in &people {
@@ -711,12 +721,13 @@ fn tend_lamps(
         return;
     };
     let now = life.time_of(day.day, day.hour);
+    let tend_lamp = ActivityId::from("tend_lamp");
     let mut lamps = Vec::new();
     for place in 0..life.village().places.len() {
         let Some(spot) = life.village().places[place]
             .spots
             .iter()
-            .find(|spot| spot.doing.contains(&Activity::TendLamp))
+            .find(|spot| spot.doing.contains(&tend_lamp))
             .cloned()
         else {
             continue;
@@ -730,7 +741,7 @@ fn tend_lamps(
             .collect();
         let mut last: Option<f64> = None;
         for keeper in keepers {
-            if let Some((began, _)) = life.last_did(keeper, now, Activity::TendLamp, place) {
+            if let Some((began, _)) = life.last_did(keeper, now, &tend_lamp, place) {
                 last = Some(last.map_or(began, |last| last.max(began)));
             }
         }

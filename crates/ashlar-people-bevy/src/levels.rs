@@ -1,30 +1,15 @@
 //! Levels of detail: a person costs what their size on screen deserves.
 //!
-//! A person is drawn at one of three levels, by how many pixels high they stand on the
-//! screen of the camera people are seen from, [`PeopleView`]:
-//!
-//! - **Street**: every part as cooked, the face's shapes, the blinks and the look. A
-//!   street person is some twenty draws.
-//! - **Mid**: one mesh of the person, merged from the cooked pieces their outfit shows and
-//!   coloured at its vertices, and the hair's cards over it. Posed every other frame, with
-//!   no face.
-//! - **Far**: one smaller mesh, posed every fourth frame. Past a smaller size still it
-//!   casts no shadow.
-//!
-//! The sizes are [`PeopleLevels`], in pixels; the library turns them into metres for the
-//! camera's field of view and its height in pixels, and each part of a person is given the
-//! [`VisibilityRange`] of its levels. One level gives way to the next over a band, in which
-//! Bevy dithers the two together. A person neither in the camera's view nor near is not
-//! posed at all, and one who is not seen never is.
-//!
-//! The levels are a ladder from a portrait to a dot: a cook for close-ups is the rung
-//! above street detail, and draws the same recipe nearer.
+//! Uses world-space [`GlobalTransform`] positions (supporting parented rigs on ships/platforms),
+//! screen-pixel-scaled near cutoffs (so telephoto/4K cameras never pop lashes prematurely),
+//! and optional Bevy [`Disabled`] LOD holding matching `ashlar-bevy`'s `AshlarLevelHold`.
 
 use bevy::{
     camera::{
         primitives::{Frustum, Sphere},
         visibility::VisibilityRange,
     },
+    ecs::entity_disabling::Disabled,
     math::Vec3A,
     prelude::*,
 };
@@ -34,8 +19,11 @@ use crate::{AnimatePeople, AshlarPerson, PersonAnimation, PersonPart, drive::Dri
 /// The height of the person the sizes in [`PeopleLevels`] are of, metres.
 pub const TALL: f32 = 1.7;
 
-/// How far a level reaches past which a part of a person is never drawn, metres: the
-/// last level's end.
+/// Reference focal length (`1080p` at `60°` vertical FOV) against which cooked `reach`
+/// distances are scaled so small facial parts stay proportional to screen pixels.
+const REFERENCE_FOCAL: f32 = 935.3074;
+
+/// How far a level reaches past which a part of a person is never drawn, metres.
 const BEYOND: f32 = 1.0e6;
 
 /// Where each level of a person ends, as how many pixels high a person [`TALL`] metres
@@ -58,8 +46,6 @@ pub struct PeopleLevels {
 }
 
 impl Default for PeopleLevels {
-    /// At 800 pixels high with a field of view of 65°, street detail to about 10 m, the
-    /// mid level to about 24 m and shadows to 45 m.
     fn default() -> Self {
         Self {
             street: 110.0,
@@ -72,10 +58,27 @@ impl Default for PeopleLevels {
     }
 }
 
-/// On the camera people are seen from. The levels are worked out for its field of view
-/// and its height in pixels, and nobody out of its view is posed. Without one, the first
-/// 3D camera is taken, and without a camera at all a camera 1080 pixels high with a field
-/// of view of 60°.
+/// Optional component on a person root requesting Bevy [`Disabled`]-component culling
+/// of their sub-parts when further than `hold_beyond` metres from the active camera
+/// (matching `ashlar-bevy`'s `AshlarLevelHold`).
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct PersonLevelHold {
+    /// Distance in metres past which parts are taken out of play with [`Disabled`].
+    pub hold_beyond: f32,
+    /// Hysteresis band (metres) before restoring parts.
+    pub hysteresis: f32,
+}
+
+impl Default for PersonLevelHold {
+    fn default() -> Self {
+        Self {
+            hold_beyond: 120.0,
+            hysteresis: 5.0,
+        }
+    }
+}
+
+/// On the camera people are seen from.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct PeopleView;
 
@@ -95,13 +98,11 @@ pub enum PersonLevel {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PartLevels {
     /// A part as cooked, drawn from the person's feet up to the end of level `to`, and no
-    /// further than `reach` metres when it was cooked to be drawn only near.
-    /// [`PersonLevel::Far`] for a person who has no merged meshes, whose parts are drawn
-    /// at every distance.
+    /// further than `reach` metres (scaled by screen pixel height) when cooked near-only.
     Near {
         /// The last level it is drawn at.
         to: PersonLevel,
-        /// How far it is drawn at most, metres.
+        /// How far it is drawn at most at 1080p/60°, metres.
         reach: Option<f32>,
     },
     /// The merged mesh of the mid level.
@@ -112,8 +113,7 @@ pub enum PartLevels {
     Faint,
 }
 
-/// The distances from the [`PeopleView`] camera the levels end at, metres, as
-/// [`PeopleLevels`] gives them for the camera this frame.
+/// The distances from the [`PeopleView`] camera the levels end at, metres.
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct LevelDistances {
     /// Where street detail ends.
@@ -124,6 +124,8 @@ pub struct LevelDistances {
     pub shadows: f32,
     /// The share of each, either side, over which one level gives way to the next.
     pub margin: f32,
+    /// Camera focal scale relative to 1080p/60° for screen-pixel-consistent `near_only` reach.
+    pub reach_scale: f32,
 }
 
 impl LevelDistances {
@@ -131,7 +133,6 @@ impl LevelDistances {
     /// radians, `height` pixels high.
     #[must_use]
     pub fn for_camera(levels: &PeopleLevels, fov: f32, height: f32) -> Self {
-        // A person `TALL` metres tall at `d` metres stands `TALL * focal / d` pixels high.
         let focal = height / (2.0 * (fov * 0.5).tan());
         let at = |pixels: f32| TALL * focal / pixels.max(1.0);
         let street = at(levels.street);
@@ -142,10 +143,10 @@ impl LevelDistances {
             mid,
             shadows,
             margin: levels.margin,
+            reach_scale: (focal / REFERENCE_FOCAL).clamp(0.5, 4.0),
         }
     }
 
-    /// The band over which `level` gives way to the next.
     fn band(&self, level: PersonLevel) -> std::ops::Range<f32> {
         let end = match level {
             PersonLevel::Street => self.street,
@@ -163,7 +164,8 @@ impl LevelDistances {
             PartLevels::Near { to, reach } => {
                 let mut end = self.band(to);
                 if let Some(reach) = reach {
-                    end = end.start.min(reach)..end.end.min(reach);
+                    let scaled = reach * self.reach_scale;
+                    end = end.start.min(scaled)..end.end.min(scaled);
                 }
                 (0.0..0.0, end)
             }
@@ -178,10 +180,7 @@ impl LevelDistances {
         }
     }
 
-    /// The level a person `distance` metres off is at, who was at `was`: they keep it
-    /// until they are past the band in which it gives way to the next, so a person at its
-    /// edge does not change back and forth; past it they are at the level whose distances
-    /// they are in.
+    /// The level a person `distance` metres off is at, who was at `was`.
     #[must_use]
     pub fn level(&self, was: PersonLevel, distance: f32) -> PersonLevel {
         let street = self.band(PersonLevel::Street);
@@ -209,18 +208,16 @@ impl Default for LevelDistances {
     }
 }
 
-/// On a person's root: whether they are posed this frame. The library sets it before it
-/// poses people; a person it is false on keeps the pose they had.
+/// On a person's root: whether they are posed this frame.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Posed(pub bool);
 
-/// Where the levels are worked out and people are given theirs, in `Update`, after the
-/// drives are applied and before people are posed.
+/// Where the levels are worked out and people are given theirs, in `Update`, after
+/// dressing and drives, and before people are posed.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LevelPeople;
 
 /// Works out the levels and keeps each person's parts drawn at theirs.
-/// [`crate::AshlarPeoplePlugin`] adds it.
 #[derive(Default)]
 pub struct LevelsPlugin;
 
@@ -230,8 +227,6 @@ impl Plugin for LevelsPlugin {
             .init_resource::<LevelDistances>()
             .configure_sets(
                 Update,
-                // After the dressing, so a part is given its range in the frame it is
-                // spawned, and never in the frame a change of clothes despawns it.
                 LevelPeople
                     .after(DrivePeople::Apply)
                     .after(crate::dress::swap_heads)
@@ -239,14 +234,13 @@ impl Plugin for LevelsPlugin {
             )
             .add_systems(
                 Update,
-                (measure, range_parts, place_people)
+                (measure, range_parts, place_people, hold_distant_parts)
                     .chain()
                     .in_set(LevelPeople),
             );
     }
 }
 
-/// The camera people are seen from: its place, its view and its distances.
 fn view_of<'a>(
     marked: &'a Query<(&Camera, &Projection, &GlobalTransform, &Frustum), With<PeopleView>>,
     any: &'a Query<(&Camera, &Projection, &GlobalTransform, &Frustum), With<Camera3d>>,
@@ -257,7 +251,6 @@ fn view_of<'a>(
         .or_else(|| any.iter().find(|(camera, ..)| camera.is_active))
 }
 
-/// Works out where the levels end for the camera this frame.
 fn measure(
     levels: Res<PeopleLevels>,
     mut distances: ResMut<LevelDistances>,
@@ -279,12 +272,10 @@ fn measure(
     }
 }
 
-/// Gives each part of a person the range of its levels: every part when the distances
-/// change, and a new part when it is spawned.
 fn range_parts(
     mut commands: Commands,
     distances: Res<LevelDistances>,
-    parts: Query<(Entity, Ref<PersonPart>, Option<&VisibilityRange>)>,
+    parts: Query<(Entity, Ref<PersonPart>, Option<&VisibilityRange>), Allow<Disabled>>,
 ) {
     let all = distances.is_changed();
     for (entity, part, had) in &parts {
@@ -298,15 +289,12 @@ fn range_parts(
     }
 }
 
-/// How far a person's middle is above their feet, and how far round it they reach,
-/// metres, for whether the camera sees them.
 const MIDDLE: f32 = 0.9;
 const REACH: f32 = 1.4;
 
-/// Gives each person their level, and says whether they are posed this frame: one near or
-/// in the camera's view is, every frame at street detail and every few further off.
 #[allow(
     clippy::needless_pass_by_value,
+    clippy::type_complexity,
     reason = "a Bevy system's parameters are its inputs"
 )]
 fn place_people(
@@ -318,6 +306,7 @@ fn place_people(
     mut people: Query<
         (
             Entity,
+            Option<&GlobalTransform>,
             &Transform,
             Option<&mut PersonLevel>,
             Option<&mut Posed>,
@@ -329,8 +318,17 @@ fn place_people(
     *frame = frame.wrapping_add(1);
     let view = view_of(&marked, &any);
     let mut seen_now = bevy::ecs::entity::EntityHashSet::default();
-    for (entity, transform, level, posed) in &mut people {
-        let feet = transform.translation;
+    for (entity, global_tf, local_tf, level, posed) in &mut people {
+        // Use world-space `GlobalTransform` (falling back to `Transform` in headless tests
+        // where TransformPlugin didn't propagate).
+        let feet = global_tf.map_or(local_tf.translation, |g| {
+            let gt = g.translation();
+            if gt == Vec3::ZERO && local_tf.translation != Vec3::ZERO {
+                local_tf.translation
+            } else {
+                gt
+            }
+        });
         let (now, seen) = match view {
             Some((_, _, eye, frustum)) => {
                 let distance = eye.translation().distance(feet);
@@ -345,7 +343,6 @@ fn place_people(
                     now == PersonLevel::Street || frustum.intersects_sphere(&middle, true),
                 )
             }
-            // With no camera everybody is near.
             None => (PersonLevel::Street, true),
         };
         let every = match now {
@@ -354,8 +351,6 @@ fn place_people(
             PersonLevel::Far => settings.far_every.max(1),
         };
         let turn = (frame.wrapping_add(entity.index_u32())).is_multiple_of(every);
-        // One who has just come into view is posed at once, and not drawn in the pose
-        // they had when they went out of it.
         let came = !seen_last.contains(&entity);
         if seen {
             seen_now.insert(entity);
@@ -381,6 +376,58 @@ fn place_people(
     *seen_last = seen_now;
 }
 
+/// Takes parts of people carrying [`PersonLevelHold`] out of ECS/render play using Bevy's
+/// [`Disabled`] component when past `hold_beyond`, matching `AshlarLevelHold`.
+#[allow(
+    clippy::needless_pass_by_value,
+    clippy::type_complexity,
+    reason = "Bevy system parameters"
+)]
+fn hold_distant_parts(
+    mut commands: Commands,
+    marked: Query<(&Camera, &Projection, &GlobalTransform, &Frustum), With<PeopleView>>,
+    any: Query<(&Camera, &Projection, &GlobalTransform, &Frustum), With<Camera3d>>,
+    people: Query<
+        (
+            Entity,
+            &PersonLevelHold,
+            Option<&GlobalTransform>,
+            &Transform,
+        ),
+        With<AshlarPerson>,
+    >,
+    children: Query<&Children, Allow<Disabled>>,
+    parts: Query<(Entity, Has<Disabled>), (With<PersonPart>, Allow<Disabled>)>,
+) {
+    let Some((_, _, eye, _)) = view_of(&marked, &any) else {
+        return;
+    };
+    let cam = eye.translation();
+    for (root, hold, global_tf, local_tf) in &people {
+        let feet = global_tf.map_or(local_tf.translation, GlobalTransform::translation);
+        let dist = cam.distance(feet);
+        let disable_at = hold.hold_beyond + hold.hysteresis;
+        let enable_at = (hold.hold_beyond - hold.hysteresis).max(0.0);
+        if dist > disable_at {
+            for desc in children.iter_descendants(root) {
+                if let Ok((part_ent, is_disabled)) = parts.get(desc)
+                    && !is_disabled
+                {
+                    commands.entity(part_ent).try_insert(Disabled);
+                }
+            }
+        } else if dist < enable_at {
+            for desc in children.iter_descendants(root) {
+                if let Ok((part_ent, is_disabled)) = parts.get(desc)
+                    && is_disabled
+                {
+                    commands.entity(part_ent).try_remove::<Disabled>();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +438,7 @@ mod tests {
             mid: 25.0,
             shadows: 45.0,
             margin: 0.1,
+            reach_scale: 1.0,
         }
     }
 
@@ -399,17 +447,14 @@ mod tests {
         let d = distances();
         let at = |was, distance| d.level(was, distance);
         assert_eq!(at(PersonLevel::Street, 8.0), PersonLevel::Street);
-        // Inside the band from 9 to 11 m each stays as they were.
         assert_eq!(at(PersonLevel::Street, 10.5), PersonLevel::Street);
         assert_eq!(at(PersonLevel::Mid, 9.5), PersonLevel::Mid);
-        // Past it they change.
         assert_eq!(at(PersonLevel::Street, 11.5), PersonLevel::Mid);
         assert_eq!(at(PersonLevel::Mid, 8.5), PersonLevel::Street);
         assert_eq!(at(PersonLevel::Mid, 26.0), PersonLevel::Mid);
         assert_eq!(at(PersonLevel::Mid, 28.0), PersonLevel::Far);
         assert_eq!(at(PersonLevel::Far, 24.0), PersonLevel::Far);
         assert_eq!(at(PersonLevel::Far, 22.0), PersonLevel::Mid);
-        // A jump goes straight to where they are, into a band as well.
         assert_eq!(at(PersonLevel::Street, 100.0), PersonLevel::Far);
         assert_eq!(at(PersonLevel::Far, 2.0), PersonLevel::Street);
         assert_eq!(at(PersonLevel::Street, 24.0), PersonLevel::Mid);
@@ -431,8 +476,6 @@ mod tests {
         assert_eq!(far.end_margin, faint.start_margin);
         assert!((near.end_margin.start - 9.0).abs() < 1e-4);
         assert!(faint.is_visible_at_all(500.0) && !far.is_visible_at_all(500.0));
-        // Lashes cooked to stop at 12 m stop there, and the hair's cards go on to the
-        // end of the mid level, as far as they were cooked to.
         let lashes = d.range(PartLevels::Near {
             to: PersonLevel::Street,
             reach: Some(12.0),
@@ -459,5 +502,9 @@ mod tests {
         assert!((large.street / small.street - 2.0).abs() < 1e-4);
         let narrow = LevelDistances::for_camera(&levels, 30f32.to_radians(), 800.0);
         assert!(narrow.mid > small.mid * 2.0, "a long lens sees further");
+        assert!(
+            narrow.reach_scale > small.reach_scale * 2.0,
+            "near_only reach scales with telephoto focal length too"
+        );
     }
 }

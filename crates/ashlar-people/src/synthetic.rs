@@ -9,15 +9,17 @@
 //! Bevy 0.20 / glTF iteration before running `ashlar-people-packer` on upstream
 //! CC0 `MakeHuman` `hm08` + Apache-2.0 ANNY assets.
 
-use std::f32::consts::TAU;
+use std::{collections::BTreeMap, f32::consts::TAU};
 
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 
 use crate::{
-    mask::BodyRegion,
+    hero_rig::infer_bone_role,
+    mask::{BodyRegion, RegionDef},
     pack::{
-        BodyPack, BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, LandmarkRule,
-        MorphCategory, MorphTargetDef, SocketId, SocketTemplate,
+        BodyPack, BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, HeadSwapSpec,
+        HeightPolicy, LandmarkRule, MorphCategory, MorphTargetDef, SocketId, SocketTemplate,
+        populate_standard_landmarks,
     },
 };
 
@@ -83,6 +85,8 @@ struct RingSpec {
 struct MeshBuilder {
     positions: Vec<Vec3>,
     uvs: Vec<Vec2>,
+    uv_pool: Vec<Vec2>,
+    face_uvs: Vec<[u32; 4]>,
     quads: Vec<[u32; 4]>,
     face_regions: Vec<BodyRegion>,
     joint_indices: Vec<[u16; 4]>,
@@ -94,6 +98,8 @@ impl MeshBuilder {
         Self {
             positions: Vec::new(),
             uvs: Vec::new(),
+            uv_pool: Vec::new(),
+            face_uvs: Vec::new(),
             quads: Vec::new(),
             face_regions: Vec::new(),
             joint_indices: Vec::new(),
@@ -113,34 +119,40 @@ impl MeshBuilder {
         u_span: f32,
     ) -> Vec<(u32, u32)> {
         let mut ring_ranges = Vec::with_capacity(rings.len());
+        let mut uv_ring_starts = Vec::with_capacity(rings.len());
         for ring in rings {
             let start = self.positions.len() as u32;
+            let uv_start = self.uv_pool.len() as u32;
             for i in 0..radial_segs {
                 let frac = (i as f32) / (radial_segs as f32);
                 let theta = frac * TAU;
                 let (s, c) = theta.sin_cos();
-                // Front is +Z (theta = 0 -> +Z), Right is -X or +X:
-                // Using X = sin(theta)*rx, Z = cos(theta)*rz gives outward CCW winding as y increases.
                 let mut pos =
                     ring.center + ring.axis_x * (s * ring.rx) + ring.axis_z * (c * ring.rz);
-                // Add subtle sculpted nose / brow / jaw shaping on head rings.
                 if ring.region_front == BodyRegion::Face && c > 0.72 {
                     let nose_band = ((ring.center.y - 1.61).abs() / 0.032).min(1.0);
                     let nose_bump = (1.0 - nose_band * nose_band) * ((c - 0.72) / 0.28).powi(2);
                     pos += ring.axis_z * (nose_bump * 0.022);
                 }
+                let uv = Vec2::new(u_offset + frac * u_span, ring.v_coord);
                 self.positions.push(pos);
-                self.uvs
-                    .push(Vec2::new(u_offset + frac * u_span, ring.v_coord));
+                self.uvs.push(uv);
+                self.uv_pool.push(uv);
                 self.joint_indices.push(ring.joints);
                 self.joint_weights.push(ring.weights);
             }
+            // Extra seam UV column at frac = 1.0 so the closing quad never wraps across the atlas.
+            self.uv_pool
+                .push(Vec2::new(u_offset + u_span, ring.v_coord));
             ring_ranges.push((start, radial_segs as u32));
+            uv_ring_starts.push(uv_start);
         }
 
         for r in 0..(rings.len().saturating_sub(1)) {
             let (s0, seg_count) = ring_ranges[r];
             let (s1, _) = ring_ranges[r + 1];
+            let u0 = uv_ring_starts[r];
+            let u1 = uv_ring_starts[r + 1];
             let reg_front = rings[r].region_front;
             let reg_back = rings[r].region_back;
             for i in 0..seg_count {
@@ -149,13 +161,18 @@ impl MeshBuilder {
                 let v1 = s0 + next;
                 let v2 = s1 + next;
                 let v3 = s1 + i;
+                let uv_next = i + 1; // hits the dedicated `frac = 1.0` seam column when i == seg_count - 1
                 let mid_theta = ((i as f32 + 0.5) / (seg_count as f32)) * TAU;
-                let region = if mid_theta.cos() >= 0.0 {
+                let region = if reg_front == BodyRegion::Face && mid_theta.sin().abs() > 0.88 {
+                    BodyRegion::Ears
+                } else if mid_theta.cos() >= 0.0 {
                     reg_front
                 } else {
                     reg_back
                 };
                 self.quads.push([v0, v1, v2, v3]);
+                self.face_uvs
+                    .push([u0 + i, u0 + uv_next, u1 + uv_next, u1 + i]);
                 self.face_regions.push(region);
             }
         }
@@ -163,15 +180,20 @@ impl MeshBuilder {
         if cap_bottom && !rings.is_empty() {
             let first = &rings[0];
             let center_idx = self.positions.len() as u32;
+            let center_uv_idx = self.uv_pool.len() as u32;
+            let cap_uv = Vec2::new(u_offset + u_span * 0.5, first.v_coord);
             self.positions.push(first.center);
-            self.uvs
-                .push(Vec2::new(u_offset + u_span * 0.5, first.v_coord));
+            self.uvs.push(cap_uv);
+            self.uv_pool.push(cap_uv);
             self.joint_indices.push(first.joints);
             self.joint_weights.push(first.weights);
             let (s0, n) = ring_ranges[0];
+            let u0 = uv_ring_starts[0];
             for i in 0..n {
                 let next = (i + 1) % n;
                 self.quads.push([center_idx, s0 + next, s0 + i, s0 + i]);
+                self.face_uvs
+                    .push([center_uv_idx, u0 + i + 1, u0 + i, u0 + i]);
                 self.face_regions.push(first.region_front);
             }
         }
@@ -179,16 +201,21 @@ impl MeshBuilder {
         if cap_top && !rings.is_empty() {
             let last = &rings[rings.len() - 1];
             let center_idx = self.positions.len() as u32;
+            let center_uv_idx = self.uv_pool.len() as u32;
+            let cap_uv = Vec2::new(u_offset + u_span * 0.5, last.v_coord);
             self.positions.push(last.center);
-            self.uvs
-                .push(Vec2::new(u_offset + u_span * 0.5, last.v_coord));
+            self.uvs.push(cap_uv);
+            self.uv_pool.push(cap_uv);
             self.joint_indices.push(last.joints);
             self.joint_weights.push(last.weights);
             let (s_last, n) = ring_ranges[rings.len() - 1];
+            let u_last = uv_ring_starts[rings.len() - 1];
             for i in 0..n {
                 let next = (i + 1) % n;
                 self.quads
                     .push([center_idx, s_last + i, s_last + next, s_last + next]);
+                self.face_uvs
+                    .push([center_uv_idx, u_last + i, u_last + i + 1, u_last + i + 1]);
                 self.face_regions.push(last.region_front);
             }
         }
@@ -426,9 +453,10 @@ pub fn build_synthetic_pack() -> BodyPack {
 
         let shoulder = Vec3::new(side * 0.195, 1.38, -0.005);
         let dir = Vec3::new(side * 0.62, -0.785, 0.02).normalize();
-        // Local cross-section axes orthogonal to arm direction
+        // Right-handed cross-section axes: `axis_x × dir = +axis_z` gives outward
+        // CCW normals on both left (+X) and right (-X) arms.
         let axis_z = Vec3::Z;
-        let axis_x = axis_z.cross(dir).normalize() * side;
+        let axis_x = dir.cross(axis_z).normalize();
 
         let pts: &[(f32, f32, f32, BodyRegion, [u16; 4], [f32; 4])] = &[
             (
@@ -807,140 +835,106 @@ pub fn build_synthetic_pack() -> BodyPack {
         offset: Vec3::ZERO,
     };
 
+    let bone =
+        |name: &str, parent: Option<u16>, head: LandmarkRule, tail: LandmarkRule| BoneTemplate {
+            name: name.into(),
+            parent,
+            head,
+            tail,
+            world_bind_rotation: Quat::IDENTITY,
+            role: infer_bone_role(name),
+            twist: None,
+        };
+
     let bone_templates = vec![
-        BoneTemplate {
-            name: "hips".into(),
-            parent: None,
-            head: lr(torso_ranges[1]),
-            tail: lr(torso_ranges[2]),
-        },
-        BoneTemplate {
-            name: "spine_01".into(),
-            parent: Some(bones::HIPS),
-            head: lr(torso_ranges[2]),
-            tail: lr(torso_ranges[3]),
-        },
-        BoneTemplate {
-            name: "spine_02".into(),
-            parent: Some(bones::SPINE_01),
-            head: lr(torso_ranges[3]),
-            tail: lr(torso_ranges[4]),
-        },
-        BoneTemplate {
-            name: "chest".into(),
-            parent: Some(bones::SPINE_02),
-            head: lr(torso_ranges[4]),
-            tail: lr(torso_ranges[6]),
-        },
-        BoneTemplate {
-            name: "neck".into(),
-            parent: Some(bones::CHEST),
-            head: lr(torso_ranges[6]),
-            tail: lr(torso_ranges[7]),
-        },
-        BoneTemplate {
-            name: "head".into(),
-            parent: Some(bones::NECK),
-            head: lr(torso_ranges[7]),
-            tail: lr(torso_ranges[13]),
-        },
-        BoneTemplate {
-            name: "jaw".into(),
-            parent: Some(bones::HEAD),
-            head: lr(torso_ranges[8]),
-            tail: LandmarkRule {
+        bone("hips", None, lr(torso_ranges[1]), lr(torso_ranges[2])),
+        bone(
+            "spine_01",
+            Some(bones::HIPS),
+            lr(torso_ranges[2]),
+            lr(torso_ranges[3]),
+        ),
+        bone(
+            "spine_02",
+            Some(bones::SPINE_01),
+            lr(torso_ranges[3]),
+            lr(torso_ranges[4]),
+        ),
+        bone(
+            "chest",
+            Some(bones::SPINE_02),
+            lr(torso_ranges[4]),
+            lr(torso_ranges[6]),
+        ),
+        bone(
+            "neck",
+            Some(bones::CHEST),
+            lr(torso_ranges[6]),
+            lr(torso_ranges[7]),
+        ),
+        bone(
+            "head",
+            Some(bones::NECK),
+            lr(torso_ranges[7]),
+            lr(torso_ranges[13]),
+        ),
+        bone(
+            "jaw",
+            Some(bones::HEAD),
+            lr(torso_ranges[8]),
+            LandmarkRule {
                 vertices: vec![torso_ranges[8].0],
                 offset: Vec3::ZERO,
             },
-        },
+        ),
         // Left arm
-        BoneTemplate {
-            name: "clavicle_l".into(),
-            parent: Some(bones::CHEST),
-            head: lr(torso_ranges[5]),
-            tail: lr(arm_l[0]),
-        },
-        BoneTemplate {
-            name: "upperarm_l".into(),
-            parent: Some(bones::CLAVICLE_L),
-            head: lr(arm_l[0]),
-            tail: lr(arm_l[3]),
-        },
-        BoneTemplate {
-            name: "forearm_l".into(),
-            parent: Some(bones::UPPERARM_L),
-            head: lr(arm_l[3]),
-            tail: lr(arm_l[5]),
-        },
-        BoneTemplate {
-            name: "hand_l".into(),
-            parent: Some(bones::FOREARM_L),
-            head: lr(arm_l[5]),
-            tail: lr(arm_l[7]),
-        },
+        bone(
+            "clavicle_l",
+            Some(bones::CHEST),
+            lr(torso_ranges[5]),
+            lr(arm_l[0]),
+        ),
+        bone(
+            "upperarm_l",
+            Some(bones::CLAVICLE_L),
+            lr(arm_l[0]),
+            lr(arm_l[3]),
+        ),
+        bone(
+            "forearm_l",
+            Some(bones::UPPERARM_L),
+            lr(arm_l[3]),
+            lr(arm_l[5]),
+        ),
+        bone("hand_l", Some(bones::FOREARM_L), lr(arm_l[5]), lr(arm_l[7])),
         // Right arm
-        BoneTemplate {
-            name: "clavicle_r".into(),
-            parent: Some(bones::CHEST),
-            head: lr(torso_ranges[5]),
-            tail: lr(arm_r[0]),
-        },
-        BoneTemplate {
-            name: "upperarm_r".into(),
-            parent: Some(bones::CLAVICLE_R),
-            head: lr(arm_r[0]),
-            tail: lr(arm_r[3]),
-        },
-        BoneTemplate {
-            name: "forearm_r".into(),
-            parent: Some(bones::UPPERARM_R),
-            head: lr(arm_r[3]),
-            tail: lr(arm_r[5]),
-        },
-        BoneTemplate {
-            name: "hand_r".into(),
-            parent: Some(bones::FOREARM_R),
-            head: lr(arm_r[5]),
-            tail: lr(arm_r[7]),
-        },
+        bone(
+            "clavicle_r",
+            Some(bones::CHEST),
+            lr(torso_ranges[5]),
+            lr(arm_r[0]),
+        ),
+        bone(
+            "upperarm_r",
+            Some(bones::CLAVICLE_R),
+            lr(arm_r[0]),
+            lr(arm_r[3]),
+        ),
+        bone(
+            "forearm_r",
+            Some(bones::UPPERARM_R),
+            lr(arm_r[3]),
+            lr(arm_r[5]),
+        ),
+        bone("hand_r", Some(bones::FOREARM_R), lr(arm_r[5]), lr(arm_r[7])),
         // Left leg
-        BoneTemplate {
-            name: "thigh_l".into(),
-            parent: Some(bones::HIPS),
-            head: lr(leg_l[6]),
-            tail: lr(leg_l[4]),
-        },
-        BoneTemplate {
-            name: "shin_l".into(),
-            parent: Some(bones::THIGH_L),
-            head: lr(leg_l[4]),
-            tail: lr(leg_l[1]),
-        },
-        BoneTemplate {
-            name: "foot_l".into(),
-            parent: Some(bones::SHIN_L),
-            head: lr(leg_l[1]),
-            tail: lr(leg_l[0]),
-        },
+        bone("thigh_l", Some(bones::HIPS), lr(leg_l[6]), lr(leg_l[4])),
+        bone("shin_l", Some(bones::THIGH_L), lr(leg_l[4]), lr(leg_l[1])),
+        bone("foot_l", Some(bones::SHIN_L), lr(leg_l[1]), lr(leg_l[0])),
         // Right leg
-        BoneTemplate {
-            name: "thigh_r".into(),
-            parent: Some(bones::HIPS),
-            head: lr(leg_r[6]),
-            tail: lr(leg_r[4]),
-        },
-        BoneTemplate {
-            name: "shin_r".into(),
-            parent: Some(bones::THIGH_R),
-            head: lr(leg_r[4]),
-            tail: lr(leg_r[1]),
-        },
-        BoneTemplate {
-            name: "foot_r".into(),
-            parent: Some(bones::SHIN_R),
-            head: lr(leg_r[1]),
-            tail: lr(leg_r[0]),
-        },
+        bone("thigh_r", Some(bones::HIPS), lr(leg_r[6]), lr(leg_r[4])),
+        bone("shin_r", Some(bones::THIGH_R), lr(leg_r[4]), lr(leg_r[1])),
+        bone("foot_r", Some(bones::SHIN_R), lr(leg_r[1]), lr(leg_r[0])),
     ];
 
     // ------------------------------------------------------------------------
@@ -951,194 +945,125 @@ pub fn build_synthetic_pack() -> BodyPack {
         vertices: vec![range.0 + (frac_idx % range.1)],
         offset,
     };
+    let sock = |id: SocketId, parent_bone: u16, origin: LandmarkRule, forward_dir: Vec3| {
+        let mut forward_target = origin.clone();
+        forward_target.offset += forward_dir;
+        SocketTemplate::standard(
+            id,
+            parent_bone,
+            origin,
+            FrameRule {
+                forward_target,
+                up_hint: Vec3::Y,
+            },
+        )
+    };
 
     let sockets = vec![
-        SocketTemplate {
-            id: SocketId::HandGripR,
-            parent_bone: bones::HAND_R,
-            origin: lr(arm_r[6]),
-            frame: FrameRule {
-                forward_target: LandmarkRule {
-                    vertices: ring_vertices(arm_r[6]),
-                    offset: Vec3::Z,
-                },
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::HandGripL,
-            parent_bone: bones::HAND_L,
-            origin: lr(arm_l[6]),
-            frame: FrameRule {
-                forward_target: LandmarkRule {
-                    vertices: ring_vertices(arm_l[6]),
-                    offset: Vec3::Z,
-                },
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::ForearmShieldL,
-            parent_bone: bones::FOREARM_L,
-            origin: LandmarkRule {
+        sock(SocketId::HandGripR, bones::HAND_R, lr(arm_r[6]), Vec3::Z),
+        sock(SocketId::HandGripL, bones::HAND_L, lr(arm_l[6]), Vec3::Z),
+        sock(
+            SocketId::ForearmShieldL,
+            bones::FOREARM_L,
+            LandmarkRule {
                 vertices: ring_vertices(arm_l[4]),
                 offset: Vec3::new(0.055, 0.0, 0.0),
             },
-            frame: FrameRule {
-                forward_target: LandmarkRule {
-                    vertices: ring_vertices(arm_l[4]),
-                    offset: Vec3::new(1.0, 0.0, 0.0),
-                },
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::ForearmShieldR,
-            parent_bone: bones::FOREARM_R,
-            origin: LandmarkRule {
+            Vec3::X,
+        ),
+        sock(
+            SocketId::ForearmShieldR,
+            bones::FOREARM_R,
+            LandmarkRule {
                 vertices: ring_vertices(arm_r[4]),
                 offset: Vec3::new(-0.055, 0.0, 0.0),
             },
-            frame: FrameRule {
-                forward_target: LandmarkRule {
-                    vertices: ring_vertices(arm_r[4]),
-                    offset: Vec3::new(-1.0, 0.0, 0.0),
-                },
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::BackPrimary,
-            parent_bone: bones::CHEST,
-            origin: ring_pt(torso_ranges[4], 10, Vec3::new(0.0, 0.0, -0.02)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[4], 10, Vec3::new(0.0, 0.0, -1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::BackSecondary,
-            parent_bone: bones::CHEST,
-            origin: ring_pt(torso_ranges[4], 10, Vec3::new(0.0, 0.0, -0.045)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[4], 10, Vec3::new(0.0, 0.0, -1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::BackPack,
-            parent_bone: bones::CHEST,
-            origin: ring_pt(torso_ranges[4], 10, Vec3::new(0.0, -0.03, -0.03)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[4], 10, Vec3::new(0.0, 0.0, -1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::HipLeft,
-            parent_bone: bones::HIPS,
-            origin: ring_pt(torso_ranges[1], 5, Vec3::new(0.02, 0.0, 0.0)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[1], 5, Vec3::new(0.0, 0.0, 1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::HipRight,
-            parent_bone: bones::HIPS,
-            origin: ring_pt(torso_ranges[1], 15, Vec3::new(-0.02, 0.0, 0.0)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[1], 15, Vec3::new(0.0, 0.0, 1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::BeltFront,
-            parent_bone: bones::HIPS,
-            origin: ring_pt(torso_ranges[1], 0, Vec3::new(0.0, 0.0, 0.015)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[1], 0, Vec3::new(0.0, 0.0, 1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::BeltBack,
-            parent_bone: bones::HIPS,
-            origin: ring_pt(torso_ranges[1], 10, Vec3::new(0.0, 0.0, -0.015)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[1], 10, Vec3::new(0.0, 0.0, -1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::HeadCrown,
-            parent_bone: bones::HEAD,
-            origin: lr(torso_ranges[12]),
-            frame: FrameRule {
-                forward_target: LandmarkRule {
-                    vertices: ring_vertices(torso_ranges[12]),
-                    offset: Vec3::Z,
-                },
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::FaceVisor,
-            parent_bone: bones::HEAD,
-            origin: ring_pt(torso_ranges[10], 0, Vec3::new(0.0, 0.0, 0.01)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[10], 0, Vec3::new(0.0, 0.0, 1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::NeckPendant,
-            parent_bone: bones::CHEST,
-            origin: ring_pt(torso_ranges[5], 0, Vec3::new(0.0, -0.02, 0.015)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[5], 0, Vec3::new(0.0, 0.0, 1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::ShoulderL,
-            parent_bone: bones::UPPERARM_L,
-            origin: LandmarkRule {
+            -Vec3::X,
+        ),
+        sock(
+            SocketId::BackPrimary,
+            bones::CHEST,
+            ring_pt(torso_ranges[4], 10, Vec3::new(0.0, 0.0, -0.02)),
+            -Vec3::Z,
+        ),
+        sock(
+            SocketId::BackSecondary,
+            bones::CHEST,
+            ring_pt(torso_ranges[4], 10, Vec3::new(0.0, 0.0, -0.045)),
+            -Vec3::Z,
+        ),
+        sock(
+            SocketId::BackPack,
+            bones::CHEST,
+            ring_pt(torso_ranges[4], 10, Vec3::new(0.0, -0.03, -0.03)),
+            -Vec3::Z,
+        ),
+        sock(
+            SocketId::HipLeft,
+            bones::HIPS,
+            ring_pt(torso_ranges[1], 5, Vec3::new(0.02, 0.0, 0.0)),
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::HipRight,
+            bones::HIPS,
+            ring_pt(torso_ranges[1], 15, Vec3::new(-0.02, 0.0, 0.0)),
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::BeltFront,
+            bones::HIPS,
+            ring_pt(torso_ranges[1], 0, Vec3::new(0.0, 0.0, 0.015)),
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::BeltBack,
+            bones::HIPS,
+            ring_pt(torso_ranges[1], 10, Vec3::new(0.0, 0.0, -0.015)),
+            -Vec3::Z,
+        ),
+        sock(
+            SocketId::HeadCrown,
+            bones::HEAD,
+            lr(torso_ranges[12]),
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::FaceVisor,
+            bones::HEAD,
+            ring_pt(torso_ranges[10], 0, Vec3::new(0.0, 0.0, 0.01)),
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::NeckPendant,
+            bones::CHEST,
+            ring_pt(torso_ranges[5], 0, Vec3::new(0.0, -0.02, 0.015)),
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::ShoulderL,
+            bones::UPPERARM_L,
+            LandmarkRule {
                 vertices: ring_vertices(arm_l[0]),
                 offset: Vec3::new(0.02, 0.04, 0.0),
             },
-            frame: FrameRule {
-                forward_target: LandmarkRule {
-                    vertices: ring_vertices(arm_l[0]),
-                    offset: Vec3::Z,
-                },
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::ShoulderR,
-            parent_bone: bones::UPPERARM_R,
-            origin: LandmarkRule {
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::ShoulderR,
+            bones::UPPERARM_R,
+            LandmarkRule {
                 vertices: ring_vertices(arm_r[0]),
                 offset: Vec3::new(-0.02, 0.04, 0.0),
             },
-            frame: FrameRule {
-                forward_target: LandmarkRule {
-                    vertices: ring_vertices(arm_r[0]),
-                    offset: Vec3::Z,
-                },
-                up_hint: Vec3::Y,
-            },
-        },
-        SocketTemplate {
-            id: SocketId::ChestEmblem,
-            parent_bone: bones::CHEST,
-            origin: ring_pt(torso_ranges[4], 0, Vec3::new(0.0, 0.0, 0.015)),
-            frame: FrameRule {
-                forward_target: ring_pt(torso_ranges[4], 0, Vec3::new(0.0, 0.0, 1.0)),
-                up_hint: Vec3::Y,
-            },
-        },
+            Vec3::Z,
+        ),
+        sock(
+            SocketId::ChestEmblem,
+            bones::CHEST,
+            ring_pt(torso_ranges[4], 0, Vec3::new(0.0, 0.0, 0.015)),
+            Vec3::Z,
+        ),
     ];
 
     // ------------------------------------------------------------------------
@@ -1207,22 +1132,43 @@ pub fn build_synthetic_pack() -> BodyPack {
         },
     ];
 
-    BodyPack {
-        name: "synthetic-humanoid-v1".into(),
+    let face_region_ids: Vec<u16> = b.face_regions.iter().map(|&r| u16::from(r as u8)).collect();
+    let mut pack = BodyPack {
+        name: "synthetic-humanoid-v3".into(),
         license: "MIT OR Apache-2.0".into(),
         mesh: CanonicalMesh {
             positions: b.positions,
             uvs: b.uvs,
+            uv_pool: b.uv_pool,
+            face_uvs: b.face_uvs,
             quads: b.quads,
             face_regions: b.face_regions,
+            face_region_ids,
             joint_indices: b.joint_indices,
             joint_weights: b.joint_weights,
         },
+        regions: RegionDef::standard_humanoid(),
         morphs,
         bones: bone_templates,
         sockets,
         colliders,
         eyes: None,
         aux_submeshes: Vec::new(),
-    }
+        landmarks: BTreeMap::new(),
+        sliders: Vec::new(),
+        head_swap: Some(HeadSwapSpec {
+            head_regions: vec![
+                u16::from(BodyRegion::Scalp as u8),
+                u16::from(BodyRegion::Face as u8),
+                u16::from(BodyRegion::Ears as u8),
+                u16::from(BodyRegion::Neck as u8),
+            ],
+            head_bone: Some(bones::HEAD),
+            held_m: 0.015,
+            free_m: 0.07,
+        }),
+        height_policy: HeightPolicy::default(),
+    };
+    populate_standard_landmarks(&mut pack);
+    pack
 }

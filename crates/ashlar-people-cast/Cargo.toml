@@ -13,5 +13,9 @@ ashlar-people-skin.workspace = true
 ashlar-people-wardrobe.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+ron.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true

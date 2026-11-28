@@ -181,6 +181,9 @@ pub struct ClothSimData {
     pub pin_weights: Vec<f32>,
     /// Structural (edge) + bending (2-hop opposite vertex) constraints.
     pub constraints: Vec<DistanceConstraint>,
+    /// Coincident UV-seam vertex pairs `(canonical_leader, seam_duplicate)` stitched
+    /// together each substep so cloth panels never tear open along texture seams.
+    pub seam_pairs: Vec<(u32, u32)>,
     /// Fabric simulation parameters.
     pub params: ClothSimParams,
 }
@@ -192,16 +195,40 @@ impl ClothSimData {
         let mut pins = pin_weights;
         pins.resize(v_count, 1.0);
 
-        // Track edges -> list of opposite third vertices for automatic bending constraints.
+        // Weld coincident UV-seam vertices (within 0.1 mm) so constraints and
+        // positions remain continuous across seam duplicates.
+        let mut pos_leader: HashMap<[i32; 3], u32> = HashMap::with_capacity(v_count);
+        let mut leader_of: Vec<u32> = Vec::with_capacity(v_count);
+        let mut seam_pairs: Vec<(u32, u32)> = Vec::new();
+        for (i, &p) in mesh.positions.iter().enumerate() {
+            let key = [
+                (p.x * 10_000.0).round() as i32,
+                (p.y * 10_000.0).round() as i32,
+                (p.z * 10_000.0).round() as i32,
+            ];
+            let leader = *pos_leader.entry(key).or_insert(i as u32);
+            leader_of.push(leader);
+            if leader != i as u32 {
+                // Keep seam twins at the stronger pin weight so neither drifts.
+                let merged_pin = pins[leader as usize].max(pins[i]);
+                pins[leader as usize] = merged_pin;
+                pins[i] = merged_pin;
+                seam_pairs.push((leader, i as u32));
+            }
+        }
+
+        // Track welded edges -> list of opposite third leaders for automatic bending constraints.
         let mut edge_opp: HashMap<(u32, u32), Vec<u32>> =
             HashMap::with_capacity(mesh.indices.len());
         for tri in mesh.indices.as_chunks::<3>().0 {
-            let pairs = [
-                (tri[0], tri[1], tri[2]),
-                (tri[1], tri[2], tri[0]),
-                (tri[2], tri[0], tri[1]),
-            ];
+            let t0 = leader_of[tri[0] as usize];
+            let t1 = leader_of[tri[1] as usize];
+            let t2 = leader_of[tri[2] as usize];
+            let pairs = [(t0, t1, t2), (t1, t2, t0), (t2, t0, t1)];
             for (u, v, opp) in pairs {
+                if u == v {
+                    continue;
+                }
                 let key = if u < v { (u, v) } else { (v, u) };
                 edge_opp.entry(key).or_default().push(opp);
             }
@@ -252,6 +279,7 @@ impl ClothSimData {
             indices: mesh.indices.clone(),
             pin_weights: pins,
             constraints,
+            seam_pairs,
             params,
         }
     }
@@ -420,7 +448,10 @@ impl ClothSimState {
                 *pos += vel + (grav + wind_acc) * sub_dt2;
             }
 
-            // 2. Gauss-Seidel distance + bending constraint projection (2 passes).
+            // 2. True XPBD compliance distance + bending constraint projection (2 passes).
+            //    Compliance `alpha = ((1 - stiffness) / stiffness)^2 * ref_scale` makes
+            //    stiffness physically independent of substep duration `sub_dt`.
+            let ref_dt2 = reference_dt * reference_dt;
             for _ in 0..2 {
                 for c in &data.constraints {
                     let ia = c.a as usize;
@@ -438,8 +469,11 @@ impl ClothSimState {
                     if dist <= 1e-6 {
                         continue;
                     }
-                    let diff = (dist - c.rest_len) / dist;
-                    let corr = delta * (diff * c.stiffness / w_sum);
+                    let s = c.stiffness.clamp(0.01, 1.0);
+                    let compliance = ((1.0 - s) / s) * ref_dt2;
+                    let alpha_tilde = compliance / sub_dt2.max(1e-10);
+                    let lambda = (dist - c.rest_len) / (w_sum + alpha_tilde);
+                    let corr = delta * (lambda / dist);
                     self.positions[ia] = pa + corr * inv_ma;
                     self.positions[ib] = pb - corr * inv_mb;
                 }
@@ -478,6 +512,12 @@ impl ClothSimState {
                     }
                     *pos = projected;
                 }
+            }
+
+            // 3b. Stitch UV-seam duplicates to their welded leaders so seams never tear open.
+            for &(leader, dup) in &data.seam_pairs {
+                self.positions[dup as usize] = self.positions[leader as usize];
+                self.prev_positions[dup as usize] = self.prev_positions[leader as usize];
             }
         }
 

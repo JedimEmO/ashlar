@@ -10,13 +10,15 @@
 //! - **ORM Map (linear, glTF layout: R=AO, G=Roughness, B=0):** Oily T-zone
 //!   (forehead, nose bridge, lips) vs. satin cheeks vs. matte limbs + pore AO.
 
+use ashlar_material::bake::Planes;
 use ashlar_people::{
-    AppearanceSpec, BeardStyle, BodyRegion, CanonicalMesh, EyeAnchor, compute_smooth_normals,
-    crosses_uv_seam, seam_density_bound,
+    AppearanceSpec, BeardStyle, BodyPack, BodyRegion, CanonicalMesh, EyeAnchor,
+    compute_smooth_normals, crosses_uv_seam, seam_density_bound,
 };
 use glam::{FloatExt, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 
-use crate::sss_lut::RgbaImage;
+use crate::image::{RgbaImage, make_planes, planes_to_rgba};
 
 /// Complete procedural skin texture set for one character.
 #[derive(Clone, Debug)]
@@ -29,94 +31,180 @@ pub struct SkinTextureSet {
     pub orm: RgbaImage,
 }
 
-/// Tileable procedural woven cloth texture set for garments.
-#[derive(Clone, Debug)]
-pub struct FabricTextureSet {
-    /// sRGB RGBA8 woven fabric albedo map.
-    pub albedo: RgbaImage,
-    /// Linear tangent-space RGBA8 warp/weft weave normal map.
-    pub normal: RgbaImage,
+/// Pack-agnostic canonical facial landmark coordinates derived from
+/// [`BodyPack::landmarks`] / [`BodyPack::eyes`] (with automatic anatomical
+/// fallbacks for legacy packs without named landmarks).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacialLandmarks {
+    /// Scale factor relative to a ~1.67 m reference canonical body.
+    pub head_scale: f32,
+    /// Eye center vertical height in canonical space.
+    pub eye_y: f32,
+    /// Half-interpupillary distance in canonical space.
+    pub eye_x: f32,
+    /// Eye forward Z coordinate in canonical space.
+    pub eye_z: f32,
+    /// Brow ridge vertical height.
+    pub brow_y: f32,
+    /// Nose tip vertical height.
+    pub nose_y: f32,
+    /// Mouth seam vertical height.
+    pub mouth_y: f32,
+    /// Chin bottom vertical height.
+    pub chin_y: f32,
 }
 
-/// Synthesize a tileable `size × size` woven fabric albedo + warp/weft normal map.
-#[allow(clippy::many_single_char_names)]
-pub fn generate_fabric_textures(base_linear: [f32; 3], size: u32) -> FabricTextureSet {
-    let w = size as usize;
-    let h = size as usize;
-    let total = w * h;
-    let mut albedo_data = vec![0u8; total * 4];
-    let mut normal_data = vec![0u8; total * 4];
-    let mut weave_h = vec![0.0_f32; total];
-    let base = Vec3::from_array(base_linear);
-    let threads = 48.0_f32;
-
-    for py in 0..h {
-        let v = (py as f32 + 0.5) / (h as f32);
-        for px in 0..w {
-            let u = (px as f32 + 0.5) / (w as f32);
-            let tu = u * threads;
-            let tv = v * threads;
-            let warp = (tu * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            let weft = (tv * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            // Classic plain-weave alternating over/under crosshatch
-            let checker = ((tu.floor() as i32 + tv.floor() as i32) & 1) == 0;
-            let bump = if checker {
-                warp * 0.72 + weft * 0.28
-            } else {
-                weft * 0.72 + warp * 0.28
-            };
-            let slub = value_noise_2d(Vec2::new(u * 24.0, v * 24.0)) * 0.14 - 0.07;
-            weave_h[py * w + px] = bump + slub;
-
-            let shade = 0.84 + 0.28 * bump + slub * 0.8;
-            let col = base * shade;
-            let out_i = (py * w + px) * 4;
-            albedo_data[out_i] = linear_to_srgb_u8(col.x);
-            albedo_data[out_i + 1] = linear_to_srgb_u8(col.y);
-            albedo_data[out_i + 2] = linear_to_srgb_u8(col.z);
-            albedo_data[out_i + 3] = 255;
+impl FacialLandmarks {
+    /// Derive facial landmarks from a canonical mesh's vertical bounds (fallback
+    /// used when no pack landmarks or eye anchors are provided).
+    #[must_use]
+    pub fn from_height_bounds(min_y: f32, height_span: f32) -> Self {
+        let head_scale = height_span / 1.6659;
+        let eye_y = min_y + 0.9275 * height_span;
+        Self {
+            head_scale,
+            eye_y,
+            eye_x: 0.0308 * head_scale,
+            eye_z: 0.1245 * head_scale,
+            brow_y: eye_y + 0.0205 * head_scale,
+            nose_y: eye_y - 0.0375 * head_scale,
+            mouth_y: eye_y - 0.0665 * head_scale,
+            chin_y: eye_y - 0.1015 * head_scale,
         }
     }
 
-    let strength = 0.42_f32;
-    for py in 0..h {
-        let ym = if py == 0 { h - 1 } else { py - 1 };
-        let yp = (py + 1) % h;
-        for px in 0..w {
-            let xm = if px == 0 { w - 1 } else { px - 1 };
-            let xp = (px + 1) % w;
-            let gx = (weave_h[py * w + xp] - weave_h[py * w + xm]) * strength;
-            let gy = (weave_h[yp * w + px] - weave_h[ym * w + px]) * strength;
-            let n = Vec3::new(-gx, -gy, 1.0).normalize();
-            let out_i = (py * w + px) * 4;
-            normal_data[out_i] = ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            normal_data[out_i + 1] = ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            normal_data[out_i + 2] = ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            normal_data[out_i + 3] = 255;
+    /// Derive facial landmarks from [`BodyPack::landmarks`] and [`BodyPack::eyes`]
+    /// on the pack's canonical positions, falling back gracefully for missing entries.
+    #[must_use]
+    pub fn from_pack(pack: &BodyPack, min_y: f32, height_span: f32) -> Self {
+        let mut lm = Self::from_height_bounds(min_y, height_span);
+        let pos = &pack.mesh.positions;
+        if let Some([el, er]) = &pack.eyes {
+            let l = centroid(pos, &el.vertices);
+            let r = centroid(pos, &er.vertices);
+            if l.is_finite() && r.is_finite() {
+                lm.eye_y = f32::midpoint(l.y, r.y);
+                let half_ipd = (l.x - r.x).abs() * 0.5;
+                if half_ipd > 0.005 {
+                    lm.eye_x = half_ipd;
+                    lm.head_scale = (half_ipd / 0.0308).clamp(0.4, 2.5);
+                }
+                lm.eye_z = f32::midpoint(l.z, r.z);
+                lm.brow_y = lm.eye_y + 0.0205 * lm.head_scale;
+                lm.nose_y = lm.eye_y - 0.0375 * lm.head_scale;
+                lm.mouth_y = lm.eye_y - 0.0665 * lm.head_scale;
+                lm.chin_y = lm.eye_y - 0.1015 * lm.head_scale;
+            }
         }
-    }
-
-    FabricTextureSet {
-        albedo: RgbaImage {
-            width: size,
-            height: size,
-            is_srgb: true,
-            data: albedo_data,
-        },
-        normal: RgbaImage {
-            width: size,
-            height: size,
-            is_srgb: false,
-            data: normal_data,
-        },
+        if let (Some(el), Some(er)) = (pack.landmark("eye_l", pos), pack.landmark("eye_r", pos)) {
+            lm.eye_y = f32::midpoint(el.y, er.y);
+            let half_ipd = (el.x - er.x).abs() * 0.5;
+            if half_ipd > 0.005 {
+                lm.eye_x = half_ipd;
+            }
+            lm.eye_z = f32::midpoint(el.z, er.z);
+        }
+        if let Some(p) = pack.landmark("brow_center", pos) {
+            lm.brow_y = p.y;
+        }
+        if let Some(p) = pack.landmark("nose_tip", pos) {
+            lm.nose_y = p.y;
+        }
+        if let Some(p) = pack.landmark("mouth_center", pos) {
+            lm.mouth_y = p.y;
+        }
+        if let Some(p) = pack.landmark("chin_tip", pos) {
+            lm.chin_y = p.y;
+        }
+        lm
     }
 }
 
-/// Pre-rasterized UV-space canonical 3D positions, region masks, and baked 3D
-/// geometric cavity/crevice ambient occlusion (`CanonicalSkinCache`).
+fn centroid(positions: &[Vec3], verts: &[u32]) -> Vec3 {
+    if verts.is_empty() {
+        return Vec3::NAN;
+    }
+    let mut sum = Vec3::ZERO;
+    let mut n = 0u32;
+    for &vi in verts {
+        if let Some(&p) = positions.get(vi as usize) {
+            sum += p;
+            n += 1;
+        }
+    }
+    if n == 0 { Vec3::NAN } else { sum / (n as f32) }
+}
+
+/// Optional composable skin detail layers stacked on top of biophysical skin synthesis.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SkinDetailLayer {
+    /// Cosmetic makeup (lip tint, subtle eyeliner darkening, cheek blush).
+    Makeup {
+        /// Linear RGB lipstick colour.
+        lip_tint: [f32; 3],
+        /// Lipstick opacity in `[0, 1]`.
+        lip_strength: f32,
+        /// Eyeliner intensity in `[0, 1]`.
+        eyeliner: f32,
+        /// Cheek blush intensity in `[0, 1]`.
+        blush: f32,
+    },
+    /// Linear facial/body scar in canonical 3D space (recessed groove + pale/pink fibrosis).
+    Scar {
+        /// Center in canonical 3D coordinates (metres).
+        center: [f32; 3],
+        /// Half-length of the scar in metres.
+        length_m: f32,
+        /// Width of the scar in metres.
+        width_m: f32,
+        /// Orientation angle in radians in the XY face plane.
+        angle_rad: f32,
+        /// Visual intensity in `[0, 1]`.
+        strength: f32,
+    },
+    /// Procedural ink tattoo or warpaint patch in canonical 3D space.
+    Tattoo {
+        /// Center in canonical 3D coordinates (metres).
+        center: [f32; 3],
+        /// Patch radius in metres.
+        radius_m: f32,
+        /// Linear RGB ink colour.
+        color: [f32; 3],
+        /// Opacity in `[0, 1]`.
+        opacity: f32,
+        /// Deterministic pattern seed.
+        seed: u32,
+    },
+}
+
+/// Full configuration for procedural skin baking.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkinBakeOptions {
+    /// Biological age in years (drives pore depth, fine wrinkles, beard greying).
+    pub age_years: f32,
+    /// When `true`, leaves the scalp region as bare skin rather than painting
+    /// dark hair-root under-colour and matte roughness over it.
+    pub bald: bool,
+    /// Composable detail layers (makeup, scars, tattoos) applied in order.
+    #[serde(default)]
+    pub detail_layers: Vec<SkinDetailLayer>,
+}
+
+impl Default for SkinBakeOptions {
+    fn default() -> Self {
+        Self {
+            age_years: 28.0,
+            bald: false,
+            detail_layers: Vec::new(),
+        }
+    }
+}
+
+/// Pre-rasterized UV-space canonical 3D positions, region masks, facial landmarks,
+/// and baked 3D geometric cavity/crevice ambient occlusion (`CanonicalSkinCache`).
 ///
-/// Build once per [`CanonicalMesh`] at startup so interactive character creator
-/// skin edits skip UV rasterization & 3D AO computation (~5× faster!).
+/// Build once per [`BodyPack`] or [`CanonicalMesh`] at startup so interactive
+/// character creator skin edits skip UV rasterization & 3D AO computation (~5× faster!).
 #[derive(Clone, Debug)]
 pub struct CanonicalSkinCache {
     /// Texture resolution (`size × size`).
@@ -125,14 +213,26 @@ pub struct CanonicalSkinCache {
     pub min_y: f32,
     /// Canonical body height span.
     pub height_span: f32,
+    /// Pack-derived (or measured fallback) canonical facial landmarks.
+    pub landmarks: FacialLandmarks,
     uv_pos: Vec<Vec3>,
     uv_mask: Vec<u8>,
     uv_geo_ao: Vec<f32>,
 }
 
 impl CanonicalSkinCache {
+    /// Build a skin cache using [`BodyPack::landmarks`] and [`BodyPack::eyes`]
+    /// so facial features align on any humanoid or stylized character pack.
+    #[must_use]
+    pub fn build_for_pack(pack: &BodyPack, size: u32) -> Self {
+        let mut cache = Self::build(&pack.mesh, size);
+        cache.landmarks = FacialLandmarks::from_pack(pack, cache.min_y, cache.height_span);
+        cache
+    }
+
     /// Precompute 3D vertex geometric cavity AO and rasterize the canonical mesh
-    /// into a `size × size` UV cache with seam dilation.
+    /// into a `size × size` UV cache with seam dilation (supporting both `.bodypack`
+    /// v3 split-seam `uv_pool`/`face_uvs` and legacy single-UV meshes).
     #[allow(clippy::too_many_lines)]
     pub fn build(canonical: &CanonicalMesh, size: u32) -> Self {
         let w = size as usize;
@@ -222,42 +322,61 @@ impl CanonicalSkinCache {
         let mut uv_mask = vec![0u8; total];
         let mut uv_geo_ao = vec![1.0_f32; total];
 
-        // A face that reaches across a UV seam would paint a strip of the atlas with
-        // positions from inside the head, which the zone masks then colour as lip or
-        // hair. Leave those texels to the dilation.
-        let all_tris: Vec<u32> = canonical
+        let has_split_uvs =
+            !canonical.uv_pool.is_empty() && canonical.face_uvs.len() == canonical.quads.len();
+        let max_density = if has_split_uvs {
+            f32::INFINITY
+        } else {
+            let all_tris: Vec<u32> = canonical
+                .quads
+                .iter()
+                .flat_map(|q| {
+                    let second = (q[2] != q[3]).then_some([q[0], q[2], q[3]]);
+                    std::iter::once([q[0], q[1], q[2]]).chain(second)
+                })
+                .flatten()
+                .collect();
+            seam_density_bound(&canonical.positions, &canonical.uvs, &all_tris)
+        };
+
+        for (qi, (&q, &region)) in canonical
             .quads
             .iter()
-            .flat_map(|q| {
-                let second = (q[2] != q[3]).then_some([q[0], q[2], q[3]]);
-                std::iter::once([q[0], q[1], q[2]]).chain(second)
-            })
-            .flatten()
-            .collect();
-        let max_density = seam_density_bound(&canonical.positions, &canonical.uvs, &all_tris);
-
-        for (&q, &region) in canonical.quads.iter().zip(&canonical.face_regions) {
+            .zip(&canonical.face_regions)
+            .enumerate()
+        {
             let tag = match region {
                 BodyRegion::Face => 2,
                 BodyRegion::Scalp => 3,
                 BodyRegion::Ears => 4,
                 _ => 1,
             };
-            let tris: &[[u32; 3]] = if q[2] == q[3] {
-                &[[q[0], q[1], q[2]]]
+            let corners: &[[usize; 3]] = if q[2] == q[3] {
+                &[[0, 1, 2]]
             } else {
-                &[[q[0], q[1], q[2]], [q[0], q[2], q[3]]]
+                &[[0, 1, 2], [0, 2, 3]]
             };
-            for tri in tris {
+            for c in corners {
+                let tri = [q[c[0]], q[c[1]], q[c[2]]];
                 let p0 = canonical.positions[tri[0] as usize];
                 let p1 = canonical.positions[tri[1] as usize];
                 let p2 = canonical.positions[tri[2] as usize];
-                let uv0 = canonical.uvs[tri[0] as usize];
-                let uv1 = canonical.uvs[tri[1] as usize];
-                let uv2 = canonical.uvs[tri[2] as usize];
-                if crosses_uv_seam([(p0, uv0), (p1, uv1), (p2, uv2)], max_density) {
-                    continue;
-                }
+                let [uv0, uv1, uv2] = if has_split_uvs {
+                    let fq = canonical.face_uvs[qi];
+                    [
+                        canonical.uv_pool[fq[c[0]] as usize],
+                        canonical.uv_pool[fq[c[1]] as usize],
+                        canonical.uv_pool[fq[c[2]] as usize],
+                    ]
+                } else {
+                    let u0 = canonical.uvs[tri[0] as usize];
+                    let u1 = canonical.uvs[tri[1] as usize];
+                    let u2 = canonical.uvs[tri[2] as usize];
+                    if crosses_uv_seam([(p0, u0), (p1, u1), (p2, u2)], max_density) {
+                        continue;
+                    }
+                    [u0, u1, u2]
+                };
                 rasterize_uv_triangle(
                     w,
                     h,
@@ -282,6 +401,7 @@ impl CanonicalSkinCache {
             size,
             min_y,
             height_span,
+            landmarks: FacialLandmarks::from_height_bounds(min_y, height_span),
             uv_pos,
             uv_mask,
             uv_geo_ao,
@@ -317,11 +437,6 @@ pub fn generate_skin_textures_with_age(
 }
 
 /// Fast-path skin baker reusing a precomputed [`CanonicalSkinCache`].
-#[allow(
-    clippy::too_many_lines,
-    clippy::similar_names,
-    clippy::many_single_char_names
-)]
 pub fn generate_skin_textures_cached(
     cache: &CanonicalSkinCache,
     appearance: &AppearanceSpec,
@@ -329,6 +444,48 @@ pub fn generate_skin_textures_cached(
     age_years: f32,
     seed: u64,
 ) -> SkinTextureSet {
+    let opts = SkinBakeOptions {
+        age_years,
+        bald: false,
+        detail_layers: Vec::new(),
+    };
+    generate_skin_textures_with_options(cache, appearance, eyes, &opts, seed)
+}
+
+/// Fast-path skin baker with full [`SkinBakeOptions`] (bald scalp control +
+/// composable detail layers such as makeup, scars, and tattoos).
+#[must_use]
+pub fn generate_skin_textures_with_options(
+    cache: &CanonicalSkinCache,
+    appearance: &AppearanceSpec,
+    eyes: Option<[EyeAnchor; 2]>,
+    options: &SkinBakeOptions,
+    seed: u64,
+) -> SkinTextureSet {
+    let planes = generate_skin_planes_cached(cache, appearance, eyes, options, seed);
+    let (albedo, normal, orm) = planes_to_rgba(&planes, false);
+    SkinTextureSet {
+        albedo,
+        normal,
+        orm,
+    }
+}
+
+/// Rasterize biophysical skin directly into linear `f32` [`ashlar_material::bake::Planes`]
+/// for Toksvig roughness-widening mipmaps and KTX2 export.
+#[allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::many_single_char_names
+)]
+#[must_use]
+pub fn generate_skin_planes_cached(
+    cache: &CanonicalSkinCache,
+    appearance: &AppearanceSpec,
+    eyes: Option<[EyeAnchor; 2]>,
+    options: &SkinBakeOptions,
+    seed: u64,
+) -> Planes {
     let size = cache.size;
     let w = size as usize;
     let h = size as usize;
@@ -339,17 +496,25 @@ pub fn generate_skin_textures_cached(
     let uv_mask = &cache.uv_mask;
     let uv_geo_ao = &cache.uv_geo_ao;
 
-    // Exact canonical MakeHuman hm08 facial landmark coordinates (invariant in canonical UV space!
-    // Never divide scaled eye.center.y by 1.75 — uv_pos is in canonical unscaled space).
-    let head_scale = height_span / 1.6659;
-    let eye_y = min_y + 0.9275 * height_span;
-    let eye_x = 0.0308 * head_scale;
-    let eye_z = 0.1245 * head_scale;
-    let brow_y = eye_y + 0.0205 * head_scale;
-    let nose_y = eye_y - 0.0375 * head_scale;
-    let mouth_y = eye_y - 0.0665 * head_scale;
-    let chin_y = eye_y - 0.1015 * head_scale;
-    let _ = eyes;
+    // Start from pack-derived canonical landmarks; refine half-IPD proportion if eyes
+    // are supplied and in matching canonical scale.
+    let mut lm = cache.landmarks;
+    if let Some([el, er]) = eyes {
+        let half_ipd = (el.center.x - er.center.x).abs() * 0.5;
+        let eye_mid_y = f32::midpoint(el.center.y, er.center.y);
+        // Only adopt eye coordinates directly if they lie inside the canonical Y span.
+        if half_ipd > 0.005 && eye_mid_y >= min_y && eye_mid_y <= min_y + height_span * 1.05 {
+            lm.eye_x = lm.eye_x.lerp(half_ipd, 0.25);
+        }
+    }
+    let head_scale = lm.head_scale;
+    let eye_y = lm.eye_y;
+    let eye_x = lm.eye_x;
+    let eye_z = lm.eye_z;
+    let brow_y = lm.brow_y;
+    let nose_y = lm.nose_y;
+    let mouth_y = lm.mouth_y;
+    let chin_y = lm.chin_y;
 
     let base_lin = appearance.skin_albedo_linear();
     let base_rgb = Vec3::new(base_lin[0], base_lin[1], base_lin[2]);
@@ -364,24 +529,28 @@ pub fn generate_skin_textures_cached(
         raw_hair.y.powf(2.15),
         raw_hair.z.powf(2.15),
     );
-    let age_factor = ((age_years - 24.0) / 50.0).clamp(0.0, 1.0);
+    let age_factor = ((options.age_years - 24.0) / 50.0).clamp(0.0, 1.0);
+    let bald = options.bald;
+    let detail_layers = options.detail_layers.as_slice();
     let seed_f = ((seed & 0xFFFF) as f32) * 0.173;
 
-    let mut albedo_bytes = vec![0u8; total * 4];
-    let mut normal_bytes = vec![0u8; total * 4];
-    let mut orm_bytes = vec![0u8; total * 4];
+    let mut base_color = vec![[0.0_f32; 3]; total];
+    let mut occlusion = vec![1.0_f32; total];
+    let mut roughness = vec![base_rough; total];
+    let metallic = vec![0.0_f32; total];
 
-    // Precompute scalar pore height field for smooth finite-difference normals.
+    // Precompute scalar pore height field for resolution-independent finite-difference normals.
     let mut pore_height = vec![0.0_f32; total];
     // Texels do not depend on each other, so the map is baked in bands of rows, one per core.
     let band_rows = h.div_ceil(std::thread::available_parallelism().map_or(1, usize::from));
     std::thread::scope(|scope| {
-        let bands = albedo_bytes
-            .chunks_mut(band_rows * w * 4)
-            .zip(orm_bytes.chunks_mut(band_rows * w * 4))
+        let bands = base_color
+            .chunks_mut(band_rows * w)
+            .zip(occlusion.chunks_mut(band_rows * w))
+            .zip(roughness.chunks_mut(band_rows * w))
             .zip(pore_height.chunks_mut(band_rows * w))
             .enumerate();
-        for (band, ((albedo_band, orm_band), pore_band)) in bands {
+        for (band, (((albedo_band, ao_band), rough_band), pore_band)) in bands {
             scope.spawn(move || {
                 for local_y in 0..pore_band.len() / w {
                     let py = band * band_rows + local_y;
@@ -592,22 +761,24 @@ pub fn generate_skin_textures_cached(
                             ao *= 1.0 - nostril_ao * 0.58;
                             col *= 1.0 - nostril_ao * 0.28;
 
-                            // Soft natural hairline baby-hairs & contact shadow matching anatomical hairline
-                            let hairline_y =
-                                brow_y + 0.034 * head_scale - (p.x * p.x) * 1.4 / head_scale;
-                            if p.y > hairline_y - 0.012 * head_scale && p.z > -0.02 {
-                                let ht = ((p.y - (hairline_y - 0.012 * head_scale))
-                                    / (0.020 * head_scale))
-                                    .clamp(0.0, 1.0);
-                                let baby = value_noise_2d(Vec2::new(
-                                    p.x * 460.0 / head_scale,
-                                    p.y * 150.0 / head_scale,
-                                ));
-                                let hl_blend =
-                                    (ht * ht * (0.35 + 0.65 * baby) * 0.85).clamp(0.0, 0.85);
-                                col = col.lerp(hair_rgb * 0.72 + base_rgb * 0.28, hl_blend);
-                                ao *= 1.0 - ht * 0.24;
-                                rough = rough.lerp(0.72, hl_blend);
+                            // Soft natural hairline baby-hairs & contact shadow (skipped when bald)
+                            if !bald {
+                                let hairline_y =
+                                    brow_y + 0.034 * head_scale - (p.x * p.x) * 1.4 / head_scale;
+                                if p.y > hairline_y - 0.012 * head_scale && p.z > -0.02 {
+                                    let ht = ((p.y - (hairline_y - 0.012 * head_scale))
+                                        / (0.020 * head_scale))
+                                        .clamp(0.0, 1.0);
+                                    let baby = value_noise_2d(Vec2::new(
+                                        p.x * 460.0 / head_scale,
+                                        p.y * 150.0 / head_scale,
+                                    ));
+                                    let hl_blend =
+                                        (ht * ht * (0.35 + 0.65 * baby) * 0.85).clamp(0.0, 0.85);
+                                    col = col.lerp(hair_rgb * 0.72 + base_rgb * 0.28, hl_blend);
+                                    ao *= 1.0 - ht * 0.24;
+                                    rough = rough.lerp(0.72, hl_blend);
+                                }
                             }
 
                             // Anatomically accurate facial hair / beard stubble across jaw, chin, mustache & sideburns!
@@ -837,7 +1008,7 @@ pub fn generate_skin_textures_cached(
                                 0.30 * hemo * (1.0 - 0.6 * melanin),
                             );
                             rough -= 0.04;
-                        } else if tag == 3 {
+                        } else if tag == 3 && !bald {
                             // The scalp shows between locks. Close to the hair's own colour it
                             // reads as depth in the hair, where bare skin reads as a bald patch.
                             // The scalp region is a set of whole quads with a stepped edge, so at the
@@ -859,63 +1030,157 @@ pub fn generate_skin_textures_cached(
                             rough += (1.0 - rough) * under_hair;
                         }
 
-                        let out_i = band_idx * 4;
-                        albedo_band[out_i] = linear_to_srgb_u8(col.x);
-                        albedo_band[out_i + 1] = linear_to_srgb_u8(col.y);
-                        albedo_band[out_i + 2] = linear_to_srgb_u8(col.z);
-                        albedo_band[out_i + 3] = 255;
+                        // Composable skin detail layers (makeup, scars, tattoos).
+                        for layer in detail_layers {
+                            match layer {
+                                SkinDetailLayer::Makeup {
+                                    lip_tint,
+                                    lip_strength,
+                                    eyeliner,
+                                    blush: blush_amt,
+                                } if face_w > 0.01 && p.z > 0.0 => {
+                                    if *lip_strength > 0.01 {
+                                        let dx_l = p.x / (0.0262 * head_scale);
+                                        let span_l = (1.0 - dx_l * dx_l).clamp(0.0, 1.0);
+                                        let dy_l = (p.y - mouth_y).abs()
+                                            / (0.0115 * head_scale * span_l.sqrt().max(0.01));
+                                        let m_lip = ((1.0 - dy_l).clamp(0.0, 1.0) * span_l.sqrt())
+                                            .clamp(0.0, 1.0);
+                                        let w_lip = m_lip * lip_strength.clamp(0.0, 1.0);
+                                        col = col.lerp(Vec3::from_array(*lip_tint), w_lip * 0.85);
+                                        rough = rough.lerp(0.28, w_lip * 0.7);
+                                    }
+                                    if *eyeliner > 0.01 {
+                                        let dx_e = (p.x.abs() - eye_x) / (0.015 * head_scale);
+                                        let dy_e = (p.y - (eye_y + 0.0068 * head_scale))
+                                            / (0.0020 * head_scale);
+                                        let line = (-(dx_e * dx_e + dy_e * dy_e * 2.5)).exp()
+                                            * eyeliner.clamp(0.0, 1.0);
+                                        col = col.lerp(Vec3::splat(0.012), line * 0.82);
+                                        rough = rough.lerp(0.36, line * 0.5);
+                                    }
+                                    if *blush_amt > 0.01 {
+                                        let dx_c =
+                                            (p.x.abs() - 0.044 * head_scale) / (0.032 * head_scale);
+                                        let dy_c = (p.y - (eye_y - 0.026 * head_scale))
+                                            / (0.024 * head_scale);
+                                        let bm = (-(dx_c * dx_c + dy_c * dy_c)).exp()
+                                            * blush_amt.clamp(0.0, 1.0);
+                                        col = col.lerp(Vec3::new(0.62, 0.14, 0.16), bm * 0.42);
+                                    }
+                                }
+                                SkinDetailLayer::Scar {
+                                    center,
+                                    length_m,
+                                    width_m,
+                                    angle_rad,
+                                    strength: s_str,
+                                } => {
+                                    let rel = p - Vec3::from_array(*center);
+                                    let (sa, ca) = angle_rad.sin_cos();
+                                    let along = rel.x * ca + rel.y * sa;
+                                    let across = -rel.x * sa + rel.y * ca;
+                                    let depth_z = rel.z.abs();
+                                    let l = length_m.max(1e-3);
+                                    let wt = width_m.max(5e-4);
+                                    if depth_z < l * 1.2
+                                        && along.abs() < l * 1.4
+                                        && across.abs() < wt * 3.0
+                                    {
+                                        let end_fade = (1.0 - (along / l).powi(2)).clamp(0.0, 1.0);
+                                        let groove = (-(across / wt).powi(2)).exp()
+                                            * end_fade
+                                            * s_str.clamp(0.0, 1.0);
+                                        let ridge = (-((across.abs() - wt * 1.4) / (wt * 0.7))
+                                            .powi(2))
+                                        .exp()
+                                            * end_fade
+                                            * s_str.clamp(0.0, 1.0);
+                                        let scar_tint = base_rgb * Vec3::new(1.12, 0.82, 0.80)
+                                            + Vec3::new(0.04, 0.01, 0.01);
+                                        col = col.lerp(
+                                            scar_tint,
+                                            (groove * 0.72 + ridge * 0.35).min(0.85),
+                                        );
+                                        rough = rough.lerp(0.32, groove * 0.55);
+                                        ao *= 1.0 - groove * 0.28;
+                                        pore_band[band_idx] += -groove * 1.1 + ridge * 0.45;
+                                    }
+                                }
+                                SkinDetailLayer::Tattoo {
+                                    center,
+                                    radius_m,
+                                    color,
+                                    opacity,
+                                    seed: t_seed,
+                                } => {
+                                    let rel = p - Vec3::from_array(*center);
+                                    let r = radius_m.max(1e-3);
+                                    let d = rel.length() / r;
+                                    if d < 1.0 {
+                                        let env = (1.0 - d * d).powf(1.5);
+                                        let ang = rel.y.atan2(rel.x);
+                                        let band_p = (d * 6.0
+                                            + (ang * 3.0 + (*t_seed as f32)).sin() * 0.45)
+                                            .sin()
+                                            * 0.5
+                                            + 0.5;
+                                        let ink = ((band_p - 0.45) / 0.25).clamp(0.0, 1.0)
+                                            * env
+                                            * opacity.clamp(0.0, 1.0);
+                                        // Dermal ink mixes beneath epidermis (slight skin-tone attenuation).
+                                        let ink_col =
+                                            Vec3::from_array(*color) * (0.75 + 0.25 * base_rgb);
+                                        col = col.lerp(ink_col, ink * 0.85);
+                                    }
+                                }
+                                SkinDetailLayer::Makeup { .. } => {}
+                            }
+                        }
 
-                        orm_band[out_i] = (ao.clamp(0.0, 1.0) * 255.0).round() as u8;
-                        orm_band[out_i + 1] = (rough.clamp(0.22, 1.0) * 255.0).round() as u8;
-                        orm_band[out_i + 2] = 0;
-                        orm_band[out_i + 3] = 255;
+                        albedo_band[band_idx] = [
+                            col.x.clamp(0.0, 1.0),
+                            col.y.clamp(0.0, 1.0),
+                            col.z.clamp(0.0, 1.0),
+                        ];
+                        ao_band[band_idx] = ao.clamp(0.0, 1.0);
+                        rough_band[band_idx] = rough.clamp(0.22, 1.0);
                     }
                 }
             });
         }
     });
 
-    // Balanced photographic skin micro-normal strength (fine tactile pores, zero orange-peel!).
-    let normal_strength = 0.24_f32;
+    // Resolution-independent photographic skin micro-normal strength:
+    // finite differences over 2 texels scale with `resolution` so 512 px and 2048 px
+    // maps produce matching tangent-space slope!
+    let normal_strength = 0.24_f32 * (size as f32 / 1024.0).clamp(0.5, 2.5);
+    let mut normals = vec![[0.0_f32, 0.0, 1.0]; total];
     for py in 0..h {
-        let ym = if py == 0 { 0 } else { py - 1 };
+        let ym = py.saturating_sub(1);
         let yp = (py + 1).min(h - 1);
         for px in 0..w {
-            let xm = if px == 0 { 0 } else { px - 1 };
+            let xm = px.saturating_sub(1);
             let xp = (px + 1).min(w - 1);
             let dhdx = (pore_height[py * w + xp] - pore_height[py * w + xm]).clamp(-0.35, 0.35)
                 * normal_strength;
             let dhdy = (pore_height[yp * w + px] - pore_height[ym * w + px]).clamp(-0.35, 0.35)
                 * normal_strength;
             let n = Vec3::new(-dhdx, -dhdy, 1.0).normalize();
-            let out_i = (py * w + px) * 4;
-            normal_bytes[out_i] = ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            normal_bytes[out_i + 1] = ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            normal_bytes[out_i + 2] = ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            normal_bytes[out_i + 3] = 255;
+            normals[py * w + px] = n.to_array();
         }
     }
 
-    SkinTextureSet {
-        albedo: RgbaImage {
-            width: size,
-            height: size,
-            is_srgb: true,
-            data: albedo_bytes,
-        },
-        normal: RgbaImage {
-            width: size,
-            height: size,
-            is_srgb: false,
-            data: normal_bytes,
-        },
-        orm: RgbaImage {
-            width: size,
-            height: size,
-            is_srgb: false,
-            data: orm_bytes,
-        },
-    }
+    make_planes(
+        size,
+        normal_strength,
+        base_color,
+        normals,
+        occlusion,
+        roughness,
+        metallic,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

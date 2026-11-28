@@ -1,8 +1,16 @@
-//! Ways drawn by hand between nodes, and the shortest walk along them.
+//! Sparse 3D waypoint graphs with fast A\* shortest paths, $O(1)$ connectivity queries,
+//! and LOS-safe graph rejoin.
 
-use glam::Vec2;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use glam::{Vec2, Vec3};
 
 use crate::{End, Navigator, Walk};
+
+/// Vertical weight used when choosing the nearest graph node across multi-storey spaces, so
+/// a node directly below or above on another floor is strongly penalised.
+const VERTICAL_NEAREST_PENALTY: f32 = 4.0;
 
 /// What is wrong with a graph of ways.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -22,43 +30,101 @@ pub enum WaysError {
     TooMany(usize),
 }
 
-/// A graph of ways between nodes, with the shortest way between every two worked out.
+/// Priority-queue entry for A\*.
+#[derive(Clone, Copy, Debug)]
+struct OpenNode {
+    node: u16,
+    f_score: f32,
+}
+
+impl PartialEq for OpenNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.f_score.to_bits() == other.f_score.to_bits()
+    }
+}
+
+impl Eq for OpenNode {}
+
+impl Ord for OpenNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap by f_score, tie-broken deterministically by node id.
+        other
+            .f_score
+            .total_cmp(&self.f_score)
+            .then_with(|| other.node.cmp(&self.node))
+    }
+}
+
+impl PartialOrd for OpenNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A sparse 3D graph of ways between nodes, queried by A\*.
 ///
-/// Building it is Floyd–Warshall: cubic in the nodes, which is nothing for the forty
-/// of a hamlet and too much for a city's thousands.
+/// Memory and construction are $O(V + E)$ (scaling cleanly to thousands of city or station
+/// nodes), connectivity checks are $O(1)$ via precomputed component IDs, and optional
+/// 2D wall obstacle segments keep off-graph rejoin and corner shortcuts from cutting through
+/// walls.
 #[derive(Clone, Debug)]
 pub struct Ways {
-    nodes: Vec<Vec2>,
-    /// Whether a walker goes straight over each node.
+    /// 3D world position of each node.
+    nodes: Vec<Vec3>,
+    /// Optional storey index per node.
+    storeys: Vec<Option<i32>>,
+    /// Whether a walker goes straight over each node (doorway, gate, stair landing).
     narrow: Vec<bool>,
-    /// `next[a * n + b]`: the node after `a` on the way to `b`, or `u16::MAX` for none.
-    next: Vec<u16>,
+    /// Sparse undirected adjacency list: `(neighbor_node, edge_length)`.
+    adj: Vec<Vec<(u16, f32)>>,
+    /// Connected component id for each node, enabling $O(1)$ `nodes_joined`.
+    component: Vec<u32>,
+    /// Optional 2D wall/obstacle segments `(a, b)` with optional storey filter, used to keep
+    /// off-graph rejoin and corner shortcuts from cutting through walls.
+    obstacles: Vec<(Vec2, Vec2, Option<i32>)>,
 }
 
 impl Ways {
-    /// Works out the shortest ways over `nodes`, world `[x, z]`, joined in pairs by
-    /// `ways`, either way. A walker goes straight over the nodes in `narrows`, and keeps
-    /// to the right at the others; a narrow that names no node is ignored.
+    /// Builds a planar 2D graph over `nodes`, world `[x, z]`, joined in pairs by `ways`,
+    /// either way. A walker goes straight over the nodes in `narrows`, and keeps to the
+    /// right at the others; a narrow that names no node is ignored.
     ///
     /// # Errors
     ///
     /// [`WaysError`] when a way names a node that is not there, or there are more nodes
     /// than a `u16` counts.
     pub fn new(nodes: &[[f32; 2]], ways: &[[u16; 2]], narrows: &[u16]) -> Result<Self, WaysError> {
+        let nodes_3d: Vec<[f32; 3]> = nodes.iter().map(|&[x, z]| [x, 0.0, z]).collect();
+        Self::new_3d(&nodes_3d, &[], ways, narrows)
+    }
+
+    /// Builds a 3D floor-aware graph over `nodes` (`[x, y, z]`), optional per-node `storeys`
+    /// (empty slice means `None` for all nodes), undirected edges `ways`, and `narrows`.
+    ///
+    /// # Errors
+    ///
+    /// [`WaysError`] when a way names a node outside `0..nodes.len()`, or `nodes.len()`
+    /// exceeds `u16::MAX`.
+    pub fn new_3d(
+        nodes: &[[f32; 3]],
+        storeys: &[Option<i32>],
+        ways: &[[u16; 2]],
+        narrows: &[u16],
+    ) -> Result<Self, WaysError> {
         if nodes.len() > usize::from(u16::MAX) {
             return Err(WaysError::TooMany(nodes.len()));
         }
-        let nodes: Vec<Vec2> = nodes.iter().copied().map(Vec2::from).collect();
+        let nodes: Vec<Vec3> = nodes.iter().copied().map(Vec3::from).collect();
         let n = nodes.len();
-        let mut length = vec![f32::INFINITY; n * n];
-        let mut next = vec![u16::MAX; n * n];
-        for node in 0..n {
-            length[node * n + node] = 0.0;
-            next[node * n + node] = index(node);
+        let mut node_storeys = vec![None; n];
+        for (dst, src) in node_storeys.iter_mut().zip(storeys.iter()) {
+            *dst = *src;
         }
+
+        let mut adj: Vec<Vec<(u16, f32)>> = vec![Vec::new(); n];
         for (way, &[a, b]) in ways.iter().enumerate() {
-            let (a, b) = (usize::from(a), usize::from(b));
-            for end in [a, b] {
+            let (ai, bi) = (usize::from(a), usize::from(b));
+            for end in [ai, bi] {
                 if end >= n {
                     return Err(WaysError::Node {
                         way,
@@ -67,138 +133,321 @@ impl Ways {
                     });
                 }
             }
-            let span = nodes[a].distance(nodes[b]);
-            if span < length[a * n + b] {
-                length[a * n + b] = span;
-                length[b * n + a] = span;
-                next[a * n + b] = index(b);
-                next[b * n + a] = index(a);
+            if ai == bi {
+                continue;
             }
+            let span = nodes[ai].distance(nodes[bi]);
+            add_edge(&mut adj[ai], b, span);
+            add_edge(&mut adj[bi], a, span);
         }
-        for via in 0..n {
-            for from in 0..n {
-                let first = length[from * n + via];
-                if !first.is_finite() {
-                    continue;
-                }
-                for to in 0..n {
-                    let through = first + length[via * n + to];
-                    if through < length[from * n + to] {
-                        length[from * n + to] = through;
-                        next[from * n + to] = next[from * n + via];
+
+        // Precompute connected components in O(V + E).
+        let mut component = vec![u32::MAX; n];
+        let mut next_comp = 0_u32;
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if component[start] != u32::MAX {
+                continue;
+            }
+            component[start] = next_comp;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                for &(v, _) in &adj[u] {
+                    let vi = usize::from(v);
+                    if component[vi] == u32::MAX {
+                        component[vi] = next_comp;
+                        stack.push(vi);
                     }
                 }
             }
+            next_comp += 1;
         }
+
         let mut narrow = vec![false; n];
         for &node in narrows {
-            if let Some(narrow) = narrow.get_mut(usize::from(node)) {
-                *narrow = true;
+            if let Some(slot) = narrow.get_mut(usize::from(node)) {
+                *slot = true;
             }
         }
+
         Ok(Self {
             nodes,
+            storeys: node_storeys,
             narrow,
-            next,
+            adj,
+            component,
+            obstacles: Vec::new(),
         })
     }
 
-    /// Whether node `to` can be reached from node `from`.
+    /// Attaches 2D wall/obstacle segments `(a, b, storey)` that off-graph rejoin and corner
+    /// shortcuts must not cross.
     #[must_use]
-    pub fn nodes_joined(&self, from: u16, to: u16) -> bool {
-        self.next
-            .get(usize::from(from) * self.nodes.len() + usize::from(to))
-            .is_some_and(|&next| next != u16::MAX)
+    pub fn with_obstacles(mut self, obstacles: Vec<(Vec2, Vec2, Option<i32>)>) -> Self {
+        self.obstacles = obstacles;
+        self
     }
 
-    /// The node nearest `at`, or `None` when there are no nodes.
+    /// Number of nodes in the graph.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// 3D world positions of all nodes.
+    #[must_use]
+    pub fn nodes_3d(&self) -> &[Vec3] {
+        &self.nodes
+    }
+
+    /// Optional storey index of each node.
+    #[must_use]
+    pub fn storeys(&self) -> &[Option<i32>] {
+        &self.storeys
+    }
+
+    /// Whether node `node` is marked narrow (walked straight through with zero lane offset).
+    #[must_use]
+    pub fn is_narrow(&self, node: u16) -> bool {
+        self.narrow.get(usize::from(node)).copied().unwrap_or(false)
+    }
+
+    /// Whether node `to` can be reached from node `from`, in $O(1)$.
+    #[must_use]
+    pub fn nodes_joined(&self, from: u16, to: u16) -> bool {
+        let Some(&a) = self.component.get(usize::from(from)) else {
+            return false;
+        };
+        let Some(&b) = self.component.get(usize::from(to)) else {
+            return false;
+        };
+        a == b
+    }
+
+    /// Returns `true` when the planar segment `a -> b` does not intersect any wall obstacle
+    /// relevant to `storey`.
+    #[must_use]
+    pub fn has_los(&self, a: Vec2, b: Vec2, storey: Option<i32>) -> bool {
+        if self.obstacles.is_empty() || a.distance_squared(b) < 1e-6 {
+            return true;
+        }
+        for &(w0, w1, wall_storey) in &self.obstacles {
+            if let (Some(s), Some(ws)) = (storey, wall_storey)
+                && s != ws
+            {
+                continue;
+            }
+            if segments_intersect(a, b, w0, w1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The node nearest planar `at`, or `None` when there are no nodes.
     #[must_use]
     pub fn nearest(&self, at: Vec2) -> Option<u16> {
+        self.nearest_3d(Vec3::new(at.x, 0.0, at.y), None)
+    }
+
+    /// The node nearest 3D `at`, preferring matching `storey` and unobstructed LOS when wall
+    /// obstacles are present.
+    #[must_use]
+    pub fn nearest_3d(&self, at: Vec3, storey: Option<i32>) -> Option<u16> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let at_xz = Vec2::new(at.x, at.z);
+        let score = |i: usize| -> f32 {
+            let p = self.nodes[i];
+            let dx = p.x - at.x;
+            let dz = p.z - at.z;
+            let dy = (p.y - at.y) * VERTICAL_NEAREST_PENALTY;
+            let storey_penalty = match (storey, self.storeys[i]) {
+                (Some(a), Some(b)) if a != b => 1.0e4,
+                _ => 0.0,
+            };
+            dx * dx + dz * dz + dy * dy + storey_penalty
+        };
+
+        if !self.obstacles.is_empty() {
+            let visible = (0..self.nodes.len())
+                .filter(|&i| {
+                    let p = self.nodes[i];
+                    let s = storey.or(self.storeys[i]);
+                    self.has_los(at_xz, Vec2::new(p.x, p.z), s)
+                })
+                .min_by(|&a, &b| score(a).total_cmp(&score(b)));
+            if let Some(best) = visible {
+                return Some(index(best));
+            }
+        }
+
         (0..self.nodes.len())
-            .min_by(|&a, &b| {
-                self.nodes[a]
-                    .distance_squared(at)
-                    .total_cmp(&self.nodes[b].distance_squared(at))
-            })
+            .min_by(|&a, &b| score(a).total_cmp(&score(b)))
             .map(index)
     }
 
-    /// The node an end is reached by: its own, or the nearest.
+    /// The node an end is reached by: its own, or the nearest visible node.
     fn node_of(&self, end: End) -> Option<u16> {
         end.node
             .filter(|&node| usize::from(node) < self.nodes.len())
-            .or_else(|| self.nearest(end.at))
+            .or_else(|| self.nearest_3d(end.position(), end.storey))
     }
 
-    /// The walk from a spot at one node to a spot at another, keeping `aside` metres to
-    /// the right.
-    fn walk_between(&self, from: (Vec2, Option<u16>), to: (Vec2, Option<u16>), aside: f32) -> Walk {
-        // Each point of the line, and how far to its right the walker keeps there.
-        let mut line = vec![(from.0, 0.0)];
-        if let (Some(start), Some(end)) = (from.1, to.1)
-            && start != end
-            && self.nodes_joined(start, end)
+    /// Shortest node sequence from `start` to `goal` using A\*.
+    fn shortest_nodes(&self, start: u16, goal: u16) -> Option<Vec<u16>> {
+        if !self.nodes_joined(start, goal) {
+            return None;
+        }
+        if start == goal {
+            return Some(vec![start]);
+        }
+        let n = self.nodes.len();
+        let goal_pos = self.nodes[usize::from(goal)];
+        let mut g_score = vec![f32::INFINITY; n];
+        let mut came_from = vec![u16::MAX; n];
+        let mut closed = vec![false; n];
+        let mut open = BinaryHeap::new();
+
+        let s = usize::from(start);
+        g_score[s] = 0.0;
+        open.push(OpenNode {
+            node: start,
+            f_score: self.nodes[s].distance(goal_pos),
+        });
+
+        while let Some(OpenNode { node: u, .. }) = open.pop() {
+            if u == goal {
+                let mut path = Vec::new();
+                let mut cur = goal;
+                while cur != u16::MAX {
+                    path.push(cur);
+                    if cur == start {
+                        break;
+                    }
+                    cur = came_from[usize::from(cur)];
+                }
+                path.reverse();
+                return Some(path);
+            }
+            let ui = usize::from(u);
+            if closed[ui] {
+                continue;
+            }
+            closed[ui] = true;
+            let base_g = g_score[ui];
+            for &(v, cost) in &self.adj[ui] {
+                let vi = usize::from(v);
+                if closed[vi] {
+                    continue;
+                }
+                let tentative = base_g + cost;
+                if tentative < g_score[vi] {
+                    came_from[vi] = u;
+                    g_score[vi] = tentative;
+                    let h = self.nodes[vi].distance(goal_pos);
+                    open.push(OpenNode {
+                        node: v,
+                        f_score: tentative + h,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// The walk from `from` to `to`, keeping `aside` metres to the right where ways are wide.
+    fn walk_between(&self, from: End, to: End, aside: f32) -> Walk {
+        let from_node = self.node_of(from);
+        let to_node = self.node_of(to);
+        let from_pos = from.position();
+        let to_pos = to.position();
+        let storey_from = from
+            .storey
+            .or_else(|| from_node.and_then(|n| self.storeys[usize::from(n)]));
+        let storey_to = to
+            .storey
+            .or_else(|| to_node.and_then(|n| self.storeys[usize::from(n)]));
+
+        // Each point of the line: `(3D pos, keep_right_metres)`.
+        let mut line: Vec<(Vec3, f32)> = vec![(from_pos, 0.0)];
+        if let (Some(start), Some(goal)) = (from_node, to_node)
+            && start != goal
+            && let Some(path) = self.shortest_nodes(start, goal)
         {
-            let n = self.nodes.len();
-            let mut node = start;
-            loop {
+            for node in path {
                 let keep = if self.narrow[usize::from(node)] {
                     0.0
                 } else {
                     aside
                 };
                 line.push((self.nodes[usize::from(node)], keep));
-                if node == end {
-                    break;
-                }
-                node = self.next[usize::from(node) * n + usize::from(end)];
             }
         }
-        line.push((to.0, 0.0));
-        // A spot can lie past its node on the way: the walk would go to the node and
-        // double back. It joins the way where the way comes nearest the spot instead, past
-        // the node, and is on the way from there: a straight line from the spot to the
-        // next node can cross what the way goes round, a well, a bench, a wall. A narrow
-        // node is never passed by: it is a gate or a door, and has to be gone through.
-        while line.len() > 2 && line[1].1 > 0.0 && doubles_back(line[0].0, line[1].0, line[2].0) {
-            match joins(line[0].0, line[1].0, line[2].0) {
-                Some(join) => line[1].0 = join,
-                None => {
+        line.push((to_pos, 0.0));
+
+        // Trim doubling-back at the start (respecting narrows and LOS obstacles).
+        while line.len() > 2
+            && line[1].1 > 0.0
+            && doubles_back(xz(line[0].0), xz(line[1].0), xz(line[2].0))
+        {
+            match joins_3d(line[0].0, line[1].0, line[2].0) {
+                Some(join) if self.has_los(xz(line[0].0), xz(join), storey_from) => {
+                    line[1].0 = join;
+                }
+                None if self.has_los(xz(line[0].0), xz(line[2].0), storey_from) => {
                     line.remove(1);
                 }
+                _ => break,
             }
         }
+        // Trim doubling-back at the end (respecting narrows and LOS obstacles).
         while line.len() > 2 && line[line.len() - 2].1 > 0.0 && {
             let last = line.len() - 1;
-            doubles_back(line[last].0, line[last - 1].0, line[last - 2].0)
+            doubles_back(xz(line[last].0), xz(line[last - 1].0), xz(line[last - 2].0))
         } {
             let last = line.len() - 1;
-            match joins(line[last].0, line[last - 1].0, line[last - 2].0) {
-                Some(join) => line[last - 1].0 = join,
-                None => {
+            match joins_3d(line[last].0, line[last - 1].0, line[last - 2].0) {
+                Some(join) if self.has_los(xz(line[last].0), xz(join), storey_to) => {
+                    line[last - 1].0 = join;
+                }
+                None if self.has_los(xz(line[last].0), xz(line[last - 2].0), storey_to) => {
                     line.remove(last - 1);
                 }
+                _ => break,
             }
         }
-        Walk::along(&keep_right(&line))
+        Walk::along_3d(&keep_right_3d(&line))
     }
 }
 
 impl Navigator for Ways {
     fn walk(&self, from: End, to: End, lane: f32) -> Walk {
-        self.walk_between(
-            (from.at, self.node_of(from)),
-            (to.at, self.node_of(to)),
-            lane,
-        )
+        self.walk_between(from, to, lane)
     }
 
     fn joined(&self, from: End, to: End) -> bool {
         match (self.node_of(from), self.node_of(to)) {
-            (Some(from), Some(to)) => self.nodes_joined(from, to),
+            (Some(a), Some(b)) => self.nodes_joined(a, b),
             _ => false,
         }
     }
+}
+
+fn add_edge(list: &mut Vec<(u16, f32)>, to: u16, cost: f32) {
+    if let Some((_, existing)) = list.iter_mut().find(|(n, _)| *n == to) {
+        if cost < *existing {
+            *existing = cost;
+        }
+    } else {
+        list.push((to, cost));
+    }
+}
+
+#[inline]
+const fn xz(v: Vec3) -> Vec2 {
+    Vec2::new(v.x, v.z)
 }
 
 #[allow(
@@ -209,17 +458,16 @@ const fn index(node: usize) -> u16 {
     node as u16
 }
 
-/// Where a walk from `spot` joins the way from `node` to `next`: the point of it nearest
-/// the spot, or `None` when that is `next` itself or past it, and the way is joined
-/// further on.
-fn joins(spot: Vec2, node: Vec2, next: Vec2) -> Option<Vec2> {
-    let along = next - node;
+/// Where a walk from `spot` joins the way from `node` to `next`: the 3D point on the
+/// segment nearest `spot` in XZ, or `None` when that is at or past `next`.
+fn joins_3d(spot: Vec3, node: Vec3, next: Vec3) -> Option<Vec3> {
+    let along = xz(next) - xz(node);
     let length = along.length_squared();
     if length < 1e-6 {
         return None;
     }
-    let share = (spot - node).dot(along) / length;
-    (share < 0.95).then(|| node + along * share.max(0.0))
+    let share = (xz(spot) - xz(node)).dot(along) / length;
+    (share < 0.95).then(|| node.lerp(next, share.clamp(0.0, 1.0)))
 }
 
 /// Whether going from `a` to `c` by way of `b` turns back on itself at `b`.
@@ -227,11 +475,26 @@ fn doubles_back(a: Vec2, b: Vec2, c: Vec2) -> bool {
     (b - a).normalize_or_zero().dot((c - b).normalize_or_zero()) < -0.2
 }
 
-/// `line` with each point moved to the right of the way it is walked by the metres
-/// that go with it. The ends are where a person stands, and stay.
-fn keep_right(line: &[(Vec2, f32)]) -> Vec<Vec2> {
-    let right = |a: Vec2, b: Vec2| {
-        let along = (b - a).normalize_or_zero();
+/// Proper 2D segment intersection test (strict interior crossing, ignoring tiny endpoint
+/// touches so doorway approach segments adjacent to wall endpoints remain clear).
+fn segments_intersect(p0: Vec2, p1: Vec2, q0: Vec2, q1: Vec2) -> bool {
+    let dir_p = p1 - p0;
+    let dir_q = q1 - q0;
+    let denom = dir_p.perp_dot(dir_q);
+    if denom.abs() < 1e-7 {
+        return false;
+    }
+    let delta = q0 - p0;
+    let frac_p = delta.perp_dot(dir_q) / denom;
+    let frac_q = delta.perp_dot(dir_p) / denom;
+    frac_p > 1e-4 && frac_p < 1.0 - 1e-4 && frac_q > 1e-4 && frac_q < 1.0 - 1e-4
+}
+
+/// `line` with each point moved laterally to the right of the way in XZ by the metres that
+/// go with it while preserving 3D heights. The ends stay exact.
+fn keep_right_3d(line: &[(Vec3, f32)]) -> Vec<Vec3> {
+    let right = |a: Vec3, b: Vec3| {
+        let along = (xz(b) - xz(a)).normalize_or_zero();
         // The right of a heading `(x, z)` seen from above is `(-z, x)`.
         Vec2::new(-along.y, along.x)
     };
@@ -243,20 +506,17 @@ fn keep_right(line: &[(Vec2, f32)]) -> Vec<Vec2> {
         }
         let before = right(line[at - 1].0, point);
         let after = right(point, line[at + 1].0);
-        // Next to an end the walker keeps right of the way alone, not of the step off it
-        // to a spot.
         let side = if at == 1 && at + 2 < line.len() {
             after
         } else if at + 2 == line.len() && at > 1 {
             before
         } else {
-            // The mitre: the point both lanes pass through. Round a hairpin it runs
-            // away, so it is held to twice the lane.
             let sum = before + after;
             let reach = (1.0 + before.dot(after)).max(0.5);
             sum / reach
         };
-        out.push(point + side * keep);
+        let off = side * keep;
+        out.push(Vec3::new(point.x + off.x, point.y, point.z + off.y));
     }
     out.dedup_by(|a, b| a.distance(*b) < 1e-3);
     out
@@ -287,7 +547,6 @@ mod tests {
             End::by(Vec2::new(0.0, 10.0), 3),
             0.0,
         );
-        // Three sides of the square: there is no way straight across.
         assert!((walk.length() - 30.0).abs() < 1e-3, "{}", walk.length());
         assert!(!ways.nodes_joined(0, 4), "the fifth node is on no way");
     }
@@ -300,7 +559,6 @@ mod tests {
         let walk = ways.walk(End::by(from, 0), End::by(to, 2), 1.0);
         assert_eq!(walk.at(0.0), from);
         assert_eq!(walk.at(walk.length()), to);
-        // Heading east along the first way, the right is `+Z`.
         let midway = walk.at(6.0);
         assert!((midway.y - 1.0).abs() < 0.05, "{midway}");
         assert!(walk.heading(6.0).x > 0.99);
@@ -323,9 +581,6 @@ mod tests {
     )]
     fn a_spot_past_its_node_joins_the_way_where_it_is_nearest_and_cuts_no_corner() {
         let ways = square(&[]);
-        // The spot is behind node 2 on the way up from node 1: the walk goes up the way
-        // to the height of the spot and steps across, and does not go to node 2 and back
-        // nor cut from node 1 straight to the spot over what stands in the corner.
         let walk = ways.walk(
             End::by(Vec2::new(0.0, 0.0), 0),
             End::by(Vec2::new(8.0, 6.0), 2),
@@ -364,5 +619,58 @@ mod tests {
                 len: 5
             })
         );
+    }
+
+    #[test]
+    fn large_sparse_grid_builds_and_routes_with_a_star_instantly() {
+        // 40x40 = 1,600 nodes (Floyd-Warshall would take 4 billion inner steps).
+        let side = 40_usize;
+        let mut nodes = Vec::with_capacity(side * side);
+        let mut edges = Vec::new();
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        for z in 0..side {
+            for x in 0..side {
+                let id = (z * side + x) as u16;
+                nodes.push([x as f32 * 2.0, z as f32 * 2.0]);
+                if x + 1 < side {
+                    edges.push([id, id + 1]);
+                }
+                if z + 1 < side {
+                    edges.push([id, id + side as u16]);
+                }
+            }
+        }
+        let ways = Ways::new(&nodes, &edges, &[]).expect("grid");
+        let last = u16::try_from(side * side - 1).expect("fits");
+        assert!(ways.nodes_joined(0, last));
+        let walk = ways.walk(
+            End::by(Vec2::ZERO, 0),
+            End::by(Vec2::splat(78.0), last),
+            0.0,
+        );
+        assert!((walk.length() - 156.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn los_obstacles_prevent_rejoin_through_walls() {
+        // Wall at x=0.8; query at x=0.75 is geometrically closer to node 1 (x=1.0, dist 0.25)
+        // behind the wall than node 0 (x=-1.0, dist 1.75) on the visible side.
+        let ways = Ways::new(&[[-1.0, 0.0], [1.0, 0.0]], &[[0, 1]], &[])
+            .expect("ways")
+            .with_obstacles(vec![(Vec2::new(0.8, -5.0), Vec2::new(0.8, 5.0), None)]);
+        assert_eq!(ways.nearest(Vec2::new(0.75, 0.0)), Some(0));
+    }
+
+    #[test]
+    fn multi_storey_nearest_respects_floor() {
+        let ways = Ways::new_3d(
+            &[[0.0, 0.0, 0.0], [0.0, 3.2, 0.0]],
+            &[Some(0), Some(1)],
+            &[[0, 1]],
+            &[],
+        )
+        .expect("3d");
+        assert_eq!(ways.nearest_3d(Vec3::new(0.5, 3.2, 0.0), Some(1)), Some(1));
+        assert_eq!(ways.nearest_3d(Vec3::new(0.5, 0.0, 0.0), Some(0)), Some(0));
     }
 }

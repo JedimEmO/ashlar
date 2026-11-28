@@ -1,4 +1,4 @@
-//! Clips: poses at even intervals, for one skeleton.
+//! Clips: poses at even intervals, for one skeleton, with zero-allocation sampling.
 
 use glam::Vec3;
 
@@ -22,6 +22,8 @@ pub struct Clip {
     pub looped: bool,
     frames: Vec<Pose>,
     travel: Vec<f32>,
+    /// Optional ground-truth `[left, right]` foot contact flags per frame.
+    contacts: Option<Vec<[bool; 2]>>,
 }
 
 impl Clip {
@@ -51,6 +53,7 @@ impl Clip {
             looped,
             frames,
             travel: Vec::new(),
+            contacts: None,
         })
     }
 
@@ -62,11 +65,24 @@ impl Clip {
         self
     }
 
+    /// Attaches model-reported `[left, right]` foot contact flags per frame.
+    #[must_use]
+    pub fn with_contacts(mut self, contacts: Vec<[bool; 2]>) -> Self {
+        if contacts.len() == self.frames.len() {
+            self.contacts = Some(contacts);
+        }
+        self
+    }
+
+    /// Optional ground-truth `[left, right]` foot contact flags per frame.
+    #[must_use]
+    pub fn contacts(&self) -> Option<&[[bool; 2]]> {
+        self.contacts.as_deref()
+    }
+
     /// For a clip played once that travels, how far along the ground its body has gone at
-    /// each pose, metres from the first, straight ahead: its path, taken out of its poses
-    /// so the body can be moved along it and the feet agree with the ground however fast
-    /// it goes. Empty for a clip that stays where it is, or that travels at a steady
-    /// [`speed`](Clip::speed).
+    /// each pose, metres from the first, straight ahead. Empty for a clip that stays where
+    /// it is, or that travels at a steady [`speed`](Clip::speed).
     #[must_use]
     pub fn travel(&self) -> &[f32] {
         &self.travel
@@ -83,6 +99,12 @@ impl Clip {
     #[must_use]
     pub fn frames(&self) -> &[Pose] {
         &self.frames
+    }
+
+    /// Number of bones per frame.
+    #[must_use]
+    pub fn bone_count(&self) -> usize {
+        self.frames.first().map_or(0, |f| f.rotations.len())
     }
 
     /// Seconds into the clip at which a hand comes nearest the ground: where a clip of
@@ -105,8 +127,7 @@ impl Clip {
     }
 
     /// How far each hand is from the chest over the clip, left then right, each pose
-    /// weighted by how fast the hands move there against the chest: where the clip works,
-    /// not where it rests between strokes.
+    /// weighted by how fast the hands move there against the chest.
     #[must_use]
     pub fn reaches(&self, rig: &Rig) -> [f32; 2] {
         let chest = rig.spine.last().copied().unwrap_or(rig.pelvis);
@@ -135,7 +156,6 @@ impl Clip {
             weights += moved;
         }
         if weights <= f32::EPSILON {
-            // A clip that never moves its hands: each pose alike.
             let all = count.max(1) as f32;
             return [0, 1]
                 .map(|side| hands.iter().map(|hand| hand[side].length()).sum::<f32>() / all);
@@ -143,9 +163,7 @@ impl Clip {
         sums.map(|sum| sum / weights)
     }
 
-    /// The hand further from the chest where the clip works, as [`Clip::reaches`] says:
-    /// past it lies the head of a tool held in both, the far end of a rake on the ground or
-    /// of an axe swung. One clip has one, so the tool does not turn end for end mid-stroke.
+    /// The hand further from the chest where the clip works.
     #[must_use]
     pub fn far_hand(&self, rig: &Rig) -> Side {
         let [left, right] = self.reaches(rig);
@@ -159,9 +177,20 @@ impl Clip {
     /// The pose at `time` seconds. A looping clip wraps round; a one-shot holds its ends.
     #[must_use]
     pub fn sample(&self, time: f32) -> Pose {
+        let mut out = Pose {
+            rotations: Vec::with_capacity(self.bone_count()),
+            pelvis_offset: Vec3::ZERO,
+        };
+        self.sample_into(time, &mut out);
+        out
+    }
+
+    /// Samples the pose at `time` seconds into `out` without allocating when `out` has capacity.
+    pub fn sample_into(&self, time: f32, out: &mut Pose) {
         let count = self.frames.len();
         if count == 1 {
-            return self.frames[0].clone();
+            out.copy_from(&self.frames[0]);
+            return;
         }
         let at = if self.looped {
             (time * FRAMES_PER_SECOND).rem_euclid(count as f32)
@@ -174,7 +203,7 @@ impl Clip {
         } else {
             (first + 1).min(count - 1)
         };
-        self.frames[first].blend(&self.frames[next], at.fract())
+        self.frames[first].blend_into(&self.frames[next], at.fract(), out);
     }
 }
 

@@ -83,7 +83,13 @@ pub fn add_folds(
 
     let weld = Weld::new(&mesh.positions, &mesh.indices);
     let normals = weld.normals(&mesh.positions, &mesh.indices);
-    let covered = cover_mask(&mesh.positions, &normals, &cover_points, frame.scale);
+    let covered = cover_mask(
+        &mesh.positions,
+        &normals,
+        &weld.group,
+        &cover_points,
+        frame.scale,
+    );
     let covered = weld.smooth(&covered, 3);
     let edge = weld.edge_fade(&mesh.indices, EDGE_FADE_RINGS);
     let limbs = LimbWeights::new(skeleton);
@@ -296,7 +302,8 @@ impl Weld {
 /// One where another layer lies on the cloth, zero elsewhere.
 fn cover_mask(
     positions: &[Vec3],
-    normals_by_vertex: &[Vec3],
+    normals_by_group: &[Vec3],
+    vertex_groups: &[usize],
     cover: &[Vec3],
     scale: f32,
 ) -> Vec<f32> {
@@ -310,7 +317,8 @@ fn cover_mask(
         .iter()
         .enumerate()
         .map(|(vertex, &position)| {
-            let normal = normals_by_vertex.get(vertex).copied().unwrap_or(Vec3::ZERO);
+            let group = vertex_groups.get(vertex).copied().unwrap_or(vertex);
+            let normal = normals_by_group.get(group).copied().unwrap_or(Vec3::ZERO);
             let [cx, cy, cz] = cell(position);
             for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -619,12 +627,15 @@ mod tests {
     fn skeleton() -> FittedSkeleton {
         let bone = |name: &str, at: Vec3| FittedBone {
             name: name.into(),
+            role: ashlar_people::infer_bone_role(name),
             parent: None,
             world_position: at,
             world_tail: at,
+            world_rotation: Quat::IDENTITY,
             local_translation: at,
             local_rotation: Quat::IDENTITY,
             inverse_bind_matrix: Mat4::from_translation(-at),
+            twist: None,
         };
         let mut bones = vec![
             bone("spine_01", Vec3::new(0.0, 1.0, 0.0)),

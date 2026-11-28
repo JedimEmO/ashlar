@@ -1,116 +1,287 @@
-//! The village as a routine sees it: places, the ways between them, and who lives there.
+//! The world as a data-driven routine sees it: open-schema activities, places, ways,
+//! and residents.
+
+use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// What a person can be doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum Activity {
-    /// Asleep, indoors.
-    Sleep,
-    /// At a meal, indoors.
-    Eat,
-    /// About the house, indoors.
-    Housework,
-    /// Out of the village altogether.
-    Away,
-    /// On the way from one place to the next.
-    Walk,
-    /// Standing with nothing in hand.
-    Idle,
-    /// In talk with whoever else is at the place.
-    Chat,
-    /// Looking about.
-    Watch,
-    /// Taking a rest on their feet.
-    Rest,
-    /// Drawing water.
-    DrawWater,
-    /// Working the ground with a hoe.
-    Hoe,
-    /// Down among the plants, weeding or picking.
-    Weed,
-    /// Sweeping.
-    Sweep,
-    /// Splitting wood.
-    Chop,
-    /// Keeping a stall.
-    Sell,
-    /// Looking over what a stall has.
-    Browse,
-    /// Standing a post.
-    Guard,
-    /// Sitting.
-    Sit,
-    /// Stretching the back out.
-    Stretch,
-    /// Hammering at a bench or a fence.
-    Hammer,
-    /// Seeing to a lamp: lighting it at dusk, putting it out at dawn.
-    TendLamp,
-    /// At a console or at the controls of a machine, standing.
-    Operate,
-    /// Working a panel or a fitting at chest height.
-    Adjust,
-    /// Down at a machine or a panel in the floor, putting it right.
-    Mend,
-    /// Looking a machine over, up and down, with something in hand to read it.
-    Inspect,
-    /// Reading something held in the hands.
-    Read,
-    /// Seeing to plants grown on racks or benches.
-    Tend,
-    /// Cooking at a counter or a stove.
-    Cook,
-    /// At a meal where others can see, at a table with whoever else is there.
-    Dine,
+/// An open-schema activity identifier (e.g. `"sleep"`, `"walk"`, `"hoe"`, `"operate"`).
+///
+/// Replaces hardcoded genre enums so medieval villages, sci-fi stations, modern cities,
+/// and fantasy settlements all define their own activity semantics, phrases, and clip
+/// tables purely in data via [`ActivityTable`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ActivityId(pub String);
+
+impl ActivityId {
+    /// Core primitive: sleeping indoors (unseen).
+    pub const SLEEP: &'static str = "sleep";
+    /// Core primitive: away outside the playable area (unseen).
+    pub const AWAY: &'static str = "away";
+    /// Core primitive: travelling along a path.
+    pub const WALK: &'static str = "walk";
+    /// Core primitive: standing with nothing specific in hand.
+    pub const IDLE: &'static str = "idle";
+    /// Core primitive: default unseen indoor activity when waiting or sent home.
+    pub const INDOORS: &'static str = "indoors";
+
+    /// Creates an [`ActivityId`] from any string-like value.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Borrowed string identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this id equals `name`.
+    #[must_use]
+    pub fn is(&self, name: &str) -> bool {
+        self.0 == name
+    }
+
+    /// Built-in [`Self::SLEEP`] id.
+    #[must_use]
+    pub fn sleep() -> Self {
+        Self(Self::SLEEP.to_owned())
+    }
+
+    /// Built-in [`Self::AWAY`] id.
+    #[must_use]
+    pub fn away() -> Self {
+        Self(Self::AWAY.to_owned())
+    }
+
+    /// Built-in [`Self::WALK`] id.
+    #[must_use]
+    pub fn walk() -> Self {
+        Self(Self::WALK.to_owned())
+    }
+
+    /// Built-in [`Self::IDLE`] id.
+    #[must_use]
+    pub fn idle() -> Self {
+        Self(Self::IDLE.to_owned())
+    }
+
+    /// Built-in [`Self::INDOORS`] id.
+    #[must_use]
+    pub fn indoors() -> Self {
+        Self(Self::INDOORS.to_owned())
+    }
 }
 
-impl Activity {
-    /// Whether a person doing this is out of sight: indoors, or gone.
+impl From<&str> for ActivityId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl From<String> for ActivityId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl PartialEq<str> for ActivityId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for ActivityId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl fmt::Display for ActivityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A one-shot clip played to enter or leave a stay (e.g. sitting down, picking up a tool).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayedClip {
+    /// Clip name in the person's motion bank.
+    pub clip: String,
+    /// Play backwards (from last frame to first) when `true`.
+    #[serde(default)]
+    pub backwards: bool,
+}
+
+impl PlayedClip {
+    /// Plays `clip` forwards.
     #[must_use]
-    pub const fn unseen(self) -> bool {
-        matches!(self, Self::Sleep | Self::Eat | Self::Housework | Self::Away)
+    pub fn forwards(clip: impl Into<String>) -> Self {
+        Self {
+            clip: clip.into(),
+            backwards: false,
+        }
     }
 
-    /// Whether people doing this at one place do it together, taking turns to speak.
+    /// Plays `clip` backwards.
     #[must_use]
-    pub const fn together(self) -> bool {
-        matches!(self, Self::Chat | Self::Sell | Self::Browse | Self::Dine)
+    pub fn backwards(clip: impl Into<String>) -> Self {
+        Self {
+            clip: clip.into(),
+            backwards: true,
+        }
+    }
+}
+
+/// Data-driven semantics and presentation defaults for one activity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityDef {
+    /// Whether a person doing this is out of sight (indoors or away).
+    #[serde(default)]
+    pub unseen: bool,
+    /// Whether people doing this at one place converse and take turns speaking.
+    #[serde(default)]
+    pub together: bool,
+    /// Human-readable phrase for diaries and HUDs (e.g. `"drawing water"`, `"at the controls"`).
+    #[serde(default)]
+    pub phrase: String,
+    /// Preferred animation clips when alone, best match first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<String>,
+    /// Preferred clips when speaking in company (falls back to `["talk"]` or `clips`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speak_clips: Vec<String>,
+    /// Preferred clips when listening in company (falls back to `["listen"]` or `clips`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen_clips: Vec<String>,
+    /// Optional one-shot clip opening a stay at this activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub begin_clip: Option<PlayedClip>,
+    /// Optional one-shot clip closing a stay at this activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_clip: Option<PlayedClip>,
+}
+
+impl ActivityDef {
+    /// Creates an [`ActivityDef`] with a display phrase.
+    #[must_use]
+    pub fn new(phrase: impl Into<String>) -> Self {
+        Self {
+            phrase: phrase.into(),
+            ..Self::default()
+        }
     }
 
-    /// The activity in words, to follow a name: "is drawing water".
+    /// Marks this activity as unseen (indoors or away).
     #[must_use]
-    pub const fn phrase(self) -> &'static str {
-        match self {
-            Self::Sleep => "asleep",
-            Self::Eat | Self::Dine => "at a meal",
-            Self::Housework => "about the house",
-            Self::Away => "away",
-            Self::Walk => "walking",
-            Self::Idle => "standing about",
-            Self::Chat => "talking",
-            Self::Watch => "looking about",
-            Self::Rest => "taking a rest",
-            Self::DrawWater => "drawing water",
-            Self::Hoe => "hoeing",
-            Self::Weed => "weeding",
-            Self::Sweep => "sweeping",
-            Self::Chop => "splitting wood",
-            Self::Sell => "keeping the stall",
-            Self::Browse => "looking over the stall",
-            Self::Guard => "on watch",
-            Self::Sit => "sitting",
-            Self::Stretch => "stretching",
-            Self::Hammer => "hammering",
-            Self::TendLamp => "seeing to the lamp",
-            Self::Operate => "at the controls",
-            Self::Adjust => "working a panel",
-            Self::Mend => "mending",
-            Self::Inspect => "looking things over",
-            Self::Read => "reading",
-            Self::Tend => "tending the plants",
-            Self::Cook => "cooking",
+    pub const fn unseen(mut self) -> Self {
+        self.unseen = true;
+        self
+    }
+
+    /// Marks this activity as social (residents at the same place converse).
+    #[must_use]
+    pub const fn together(mut self) -> Self {
+        self.together = true;
+        self
+    }
+
+    /// Sets the fallback-ordered clip list when alone.
+    #[must_use]
+    pub fn clips(mut self, clips: &[&str]) -> Self {
+        self.clips = clips.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Sets speaking and listening clips for social activities.
+    #[must_use]
+    pub fn voice_clips(mut self, speak: &[&str], listen: &[&str]) -> Self {
+        self.speak_clips = speak.iter().map(|s| (*s).to_owned()).collect();
+        self.listen_clips = listen.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Sets opening and closing bracket clips.
+    #[must_use]
+    pub fn bracket(mut self, begin: Option<PlayedClip>, end: Option<PlayedClip>) -> Self {
+        self.begin_clip = begin;
+        self.end_clip = end;
+        self
+    }
+}
+
+/// Table defining every custom activity used in a [`Village`].
+///
+/// Built-in core primitives (`"sleep"`, `"away"`, `"walk"`, `"idle"`, `"indoors"`) always
+/// have sensible fallback semantics even if omitted from the table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ActivityTable(pub BTreeMap<ActivityId, ActivityDef>);
+
+impl ActivityTable {
+    /// Starts a table pre-seeded with the five engine core primitives.
+    #[must_use]
+    pub fn core() -> Self {
+        let mut table = Self::default();
+        table.define(ActivityId::SLEEP, ActivityDef::new("asleep").unseen());
+        table.define(ActivityId::AWAY, ActivityDef::new("away").unseen());
+        table.define(ActivityId::INDOORS, ActivityDef::new("indoors").unseen());
+        table.define(ActivityId::WALK, ActivityDef::new("walking"));
+        table.define(
+            ActivityId::IDLE,
+            ActivityDef::new("standing about").clips(&["idle"]),
+        );
+        table
+    }
+
+    /// Inserts or replaces an activity definition.
+    pub fn define(&mut self, id: impl Into<ActivityId>, def: ActivityDef) -> &mut Self {
+        self.0.insert(id.into(), def);
+        self
+    }
+
+    /// Looks up the definition for `id`.
+    #[must_use]
+    pub fn get(&self, id: &ActivityId) -> Option<&ActivityDef> {
+        self.0.get(id)
+    }
+
+    /// Whether `id` is unseen (indoors or away).
+    #[must_use]
+    pub fn is_unseen(&self, id: &ActivityId) -> bool {
+        if let Some(def) = self.0.get(id) {
+            return def.unseen;
+        }
+        matches!(
+            id.as_str(),
+            ActivityId::SLEEP | ActivityId::AWAY | ActivityId::INDOORS
+        )
+    }
+
+    /// Whether residents doing `id` at the same place converse together.
+    #[must_use]
+    pub fn is_together(&self, id: &ActivityId) -> bool {
+        self.0.get(id).is_some_and(|def| def.together)
+    }
+
+    /// Human-readable phrase for `id`, falling back to core defaults or the id string itself.
+    #[must_use]
+    pub fn phrase<'a>(&'a self, id: &'a ActivityId) -> &'a str {
+        if let Some(def) = self.0.get(id)
+            && !def.phrase.is_empty()
+        {
+            return &def.phrase;
+        }
+        match id.as_str() {
+            ActivityId::SLEEP => "asleep",
+            ActivityId::AWAY => "away",
+            ActivityId::INDOORS => "indoors",
+            ActivityId::WALK => "walking",
+            ActivityId::IDLE => "standing about",
+            other => other,
         }
     }
 }
@@ -120,10 +291,16 @@ impl Activity {
 pub struct Spot {
     /// World `[x, z]`.
     pub at: [f32; 2],
+    /// Optional explicit world height `y` (metres) for multi-storey spots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    /// Optional building storey index for multi-storey disambiguation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storey: Option<i32>,
     /// Which way a person there faces, as `[x, z]`.
     pub facing: [f32; 2],
     /// What can be done at it. Never empty.
-    pub doing: Vec<Activity>,
+    pub doing: Vec<ActivityId>,
     /// The node it is come to and left by, where that is not the place's: the far side
     /// of a stall, say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,11 +310,13 @@ pub struct Spot {
 impl Spot {
     /// A spot at `at`, facing by `facing`, where `doing` can be done.
     #[must_use]
-    pub fn new(at: [f32; 2], facing: [f32; 2], doing: &[Activity]) -> Self {
+    pub fn new<A: Into<ActivityId> + Clone>(at: [f32; 2], facing: [f32; 2], doing: &[A]) -> Self {
         Self {
             at,
+            y: None,
+            storey: None,
             facing,
-            doing: doing.to_vec(),
+            doing: doing.iter().cloned().map(Into::into).collect(),
             node: None,
         }
     }
@@ -148,12 +327,32 @@ impl Spot {
         self.node = Some(node);
         self
     }
+
+    /// Attaches an explicit 3D height `y` (metres).
+    #[must_use]
+    pub const fn at_height(mut self, y: f32) -> Self {
+        self.y = Some(y);
+        self
+    }
+
+    /// Attaches a storey index for multi-floor buildings.
+    #[must_use]
+    pub const fn on_storey(mut self, storey: i32) -> Self {
+        self.storey = Some(storey);
+        self
+    }
+
+    /// Whether this spot allows `doing`.
+    #[must_use]
+    pub fn allows(&self, doing: &ActivityId) -> bool {
+        self.doing.contains(doing)
+    }
 }
 
 /// Somewhere a person goes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Place {
-    /// What it is called: "the well". Read after "at" and "to".
+    /// What it is called: `"the well"`. Read after "at" and "to".
     pub name: String,
     /// The node of the ways a person leaves it by and comes to it by.
     pub node: u16,
@@ -164,32 +363,41 @@ pub struct Place {
     pub tools: Vec<Tool>,
 }
 
-/// A tool that lies at a place until somebody takes it up for their work.
+/// A tool or prop that lies at a place until somebody takes it up for their work.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
     /// The work it is for.
-    pub doing: Activity,
+    pub doing: ActivityId,
     /// What the game knows the tool by.
     pub thing: String,
-    /// The spot it lies at, if it is one: only somebody at the work there takes it up. A
-    /// tool lies where the hands of the one who takes it come down, and that is in front
-    /// of one spot. Nothing for whoever does the work anywhere at the place.
+    /// The spot it lies at, if it is one: only somebody at the work there takes it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spot: Option<u16>,
-    /// Where on the tool the right hand holds it, in the tool's own frame: its handle
-    /// along `x` with the head at `-x`, lying flat.
+    /// Where on the tool the primary hand holds it, in the tool's own frame.
     #[serde(default)]
     pub grip: [f32; 3],
-    /// Whether the left hand holds it too, further down the handle.
+    /// Whether the secondary hand holds it too, further down the handle.
     #[serde(default)]
     pub both_hands: bool,
+    /// Optional socket override (e.g. `"hand_grip_l"`, `"hip_l"`, `"back"`) for non-standard
+    /// props carried outside the default right/two-hand grip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 impl Place {
     /// Whether any spot of the place takes `doing`.
     #[must_use]
-    pub fn offers(&self, doing: Activity) -> bool {
-        self.spots.iter().any(|spot| spot.doing.contains(&doing))
+    pub fn offers(&self, doing: &ActivityId) -> bool {
+        self.spots.iter().any(|spot| spot.allows(doing))
+    }
+
+    /// Whether any spot of the place takes activity name `name`.
+    #[must_use]
+    pub fn offers_name(&self, name: &str) -> bool {
+        self.spots
+            .iter()
+            .any(|spot| spot.doing.iter().any(|a| a.is(name)))
     }
 }
 
@@ -203,7 +411,7 @@ pub enum Where {
     /// At any place that offers the activity.
     Anywhere,
     /// At every one of the person's places of work that offers it, one after another,
-    /// the nearest next: a round.
+    /// the shortest tour: a round.
     Round,
 }
 
@@ -211,7 +419,7 @@ pub enum Where {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     /// What.
-    pub doing: Activity,
+    pub doing: ActivityId,
     /// Where.
     pub at: Where,
     /// The hour of the day from which it can be started.
@@ -233,9 +441,14 @@ pub struct Task {
 impl Task {
     /// A task open between two hours, done for between two lengths of minutes.
     #[must_use]
-    pub const fn new(doing: Activity, at: Where, hours: [f32; 2], minutes: [f32; 2]) -> Self {
+    pub fn new(
+        doing: impl Into<ActivityId>,
+        at: Where,
+        hours: [f32; 2],
+        minutes: [f32; 2],
+    ) -> Self {
         Self {
-            doing,
+            doing: doing.into(),
             at,
             from: hours[0],
             until: hours[1],
@@ -303,7 +516,7 @@ impl Routine {
 pub struct Resident {
     /// What the game knows them by.
     pub name: String,
-    /// What they are, in a word: "farmer".
+    /// What they are, in a word: `"farmer"`, `"engineer"`.
     pub calling: String,
     /// The place they sleep at. Its first spot is where they go in and come out.
     pub home: u16,
@@ -311,8 +524,7 @@ pub struct Resident {
     pub work: Vec<u16>,
     /// How fast they walk, metres a second.
     pub pace: f32,
-    /// How fast they go when they hurry, metres a second: home, out of the rain. One with
-    /// none, or none faster than their walk, walks.
+    /// How fast they go when they hurry, metres a second: home, out of the rain.
     #[serde(default)]
     pub hurry: f32,
     /// What makes their days differ from another's with the same routine.
@@ -370,13 +582,19 @@ impl Gather {
     }
 }
 
-/// A village: its places, the ways between them, and its people.
+/// A settlement: its places, ways, activity definitions, and residents.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Village {
     /// Seconds of play an hour of the day takes.
     pub seconds_per_hour: f32,
     /// The points the ways run between, world `[x, z]`.
     pub nodes: Vec<[f32; 2]>,
+    /// Optional per-node heights `y` (parallel to `nodes`) for multi-storey settlements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_heights: Vec<f32>,
+    /// Optional per-node storeys (parallel to `nodes`) for multi-storey settlements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_storeys: Vec<Option<i32>>,
     /// The ways: pairs of nodes a person can walk between, either way.
     pub ways: Vec<[u16; 2]>,
     /// The nodes a walker goes straight over and does not keep right at: a gate, a
@@ -387,8 +605,14 @@ pub struct Village {
     pub places: Vec<Place>,
     /// The people.
     pub residents: Vec<Resident>,
+    /// Activity definitions (unseen, social, display phrases, default clips & brackets).
+    #[serde(default)]
+    pub activities: ActivityTable,
+    /// Optional default unseen indoor activity used when waiting at home or sent home
+    /// (defaults to `"indoors"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indoor_activity: Option<ActivityId>,
     /// How far to the right of a way its people keep, metres: [`KEEP_RIGHT`] when `None`.
-    /// A narrow place, a ship's corridor, wants less.
     ///
     /// [`KEEP_RIGHT`]: crate::KEEP_RIGHT
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,6 +624,22 @@ impl Village {
     #[must_use]
     pub fn keep_right(&self) -> f32 {
         self.keep_right.unwrap_or(crate::KEEP_RIGHT)
+    }
+
+    /// Activity used when staying indoors awake (defaults to `"indoors"`).
+    #[must_use]
+    pub fn indoors_activity(&self) -> ActivityId {
+        self.indoor_activity
+            .clone()
+            .unwrap_or_else(ActivityId::indoors)
+    }
+
+    /// 3D world position of node `node`, combining `nodes[node]` with `node_heights` if present.
+    #[must_use]
+    pub fn node_pos_3d(&self, node: usize) -> [f32; 3] {
+        let [x, z] = self.nodes[node];
+        let y = self.node_heights.get(node).copied().unwrap_or(0.0);
+        [x, y, z]
     }
 }
 
@@ -502,7 +742,9 @@ pub(crate) fn check(village: &Village) -> Result<(), VillageError> {
             index(resident.name.clone(), "place", usize::from(work), places)?;
         }
         let door = &village.places[usize::from(resident.home)].spots[0];
-        if !door.doing.contains(&Activity::Sleep) && !door.doing.contains(&Activity::Away) {
+        let takes_sleep = door.doing.iter().any(|a| a.is(ActivityId::SLEEP));
+        let takes_away = door.doing.iter().any(|a| a.is(ActivityId::AWAY));
+        if !takes_sleep && !takes_away {
             return Err(VillageError::Resident(format!(
                 "{} lives at {}, whose first spot takes neither a sleeper nor one who is away",
                 resident.name,

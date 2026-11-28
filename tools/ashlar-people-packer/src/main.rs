@@ -16,7 +16,7 @@
     reason = "the people crates were written under a lint set that allowed numeric casts; \
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
-use ashlar_people_packer::lookdev;
+use ashlar_people_packer::{gltf_pack, lookdev};
 mod review;
 
 use std::{
@@ -28,13 +28,15 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use ashlar_people::{
-    AuxSubmeshTemplate, BodyPack, BodyRegion, BoneTemplate, CanonicalMesh, ColliderTemplate,
-    EyeTemplate, FrameRule, LandmarkRule, MorphCategory, MorphTargetDef, SocketId, SocketTemplate,
-    build_synthetic_pack, decode_body_pack, encode_body_pack, normalize_weights,
+    AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BoneTemplate, CanonicalMesh,
+    ColliderTemplate, EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule,
+    MorphCategory, MorphTargetDef, PbrFallback, RegionDef, SocketId, SocketTemplate,
+    build_synthetic_pack, decode_body_pack, encode_body_pack, ensure_hero_rig, infer_bone_role,
+    normalize_weights, populate_standard_landmarks,
 };
 use clap::{Parser, Subcommand};
 use flate2::read::GzDecoder;
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use serde::Deserialize;
 
 #[derive(Parser)]
@@ -65,6 +67,36 @@ enum Command {
         /// Output `.bodypack` path.
         #[arg(short, long)]
         out: PathBuf,
+        /// Synthesize `HeroRig` twist, jaw, and eye bones into the compiled pack.
+        #[arg(long)]
+        hero_rig: bool,
+    },
+    /// Compile any Blender / glTF 2.0 (`.glb` or `.gltf`) character into an open-schema `.bodypack` v3.
+    PackGltf {
+        /// Path to source `.glb` or `.gltf` file.
+        #[arg(long)]
+        glb: PathBuf,
+        /// Optional `.bodypack.ron` sidecar manifest declaring sliders, regions, sockets, and landmarks.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Output `.bodypack` path.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Synthesize `HeroRig` twist, jaw, and eye bones if absent.
+        #[arg(long)]
+        hero_rig: bool,
+    },
+    /// Upgrade a legacy `.bodypack` v2 archive to `.bodypack` v3 (optionally adding `HeroRig` bones).
+    UpgradePack {
+        /// Existing `.bodypack` file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output `.bodypack` v3 path.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Synthesize `HeroRig` twist, jaw, and eye bones into the upgraded pack.
+        #[arg(long)]
+        hero_rig: bool,
     },
     /// Inspect an existing `.bodypack` archive and verify its BLAKE3 integrity.
     Inspect {
@@ -128,8 +160,36 @@ fn main() -> Result<()> {
             let pack = build_synthetic_pack();
             write_pack(&pack, &out)?;
         }
-        Command::PackAnny { anny_dir, out } => {
-            let pack = compile_anny(&anny_dir)?;
+        Command::PackAnny {
+            anny_dir,
+            out,
+            hero_rig,
+        } => {
+            let mut pack = compile_anny(&anny_dir)?;
+            if hero_rig {
+                ensure_hero_rig(&mut pack);
+            }
+            write_pack(&pack, &out)?;
+        }
+        Command::PackGltf {
+            glb,
+            manifest,
+            out,
+            hero_rig,
+        } => {
+            let pack = gltf_pack::compile_gltf_pack(&glb, manifest.as_deref(), hero_rig)?;
+            write_pack(&pack, &out)?;
+        }
+        Command::UpgradePack {
+            input,
+            out,
+            hero_rig,
+        } => {
+            let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let mut pack = decode_body_pack(&bytes)?;
+            if hero_rig {
+                ensure_hero_rig(&mut pack);
+            }
             write_pack(&pack, &out)?;
         }
         Command::Inspect { path } => {
@@ -139,11 +199,15 @@ fn main() -> Result<()> {
             println!("License:    {}", pack.license);
             println!("Size:       {} bytes (compressed)", bytes.len());
             println!("Vertices:   {}", pack.mesh.positions.len());
+            println!("UV Pool:    {}", pack.mesh.uv_pool.len());
             println!("Body Quads: {}", pack.mesh.quads.len());
+            println!("Regions:    {}", pack.regions.len());
             println!("Morphs:     {}", pack.morphs.len());
+            println!("Sliders:    {}", pack.sliders.len());
             println!("Bones:      {}", pack.bones.len());
             println!("Sockets:    {}", pack.sockets.len());
             println!("Colliders:  {}", pack.colliders.len());
+            println!("Landmarks:  {}", pack.landmarks.len());
             println!("Has Eyes:   {}", pack.eyes.is_some());
             println!("Aux Meshes: {}", pack.aux_submeshes.len());
         }
@@ -210,36 +274,8 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     kliff.sculpt_overrides.insert("eyeSquintRight".into(), 0.13);
     kliff.sculpt_overrides.insert("browDownLeft".into(), 0.07);
     kliff.sculpt_overrides.insert("browDownRight".into(), 0.07);
-    // Broad, weathered face: heavy jaw, a nose broken once, narrow pale eyes.
-    kliff.face.face_width = 0.25;
-    kliff.face.jaw_width = 0.60;
-    kliff.face.chin_width = 0.35;
-    kliff.face.chin_prominence = 0.40;
-    kliff.face.cheekbones = 0.35;
-    kliff.face.cheek_fullness = -0.20;
-    kliff.face.brow_ridge = 0.30;
-    kliff.face.nose_bridge = 0.55;
-    kliff.face.nose_width = 0.25;
-    kliff.face.nose_length = 0.15;
-    kliff.face.eye_size = -0.25;
-    kliff.face.eye_tilt = -0.15;
-    kliff.face.lip_fullness = -0.30;
-    kliff.face.mouth_width = 0.20;
-    kliff.appearance.melanin = 0.38;
-    kliff.appearance.hemoglobin = 0.50;
-    kliff.appearance.skin_roughness = 0.64;
-    kliff.appearance.freckles = 0.30;
-    kliff.appearance.beard = ashlar_people::BeardStyle::ShortBeard;
-    kliff.appearance.hair_color = [0.11, 0.08, 0.06];
-    kliff.appearance.eye_color = [0.26, 0.29, 0.3];
-    kliff.sculpt_overrides.insert("eyeBlinkLeft".into(), 0.036);
-    kliff.sculpt_overrides.insert("eyeBlinkRight".into(), 0.036);
-    kliff.sculpt_overrides.insert("eyeSquintLeft".into(), 0.13);
-    kliff.sculpt_overrides.insert("eyeSquintRight".into(), 0.13);
-    kliff.sculpt_overrides.insert("browDownLeft".into(), 0.07);
-    kliff.sculpt_overrides.insert("browDownRight".into(), 0.07);
 
-    // 2. Gale-inspired refined academic (Baldur's Gate 3 archetype)
+    // 2. Refined scholar archetype
     let mut gale = ashlar_people::CharacterSpec {
         seed: 108,
         ..Default::default()
@@ -270,34 +306,6 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     gale.appearance.hemoglobin = 0.40;
     gale.appearance.skin_roughness = 0.44;
     gale.appearance.freckles = 0.05;
-    gale.appearance.beard = ashlar_people::BeardStyle::LightStubble;
-    gale.appearance.hair_color = [0.15, 0.09, 0.05];
-    gale.appearance.eye_color = [0.32, 0.2, 0.09];
-    gale.sculpt_overrides.insert("eyeBlinkLeft".into(), 0.033);
-    gale.sculpt_overrides.insert("eyeBlinkRight".into(), 0.033);
-    gale.sculpt_overrides.insert("eyeSquintLeft".into(), 0.09);
-    gale.sculpt_overrides.insert("eyeSquintRight".into(), 0.09);
-    gale.sculpt_overrides.insert("mouthSmileLeft".into(), 0.14);
-    gale.sculpt_overrides.insert("mouthSmileRight".into(), 0.09);
-    // Long, narrow scholar's face: high forehead, long nose, hollow cheeks, an easy half-smile.
-    gale.face.face_width = -0.30;
-    gale.face.jaw_width = 0.05;
-    gale.face.chin_width = -0.15;
-    gale.face.chin_height = 0.30;
-    gale.face.chin_prominence = 0.15;
-    gale.face.cheekbones = 0.30;
-    gale.face.cheek_fullness = -0.30;
-    gale.face.brow_ridge = 0.05;
-    gale.face.nose_length = 0.50;
-    gale.face.nose_bridge = 0.25;
-    gale.face.nose_width = -0.20;
-    gale.face.eye_size = 0.15;
-    gale.face.eye_tilt = -0.05;
-    gale.face.mouth_width = 0.10;
-    gale.appearance.melanin = 0.20;
-    gale.appearance.hemoglobin = 0.40;
-    gale.appearance.skin_roughness = 0.44;
-    gale.appearance.freckles = 0.05;
     gale.appearance.beard = ashlar_people::BeardStyle::HeavyStubble;
     gale.appearance.hair_color = [0.24, 0.13, 0.06];
     gale.appearance.eye_color = [0.32, 0.2, 0.09];
@@ -308,7 +316,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     gale.sculpt_overrides.insert("mouthSmileLeft".into(), 0.14);
     gale.sculpt_overrides.insert("mouthSmileRight".into(), 0.09);
 
-    // 3. Shadowheart-inspired cleric (Baldur's Gate 3 archetype)
+    // 3. Sharp-featured cleric archetype
     let mut shart = ashlar_people::CharacterSpec {
         seed: 256,
         ..Default::default()
@@ -320,34 +328,6 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     shart.phenotype.weight = -0.15;
     shart.phenotype.ancestry = [0.82, 0.04, 0.14];
     shart.phenotype.asymmetry = 0.10;
-    // Sharp, pale face: high cheekbones over hollow cheeks, pointed chin, upturned eyes.
-    shart.face.face_width = -0.30;
-    shart.face.jaw_width = -0.35;
-    shart.face.chin_width = -0.50;
-    shart.face.chin_height = 0.15;
-    shart.face.chin_prominence = 0.25;
-    shart.face.cheekbones = 0.55;
-    shart.face.cheek_height = 0.40;
-    shart.face.cheek_fullness = -0.16;
-    shart.face.brow_ridge = -0.10;
-    shart.face.nose_width = -0.40;
-    shart.face.nose_bridge = 0.15;
-    shart.face.nose_length = 0.10;
-    shart.face.eye_size = 0.20;
-    shart.face.eye_tilt = 0.45;
-    shart.face.lip_fullness = 0.30;
-    shart.face.cupids_bow = 0.50;
-    shart.appearance.melanin = 0.12;
-    shart.appearance.hemoglobin = 0.30;
-    shart.appearance.skin_roughness = 0.40;
-    shart.appearance.freckles = 0.02;
-    shart.appearance.beard = ashlar_people::BeardStyle::CleanShaven;
-    shart.appearance.hair_color = [0.06, 0.055, 0.055];
-    shart.appearance.eye_color = [0.24, 0.34, 0.3];
-    shart.sculpt_overrides.insert("eyeBlinkLeft".into(), 0.036);
-    shart.sculpt_overrides.insert("eyeBlinkRight".into(), 0.036);
-    shart.sculpt_overrides.insert("eyeSquintLeft".into(), 0.06);
-    shart.sculpt_overrides.insert("eyeSquintRight".into(), 0.06);
     // Sharp, pale face: high cheekbones over hollow cheeks, pointed chin, upturned eyes.
     shart.face.face_width = -0.30;
     shart.face.jaw_width = -0.35;
@@ -526,13 +506,14 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
     let rig_path = mpfb.join("rigs/standard/rig.game_engine.json");
     let weights_path = mpfb.join("rigs/standard/weights.game_engine.json");
 
-    // 1. Parse base.obj with group tracking.
+    // 1. Parse base.obj with group tracking and native split-seam face-varying UVs.
     let obj_text = fs::read_to_string(&base_obj_path)
         .with_context(|| format!("reading {}", base_obj_path.display()))?;
     let mut positions = Vec::new();
     let mut raw_uvs = Vec::new();
     let mut vert_uvs: Vec<Option<Vec2>> = Vec::new();
     let mut group_quads: HashMap<String, Vec<[u32; 4]>> = HashMap::new();
+    let mut group_face_uvs: HashMap<String, Vec<[u32; 4]>> = HashMap::new();
     let mut group_verts: HashMap<String, BTreeSet<u32>> = HashMap::new();
     let mut current_group = String::from("default");
 
@@ -578,14 +559,34 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
                         *slot = raw_uvs.get(t_idx as usize).copied();
                     }
                 }
+                let uv_of = |ti: Option<u32>| ti.unwrap_or(0);
                 let g_quads = group_quads.entry(current_group.clone()).or_default();
+                let g_fuvs = group_face_uvs.entry(current_group.clone()).or_default();
                 if verts.len() == 3 {
                     g_quads.push([verts[0].0, verts[1].0, verts[2].0, verts[2].0]);
+                    g_fuvs.push([
+                        uv_of(verts[0].1),
+                        uv_of(verts[1].1),
+                        uv_of(verts[2].1),
+                        uv_of(verts[2].1),
+                    ]);
                 } else if verts.len() == 4 {
                     g_quads.push([verts[0].0, verts[1].0, verts[2].0, verts[3].0]);
+                    g_fuvs.push([
+                        uv_of(verts[0].1),
+                        uv_of(verts[1].1),
+                        uv_of(verts[2].1),
+                        uv_of(verts[3].1),
+                    ]);
                 } else {
                     for i in 1..(verts.len() - 1) {
                         g_quads.push([verts[0].0, verts[i].0, verts[i + 1].0, verts[i + 1].0]);
+                        g_fuvs.push([
+                            uv_of(verts[0].1),
+                            uv_of(verts[i].1),
+                            uv_of(verts[i + 1].1),
+                            uv_of(verts[i + 1].1),
+                        ]);
                     }
                 }
             }
@@ -597,8 +598,12 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         .get("body")
         .cloned()
         .context("base.obj missing 'g body'")?;
+    let body_face_uvs = group_face_uvs.get("body").cloned().unwrap_or_default();
     if positions.is_empty() || body_quads.is_empty() {
         bail!("base.obj contained no body geometry");
+    }
+    if raw_uvs.is_empty() {
+        raw_uvs.push(Vec2::ZERO);
     }
     let v_count = positions.len();
     let uvs: Vec<Vec2> = vert_uvs
@@ -628,9 +633,12 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         let tail = endpoint_to_landmark(&def.tail, &group_verts)?;
         bones.push(BoneTemplate {
             name: name.clone(),
+            role: infer_bone_role(name),
             parent,
             head,
             tail,
+            world_bind_rotation: Quat::IDENTITY,
+            twist: None,
         });
     }
 
@@ -668,6 +676,8 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
     // 4. Auto-classify all 13,378 body quads into accurate 24-zone BodyRegions.
     let head_center = group_centroid(&group_verts, "joint-head", &positions);
     let eye_center = group_centroid(&group_verts, "helper-l-eye", &positions);
+    let wrist_l = group_centroid(&group_verts, "joint-l-hand-2", &positions);
+    let wrist_r = group_centroid(&group_verts, "joint-r-hand-2", &positions);
     let face_regions: Vec<BodyRegion> = body_quads
         .iter()
         .map(|q| {
@@ -678,6 +688,8 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
                 &ordered_names,
                 head_center,
                 eye_center.y,
+                wrist_l,
+                wrist_r,
             )
         })
         .collect();
@@ -703,24 +715,59 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
 
     let mut aux_submeshes = Vec::new();
     let mut teeth_quads = Vec::new();
+    let mut teeth_face_uvs = Vec::new();
     if let Some(q) = group_quads.get("helper-upper-teeth") {
         teeth_quads.extend_from_slice(q);
+        if let Some(u) = group_face_uvs.get("helper-upper-teeth") {
+            teeth_face_uvs.extend_from_slice(u);
+        }
     }
     if let Some(q) = group_quads.get("helper-lower-teeth") {
         teeth_quads.extend_from_slice(q);
+        if let Some(u) = group_face_uvs.get("helper-lower-teeth") {
+            teeth_face_uvs.extend_from_slice(u);
+        }
     }
     if !teeth_quads.is_empty() {
         aux_submeshes.push(AuxSubmeshTemplate {
             name: "teeth".into(),
             material_key: "anatomy:teeth".into(),
             quads: teeth_quads,
+            face_uvs: teeth_face_uvs,
+            default_bone: Some(head_bone),
+            morph_policy: AuxMorphPolicy::PackMatched,
+            recess_z: 0.0,
+            fallback: PbrFallback {
+                base_color: [0.92, 0.89, 0.81, 1.0],
+                roughness: 0.28,
+                metallic: 0.0,
+                ior: 1.54,
+                clearcoat: 0.35,
+                clearcoat_roughness: 0.12,
+            },
         });
     }
     if let Some(tongue_quads) = group_quads.get("helper-tongue") {
+        let tongue_fuvs = group_face_uvs
+            .get("helper-tongue")
+            .cloned()
+            .unwrap_or_default();
         aux_submeshes.push(AuxSubmeshTemplate {
             name: "tongue".into(),
             material_key: "anatomy:tongue".into(),
             quads: tongue_quads.clone(),
+            face_uvs: tongue_fuvs,
+            default_bone: Some(head_bone),
+            morph_policy: AuxMorphPolicy::PackMatched,
+            recess_z: 0.0,
+            fallback: PbrFallback {
+                base_color: [0.58, 0.24, 0.24, 1.0],
+                roughness: 0.38,
+                metallic: 0.0,
+                ior: 1.38,
+                clearcoat: 0.4,
+                clearcoat_roughness: 0.15,
+            },
         });
     }
 
@@ -1048,24 +1095,46 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         &mut morphs,
     )?;
 
-    Ok(BodyPack {
-        name: "makehuman-hm08-anny-v1".into(),
+    let face_region_ids: Vec<u16> = face_regions.iter().map(|r| *r as u16).collect();
+    let mut pack = BodyPack {
+        name: "makehuman-hm08-anny-v3".into(),
         license: "CC0-1.0 AND Apache-2.0".into(),
+        regions: RegionDef::standard_humanoid(),
         mesh: CanonicalMesh {
             positions,
             uvs,
+            uv_pool: raw_uvs,
             quads: body_quads,
+            face_uvs: body_face_uvs,
             face_regions,
+            face_region_ids,
             joint_indices,
             joint_weights,
         },
         morphs,
+        sliders: Vec::new(),
         bones,
         sockets,
         colliders,
+        landmarks: BTreeMap::new(),
+        head_swap: Some(HeadSwapSpec {
+            head_regions: vec![
+                BodyRegion::Scalp as u16,
+                BodyRegion::Face as u16,
+                BodyRegion::Ears as u16,
+                BodyRegion::Neck as u16,
+            ],
+            head_bone: Some(head_bone),
+            held_m: 0.015,
+            free_m: 0.07,
+        }),
+        height_policy: HeightPolicy::default(),
         eyes,
         aux_submeshes,
-    })
+    };
+    populate_standard_landmarks(&mut pack);
+    pack.validate()?;
+    Ok(pack)
 }
 
 fn topo_sort_bones(rig: &BTreeMap<String, RigBoneJson>) -> Result<Vec<String>> {
@@ -1129,6 +1198,7 @@ fn group_centroid(
     sum / (verts.len().max(1) as f32)
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn classify_body_quad(
     quad: [u32; 4],
     positions: &[Vec3],
@@ -1136,6 +1206,8 @@ fn classify_body_quad(
     bone_names: &[String],
     head_center: Vec3,
     eye_y: f32,
+    wrist_l: Vec3,
+    wrist_r: Vec3,
 ) -> BodyRegion {
     let p0 = positions[quad[0] as usize];
     let p1 = positions[quad[1] as usize];
@@ -1143,8 +1215,32 @@ fn classify_body_quad(
     let p3 = positions[quad[3] as usize];
     let center = (p0 + p1 + p2 + p3) * 0.25;
     let normal = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Z);
+    // Majority vote across the quad's four vertices instead of reading only quad[0].
+    let mut counts: [(u16, u8); 4] = [(0, 0); 4];
+    let mut best_bone = joint_indices[quad[0] as usize][0];
+    let mut best_votes = 0u8;
+    for &vi in &quad {
+        let b = joint_indices[vi as usize][0];
+        for slot in &mut counts {
+            if slot.1 == 0 {
+                *slot = (b, 1);
+                if 1 > best_votes {
+                    best_votes = 1;
+                    best_bone = b;
+                }
+                break;
+            } else if slot.0 == b {
+                slot.1 += 1;
+                if slot.1 > best_votes {
+                    best_votes = slot.1;
+                    best_bone = b;
+                }
+                break;
+            }
+        }
+    }
     let primary_bone = bone_names
-        .get(joint_indices[quad[0] as usize][0] as usize)
+        .get(best_bone as usize)
         .map_or("pelvis", String::as_str);
 
     match primary_bone {
@@ -1196,8 +1292,20 @@ fn classify_body_quad(
                 BodyRegion::UpperArmR
             }
         }
-        "lowerarm_l" => BodyRegion::ForearmL,
-        "lowerarm_r" => BodyRegion::ForearmR,
+        "lowerarm_l" => {
+            if center.distance(wrist_l) < 0.085 {
+                BodyRegion::WristL
+            } else {
+                BodyRegion::ForearmL
+            }
+        }
+        "lowerarm_r" => {
+            if center.distance(wrist_r) < 0.085 {
+                BodyRegion::WristR
+            } else {
+                BodyRegion::ForearmR
+            }
+        }
         "thigh_l" => BodyRegion::ThighL,
         "thigh_r" => BodyRegion::ThighR,
         "calf_l" => BodyRegion::ShinL,
@@ -1270,15 +1378,28 @@ fn build_hm08_sockets(
         Vec3::new(-0.8, 0.2, -0.4),
         Vec3::new(-0.02, 0.0, 0.0),
     );
-    let back_upper = extreme_in_region(
+    let back_primary = extreme_in_region(
         BodyRegion::UpperBack,
         Vec3::new(0.0, 0.1, -1.0),
         Vec3::new(0.0, 0.0, -0.02),
     );
+    let back_secondary = LandmarkRule {
+        vertices: back_primary.vertices.clone(),
+        offset: back_primary.offset + Vec3::new(-0.045, -0.02, -0.01),
+    };
+    let back_pack = LandmarkRule {
+        vertices: back_primary.vertices.clone(),
+        offset: back_primary.offset + Vec3::new(0.0, -0.045, -0.02),
+    };
     let chest_front = extreme_in_region(
         BodyRegion::Chest,
         Vec3::new(0.0, 0.1, 1.0),
         Vec3::new(0.0, 0.0, 0.015),
+    );
+    let neck_pendant = extreme_in_region(
+        BodyRegion::Chest,
+        Vec3::new(0.0, 0.6, 0.8),
+        Vec3::new(0.0, 0.02, 0.015),
     );
     let hip_l = extreme_in_region(
         BodyRegion::Pelvis,
@@ -1306,108 +1427,108 @@ fn build_hm08_sockets(
     let shoulder_r = cube("joint-r-shoulder", Vec3::new(-0.02, 0.04, 0.0));
 
     vec![
-        SocketTemplate {
-            id: SocketId::HandGripR,
-            parent_bone: b("hand_r"),
-            frame: fwd(&hand_r, Vec3::Z),
-            origin: hand_r,
-        },
-        SocketTemplate {
-            id: SocketId::HandGripL,
-            parent_bone: b("hand_l"),
-            frame: fwd(&hand_l, Vec3::Z),
-            origin: hand_l,
-        },
-        SocketTemplate {
-            id: SocketId::ForearmShieldL,
-            parent_bone: b("lowerarm_l"),
-            frame: fwd(&forearm_l, Vec3::X),
-            origin: forearm_l,
-        },
-        SocketTemplate {
-            id: SocketId::ForearmShieldR,
-            parent_bone: b("lowerarm_r"),
-            frame: fwd(&forearm_r, Vec3::NEG_X),
-            origin: forearm_r,
-        },
-        SocketTemplate {
-            id: SocketId::BackPrimary,
-            parent_bone: b("spine_03"),
-            frame: fwd(&back_upper, Vec3::NEG_Z),
-            origin: back_upper.clone(),
-        },
-        SocketTemplate {
-            id: SocketId::BackSecondary,
-            parent_bone: b("spine_03"),
-            frame: fwd(&back_upper, Vec3::NEG_Z),
-            origin: back_upper.clone(),
-        },
-        SocketTemplate {
-            id: SocketId::BackPack,
-            parent_bone: b("spine_03"),
-            frame: fwd(&back_upper, Vec3::NEG_Z),
-            origin: back_upper,
-        },
-        SocketTemplate {
-            id: SocketId::HipLeft,
-            parent_bone: b("pelvis"),
-            frame: fwd(&hip_l, Vec3::Z),
-            origin: hip_l,
-        },
-        SocketTemplate {
-            id: SocketId::HipRight,
-            parent_bone: b("pelvis"),
-            frame: fwd(&hip_r, Vec3::Z),
-            origin: hip_r,
-        },
-        SocketTemplate {
-            id: SocketId::BeltFront,
-            parent_bone: b("pelvis"),
-            frame: fwd(&belt_front, Vec3::Z),
-            origin: belt_front,
-        },
-        SocketTemplate {
-            id: SocketId::BeltBack,
-            parent_bone: b("pelvis"),
-            frame: fwd(&belt_back, Vec3::NEG_Z),
-            origin: belt_back,
-        },
-        SocketTemplate {
-            id: SocketId::HeadCrown,
-            parent_bone: b("head"),
-            frame: fwd(&crown, Vec3::Z),
-            origin: crown,
-        },
-        SocketTemplate {
-            id: SocketId::FaceVisor,
-            parent_bone: b("head"),
-            frame: fwd(&visor, Vec3::Z),
-            origin: visor,
-        },
-        SocketTemplate {
-            id: SocketId::NeckPendant,
-            parent_bone: b("spine_03"),
-            frame: fwd(&chest_front, Vec3::Z),
-            origin: chest_front.clone(),
-        },
-        SocketTemplate {
-            id: SocketId::ShoulderL,
-            parent_bone: b("upperarm_l"),
-            frame: fwd(&shoulder_l, Vec3::Z),
-            origin: shoulder_l,
-        },
-        SocketTemplate {
-            id: SocketId::ShoulderR,
-            parent_bone: b("upperarm_r"),
-            frame: fwd(&shoulder_r, Vec3::Z),
-            origin: shoulder_r,
-        },
-        SocketTemplate {
-            id: SocketId::ChestEmblem,
-            parent_bone: b("spine_03"),
-            frame: fwd(&chest_front, Vec3::Z),
-            origin: chest_front,
-        },
+        SocketTemplate::standard(
+            SocketId::HandGripR,
+            b("hand_r"),
+            hand_r.clone(),
+            fwd(&hand_r, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::HandGripL,
+            b("hand_l"),
+            hand_l.clone(),
+            fwd(&hand_l, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::ForearmShieldL,
+            b("lowerarm_l"),
+            forearm_l.clone(),
+            fwd(&forearm_l, Vec3::X),
+        ),
+        SocketTemplate::standard(
+            SocketId::ForearmShieldR,
+            b("lowerarm_r"),
+            forearm_r.clone(),
+            fwd(&forearm_r, Vec3::NEG_X),
+        ),
+        SocketTemplate::standard(
+            SocketId::BackPrimary,
+            b("spine_03"),
+            back_primary.clone(),
+            fwd(&back_primary, Vec3::NEG_Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::BackSecondary,
+            b("spine_03"),
+            back_secondary.clone(),
+            fwd(&back_secondary, Vec3::NEG_Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::BackPack,
+            b("spine_03"),
+            back_pack.clone(),
+            fwd(&back_pack, Vec3::NEG_Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::HipLeft,
+            b("pelvis"),
+            hip_l.clone(),
+            fwd(&hip_l, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::HipRight,
+            b("pelvis"),
+            hip_r.clone(),
+            fwd(&hip_r, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::BeltFront,
+            b("pelvis"),
+            belt_front.clone(),
+            fwd(&belt_front, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::BeltBack,
+            b("pelvis"),
+            belt_back.clone(),
+            fwd(&belt_back, Vec3::NEG_Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::HeadCrown,
+            b("head"),
+            crown.clone(),
+            fwd(&crown, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::FaceVisor,
+            b("head"),
+            visor.clone(),
+            fwd(&visor, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::NeckPendant,
+            b("spine_03"),
+            neck_pendant.clone(),
+            fwd(&neck_pendant, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::ShoulderL,
+            b("upperarm_l"),
+            shoulder_l.clone(),
+            fwd(&shoulder_l, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::ShoulderR,
+            b("upperarm_r"),
+            shoulder_r.clone(),
+            fwd(&shoulder_r, Vec3::Z),
+        ),
+        SocketTemplate::standard(
+            SocketId::ChestEmblem,
+            b("spine_03"),
+            chest_front.clone(),
+            fwd(&chest_front, Vec3::Z),
+        ),
     ]
 }
 
@@ -1486,6 +1607,10 @@ fn load_targets_recursive(
     entries.sort();
 
     for path in entries {
+        if path.is_dir() {
+            load_targets_recursive(&path, prefix, category, v_count, out)?;
+            continue;
+        }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };

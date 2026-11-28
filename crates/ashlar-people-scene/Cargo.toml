@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ashlar-people-nav.workspace = true
 glam.workspace = true
 # The scripts are RON.
 ron.workspace = true

@@ -23,6 +23,7 @@ use bevy::{platform::time::Instant, prelude::*};
 use crate::{
     SliceCamera,
     colliders::{Collisions, Player},
+    place::Place,
     sky::DayCycle,
 };
 
@@ -31,6 +32,8 @@ use crate::{
 pub struct Staging {
     /// What `--scene` calls it.
     pub name: &'static str,
+    /// Which world place this scene belongs to.
+    pub place: Place,
     /// Its script, under the game's assets.
     pub file: &'static str,
     /// The hour it plays at.
@@ -42,23 +45,44 @@ pub struct Staging {
     pub stand: [f32; 2],
 }
 
-/// The game's scenes.
-pub const SCENES: [Staging; 1] = [Staging {
-    name: "watch",
-    file: "scenes/watch.scene.ron",
-    hour: 17.6,
-    cast: &[
-        ("day", "road-guard", "Watchman"),
-        ("night", "night-guard", "Night watchman"),
-        ("elder", "green-elder", "Elder"),
-    ],
-    stand: [109.0, 60.5],
-}];
+/// The game's scenes (settlement watch handover + orbital station bridge handover).
+pub const SCENES: [Staging; 2] = [
+    Staging {
+        name: "watch",
+        place: Place::Settlement,
+        file: "scenes/watch.scene.ron",
+        hour: 17.6,
+        cast: &[
+            ("day", "road-guard", "Watchman"),
+            ("night", "night-guard", "Night watchman"),
+            ("elder", "green-elder", "Elder"),
+        ],
+        stand: [109.0, 60.5],
+    },
+    Staging {
+        name: "bridge-watch",
+        place: Place::Station,
+        file: "scenes/bridge_watch.scene.ron",
+        hour: 18.0,
+        cast: &[
+            ("day", "officer", "Day Officer"),
+            ("night", "night-officer", "Night Officer"),
+            ("engineer", "engineer", "Engineer"),
+        ],
+        stand: [27.0, 0.0],
+    },
+];
 
 /// The scene called `name`.
 #[must_use]
 pub fn staging(name: &str) -> Option<&'static Staging> {
     SCENES.iter().find(|staging| staging.name == name)
+}
+
+/// Default staged scene for `place`.
+#[must_use]
+pub fn default_staging(place: Place) -> Option<&'static Staging> {
+    SCENES.iter().find(|staging| staging.place == place)
 }
 
 /// A scene asked for on the command line: its name, the time to hold it at, and whether
@@ -76,14 +100,25 @@ pub struct SceneAsked {
     pub after: Option<f32>,
 }
 
-/// The ground a person in a scene stands on is the walker's, as in their day. Where no
-/// field has loaded it is not known yet.
+/// The ground a person in a scene stands on is the walker's, as in their day (terrain or
+/// station deck). Where no field or deck has loaded it is not known yet.
 impl SceneStage for Collisions {
     fn ground(&self, at: Vec2) -> Ground {
-        let Some(earth) = self.0.ground_at(at.x, at.y) else {
-            return Ground::Unknown;
-        };
-        Ground::At(self.0.floor_near(at.x, at.y, earth).unwrap_or(earth))
+        if let Some(earth) = self.0.ground_at(at.x, at.y) {
+            return Ground::At(self.0.floor_near(at.x, at.y, earth).unwrap_or(earth));
+        }
+        crate::people::deck_at(&self.0, at).map_or(Ground::Unknown, Ground::At)
+    }
+
+    fn ground_3d(&self, at: Vec3) -> Ground {
+        if let Some(earth) = self.0.ground_at(at.x, at.z) {
+            return Ground::At(
+                self.0
+                    .floor_near(at.x, at.z, at.y.max(earth))
+                    .unwrap_or(earth),
+            );
+        }
+        crate::people::deck_at(&self.0, at.xz()).map_or(Ground::Unknown, Ground::At)
     }
 }
 
@@ -166,6 +201,7 @@ fn call_scene(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     asked: Option<Res<SceneAsked>>,
     day: Option<Res<DayCycle>>,
+    place: Res<Place>,
     capturing: Option<Res<crate::capture::Captures>>,
     village: Res<VillageLife>,
     server: Res<AssetServer>,
@@ -183,7 +219,7 @@ fn call_scene(
     let pressed = keys
         .as_ref()
         .is_some_and(|keys| keys.just_pressed(KeyCode::KeyG));
-    let watch = staging("watch");
+    let watch = default_staging(*place);
     let by_hour = capturing.is_none()
         && watch.is_some_and(|watch| {
             matches!((was, hour), (Some(was), Some(now))
@@ -355,7 +391,7 @@ fn hear(
     mut commands: Commands,
     mut events: MessageReader<SceneEvent>,
     mut playing: ResMut<Playing>,
-    scenes: Query<(&ScenePlay, &ScenePlay)>,
+    scenes: Query<&ScenePlay>,
     people: Query<&AshlarPerson>,
 ) {
     for event in events.read() {
@@ -363,7 +399,7 @@ fn hear(
             Happening::Started => {
                 let cast = scenes
                     .get(event.scene)
-                    .map(|(play, _)| {
+                    .map(|play| {
                         play.close_ups
                             .keys()
                             .filter_map(|role| play.cast.get(role))
@@ -377,11 +413,7 @@ fn hear(
                     })
                     .unwrap_or_default();
                 playing.started = Some((Instant::now(), cast));
-                if let Some(staged) = scenes
-                    .get(event.scene)
-                    .ok()
-                    .and_then(|(play, _)| play.staged())
-                {
+                if let Some(staged) = scenes.get(event.scene).ok().and_then(ScenePlay::staged) {
                     let shots: Vec<String> = staged
                         .shots()
                         .map(|(start, end, index)| format!("{index}: {start:.2} to {end:.2}"))

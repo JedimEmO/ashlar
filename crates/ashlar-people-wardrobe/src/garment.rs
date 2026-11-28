@@ -129,32 +129,47 @@ impl<'a> TriangleSurface<'a> {
         let cell = (pos / self.cell_size).floor().as_ivec3();
         let mut best = None;
         let mut closest = f32::INFINITY;
-        let mut consider = |tri: [usize; 3]| {
+        let consider = |tri: [usize; 3],
+                        closest: &mut f32,
+                        best: &mut Option<([usize; 3], Vec3, [f32; 3])>| {
             let [a, b, c] = tri.map(|i| self.positions[i]);
             let (point, bary) = closest_point_on_triangle(pos, a, b, c);
             let distance = point.distance_squared(pos);
-            if distance < closest {
-                closest = distance;
-                best = Some((tri, point, bary));
+            if distance < *closest {
+                *closest = distance;
+                *best = Some((tri, point, bary));
             }
         };
-        let mut found = false;
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    if let Some(bucket) = self.grid.get(&(cell + IVec3::new(x, y, z))) {
-                        found = true;
-                        for &index in bucket {
-                            consider(self.triangles[index]);
+        // Expand grid shell rings until guaranteed no closer triangle can lie outside the
+        // searched cube (fixes boundary misses when a vertex sits near a cell face/corner
+        // and the nearest hit inside the 3×3×3 cube exceeds `cell_size`).
+        let mut ring = 1i32;
+        while ring <= 3 {
+            for z in -ring..=ring {
+                for y in -ring..=ring {
+                    for x in -ring..=ring {
+                        if ring > 1 && x.abs() < ring && y.abs() < ring && z.abs() < ring {
+                            continue;
+                        }
+                        if let Some(bucket) = self.grid.get(&(cell + IVec3::new(x, y, z))) {
+                            for &index in bucket {
+                                consider(self.triangles[index], &mut closest, &mut best);
+                            }
                         }
                     }
                 }
             }
-        }
-        if !found {
-            for &tri in &self.triangles {
-                consider(tri);
+            // Minimum possible distance from `pos` (inside `cell`) to any cell strictly
+            // outside `[-ring..=ring]^3` is `(ring as f32) * self.cell_size`.
+            let safe_r = (ring as f32) * self.cell_size;
+            if closest <= safe_r * safe_r {
+                return best;
             }
+            ring += 1;
+        }
+        // Fallback exact sweep for outliers more than 3 cells away from the body mesh.
+        for &tri in &self.triangles {
+            consider(tri, &mut closest, &mut best);
         }
         best
     }

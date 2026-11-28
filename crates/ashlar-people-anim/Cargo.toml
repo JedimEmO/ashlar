@@ -1,6 +1,6 @@
 [package]
 name = "ashlar-people-anim"
-description = "Animation for ashlar's people: takes from a motion model, retargeted onto a person's own skeleton."
+description = "Animation for ashlar's people: multi-format takes (NPZ, glTF, BVH), compressed motion banks, layered blending, and limb/foot IK."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,8 @@ flate2.workspace = true
 glam.workspace = true
 ashlar-people.workspace = true
 serde.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

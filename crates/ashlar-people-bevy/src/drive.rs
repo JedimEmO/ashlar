@@ -1,18 +1,4 @@
 //! Driving a person: one component that says where they are and what they are doing.
-//!
-//! Something decides what a person does: a plan of their day, a scene, a fight, a game's
-//! own rules. We call it a driver. Each frame a driver writes a [`PersonDrive`] on the
-//! person's root: where their feet are, which way they face, whether they are seen,
-//! the clip they are in and how far into it, a clip they are leaving, and a point to
-//! look at. [`DrivePlugin`] turns that into the root's `Transform`, its `Visibility` and
-//! the [`PersonAnimation`] that poses them.
-//!
-//! The library knows no driver. It has no idea of a day, a village or a task.
-//!
-//! Two drivers must not write one person in the same frame. [`Claims`] says whose
-//! turn it is: something that takes a person over claims them with a priority, writes
-//! while it holds the top claim, and releases them when it is done. A person's
-//! everyday driver writes while nobody claims them at all.
 
 use std::{borrow::Cow, f32::consts::TAU};
 
@@ -26,15 +12,9 @@ pub const EYES: f32 = 1.55;
 pub const HEAD_TURN: f32 = 1.05;
 /// How far it tips up or down, radians.
 pub const HEAD_TIP: f32 = 0.35;
-/// How fast a person's feet go up or down a step a driver puts them over, metres a
-/// second: a driver's ground can rise by a doorstep's height between two frames, and
-/// the body does not leap it.
+/// How fast a person's feet go up or down a step a driver puts them over, metres a second.
 pub const STEP_RATE: f32 = 2.0;
-/// A person moved further than this in a frame was put there, and is not eased up or
-/// down to it, metres.
 const PUT: f32 = 1.0;
-/// Nor is one driven further up or down than this in a frame: no step is so high, and a
-/// driver that did not know the ground and then does moves a person by more, metres.
 const LEAP: f32 = 0.75;
 
 /// What a person's body is doing, in terms the library can animate.
@@ -43,9 +23,7 @@ pub enum Motion {
     /// Standing at rest, breathing and blinking, with no clip.
     #[default]
     Rest,
-    /// A clip that travels, as far into it as the person has walked since they set
-    /// out. The clip's own speed turns the metres into time, so the feet hold the ground
-    /// however fast the walk goes.
+    /// A clip that travels, as far into it as the person has walked since they set out.
     Travel {
         /// The clip's name in the person's [`PersonClips`].
         clip: String,
@@ -61,7 +39,7 @@ pub enum Motion {
     },
 }
 
-/// A point a person turns their head to.
+/// A point a person turns their eyes and head to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LookAt {
     /// The point, in the world.
@@ -85,10 +63,6 @@ impl LookAt {
 }
 
 /// What a driver says of a person this frame, on the person's root.
-///
-/// [`DrivePlugin`] applies it in [`DrivePeople::Apply`]. A person who is not `seen` is
-/// hidden, and nothing else of the drive is applied: their transform and their pose stay
-/// as they were.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub struct PersonDrive {
     /// Where their feet are, in the world.
@@ -102,7 +76,7 @@ pub struct PersonDrive {
     pub motion: Motion,
     /// The clip they are changing out of, if they are.
     pub leaving: Option<Leaving>,
-    /// What they turn their head to, if anything.
+    /// What they turn their eyes and head to, if anything.
     pub look: Option<LookAt>,
 }
 
@@ -122,32 +96,34 @@ impl Default for PersonDrive {
 /// One claim on a person: who made it, and how strong it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
-    /// The driver that made it: "cutscene", "storm".
+    /// The driver that made it: `"cutscene"`, `"storm"`.
     pub by: Cow<'static, str>,
     /// The higher, the stronger. Of two claims as strong, the later wins.
     pub priority: i32,
 }
 
 /// Who may drive a person, on the person's root.
-///
-/// A driver that takes a person over [`claim`](Self::claim)s them, writes their
-/// [`PersonDrive`] while it [`holds`](Self::holds) the top claim, and
-/// [`release`](Self::release)s them when it is done. The person's everyday driver writes
-/// when nobody claims them at all, which [`drives`](Self::drives) says, and can tell
-/// from the claims when to let go and when to pick them up again.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Claims(Vec<Claim>);
 
 impl Claims {
-    /// Claims the person for `by` at `priority`. A claim `by` already holds is made
-    /// again at the new priority.
+    /// Claims the person for `by` at `priority`.
+    ///
+    /// Re-claiming at the same priority when already present does NOT bump tie-break order
+    /// unless the priority actually changed (preventing two equal-priority drivers calling
+    /// `claim()` every frame from ping-ponging control).
     pub fn claim(&mut self, by: impl Into<Cow<'static, str>>, priority: i32) {
         let by = by.into();
+        if let Some(existing) = self.0.iter().find(|claim| claim.by == by)
+            && existing.priority == priority
+        {
+            return;
+        }
         self.0.retain(|claim| claim.by != by);
         self.0.push(Claim { by, priority });
     }
 
-    /// Takes back `by`'s claim. Whether it held one.
+    /// Takes back `by`'s claim. Returns whether it held one.
     pub fn release(&mut self, by: &str) -> bool {
         let before = self.0.len();
         self.0.retain(|claim| claim.by != by);
@@ -170,8 +146,7 @@ impl Claims {
         self.top().is_some_and(|claim| claim.by == by)
     }
 
-    /// Whether `by` may write the person's drive: nobody claims them, or `by` holds the
-    /// top claim.
+    /// Whether `by` may write the person's drive: nobody claims them, or `by` holds the top.
     #[must_use]
     pub fn drives(&self, by: &str) -> bool {
         self.top().is_none_or(|claim| claim.by == by)
@@ -183,17 +158,19 @@ impl Claims {
     }
 }
 
-/// The systems that drive people, in `Update`, both before [`AnimatePeople`].
+/// The systems that drive people, in `Update`, all before [`AnimatePeople`].
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DrivePeople {
-    /// Drivers write each person's [`PersonDrive`] here.
+    /// Higher-priority drivers (such as staged scenes) claim or release people and write
+    /// their drives first so everyday drivers observe updated claims on the very same frame.
+    Claim,
+    /// Everyday drivers write each person's [`PersonDrive`] here.
     Write,
     /// The library applies every drive here.
     Apply,
 }
 
-/// Applies each person's [`PersonDrive`]. [`AshlarPeoplePlugin`](crate::AshlarPeoplePlugin)
-/// adds it; a test or a tool without a renderer can add it alone.
+/// Applies each person's [`PersonDrive`].
 #[derive(Default)]
 pub struct DrivePlugin;
 
@@ -201,7 +178,7 @@ impl Plugin for DrivePlugin {
     fn build(&self, app: &mut App) {
         app.configure_sets(
             Update,
-            (DrivePeople::Write, DrivePeople::Apply)
+            (DrivePeople::Claim, DrivePeople::Write, DrivePeople::Apply)
                 .chain()
                 .before(AnimatePeople),
         )
@@ -210,35 +187,30 @@ impl Plugin for DrivePlugin {
 }
 
 /// How a person at `feet`, facing by `facing`, turns their head towards `look`: to their
-/// left and downward, in radians. Nothing when the point is far off or behind them.
+/// left and downward, in radians. Clamps `asin` input to `[-1, 1]` to prevent NaNs.
 #[must_use]
 pub fn head_turn(feet: Vec3, facing: Quat, look: LookAt) -> Vec2 {
     let to = facing.inverse() * (look.at - (feet + Vec3::Y * EYES));
     let distance = to.length();
-    if distance < 0.2 {
+    if !distance.is_finite() || distance < 0.2 {
         return Vec2::ZERO;
     }
     let near = if distance <= look.near {
         1.0
     } else {
-        ((look.far - distance) / (look.far - look.near)).clamp(0.0, 1.0)
+        let span = (look.far - look.near).max(1e-4);
+        ((look.far - distance) / span).clamp(0.0, 1.0)
     };
-    // A person faces `+Z`, and their left is `+X`.
     let aside = to.x.atan2(to.z);
-    // Past what a neck turns, the look lets go by degrees and is gone at a right angle
-    // and a little.
     let reach = ((1.75 - aside.abs()) / (1.75 - HEAD_TURN)).clamp(0.0, 1.0);
     let weight = near * near * (3.0 - 2.0 * near) * reach;
-    let down = -(to.y / distance).asin();
+    let down = -(to.y / distance).clamp(-1.0, 1.0).asin();
     Vec2::new(
         aside.clamp(-HEAD_TURN, HEAD_TURN),
         down.clamp(-HEAD_TIP, HEAD_TIP),
     ) * weight
 }
 
-/// Puts each driven person where their drive has them, and in its clip. One who was
-/// drawn last frame, stands a stride from it and is driven up or down by a step's height
-/// goes up or down to it at [`STEP_RATE`].
 #[allow(
     clippy::needless_pass_by_value,
     reason = "a Bevy system's parameters are its inputs"
@@ -264,18 +236,28 @@ fn apply_drives(
             && was.xz().distance(drive.at.xz()) < PUT
             && (was.y - drive.at.y).abs() < LEAP;
         visibility.set_if_neq(Visibility::Inherited);
-        transform.translation = drive.at;
+        let mut target_pos = drive.at;
         if walked {
-            transform.translation.y = was.y + (drive.at.y - was.y).clamp(-rise, rise);
+            target_pos.y = was.y + (drive.at.y - was.y).clamp(-rise, rise);
         }
-        transform.rotation =
+        let target_rot =
             Quat::from_rotation_y(drive.facing.x.atan2(drive.facing.y).rem_euclid(TAU));
+        // Guard Transform writes so stationary characters never trigger change detection.
+        if transform.translation.distance_squared(target_pos) > 1e-10 {
+            transform.translation = target_pos;
+        }
+        if transform.rotation.dot(target_rot).abs() < 0.999_999 {
+            transform.rotation = target_rot;
+        }
         let Some(mut animation) = animation else {
             continue;
         };
-        animation.look = drive.look.map_or(Vec2::ZERO, |look| {
-            head_turn(transform.translation, transform.rotation, look)
-        });
+        let target_look = drive
+            .look
+            .map_or(Vec2::ZERO, |look| head_turn(target_pos, target_rot, look));
+        if animation.look.distance_squared(target_look) > 1e-10 {
+            animation.look = target_look;
+        }
         let (clip, time) = match &drive.motion {
             Motion::Rest => (None, None),
             Motion::Travel { clip, metres } => {
@@ -294,9 +276,13 @@ fn apply_drives(
         if animation.clip.as_deref() != clip {
             animation.clip = clip.map(ToOwned::to_owned);
         }
-        // At rest the breath and the blinks run on the animation's own clock.
-        animation.playing = time.is_none();
-        if let Some(time) = time {
+        let want_playing = time.is_none();
+        if animation.playing != want_playing {
+            animation.playing = want_playing;
+        }
+        if let Some(time) = time
+            && (animation.time - time).abs() > 1e-7
+        {
             animation.time = time;
         }
         if animation.leaving != drive.leaving {
@@ -329,6 +315,13 @@ mod tests {
         assert_eq!(far, Vec2::ZERO);
         let always = head_turn(feet, facing, LookAt::always(Vec3::new(4.0, EYES, 9.0)));
         assert!(always.x > 0.3, "a look from any distance: {always}");
+        // Straight overhead must never produce NaN via asin.
+        let zenith = head_turn(
+            feet,
+            facing,
+            LookAt::always(Vec3::new(0.0, EYES + 5.0, 0.0)),
+        );
+        assert!(zenith.x.is_finite() && zenith.y.is_finite());
     }
 
     #[test]
@@ -367,8 +360,6 @@ mod tests {
             Vec3::new(9.0, 2.0, 0.0),
             "one put somewhere is put there"
         );
-        // A driver that put them at a height it made up, and then at the ground's, moves
-        // them by more than a step where they stand: they are put there, not raised.
         world.get_mut::<PersonDrive>(person).expect("driven").at = Vec3::new(9.0, 5.3, 0.0);
         world
             .run_system_once(apply_drives)
@@ -387,6 +378,9 @@ mod tests {
         claims.claim("storm", 5);
         assert!(!claims.drives("plan"));
         claims.claim("scene", 5);
+        assert!(claims.holds("scene"));
+        // Re-claiming at same priority preserves tie-break stability.
+        claims.claim("storm", 5);
         assert!(claims.holds("scene"));
         claims.claim("storm", 9);
         assert!(claims.holds("storm"));

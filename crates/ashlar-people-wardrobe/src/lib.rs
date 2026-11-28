@@ -66,8 +66,9 @@ pub use sandal::build_sandals;
 pub use tailor::{BodyProfile, BootPattern, CapePattern, CloakCut, TailoredOutput, TrouserPattern};
 pub use wardrobe::{
     ArmorStyle, BeltStyle, CloakStyle, EquipmentBuildContext, EquipmentPartBuilder,
-    EquipmentRegistry, EquipmentSlot, FittingSurfaces, FootwearStyle, LegStyle, MetalKind,
-    OutfitPreset, TorsoStyle, WardrobeSpec, WornSlot, assemble_wardrobe,
+    EquipmentRegistry, EquipmentSlot, FittingSurfaces, FootwearStyle, GarmentSlotSpec, HandStyle,
+    LegStyle, MetalKind, OutfitPreset, OutfitSpec, TorsoStyle, WardrobeError, WardrobeSpec,
+    WornSlot, assemble_outfit, assemble_wardrobe,
 };
 
 use ashlar_people::{
@@ -893,8 +894,66 @@ mod tests {
             &wardrobe,
             &EquipmentLoadout::default(),
         );
+        assert!(matches!(
+            result,
+            Err(WardrobeError::UnknownRecipe {
+                slot: EquipmentSlot::Armor,
+                key
+            }) if key == "armor:missing"
+        ));
+    }
+
+    #[test]
+    fn hands_slot_stacks_with_armor_and_outfit_spec_round_trips() {
+        let pack = build_synthetic_pack();
+        let spec = CharacterSpec::default();
+        let mut outfit = OutfitSpec::from_preset(OutfitPreset::Paladin);
+        outfit.slots.insert(
+            EquipmentSlot::Hands,
+            GarmentSlotSpec::new("hands:training_gloves"),
+        );
+        // Remove cloak via OutfitSpec and verify lowering clears it even though base has one.
+        outfit.slots.remove(&EquipmentSlot::Cloak);
+
+        let equipped =
+            assemble_outfit(&pack, &spec, &outfit, &EquipmentLoadout::default()).expect("outfit");
         assert!(
-            matches!(result, Err(EvalError::UnknownEquipmentRecipe {slot,key}) if slot == "Armor" && key == "armor:missing")
+            equipped
+                .skinned_equipment
+                .iter()
+                .any(|m| m.name == "plate_cuirass"),
+            "armor should remain active alongside hands"
+        );
+        assert!(
+            equipped
+                .skinned_equipment
+                .iter()
+                .any(|m| m.name == "training_gloves"),
+            "hands slot should build training_gloves"
+        );
+        assert!(
+            !equipped
+                .skinned_equipment
+                .iter()
+                .any(|m| m.name.contains("cloak")),
+            "removing Cloak from OutfitSpec must clear the base cloak"
+        );
+
+        // Verify custom_slots clearing footwear updates covered_by & leg tucking consistently.
+        let mut no_boots = OutfitPreset::Commoner.build();
+        no_boots
+            .custom_slots
+            .insert(EquipmentSlot::Footwear, String::new());
+        assert!(!no_boots.has_shafted_footwear());
+        assert!(
+            !no_boots
+                .covered_by(EquipmentSlot::Footwear)
+                .contains(ashlar_people::BodyRegion::Feet)
+        );
+        assert!(
+            !no_boots
+                .covered_by(EquipmentSlot::Legs)
+                .contains(ashlar_people::BodyRegion::ShinL)
         );
     }
 

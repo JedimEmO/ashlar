@@ -1,22 +1,16 @@
 //! A scene as it is written: roles, marks, a track of beats for each role and a track of
 //! shots for the camera.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 /// A staged scene, as written.
-///
-/// Each role has a track of [`Beat`]s, played one after another, and the camera has a
-/// track of [`Shot`]s. A beat that takes time ends before the next one starts; a beat
-/// that takes none, a look, an expression, a cue, changes what holds from then on.
-/// Tracks meet at points: a role says `Point("arrived")` and another waits for it with
-/// `Wait(Reached("night", "arrived"))`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Script {
     /// Who is in it.
     pub roles: Vec<Role>,
-    /// Named places on the ground, world `[x, z]`.
+    /// Named places on the ground, world `[x, z]` (with optional `y`).
     #[serde(default)]
     pub marks: BTreeMap<String, Mark>,
     /// What each role does, by the role's name.
@@ -36,15 +30,10 @@ pub struct Script {
 pub struct Role {
     /// What the tracks and the shots call them.
     pub name: String,
-    /// Whether the scene plays without them: when nobody is cast, or when something
-    /// stronger takes them during it. A role that is not optional stops the scene when
-    /// it is taken.
+    /// Whether the scene plays without them.
     #[serde(default)]
     pub optional: bool,
-    /// A mark the person is put at when the scene starts, if they are further than
-    /// [`Role::within`] from where their track first goes or cannot be seen: somebody
-    /// indoors or across the village walks in from here. It should be out of the first
-    /// shot.
+    /// Entrance mark used if they start far away or unseen.
     #[serde(default)]
     pub enter: Option<String>,
     /// How far from their first mark somebody may stand and still walk there from where
@@ -59,13 +48,16 @@ impl Role {
     }
 }
 
-/// A named place on the ground.
+/// A named place on the ground or an upper storey.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
     /// Where it is, world `[x, z]`.
     pub at: [f32; 2],
+    /// Optional explicit vertical height `y` (metres) for multi-storey marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
     /// The way somebody on it faces, in degrees about the vertical: 0 faces `+Z` and 90
-    /// faces `+X`. Somebody who walks to a mark with a facing turns to it when they arrive.
+    /// faces `+X`.
     #[serde(default)]
     pub facing: Option<f32>,
 }
@@ -103,9 +95,6 @@ pub enum Until {
 }
 
 /// A face, as weights of the head's shapes.
-///
-/// The named ones are a few weights of the 52 `ARKit` shapes held still. A person cooked
-/// at street detail has only the two that blink, and shows none of them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Expression {
@@ -155,8 +144,8 @@ pub enum Beat {
         #[serde(default, rename = "for")]
         lasts: Option<f32>,
     },
-    /// Says a line: the talking clip, the mouth moving and a [`Cue::Line`](crate::Cue::Line) for the game
-    /// to show or play.
+    /// Says a line: talking clip (unless `concurrent`), mouth/viseme animation, optional
+    /// audio hook, and a [`Cue::Line`](crate::Cue::Line).
     Say {
         /// What is said.
         line: String,
@@ -166,6 +155,41 @@ pub enum Beat {
         /// Another clip than [`Settings::talk`] to say it in.
         #[serde(default)]
         clip: Option<String>,
+        /// Optional audio asset path or cue id for voiceover playback.
+        #[serde(default)]
+        audio: Option<String>,
+        /// Optional authored viseme keyframes `(seconds_into_line, shape_name, weight)`.
+        /// Falls back to procedural syllable mouth animation when empty.
+        #[serde(default)]
+        visemes: Vec<(f32, String, f32)>,
+        /// When `true`, starts the line concurrently without blocking the track or forcing
+        /// `Stand`, enabling walk-and-talk beats.
+        #[serde(default)]
+        concurrent: bool,
+    },
+    /// Interacts with a named prop or socket, emitting [`Cue::Interact`](crate::Cue::Interact).
+    Interact {
+        /// Prop / thing identifier in the world.
+        prop: String,
+        /// Optional target socket on the person or prop.
+        #[serde(default)]
+        socket: Option<String>,
+        /// Optional clip played while interacting.
+        #[serde(default)]
+        clip: Option<String>,
+        /// Seconds the interaction lasts (`None` = instant cue or clip duration).
+        #[serde(default, rename = "for")]
+        lasts: Option<f32>,
+    },
+    /// Presents a branching dialogue / player choice hook, emitting
+    /// [`Cue::Choice`](crate::Cue::Choice).
+    Choice {
+        /// Choice point identifier.
+        id: String,
+        /// Prompt displayed to the player.
+        prompt: String,
+        /// Available choice labels.
+        options: Vec<String>,
     },
     /// The clip the role stands in from now on while they wait or turn.
     Stand(String),
@@ -195,8 +219,7 @@ pub enum Side {
     Right,
 }
 
-/// Where a shot's camera stands and what it looks at, worked out each moment from
-/// where the people are.
+/// Where a shot's camera stands and what it looks at.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Frame {
@@ -214,11 +237,10 @@ pub enum Frame {
     CloseUp {
         /// Whose.
         on: String,
-        /// How far round from straight in front the camera is, degrees: positive to
-        /// their left.
+        /// Degrees round from straight in front (positive to their left).
         #[serde(default)]
         side: f32,
-        /// How far from their eyes, metres.
+        /// Distance from their eyes, metres.
         #[serde(default = "Frame::default_close")]
         distance: f32,
     },
@@ -296,6 +318,10 @@ pub struct Shot {
     /// How it moves.
     #[serde(default, rename = "move")]
     pub motion: Move,
+    /// Optional smooth transition duration (seconds) blending from the previous shot
+    /// (`0.0` = hard cut).
+    #[serde(default)]
+    pub blend: f32,
 }
 
 impl Shot {
@@ -347,23 +373,40 @@ pub enum ScriptError {
     /// Two roles have one name.
     #[error("two roles are called `{0}`")]
     Twice(String),
+    /// A field value is out of range, non-finite, empty, or structurally invalid.
+    #[error("invalid script: {0}")]
+    Invalid(String),
 }
 
 impl Script {
-    /// Reads a script from RON, where a value that may be left out can be written without
-    /// `Some`: `Play(clip: "wave", for: 2.0)`.
+    /// Reads a script from RON, where optional values may be written without `Some`.
     pub fn from_ron(text: &str) -> Result<Self, ron::error::SpannedError> {
         ron::Options::default()
             .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
             .from_str(text)
     }
 
-    /// Checks that everything the tracks and the shots name is there.
+    /// Validates all roles, marks, targets, points, durations, camera parameters, and clips.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "comprehensive static validation of script structure and invariants"
+    )]
     pub fn check(&self) -> Result<(), ScriptError> {
         let mut names = Vec::new();
         for role in &self.roles {
+            if role.name.is_empty() {
+                return Err(ScriptError::Invalid(
+                    "role name must not be empty".to_owned(),
+                ));
+            }
             if names.contains(&role.name.as_str()) {
                 return Err(ScriptError::Twice(role.name.clone()));
+            }
+            if !role.within.is_finite() || role.within < 0.0 {
+                return Err(ScriptError::Invalid(format!(
+                    "role `{}` has invalid within distance {}",
+                    role.name, role.within
+                )));
             }
             names.push(role.name.as_str());
             if let Some(enter) = &role.enter {
@@ -383,6 +426,22 @@ impl Script {
             Target::Camera => Ok(()),
         };
         let until = |until: &Until| match until {
+            Until::For(seconds) => {
+                if !seconds.is_finite() || *seconds < 0.0 {
+                    return Err(ScriptError::Invalid(format!(
+                        "Until::For must be finite and non-negative, got {seconds}"
+                    )));
+                }
+                Ok(())
+            }
+            Until::At(at) => {
+                if !at.is_finite() || *at < 0.0 {
+                    return Err(ScriptError::Invalid(format!(
+                        "Until::At must be finite and non-negative, got {at}"
+                    )));
+                }
+                Ok(())
+            }
             Until::Reached(name, point) => {
                 role(name)?;
                 let has = self.tracks.get(name).is_some_and(|beats| {
@@ -396,25 +455,129 @@ impl Script {
                     Err(ScriptError::Point(name.clone(), point.clone()))
                 }
             }
-            _ => Ok(()),
         };
         for (name, beats) in &self.tracks {
             role(name)?;
+            let mut seen_points: BTreeSet<&str> = BTreeSet::new();
             for beat in beats {
                 match beat {
-                    Beat::Walk { to, .. } => self.mark(to).map(|_| ())?,
-                    Beat::Place { at } => self.mark(at).map(|_| ())?,
+                    Beat::Walk { to, .. } => {
+                        self.mark(to)?;
+                    }
+                    Beat::Place { at } => {
+                        self.mark(at)?;
+                    }
+                    Beat::Face(Target::Camera) => {
+                        return Err(ScriptError::Invalid(format!(
+                            "`{name}` cannot turn to face the camera (use Look(Some(Camera)))"
+                        )));
+                    }
                     Beat::Face(on) | Beat::Look(Some(on)) => target(on)?,
                     Beat::Wait(on) => until(on)?,
-                    _ => {}
+                    Beat::Play { clip, lasts } => {
+                        if clip.is_empty() {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` has Play beat with empty clip name"
+                            )));
+                        }
+                        if let Some(s) = lasts
+                            && (!s.is_finite() || *s < 0.0)
+                        {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` Play(`{clip}`) duration must be finite and >= 0, got {s}"
+                            )));
+                        }
+                    }
+                    Beat::Say { lasts, .. } => {
+                        if !lasts.is_finite() || *lasts <= 0.0 {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` Say duration must be finite and > 0, got {lasts}"
+                            )));
+                        }
+                    }
+                    Beat::Interact { prop, lasts, .. } => {
+                        if prop.is_empty() {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` Interact prop must not be empty"
+                            )));
+                        }
+                        if let Some(s) = lasts
+                            && (!s.is_finite() || *s < 0.0)
+                        {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` Interact duration must be finite and >= 0, got {s}"
+                            )));
+                        }
+                    }
+                    Beat::Choice { id, options, .. } => {
+                        if id.is_empty() || options.is_empty() {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` Choice must have non-empty id and at least one option"
+                            )));
+                        }
+                    }
+                    Beat::Stand(clip) => {
+                        if clip.is_empty() {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` Stand clip must not be empty"
+                            )));
+                        }
+                    }
+                    Beat::Point(pt) => {
+                        if pt.is_empty() {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` has empty Point name"
+                            )));
+                        }
+                        if !seen_points.insert(pt.as_str()) {
+                            return Err(ScriptError::Invalid(format!(
+                                "`{name}` defines duplicate Point `{pt}`"
+                            )));
+                        }
+                    }
+                    Beat::Look(None)
+                    | Beat::Expression(_)
+                    | Beat::Cue(_)
+                    | Beat::Show
+                    | Beat::Hide => {}
                 }
             }
         }
-        for shot in &self.camera {
+        for (idx, shot) in self.camera.iter().enumerate() {
+            if !shot.fov.is_finite() || shot.fov <= 0.0 || shot.fov >= 180.0 {
+                return Err(ScriptError::Invalid(format!(
+                    "shot {idx} has invalid fov {}",
+                    shot.fov
+                )));
+            }
+            if !shot.blend.is_finite() || shot.blend < 0.0 {
+                return Err(ScriptError::Invalid(format!(
+                    "shot {idx} has invalid blend duration {}",
+                    shot.blend
+                )));
+            }
             match &shot.frame {
+                Frame::Fixed {
+                    from,
+                    look: Target::Camera,
+                    ..
+                } => {
+                    self.mark(from)?;
+                    return Err(ScriptError::Invalid(format!(
+                        "shot {idx} Frame::Fixed cannot look at Target::Camera"
+                    )));
+                }
                 Frame::Fixed { from, look, .. } => {
                     self.mark(from)?;
                     target(look)?;
+                }
+                Frame::CloseUp { on, distance, .. } => {
+                    role(on)?;
+                    if !distance.is_finite() || *distance <= 0.0 {
+                        return Err(ScriptError::Invalid(format!(
+                            "shot {idx} CloseUp distance must be > 0, got {distance}"
+                        )));
+                    }
                 }
                 frame => {
                     for name in frame.roles() {

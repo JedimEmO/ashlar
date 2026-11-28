@@ -1,6 +1,5 @@
-// A person's plain part, a buckle, a boot or a far person's merged mesh, drawn as Bevy's
-// standard material draws it in the forward pass, with the light that has gone round the
-// room they stand in added as the walls round them receive it.
+// A person's plain part (buckle, boot, or far merged mesh) drawn as Bevy's standard
+// material with `AshlarInteriorLight` room bounce and LOD visibility range dither.
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
@@ -13,10 +12,12 @@ import bevy_pbr::render::{
 @if(VISIBILITY_RANGE_DITHER)
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
-// The light that has gone round the room the person stands in (`PeopleIndoorLight`), as
-// the walls round them receive it: on the diffuse albedo, under the same occlusion.
-// Zero, the default, adds nothing.
-@group(constants::MATERIAL_BIND_GROUP) @binding(110) var<uniform> indoor_light: vec4<f32>;
+struct IndoorUniform {
+    // xyz = room bounce (`AshlarInteriorLight`), linear cd/m², w = unused
+    indoor: vec4<f32>,
+}
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> plain: IndoorUniform;
 
 @fragment
 fn fragment(
@@ -37,8 +38,11 @@ fn fragment(
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         out.color = apply_pbr_lighting(pbr_input);
-        out.color = vec4<f32>(out.color.rgb + max(indoor_light.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
-        * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure, out.color.a);
+        out.color = vec4<f32>(
+            out.color.rgb + max(plain.indoor.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
+                * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure,
+            out.color.a,
+        );
     } else {
         out.color = pbr_input.material.base_color;
     }

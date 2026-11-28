@@ -17,9 +17,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use ashlar_people::{
     BakedMesh, BodyPack, BodyRegion, BodyRegionMask, CharacterSpec, EvalError, HairClipMode,
-    MaterialBinding, generate_character,
+    MaterialBinding, MaterialParam, generate_character,
 };
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{
     EquipmentLoadout, EquippedCharacter,
@@ -29,13 +30,29 @@ use crate::{
     },
 };
 
+/// Errors produced during wardrobe resolution and character assembly.
+#[derive(Debug, Error)]
+pub enum WardrobeError {
+    /// An outfit references a recipe missing from its registry.
+    #[error("no equipment recipe {key:?} registered for slot {slot:?}")]
+    UnknownRecipe {
+        /// Wardrobe slot requesting the recipe.
+        slot: EquipmentSlot,
+        /// Missing registry key.
+        key: String,
+    },
+    /// Underlying character evaluation failed.
+    #[error(transparent)]
+    Eval(#[from] EvalError),
+}
+
 /// Modular equipment slot for composable wardrobe & armour layering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum EquipmentSlot {
     /// Upper torso garment + sleeves + lower skirt/coattails.
     Torso,
     /// A garment worn over the torso garment: a coat, a jacket or a harness. Only a recipe
-    /// named in [`WardrobeSpec::custom_slots`] fills it.
+    /// named in [`WardrobeSpec::custom_slots`] (or [`OutfitSpec::slots`]) fills it.
     Outer,
     /// Trousers / breeches.
     Legs,
@@ -45,6 +62,8 @@ pub enum EquipmentSlot {
     Footwear,
     /// Rigid / articulated chest, shoulder, and forearm armour.
     Armor,
+    /// Gloves / gauntlets / handwear.
+    Hands,
     /// Draped cloak, cape, or shoulder mantle (physically simulated).
     Cloak,
     /// Fitted hats and other head coverings.
@@ -234,7 +253,8 @@ pub enum FootwearStyle {
 }
 
 impl FootwearStyle {
-    fn has_shaft(self) -> bool {
+    /// Whether this footwear cut rises up the calf.
+    pub const fn has_shaft(self) -> bool {
         matches!(
             self,
             Self::LeatherBoots | Self::GreaveBoots | Self::DeckBoots
@@ -335,10 +355,6 @@ pub enum ArmorStyle {
     /// Asymmetric boiled-leather ranger cuirass + single shoulder guard + archery bracers.
     #[default]
     RangerLeather,
-    /// Fingerless leather gloves.
-    TrainingGloves,
-    /// Fingerless work gloves of a soft polymer.
-    WorkGloves,
 }
 
 impl ArmorStyle {
@@ -346,8 +362,6 @@ impl ArmorStyle {
     pub const fn key(self) -> Option<&'static str> {
         match self {
             Self::None => None,
-            Self::TrainingGloves => Some("armor:training_gloves"),
-            Self::WorkGloves => Some("armor:work_gloves"),
             Self::KnightPlate => Some("armor:knight_plate"),
             Self::Brigandine => Some("armor:brigandine"),
             Self::RangerLeather => Some("armor:ranger_leather"),
@@ -361,7 +375,48 @@ impl ArmorStyle {
             Self::None => Self::RangerLeather,
             Self::RangerLeather => Self::Brigandine,
             Self::Brigandine => Self::KnightPlate,
-            Self::KnightPlate => Self::TrainingGloves,
+            Self::KnightPlate => Self::None,
+        }
+    }
+
+    /// Human-readable display label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::KnightPlate => "Knight Plate",
+            Self::Brigandine => "Brigandine",
+            Self::RangerLeather => "Ranger Harness",
+        }
+    }
+}
+
+/// Handwear / glove archetype for [`EquipmentSlot::Hands`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HandStyle {
+    /// Bare hands.
+    #[default]
+    None,
+    /// Fingerless leather gloves.
+    TrainingGloves,
+    /// Fingerless work gloves of a soft polymer.
+    WorkGloves,
+}
+
+impl HandStyle {
+    /// Content key in [`EquipmentRegistry`].
+    pub const fn key(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::TrainingGloves => Some("hands:training_gloves"),
+            Self::WorkGloves => Some("hands:work_gloves"),
+        }
+    }
+
+    /// Cycle to the next handwear style.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::TrainingGloves,
             Self::TrainingGloves => Self::WorkGloves,
             Self::WorkGloves => Self::None,
         }
@@ -371,11 +426,8 @@ impl ArmorStyle {
     pub const fn label(self) -> &'static str {
         match self {
             Self::None => "None",
-            Self::KnightPlate => "Knight Plate",
             Self::TrainingGloves => "Training Gloves",
             Self::WorkGloves => "Work Gloves",
-            Self::Brigandine => "Brigandine",
-            Self::RangerLeather => "Ranger Harness",
         }
     }
 }
@@ -493,6 +545,7 @@ impl OutfitPreset {
                 footwear: FootwearStyle::LeatherBoots,
                 cloak: CloakStyle::RangerCloak,
                 armor: ArmorStyle::RangerLeather,
+                hands: HandStyle::None,
                 primary_dye: [0.035, 0.046, 0.042], // deep weathered charcoal-pine
                 secondary_dye: [0.028, 0.024, 0.022], // dark espresso wool
                 cloak_dye: [0.024, 0.056, 0.036],   // northern forest cloak
@@ -520,6 +573,7 @@ impl OutfitPreset {
                 footwear: FootwearStyle::GreaveBoots,
                 cloak: CloakStyle::RangerCloak,
                 armor: ArmorStyle::KnightPlate,
+                hands: HandStyle::None,
                 primary_dye: [0.032, 0.028, 0.048], // deep midnight-slate gambeson
                 secondary_dye: [0.024, 0.024, 0.028], // charcoal hose
                 cloak_dye: [0.11, 0.018, 0.026],    // deep oxblood crimson war cloak
@@ -547,6 +601,7 @@ impl OutfitPreset {
                 footwear: FootwearStyle::LeatherBoots,
                 cloak: CloakStyle::RoyalMantle,
                 armor: ArmorStyle::None,
+                hands: HandStyle::None,
                 primary_dye: [0.042, 0.022, 0.095], // deep royal plum-indigo velvet
                 secondary_dye: [0.024, 0.024, 0.034], // slate-black breeches
                 cloak_dye: [0.022, 0.034, 0.095],   // midnight sapphire mantle
@@ -636,6 +691,7 @@ impl OutfitPreset {
                 footwear: FootwearStyle::DeckBoots,
                 cloak: CloakStyle::None,
                 armor: ArmorStyle::None,
+                hands: HandStyle::None,
                 primary_dye: [0.050, 0.056, 0.064],   // slate suit
                 secondary_dye: [0.026, 0.027, 0.030], // near-black webbing
                 cloak_dye: [0.62, 0.63, 0.61],        // the coat or jacket over the suit
@@ -658,7 +714,7 @@ impl OutfitPreset {
             },
             Self::CrewHarness => WardrobeSpec {
                 belt: BeltStyle::ToolBelt,
-                armor: ArmorStyle::WorkGloves,
+                hands: HandStyle::WorkGloves,
                 custom_slots: BTreeMap::from([(EquipmentSlot::Outer, "outer:harness".into())]),
                 ..Self::CrewJumpsuit.build()
             },
@@ -679,6 +735,7 @@ impl OutfitPreset {
                 footwear: FootwearStyle::LeatherBoots,
                 cloak: CloakStyle::ShoulderHalfCape,
                 armor: ArmorStyle::None,
+                hands: HandStyle::None,
                 primary_dye: [0.045, 0.075, 0.115], // slate-navy dyed linen
                 secondary_dye: [0.048, 0.036, 0.028], // warm dark wool
                 cloak_dye: [0.075, 0.052, 0.036],   // earthy homespun cape
@@ -722,6 +779,9 @@ pub struct WardrobeSpec {
     pub cloak: CloakStyle,
     /// Sculpted armour set.
     pub armor: ArmorStyle,
+    /// Gloves / handwear.
+    #[serde(default)]
+    pub hands: HandStyle,
     /// Hang a leather pouch at this position on the built-in belt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pouch: Option<crate::PouchPattern>,
@@ -781,10 +841,153 @@ impl Default for WardrobeSpec {
     }
 }
 
+/// Per-slot declarative garment specification: recipe key plus optional
+/// material, dye, wear, and typed parameter overrides.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GarmentSlotSpec {
+    /// Content key in [`EquipmentRegistry`] (e.g. `"torso:gambeson"`, `"hands:work_gloves"`).
+    pub recipe: String,
+    /// Optional material catalog key override (e.g. `"cloth:linen"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// Optional primary dye override (linear RGB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dye: Option<[f32; 3]>,
+    /// Optional trim / accent colour override (linear RGB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<[f32; 3]>,
+    /// Optional weathering override in `[0, 1]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wear: Option<f32>,
+    /// Arbitrary typed recipe parameters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, MaterialParam>,
+}
+
+impl GarmentSlotSpec {
+    /// Create a slot specification referencing `recipe` with no per-slot overrides.
+    pub fn new(recipe: impl Into<String>) -> Self {
+        Self {
+            recipe: recipe.into(),
+            material: None,
+            dye: None,
+            trim: None,
+            wear: None,
+            params: BTreeMap::new(),
+        }
+    }
+}
+
+/// Unified slot-keyed outfit specification addressing every [`EquipmentSlot`]
+/// uniformly through `slots`, paired with palette/cut defaults in `base`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutfitSpec {
+    /// Active slot recipes keyed uniformly by [`EquipmentSlot`].
+    #[serde(default)]
+    pub slots: BTreeMap<EquipmentSlot, GarmentSlotSpec>,
+    /// Shared palette, metal finish, wear, and pattern defaults.
+    #[serde(default)]
+    pub base: WardrobeSpec,
+}
+
+impl Default for OutfitSpec {
+    fn default() -> Self {
+        WardrobeSpec::default().to_outfit_spec()
+    }
+}
+
+impl OutfitSpec {
+    /// Build a unified [`OutfitSpec`] from a curated [`OutfitPreset`].
+    #[must_use]
+    pub fn from_preset(preset: OutfitPreset) -> Self {
+        preset.build().to_outfit_spec()
+    }
+
+    /// Lower this unified slot map to a [`WardrobeSpec`] whose effective recipes
+    /// match `self.slots` exactly (explicitly clearing any omitted slots).
+    #[must_use]
+    pub fn to_wardrobe_spec(&self) -> WardrobeSpec {
+        let mut out = self.base.clone();
+        out.custom_slots.clear();
+        for slot in LAYER_ORDER {
+            if let Some(entry) = self.slots.get(&slot) {
+                out.custom_slots.insert(slot, entry.recipe.clone());
+                if let Some(dye) = entry.dye {
+                    match slot {
+                        EquipmentSlot::Torso => out.primary_dye = dye,
+                        EquipmentSlot::Legs => out.secondary_dye = dye,
+                        EquipmentSlot::Cloak | EquipmentSlot::Outer => out.cloak_dye = dye,
+                        EquipmentSlot::Footwear
+                        | EquipmentSlot::Belt
+                        | EquipmentSlot::Hands
+                        | EquipmentSlot::Armor => out.leather_tint = dye,
+                        EquipmentSlot::Headwear => {
+                            if let Some(hat) = &mut out.hat {
+                                hat.felt = dye;
+                            }
+                        }
+                    }
+                }
+                if let Some(trim) = entry.trim {
+                    out.trim_color = trim;
+                }
+                if let Some(wear) = entry.wear {
+                    out.wear = wear;
+                }
+                if slot == EquipmentSlot::Torso
+                    && let Some(mat) = &entry.material
+                {
+                    out.dress_fabric = Some(mat.clone());
+                }
+            } else {
+                out.custom_slots.insert(slot, String::new());
+            }
+        }
+        out
+    }
+}
+
 impl WardrobeSpec {
+    /// Lift this [`WardrobeSpec`] into the unified slot-keyed [`OutfitSpec`] representation.
+    #[must_use]
+    pub fn to_outfit_spec(&self) -> OutfitSpec {
+        let mut slots = BTreeMap::new();
+        for slot in LAYER_ORDER {
+            if let Some(key) = self.recipe_key(slot) {
+                let mut entry = GarmentSlotSpec::new(key);
+                if slot == EquipmentSlot::Torso {
+                    entry.material.clone_from(&self.dress_fabric);
+                }
+                slots.insert(slot, entry);
+            }
+        }
+        OutfitSpec {
+            slots,
+            base: self.clone(),
+        }
+    }
+
+    /// Whether the active footwear recipe has a calf shaft (honouring `custom_slots`).
+    #[must_use]
+    pub fn has_shafted_footwear(&self) -> bool {
+        matches!(
+            self.recipe_key(EquipmentSlot::Footwear),
+            Some("footwear:leather_boots" | "footwear:greave_boots" | "footwear:deck_boots")
+        )
+    }
+
     /// Return the active torso cut, including the shortened gambeson sleeve under armour.
     pub fn jacket_pattern(&self) -> Option<crate::JacketPattern> {
-        self.jacket_for(self.torso)
+        let style = match self.recipe_key(EquipmentSlot::Torso)? {
+            "torso:gambeson" => TorsoStyle::Gambeson,
+            "torso:tunic" => TorsoStyle::Tunic,
+            "torso:traveler_coat" => TorsoStyle::TravelerCoat,
+            "torso:robe" => TorsoStyle::WrapRobe,
+            "torso:doublet" => TorsoStyle::NobleDoublet,
+            "torso:jumpsuit" => TorsoStyle::Jumpsuit,
+            _ => return None,
+        };
+        self.jacket_for(style)
     }
 
     fn jacket_for(&self, style: TorsoStyle) -> Option<crate::JacketPattern> {
@@ -803,23 +1006,24 @@ impl WardrobeSpec {
         Some(self.jacket.unwrap_or(pattern))
     }
 
-    /// The cut of the boots, as `boots` overrides it or as the footwear has it.
+    /// The cut of the boots, as `boots` overrides it or as the active footwear recipe has it.
     pub fn boot_pattern(&self) -> crate::BootPattern {
-        self.boots
-            .unwrap_or(if self.footwear == FootwearStyle::DeckBoots {
+        self.boots.unwrap_or(
+            if self.recipe_key(EquipmentSlot::Footwear) == Some("footwear:deck_boots") {
                 crate::BootPattern::deck()
             } else {
                 crate::BootPattern::default()
-            })
+            },
+        )
     }
 
-    /// Shoulder cut used by the selected built-in armour recipe.
+    /// Shoulder cut used by the active built-in armour recipe (honouring `custom_slots`).
     pub fn pauldron_pattern(&self) -> Option<crate::PauldronPattern> {
-        let archetype = match self.armor {
-            ArmorStyle::None | ArmorStyle::TrainingGloves | ArmorStyle::WorkGloves => return None,
-            ArmorStyle::KnightPlate => ArmorArchetype::KnightPlate,
-            ArmorStyle::RangerLeather => ArmorArchetype::RangerLeather,
-            ArmorStyle::Brigandine => ArmorArchetype::Brigandine,
+        let archetype = match self.recipe_key(EquipmentSlot::Armor)? {
+            "armor:knight_plate" => ArmorArchetype::KnightPlate,
+            "armor:ranger_leather" => ArmorArchetype::RangerLeather,
+            "armor:brigandine" => ArmorArchetype::Brigandine,
+            _ => return None,
         };
         Some(self.pauldrons.unwrap_or_else(|| archetype.pauldrons()))
     }
@@ -839,6 +1043,7 @@ impl WardrobeSpec {
             EquipmentSlot::Belt => self.belt.key(),
             EquipmentSlot::Footwear => self.footwear.key(),
             EquipmentSlot::Armor => self.armor.key(),
+            EquipmentSlot::Hands => self.hands.key(),
             EquipmentSlot::Cloak => self.cloak.key(),
             EquipmentSlot::Headwear => self.hat.map(|_| "head:brim_hat"),
             EquipmentSlot::Outer => None,
@@ -863,18 +1068,26 @@ impl WardrobeSpec {
     /// into shafted boots hide the shins, which they are cut to meet.
     pub fn covered_by(&self, slot: EquipmentSlot) -> BodyRegionMask {
         match slot {
-            EquipmentSlot::Torso if !matches!(self.torso, TorsoStyle::None | TorsoStyle::Dress) => {
-                BodyRegion::Abdomen.bit().with(BodyRegion::LowerBack)
-            }
-            EquipmentSlot::Legs if self.legs != LegStyle::None => {
+            EquipmentSlot::Torso => match self.recipe_key(EquipmentSlot::Torso) {
+                Some(
+                    "torso:tunic"
+                    | "torso:gambeson"
+                    | "torso:doublet"
+                    | "torso:traveler_coat"
+                    | "torso:robe"
+                    | "torso:jumpsuit",
+                ) => BodyRegion::Abdomen.bit().with(BodyRegion::LowerBack),
+                _ => BodyRegionMask::NONE,
+            },
+            EquipmentSlot::Legs if self.recipe_key(EquipmentSlot::Legs).is_some() => {
                 let mask = BodyRegionMask::UPPER_LEGS.with(BodyRegion::Pelvis);
-                if self.footwear.has_shaft() {
+                if self.has_shafted_footwear() {
                     mask.union(BodyRegionMask::LOWER_LEGS)
                 } else {
                     mask
                 }
             }
-            EquipmentSlot::Footwear if self.footwear.has_shaft() => BodyRegion::Feet.bit(),
+            EquipmentSlot::Footwear if self.has_shafted_footwear() => BodyRegion::Feet.bit(),
             _ => BodyRegionMask::NONE,
         }
     }
@@ -961,12 +1174,13 @@ pub struct EquipmentRegistry {
 }
 
 // Inner recipes publish their fitting surfaces before outer recipes measure them.
-const LAYER_ORDER: [EquipmentSlot; 8] = [
+const LAYER_ORDER: [EquipmentSlot; 9] = [
     EquipmentSlot::Legs,
     EquipmentSlot::Torso,
     EquipmentSlot::Outer,
     EquipmentSlot::Footwear,
     EquipmentSlot::Armor,
+    EquipmentSlot::Hands,
     EquipmentSlot::Belt,
     EquipmentSlot::Cloak,
     EquipmentSlot::Headwear,
@@ -980,14 +1194,22 @@ impl Default for EquipmentRegistry {
 
 impl EquipmentRegistry {
     /// Create a registry pre-populated with all built-in tailored clothing,
-    /// simulated cloaks, boots, belts, and sculpted armour sets.
+    /// simulated cloaks, boots, belts, gloves, and sculpted armour sets.
     #[allow(clippy::too_many_lines, reason = "one line a recipe")]
     pub fn with_builtins() -> Self {
         let mut reg = Self {
             builders: HashMap::new(),
         };
-        let gloves = Box::new(crate::gauntlet::TrainingGloves);
-        reg.register(EquipmentSlot::Armor, "armor:training_gloves", gloves);
+        reg.register(
+            EquipmentSlot::Hands,
+            "hands:training_gloves",
+            Box::new(crate::gauntlet::TrainingGloves),
+        );
+        reg.register(
+            EquipmentSlot::Hands,
+            "hands:work_gloves",
+            Box::new(crate::gauntlet::WorkGloves),
+        );
         let hat = Box::new(crate::hat::HatBuilder);
         reg.register(EquipmentSlot::Headwear, "head:brim_hat", hat);
         reg.register(
@@ -1038,24 +1260,28 @@ impl EquipmentRegistry {
             Box::new(crate::harness::HarnessBuilder),
         );
         reg.register(
-            EquipmentSlot::Armor,
-            "armor:work_gloves",
-            Box::new(crate::gauntlet::WorkGloves),
-        );
-        reg.register(
             EquipmentSlot::Legs,
             "legs:coverall",
-            Box::new(LegsBuilder { breeches: false }),
+            Box::new(LegsBuilder {
+                breeches: false,
+                suit: true,
+            }),
         );
         reg.register(
             EquipmentSlot::Legs,
             "legs:trousers",
-            Box::new(LegsBuilder { breeches: false }),
+            Box::new(LegsBuilder {
+                breeches: false,
+                suit: false,
+            }),
         );
         reg.register(
             EquipmentSlot::Legs,
             "legs:breeches",
-            Box::new(LegsBuilder { breeches: true }),
+            Box::new(LegsBuilder {
+                breeches: true,
+                suit: false,
+            }),
         );
 
         for (key, kind) in [
@@ -1126,8 +1352,31 @@ impl EquipmentRegistry {
         self.builders.insert((slot, recipe_key.into()), builder);
     }
 
+    /// Assemble a complete character dressed in a unified [`OutfitSpec`] plus any
+    /// additional [`EquipmentLoadout`] items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WardrobeError`] if a slot references an unregistered recipe or
+    /// character evaluation fails.
+    pub fn assemble_outfit(
+        &self,
+        pack: &BodyPack,
+        spec: &CharacterSpec,
+        outfit: &OutfitSpec,
+        extra_loadout: &EquipmentLoadout,
+    ) -> Result<EquippedCharacter, WardrobeError> {
+        let wardrobe = outfit.to_wardrobe_spec();
+        self.assemble_wardrobe(pack, spec, &wardrobe, extra_loadout)
+    }
+
     /// Assemble a complete character dressed in `wardrobe` plus any additional
     /// [`EquipmentLoadout`] garments, plates, or rigid socket attachments (weapons/shields).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WardrobeError::UnknownRecipe`] for an unregistered slot key or
+    /// [`WardrobeError::Eval`] when base character generation fails.
     #[allow(clippy::too_many_lines)]
     pub fn assemble_wardrobe(
         &self,
@@ -1135,7 +1384,7 @@ impl EquipmentRegistry {
         spec: &CharacterSpec,
         wardrobe: &WardrobeSpec,
         extra_loadout: &EquipmentLoadout,
-    ) -> Result<EquippedCharacter, EvalError> {
+    ) -> Result<EquippedCharacter, WardrobeError> {
         let mut occlusion = wardrobe
             .combined_occlusion_mask()
             .union(extra_loadout.combined_occlusion_mask());
@@ -1147,8 +1396,8 @@ impl EquipmentRegistry {
                 continue;
             };
             let builder = self.builders.get(&(slot, key.to_owned())).ok_or_else(|| {
-                EvalError::UnknownEquipmentRecipe {
-                    slot: format!("{slot:?}"),
+                WardrobeError::UnknownRecipe {
+                    slot,
                     key: key.to_owned(),
                 }
             })?;
@@ -1241,7 +1490,7 @@ impl EquipmentRegistry {
             &mesh_slots,
             &simulated_cloth,
             &character.skeleton,
-            wardrobe.torso == TorsoStyle::Dress,
+            wardrobe.recipe_key(EquipmentSlot::Torso) == Some("torso:dress"),
             wardrobe.recipe_key(EquipmentSlot::Belt).is_some(),
         );
 
@@ -1249,7 +1498,7 @@ impl EquipmentRegistry {
             &profile,
             under_clearance,
             wardrobe.pauldron_pattern().is_some(),
-            wardrobe.footwear.has_shaft(),
+            wardrobe.has_shafted_footwear(),
         );
 
         Ok(EquippedCharacter {
@@ -1268,16 +1517,16 @@ impl EquipmentRegistry {
     ///
     /// # Errors
     ///
-    /// [`EvalError::UnknownEquipmentRecipe`] for a slot whose recipe is not registered.
-    pub fn hair_clip_mode(&self, wardrobe: &WardrobeSpec) -> Result<HairClipMode, EvalError> {
+    /// [`WardrobeError::UnknownRecipe`] for a slot whose recipe is not registered.
+    pub fn hair_clip_mode(&self, wardrobe: &WardrobeSpec) -> Result<HairClipMode, WardrobeError> {
         let mut mode = HairClipMode::Full;
         for slot in LAYER_ORDER {
             let Some(key) = wardrobe.recipe_key(slot) else {
                 continue;
             };
             let builder = self.builders.get(&(slot, key.to_owned())).ok_or_else(|| {
-                EvalError::UnknownEquipmentRecipe {
-                    slot: format!("{slot:?}"),
+                WardrobeError::UnknownRecipe {
+                    slot,
                     key: key.to_owned(),
                 }
             })?;
@@ -1338,13 +1587,34 @@ fn fold_fitted_cloth(
 
 /// Convenience helper assembling a character with `wardrobe` using the default
 /// built-in [`EquipmentRegistry`].
+///
+/// # Errors
+///
+/// Returns [`WardrobeError`] if a slot references an unregistered recipe or
+/// character evaluation fails.
 pub fn assemble_wardrobe(
     pack: &BodyPack,
     spec: &CharacterSpec,
     wardrobe: &WardrobeSpec,
     extra_loadout: &EquipmentLoadout,
-) -> Result<EquippedCharacter, EvalError> {
+) -> Result<EquippedCharacter, WardrobeError> {
     EquipmentRegistry::with_builtins().assemble_wardrobe(pack, spec, wardrobe, extra_loadout)
+}
+
+/// Convenience helper assembling a character with a unified [`OutfitSpec`] using
+/// the default built-in [`EquipmentRegistry`].
+///
+/// # Errors
+///
+/// Returns [`WardrobeError`] if a slot references an unregistered recipe or
+/// character evaluation fails.
+pub fn assemble_outfit(
+    pack: &BodyPack,
+    spec: &CharacterSpec,
+    outfit: &OutfitSpec,
+    extra_loadout: &EquipmentLoadout,
+) -> Result<EquippedCharacter, WardrobeError> {
+    EquipmentRegistry::with_builtins().assemble_outfit(pack, spec, outfit, extra_loadout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,6 +1755,7 @@ impl TorsoBuilder {
 
 struct LegsBuilder {
     breeches: bool,
+    suit: bool,
 }
 
 impl EquipmentPartBuilder for LegsBuilder {
@@ -1496,7 +1767,7 @@ impl EquipmentPartBuilder for LegsBuilder {
     fn build(&self, ctx: &EquipmentBuildContext<'_>) -> TailoredOutput {
         let w = ctx.wardrobe;
         // A suit's legs are the suit's cloth and colour.
-        let suit = w.legs == LegStyle::Coverall;
+        let suit = self.suit;
         let mat = if suit {
             make_material_binding("cloth:ripstop", w.primary_dye, None, 0.0, 0.85, w.wear)
         } else {
@@ -1516,13 +1787,12 @@ impl EquipmentPartBuilder for LegsBuilder {
         } else {
             "wool_trousers"
         };
+        let is_greaves = w.recipe_key(EquipmentSlot::Footwear) == Some("footwear:greave_boots");
         let mesh = cut.build_to_shaft(
             name,
             ctx.profile,
-            w.footwear.has_shaft().then(|| {
-                w.boot_pattern()
-                    .shaft_fraction(w.footwear == FootwearStyle::GreaveBoots)
-            }),
+            w.has_shafted_footwear()
+                .then(|| w.boot_pattern().shaft_fraction(is_greaves)),
             mat.clone(),
         );
         if mesh.positions.is_empty() {
@@ -1596,7 +1866,10 @@ impl BeltBuilder {
             support,
             ctx.under_clearance_m,
             with_tabard,
-            !matches!(w.cloak, CloakStyle::RangerCloak | CloakStyle::RoyalMantle),
+            !matches!(
+                w.recipe_key(EquipmentSlot::Cloak),
+                Some("cloak:ranger" | "cloak:royal_mantle")
+            ),
             leather_mat.clone(),
             buckle_mat.clone(),
             tabard_mat,
@@ -1858,8 +2131,10 @@ impl CloakBuilder {
             CloakCut::HalfCape => "half_cape",
             CloakCut::RoyalMantle => "royal_mantle",
         };
-        let has_shoulder_armor =
-            matches!(w.armor, ArmorStyle::KnightPlate | ArmorStyle::Brigandine);
+        let has_shoulder_armor = matches!(
+            w.recipe_key(EquipmentSlot::Armor),
+            Some("armor:knight_plate" | "armor:brigandine")
+        );
         build_cloak_over_surface(
             name,
             ctx.profile,

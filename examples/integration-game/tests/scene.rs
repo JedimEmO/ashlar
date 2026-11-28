@@ -12,7 +12,10 @@ use ashlar_people_bevy::{
 };
 use ashlar_people_life_bevy::{
     FlatGround, LifeClock, LifePlugin, VillageLife, Villager,
-    life::{Activity, Life, Place, Resident, Routine, Spot, Task, Village, Where},
+    life::{
+        ActivityDef, ActivityId, ActivityTable, Life, Place, Resident, Routine, Spot, Task,
+        Village, Where,
+    },
 };
 use ashlar_people_scene_bevy::{OpenGround, SceneAsset, ScenePlay, ScenePlugin, scene::Script};
 use bevy::{prelude::*, time::TimeUpdateStrategy};
@@ -27,13 +30,24 @@ fn home(name: &str, node: u16, door: [f32; 2]) -> Place {
     Place {
         name: name.to_owned(),
         node,
-        spots: vec![Spot::new(
-            door,
-            [0.0, 1.0],
-            &[Activity::Sleep, Activity::Eat, Activity::Housework],
-        )],
+        spots: vec![Spot::new(door, [0.0, 1.0], &["sleep", "eat", "housework"])],
         tools: Vec::new(),
     }
+}
+
+fn activities() -> ActivityTable {
+    let mut table = ActivityTable::core();
+    table.define("eat", ActivityDef::new("at a meal").unseen());
+    table.define("housework", ActivityDef::new("about the house").unseen());
+    table.define(
+        "guard",
+        ActivityDef::new("on watch").clips(&["arms-crossed", "look", "idle"]),
+    );
+    table.define(
+        "watch",
+        ActivityDef::new("looking about").clips(&["look", "idle"]),
+    );
+    table
 }
 
 /// A street of two houses and a post between them, where three stand guard all day.
@@ -42,8 +56,8 @@ fn village() -> Village {
         wake: 0.5,
         bed: 23.5,
         tasks: vec![
-            Task::new(Activity::Guard, Where::Work, [1.0, 23.0], [3.0, 5.0]).weight(10.0),
-            Task::new(Activity::Watch, Where::Work, [1.0, 23.0], [1.0, 2.0]).weight(4.0),
+            Task::new("guard", Where::Work, [1.0, 23.0], [3.0, 5.0]).weight(10.0),
+            Task::new("watch", Where::Work, [1.0, 23.0], [1.0, 2.0]).weight(4.0),
         ],
     };
     let resident = |name: &str, home: u16, seed: u64| Resident {
@@ -59,11 +73,12 @@ fn village() -> Village {
         setting_out: None,
         stopping: None,
     };
-    let post =
-        |at: [f32; 2], facing: [f32; 2]| Spot::new(at, facing, &[Activity::Guard, Activity::Watch]);
+    let post = |at: [f32; 2], facing: [f32; 2]| Spot::new(at, facing, &["guard", "watch"]);
     Village {
         seconds_per_hour: 60.0,
         nodes: vec![[0.0, 0.0], [20.0, 0.0], [40.0, 0.0]],
+        node_heights: Vec::new(),
+        node_storeys: Vec::new(),
         ways: vec![[0, 1], [1, 2]],
         narrows: Vec::new(),
         places: vec![
@@ -86,6 +101,8 @@ fn village() -> Village {
             resident("three", 0, 21),
         ],
         keep_right: None,
+        activities: activities(),
+        indoor_activity: Some(ActivityId::from("housework")),
     }
 }
 
@@ -124,7 +141,7 @@ fn clips() -> PersonClips {
             Clip::new(name, vec![pose.clone(); frames], speed, looped).expect("it has poses"),
         );
     }
-    PersonClips(set)
+    PersonClips::from_set(&set)
 }
 
 /// The clip a drive has a person in.
@@ -297,5 +314,25 @@ fn residents_taken_into_a_scene_walk_back_into_their_day_after_it() {
     for person in &people {
         let claims = app.world().get::<Claims>(*person).expect("claims");
         assert!(claims.top().is_none(), "nobody claims them after");
+    }
+}
+
+#[test]
+fn all_shipped_scene_scripts_parse_and_pass_validation() {
+    for (name, ron) in [
+        (
+            "watch.scene.ron",
+            include_str!("../../integration-content/scenes/watch.scene.ron"),
+        ),
+        (
+            "bridge_watch.scene.ron",
+            include_str!("../../integration-content/scenes/bridge_watch.scene.ron"),
+        ),
+    ] {
+        let script =
+            Script::from_ron(ron).unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
+        script
+            .check()
+            .unwrap_or_else(|e| panic!("{name} failed check(): {e}"));
     }
 }
