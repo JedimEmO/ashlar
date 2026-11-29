@@ -829,7 +829,11 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         aux_submeshes.push(AuxSubmeshTemplate {
             face_uvs: teeth_face_uvs,
             default_bone: Some(head_bone),
-            ..AuxSubmeshTemplate::simple("teeth", "anatomy:teeth", teeth_quads)
+            ..AuxSubmeshTemplate::simple(
+                ashlar_people::cooked::part_names::TEETH,
+                "anatomy:teeth",
+                teeth_quads,
+            )
         });
     }
     if let Some(tongue_quads) = group_quads.get("helper-tongue") {
@@ -840,7 +844,11 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         aux_submeshes.push(AuxSubmeshTemplate {
             face_uvs: tongue_fuvs,
             default_bone: Some(head_bone),
-            ..AuxSubmeshTemplate::simple("tongue", "anatomy:tongue", tongue_quads.clone())
+            ..AuxSubmeshTemplate::simple(
+                ashlar_people::cooked::part_names::TONGUE,
+                "anatomy:tongue",
+                tongue_quads.clone(),
+            )
         });
     }
 

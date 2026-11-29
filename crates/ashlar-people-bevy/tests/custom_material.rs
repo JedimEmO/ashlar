@@ -22,9 +22,9 @@ use ashlar_people::{
 };
 use ashlar_people_bevy::{
     AshlarCustomSurface, AshlarPersonMaterials, CloseUp, ClothMaterial, CustomMaterial,
-    DressPlugin, EyeMaterial, GarmentAsset, HairMaterial, MaterialOf, Outfit, PartLevels,
-    PersonAsset, PersonFile, PersonMaterialRequest, PersonMaterials, PersonPart, PersonSpawned,
-    SkinMaterial, SkinVariant,
+    DressPlugin, Dressing, EyeMaterial, GarmentAsset, HairMaterial, HeadFeature, MaterialOf,
+    Outfit, PartLevels, PersonAsset, PersonFile, PersonMaterialRequest, PersonMaterials,
+    PersonPart, PersonReady, PersonSpawned, SkinMaterial, SkinVariant,
 };
 use bevy::{
     mesh::skinning::SkinnedMeshInverseBindposes, prelude::*, render::render_resource::AsBindGroup,
@@ -39,6 +39,17 @@ struct Painted {
 
 impl Material for Painted {}
 
+/// A game's material that reads a map of its own, which it waits for.
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+struct Mapped {
+    #[uniform(0)]
+    color: LinearRgba,
+    #[dependency]
+    map: Option<Handle<Image>>,
+}
+
+impl Material for Mapped {}
+
 /// What the provider was asked.
 #[derive(Clone, Debug, PartialEq)]
 struct Call {
@@ -50,6 +61,7 @@ struct Call {
     base_color: [f32; 4],
     params: Option<[f32; 4]>,
     base_map: Option<AssetId<Image>>,
+    feature: Option<HeadFeature>,
 }
 
 const fn kind_of(kind: &MaterialKind) -> &'static str {
@@ -90,6 +102,7 @@ impl PersonMaterials for Painter {
                 _ => None,
             },
             base_map: request.maps.base_color.as_ref().map(Handle::id),
+            feature: request.feature(),
         });
         if self.keep.contains(&kind) {
             return None;
@@ -448,6 +461,7 @@ fn app(assets: &Path, provider: Option<AshlarPersonMaterials>) -> App {
         .init_asset::<EyeMaterial>()
         .init_asset::<ClothMaterial>()
         .init_asset::<Painted>()
+        .init_asset::<Mapped>()
         .init_asset::<SkinnedMeshInverseBindposes>();
     if let Some(provider) = provider {
         app.insert_resource(provider);
@@ -575,6 +589,10 @@ fn painted(world: &World, person: Entity, name: &str) -> AssetId<Painted> {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "two people, every part they draw, and every request the provider saw"
+)]
 fn every_part_and_the_far_levels_wear_the_game_s_material_asked_once_a_file() {
     let assets = write_people("every");
     let (provider, calls) = painter(&[], true);
@@ -664,6 +682,7 @@ fn every_part_and_the_far_levels_wear_the_game_s_material_asked_once_a_file() {
         .find(|call| call.of == "body")
         .expect("the body's skin");
     assert_eq!(skin.kind, "skin");
+    assert_eq!(skin.feature, Some(HeadFeature::Skin));
     assert_eq!(skin.parts, ["human_body", "human_body_hips"]);
     assert!(skin.base_map.is_some(), "the body's map is loaded for it");
     let hair = calls
@@ -672,6 +691,15 @@ fn every_part_and_the_far_levels_wear_the_game_s_material_asked_once_a_file() {
         .find(|call| call.of == "head")
         .expect("a head's hair");
     assert_eq!(hair.kind, "hair");
+    assert_eq!(hair.feature, Some(HeadFeature::Hair));
+    assert!(
+        calls
+            .of(SkinVariant::Cooked)
+            .iter()
+            .filter(|call| call.of == "trousers")
+            .all(|call| call.feature.is_none()),
+        "a garment's material is no feature of a head"
+    );
     assert_eq!(hair.parts, ["human_hair", "human_hair"], "both cuts");
     let _ = std::fs::remove_dir_all(assets);
 }
@@ -934,6 +962,252 @@ fn an_unannotated_closure_is_a_provider_and_names_the_kind_through_this_crate() 
     for (name, painted) in drawn(world, person) {
         let skin = name.starts_with("human_body") || name == "human_head";
         assert_eq!(painted.is_some(), skin, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+/// Whether every part `person` draws has its mesh and its material in their stores.
+fn in_store(world: &World, person: Entity) -> bool {
+    fn has<M: Material>(world: &World, entity: Entity) -> Option<bool> {
+        let material = world.get::<MeshMaterial3d<M>>(entity)?;
+        Some(world.resource::<Assets<M>>().contains(&material.0))
+    }
+    let mut pending = vec![person];
+    while let Some(entity) = pending.pop() {
+        if let Some(children) = world.get::<Children>(entity) {
+            pending.extend(children.iter());
+        }
+        if world.get::<PersonPart>(entity).is_none() {
+            continue;
+        }
+        let mesh = world.get::<Mesh3d>(entity).expect("a part has a mesh");
+        if !world.resource::<Assets<Mesh>>().contains(&mesh.0) {
+            return false;
+        }
+        let material = has::<Painted>(world, entity)
+            .or_else(|| has::<Mapped>(world, entity))
+            .or_else(|| has::<StandardMaterial>(world, entity))
+            .or_else(|| has::<SkinMaterial>(world, entity))
+            .or_else(|| has::<HairMaterial>(world, entity))
+            .or_else(|| has::<EyeMaterial>(world, entity))
+            .or_else(|| has::<ClothMaterial>(world, entity))
+            .expect("a part has a material");
+        if !material {
+            return false;
+        }
+    }
+    true
+}
+
+/// Runs the app until `done` holds, failing if anybody in `people` is ever ready with
+/// something they draw not in its store, and answers whether any of `watched` was
+/// spawned and not ready in some frame.
+fn run_ready(
+    app: &mut App,
+    people: &[Entity],
+    watched: &[Entity],
+    mut done: impl FnMut(&mut World) -> bool,
+) -> bool {
+    let mut waited = false;
+    run_until(app, |world| {
+        for person in people {
+            if world.get::<PersonReady>(*person).is_some() {
+                assert!(
+                    in_store(world, *person),
+                    "ready with something not in its store"
+                );
+            }
+        }
+        waited |= watched.iter().any(|person| {
+            world.get::<PersonSpawned>(*person).is_some()
+                && world.get::<PersonReady>(*person).is_none()
+        });
+        done(world)
+    });
+    waited
+}
+
+fn ready(world: &World, people: &[Entity]) -> bool {
+    people
+        .iter()
+        .all(|person| world.get::<PersonReady>(*person).is_some())
+}
+
+#[test]
+fn a_person_is_ready_once_everything_they_draw_is_in_its_store() {
+    let assets = write_people("ready");
+    let (provider, _) = painter(&[], true);
+    let mut app = app(&assets, Some(provider));
+    let server = app.world().resource::<AssetServer>().clone();
+    let day = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/day-watch.person")))
+        .id();
+    let night = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/night-watch.person")))
+        .id();
+    let people = [day, night];
+    let waited = run_ready(&mut app, &people, &[night], |world| ready(world, &people));
+    assert!(
+        waited,
+        "the night watch's colouring reaches its store after they spawn, and is waited for"
+    );
+    let world = app.world();
+    for person in people {
+        assert!(in_store(world, person));
+        let far = drawn(world, person);
+        assert!(
+            far.iter().any(|(name, _)| name == "far:far"),
+            "the far levels are covered from the start"
+        );
+    }
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn a_person_in_the_people_s_own_materials_is_ready_too() {
+    let assets = write_people("ready-own");
+    let mut app = app(&assets, None);
+    let server = app.world().resource::<AssetServer>().clone();
+    let people: Vec<Entity> = ["day-watch", "night-watch"]
+        .iter()
+        .map(|name| {
+            app.world_mut()
+                .spawn(PersonFile(server.load(format!("people/{name}.person"))))
+                .id()
+        })
+        .collect();
+    run_ready(&mut app, &people, &[], |world| ready(world, &people));
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn the_ready_marker_stays_through_a_change_of_clothes_and_waits_for_a_close_up_s_skin() {
+    let assets = write_people("ready-change");
+    let (provider, _) = painter(&[], true);
+    let mut app = app(&assets, Some(provider));
+    let server = app.world().resource::<AssetServer>().clone();
+    let person = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/day-watch.person")))
+        .id();
+    run_ready(&mut app, &[person], &[], |world| ready(world, &[person]));
+
+    // While a new outfit loads they draw the old one, which is all there: still ready.
+    let outfit = {
+        let recipes = app.world().resource::<Assets<PersonAsset>>();
+        let day = recipes
+            .iter()
+            .next()
+            .map(|(_, recipe)| recipe.garments.clone())
+            .expect("the recipe");
+        Outfit(vec![
+            day[0].clone(),
+            server.load::<GarmentAsset>("people/watch.hat.garment"),
+            server.load::<GarmentAsset>("people/watch.cloak.garment"),
+        ])
+    };
+    app.world_mut().entity_mut(person).insert(outfit);
+    let mut dressing = false;
+    run_ready(&mut app, &[person], &[], |world| {
+        if world.get::<Dressing>(person).is_some() {
+            dressing = true;
+            assert!(
+                world.get::<PersonReady>(person).is_some(),
+                "ready while the new outfit loads"
+            );
+        }
+        drawn(world, person)
+            .iter()
+            .any(|(part, _)| part == "cloak_piece")
+            && ready(world, &[person])
+    });
+    assert!(dressing, "the outfit took a frame or more to load");
+
+    // A close-up head whose skin the game's provider makes: not ready until it is in.
+    app.world_mut()
+        .entity_mut(person)
+        .insert(CloseUp(server.load("people/close-watch.head")));
+    let body = painted(app.world(), person, "human_body");
+    let waited = run_ready(&mut app, &[person], &[person], |world| {
+        painted(world, person, "human_head") != body && ready(world, &[person])
+    });
+    assert!(waited, "the close-up's skin was waited for");
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn a_map_a_game_s_material_waits_for_counts_as_done_when_it_fails() {
+    let assets = write_people("ready-missing");
+    let maps = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&maps);
+    let provider = AshlarPersonMaterials::from_fn(move |request| {
+        let map = request.load::<Image>("people/no-such-brush.png");
+        seen.lock().expect("not poisoned").push(map.id());
+        Some(request.add(Mapped {
+            color: LinearRgba::WHITE,
+            map: Some(map),
+        }))
+    });
+    let mut app = app(&assets, Some(provider));
+    // A game's renderer registers the image loader; with none a `.png` waits for it.
+    app.register_asset_loader(bevy::image::ImageLoader::new(
+        bevy::image::CompressedImageFormats::empty(),
+    ));
+    let server = app.world().resource::<AssetServer>().clone();
+    let person = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/day-watch.person")))
+        .id();
+    run_ready(&mut app, &[person], &[], |world| ready(world, &[person]));
+    let maps = maps.lock().expect("not poisoned");
+    assert!(!maps.is_empty());
+    assert!(
+        maps.iter().all(|map| server.load_state(*map).is_failed()),
+        "the brush is not on disk"
+    );
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn a_closure_provider_gives_the_distant_levels_a_material_from_the_people_s_own() {
+    let assets = write_people("with-distant");
+    let asked = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&asked);
+    let provider = AshlarPersonMaterials::from_fn(|_request| None).with_distant(move |request| {
+        *count.lock().expect("not poisoned") += 1;
+        let standard = request.standard_material();
+        assert!(standard.double_sided, "the people's own is double sided");
+        assert!(
+            ashlar_people_bevy::materials::DISTANT_ATTRIBUTES.contains(&Mesh::ATTRIBUTE_COLOR)
+                && !ashlar_people_bevy::materials::DISTANT_ATTRIBUTES
+                    .contains(&Mesh::ATTRIBUTE_UV_0)
+        );
+        Some(request.add(Painted {
+            color: standard.base_color.to_linear(),
+        }))
+    });
+    let mut app = app(&assets, Some(provider));
+    let server = app.world().resource::<AssetServer>().clone();
+    let people: Vec<Entity> = (0..2)
+        .map(|_| {
+            app.world_mut()
+                .spawn(PersonFile(server.load("people/night-watch.person")))
+                .id()
+        })
+        .collect();
+    run_ready(&mut app, &people, &[], |world| ready(world, &people));
+    let world = app.world();
+    assert_eq!(
+        *asked.lock().expect("not poisoned"),
+        1,
+        "asked once for everybody"
+    );
+    for person in &people {
+        for (name, painted) in drawn(world, *person) {
+            assert_eq!(painted.is_some(), name.starts_with("far:"), "{name}");
+        }
     }
     let _ = std::fs::remove_dir_all(assets);
 }

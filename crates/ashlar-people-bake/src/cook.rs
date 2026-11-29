@@ -16,6 +16,7 @@ use ashlar_people::{
     cooked::{
         CookedAttach, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedGarment, CookedHead,
         CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedSocket, PartRole, Shown,
+        part_names,
     },
     generate_character_with_head,
 };
@@ -67,21 +68,7 @@ pub struct ImportedClip {
 pub const COOK_REVISION: u32 = 8;
 
 /// Parts whose shadows are dropped when `PeopleDetail::small_shadows` is false.
-const SHADOWLESS: [&str; 13] = [
-    "eyes",
-    "eyelashes",
-    "tear",
-    "eyebrows",
-    "teeth",
-    "tongue",
-    "cards",
-    "fasteners",
-    "buckle",
-    "laces",
-    "binding",
-    "stud",
-    "band",
-];
+const SHADOWLESS: [&str; 13] = part_names::THIN_SHADOW;
 
 /// Whether a part of that name casts shadows at a detail that leaves small parts out of
 /// the shadow passes.
@@ -130,11 +117,11 @@ fn refuse(part: impl Into<String>, why: impl Into<String>) -> CookError {
 }
 
 /// The names of the parts that are the hair, cut one way for each way headgear clips it.
-const HAIR_PARTS: [&str; 2] = ["human_hair", "human_hair_cards"];
+const HAIR_PARTS: [&str; 2] = [part_names::HAIR, part_names::HAIR_CARDS];
 
 /// The name of the piece of skin that is the head and the neck, which carries the face's
 /// shapes and goes to the head.
-const HEAD_PIECE: &str = "human_head";
+const HEAD_PIECE: &str = part_names::HEAD;
 
 /// The pieces the skin of a cooked body is cut into, each named by what it is called and
 /// the regions in it. The first is the head and the neck. The others are each a set of
@@ -174,11 +161,11 @@ const SKIN_PIECES: [(&str, BodyRegionMask); 7] = [
 #[must_use]
 pub fn near_only(name: &str) -> Option<f32> {
     let any = |words: &[&str]| words.iter().any(|word| name.contains(word));
-    if any(&["eyelashes", "tear", "eyebrows", "teeth", "tongue"]) {
+    if any(&part_names::FACE_DETAIL) {
         Some(12.0)
-    } else if any(&["fasteners", "buckle", "laces", "binding", "stud", "band"]) {
+    } else if any(&part_names::TRIM) {
         Some(22.0)
-    } else if any(&["cards"]) {
+    } else if any(&[part_names::CARDS]) {
         Some(30.0)
     } else {
         None
@@ -479,11 +466,13 @@ impl PeopleWorkshop {
             let shell =
                 build_procedural_hair_mesh(hair, clip, &self.pack.mesh, pos, skel, look, spec.seed)
                     .zip(hair_mat_idx)
-                    .map(|(mesh, material)| (mesh, material, "human_hair", Order::Cache));
+                    .map(|(mesh, material)| (mesh, material, part_names::HAIR, Order::Cache));
             let cards =
                 build_hair_cards_mesh(hair, clip, &self.pack.mesh, pos, skel, look, spec.seed)
                     .zip(hair_cards_mat_idx)
-                    .map(|(mesh, material)| (mesh, material, "human_hair_cards", Order::Authored));
+                    .map(|(mesh, material)| {
+                        (mesh, material, part_names::HAIR_CARDS, Order::Authored)
+                    });
             for (mesh, material, name, order) in shell.into_iter().chain(cards) {
                 let mut one =
                     extract_single_material(&whole, whole.materials[material as usize].clone());
@@ -734,7 +723,7 @@ fn cut_skin(drawn: &mut CookedDrawn, regions: &[BodyRegion]) -> Result<(), CookE
         .iter()
         .position(|part| part.role == PartRole::Body)
     else {
-        return Err(refuse("human_body", "the body has no skin"));
+        return Err(refuse(part_names::BODY, "the body has no skin"));
     };
     let skin = drawn.parts[at].clone();
     let whole = drawn.meshes[skin.mesh as usize].clone();
@@ -1464,7 +1453,7 @@ mod tests {
         // The head's skin is drawn in the body's maps, so only its values are the
         // preview's.
         let (skin, _) = material_of(&head.drawn, HEAD_PIECE);
-        let (whole_skin, _) = material_of(&whole, "human_body");
+        let (whole_skin, _) = material_of(&whole, part_names::BODY);
         assert_eq!(skin.kind, whole_skin.kind);
         assert_eq!(skin.base.reflectance, whole_skin.base.reflectance);
         assert_eq!(skin.base.clearcoat, whole_skin.base.clearcoat);
@@ -1510,20 +1499,25 @@ mod tests {
             HairStyle::default(),
             equipped.hair_clip_mode,
         );
-        let mut layered: Vec<(&str, &BakedMesh)> = vec![("human_eyebrows", &portrait.brows)];
+        let mut layered: Vec<(&str, &BakedMesh)> = vec![(part_names::EYEBROWS, &portrait.brows)];
         layered.extend(
             portrait
                 .lashes
                 .as_ref()
-                .map(|mesh| ("human_eyelashes", mesh)),
+                .map(|mesh| (part_names::EYELASHES, mesh)),
         );
         layered.extend(
             portrait
                 .hair_cards
                 .as_ref()
-                .map(|mesh| ("human_hair_cards", mesh)),
+                .map(|mesh| (part_names::HAIR_CARDS, mesh)),
         );
-        layered.extend(portrait.beard.as_ref().map(|mesh| ("human_beard", mesh)));
+        layered.extend(
+            portrait
+                .beard
+                .as_ref()
+                .map(|mesh| (part_names::BEARD, mesh)),
+        );
         assert!(layered.len() >= 2, "{} layered parts", layered.len());
         for (name, authored) in layered {
             let part = whole
@@ -1560,6 +1554,74 @@ mod tests {
             bytes
         };
         assert_eq!(bytes(&one), bytes(&three));
+    }
+
+    /// The features of every part of the heads `workshop` cooks for three people, after
+    /// asserting each part is named for one of its own.
+    fn head_features(workshop: &PeopleWorkshop) -> HashSet<ashlar_people::cooked::HeadFeature> {
+        let mut bearded = CharacterSpec::default();
+        bearded.appearance.beard = ashlar_people::BeardStyle::ShortBeard;
+        let mut seen = HashSet::new();
+        for spec in [CharacterSpec::default(), bearded, stranger()] {
+            let head = workshop
+                .cook_head(
+                    &CharacterSpec::default(),
+                    &spec,
+                    HairStyle::default(),
+                    &[HairClipMode::UnderBrim, HairClipMode::TuckedUnderHood],
+                )
+                .expect("the head cooks");
+            for part in &head.drawn.parts {
+                let feature = ashlar_people::cooked::HeadFeature::named(&part.name);
+                assert!(
+                    feature.is_some(),
+                    "{} has no feature of its own: name it from `part_names` and give it one",
+                    part.name
+                );
+                assert_eq!(part.head_feature(), feature, "{}", part.name);
+                seen.extend(feature);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn every_part_a_head_is_cooked_with_is_named_for_its_feature() {
+        use ashlar_people::cooked::HeadFeature;
+        let seen = head_features(&workshop());
+        for feature in [
+            HeadFeature::Skin,
+            HeadFeature::Brows,
+            HeadFeature::Hair,
+            HeadFeature::HairCards,
+            HeadFeature::Beard,
+            HeadFeature::BeardCards,
+        ] {
+            assert!(seen.contains(&feature), "{feature:?} in {seen:?}");
+        }
+
+        // The synthetic pack has no eyes and no mouth; the canonical pack has both.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/people/canonical.bodypack");
+        if !path.exists() {
+            eprintln!(
+                "SKIPPED: {} is not there, so the eyes' and the mouth's names are not checked; \
+                 `ashlar-people-packer pack-anny` builds it",
+                path.display()
+            );
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("canonical.bodypack readable");
+        let pack = ashlar_people::decode_body_pack(&bytes).expect("canonical.bodypack decodes");
+        let seen = head_features(&PeopleWorkshop::new(pack, workshop().detail()));
+        for feature in [
+            HeadFeature::Eyes,
+            HeadFeature::Lashes,
+            HeadFeature::TearLine,
+            HeadFeature::Mouth,
+        ] {
+            assert!(seen.contains(&feature), "{feature:?} in {seen:?}");
+        }
     }
 
     #[test]

@@ -483,6 +483,144 @@ pub enum CookedAttach {
     },
 }
 
+/// What a part of a person's face and head is, for a game that draws one of them in its
+/// own way. [`CookedPart::head_feature`] tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HeadFeature {
+    /// Skin: the head's and the neck's, and the body's pieces.
+    Skin,
+    /// The eyeballs, with their irises, drawn in [`MaterialKind::Eye`].
+    Eyes,
+    /// The thin wet line along the lower lids, blended over the eyes.
+    TearLine,
+    /// The lashes.
+    Lashes,
+    /// The eyebrows.
+    Brows,
+    /// The hair's shell, in every cut of it.
+    Hair,
+    /// The hair's cards over the shell, cut out by their alpha.
+    HairCards,
+    /// A beard's shell.
+    Beard,
+    /// A beard's cards.
+    BeardCards,
+    /// The inside of the mouth: teeth and tongue, darkened the further in they are.
+    Mouth,
+}
+
+/// The names the cook gives the parts of a person it makes, and the words in part names
+/// that the cook and the runtime read.
+///
+/// The cook names its parts from these and [`CookedPart::head_feature`] reads them, so a
+/// part the cook names is always told apart. The mouth's names are the canonical pack's
+/// own, which the cook keeps.
+pub mod part_names {
+    /// The whole skin of a body before it is cut into pieces.
+    pub const BODY: &str = "human_body";
+    /// The skin of the head and the neck, the piece a head file carries.
+    pub const HEAD: &str = "human_head";
+    /// The eyeballs.
+    pub const EYES: &str = "human_eyes";
+    /// The lashes.
+    pub const EYELASHES: &str = "human_eyelashes";
+    /// The wet line along the lower lids.
+    pub const TEAR_LINE: &str = "human_tear_meniscus";
+    /// The eyebrows.
+    pub const EYEBROWS: &str = "human_eyebrows";
+    /// The hair's shell, in every cut of it.
+    pub const HAIR: &str = "human_hair";
+    /// The hair's cards.
+    pub const HAIR_CARDS: &str = "human_hair_cards";
+    /// A beard's shell.
+    pub const BEARD: &str = "human_beard";
+    /// A beard's cards.
+    pub const BEARD_CARDS: &str = "human_beard_cards";
+    /// The teeth, as the canonical pack names them.
+    pub const TEETH: &str = "teeth";
+    /// The tongue, as the canonical pack names it.
+    pub const TONGUE: &str = "tongue";
+
+    /// The word in the name of every part made of cards.
+    pub const CARDS: &str = "cards";
+    /// Words in the names of the small parts of a face, a few pixels at ten metres.
+    pub const FACE_DETAIL: [&str; 5] = ["eyelashes", "tear", "eyebrows", "teeth", "tongue"];
+    /// Words in the names of a garment's small trims: buttons, buckles, laces.
+    pub const TRIM: [&str; 6] = ["fasteners", "buckle", "laces", "binding", "stud", "band"];
+    /// Words in the names of the parts whose shadows a thin-shadow detail drops: the eyes,
+    /// the small parts of a face, the cards, and the trims.
+    pub const THIN_SHADOW: [&str; 13] = [
+        "eyes",
+        FACE_DETAIL[0],
+        FACE_DETAIL[1],
+        FACE_DETAIL[2],
+        FACE_DETAIL[3],
+        FACE_DETAIL[4],
+        CARDS,
+        TRIM[0],
+        TRIM[1],
+        TRIM[2],
+        TRIM[3],
+        TRIM[4],
+        TRIM[5],
+    ];
+}
+
+/// Each name in [`part_names`] the cook gives a part of a head or a body, and its feature.
+const HEAD_PART_NAMES: [(&str, HeadFeature); 12] = [
+    (part_names::BODY, HeadFeature::Skin),
+    (part_names::HEAD, HeadFeature::Skin),
+    (part_names::EYES, HeadFeature::Eyes),
+    (part_names::EYELASHES, HeadFeature::Lashes),
+    (part_names::TEAR_LINE, HeadFeature::TearLine),
+    (part_names::EYEBROWS, HeadFeature::Brows),
+    (part_names::HAIR, HeadFeature::Hair),
+    (part_names::HAIR_CARDS, HeadFeature::HairCards),
+    (part_names::BEARD, HeadFeature::Beard),
+    (part_names::BEARD_CARDS, HeadFeature::BeardCards),
+    (part_names::TEETH, HeadFeature::Mouth),
+    (part_names::TONGUE, HeadFeature::Mouth),
+];
+
+impl HeadFeature {
+    /// The feature of the part the cook names `name`, one of [`part_names`]; `None` for any
+    /// other name.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        HEAD_PART_NAMES
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, feature)| *feature)
+    }
+}
+
+impl CookedPart {
+    /// Which feature of a person's head this part is, or `None` for one that is none of
+    /// them: a garment's part, a part a species grows such as a tusk, or a part of a
+    /// character cooked whole.
+    ///
+    /// A part the cook names, one of [`part_names`], is told by its name
+    /// ([`HeadFeature::named`]). Any other is told by its [`role`](Self::role) and by
+    /// [`Shown`]: the lashes, a cut of hair, a piece of skin. A garment's parts are named
+    /// for their garment and are not asked.
+    #[must_use]
+    pub fn head_feature(&self) -> Option<HeadFeature> {
+        if let Some(feature) = HeadFeature::named(&self.name) {
+            return Some(feature);
+        }
+        if self.role == PartRole::Lashes {
+            return Some(HeadFeature::Lashes);
+        }
+        match self.shown {
+            Shown::Hair(_) => Some(HeadFeature::Hair),
+            Shown::Uncovered(_) => Some(HeadFeature::Skin),
+            Shown::Always if self.role == PartRole::Body => Some(HeadFeature::Skin),
+            Shown::Always => None,
+        }
+    }
+}
+
 /// The parts the animation drives by more than the skeleton.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartRole {
@@ -762,6 +900,28 @@ pub struct CookedMaterial {
     pub base: CookedStandard,
 }
 
+impl CookedMaterial {
+    /// Whether it is hair whose cards end in soft edges: a [`MaterialKind::Hair`] with
+    /// `tint[3]` above 0.5, on a part cut out by [`CookedAlpha::Mask`]. The people's hair
+    /// shader then compares the alpha with a hashed threshold and thins each card towards
+    /// its tip; see [`MaterialKind::Hair`]. A hair material that is not masked is never
+    /// cut, so it has no edges to soften.
+    #[must_use]
+    pub fn soft_hair_edges(&self) -> bool {
+        matches!(self.kind, MaterialKind::Hair { tint, .. } if tint[3] > 0.5)
+            && matches!(self.base.alpha, CookedAlpha::Mask(_))
+    }
+
+    /// The cut-off a masked part is cut at, `None` for a part that is not masked.
+    #[must_use]
+    pub const fn alpha_cutoff(&self) -> Option<f32> {
+        match self.base.alpha {
+            CookedAlpha::Mask(cutoff) => Some(cutoff),
+            _ => None,
+        }
+    }
+}
+
 /// Which shader a material is drawn with, and that shader's own values.
 ///
 /// Every kind is drawn over the standard material in [`CookedMaterial::base`]: its base
@@ -800,6 +960,7 @@ pub enum MaterialKind {
         /// frame, not with the mask's cutoff, and it falls by up to 0.9 over the last half of the card,
         /// `1 - 0.9 * smoothstep(0.45, 1.0, v)`, so a lock ends in wisps. A prepass or
         /// shadow pass has to cut the same texels. `w` at 0 is a hard cut at the cutoff.
+        /// [`CookedMaterial::soft_hair_edges`] is this rule.
         tint: [f32; 4],
     },
     /// An eye: the eyeball, its iris and its white, drawn with a wet coat.
@@ -931,6 +1092,94 @@ pub struct CookedClip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soft_hair_edges_are_hair_asking_for_them_on_a_masked_part() {
+        let hair = |w: f32, alpha| CookedMaterial {
+            kind: MaterialKind::Hair {
+                params: [0.5; 4],
+                tint: [0.1, 0.1, 0.1, w],
+            },
+            base: CookedStandard {
+                alpha,
+                ..standard()
+            },
+        };
+        assert!(hair(1.0, CookedAlpha::Mask(0.5)).soft_hair_edges());
+        assert!(!hair(0.0, CookedAlpha::Mask(0.5)).soft_hair_edges());
+        assert!(
+            !hair(1.0, CookedAlpha::Blend).soft_hair_edges(),
+            "a blended beard is never cut"
+        );
+        let skin = CookedMaterial {
+            kind: MaterialKind::Skin { params: [1.0; 4] },
+            base: standard(),
+        };
+        assert!(!skin.soft_hair_edges());
+        assert_eq!(skin.alpha_cutoff(), Some(0.5));
+        assert_eq!(hair(1.0, CookedAlpha::Blend).alpha_cutoff(), None);
+    }
+
+    #[test]
+    fn the_parts_the_cook_makes_are_told_apart_by_feature() {
+        let part = |name: &str, role, shown| CookedPart {
+            name: name.to_owned(),
+            mesh: 0,
+            material: 0,
+            attach: CookedAttach::Skin,
+            casts_shadows: true,
+            visible_to: None,
+            morph_weights: 0,
+            role,
+            shown,
+        };
+        let other = |name: &str| part(name, PartRole::Other, Shown::Always);
+        let head = Shown::Uncovered(BodyRegionMask::HEAD_AND_NECK);
+        for (found, wanted) in [
+            (
+                part("human_head", PartRole::Body, head),
+                Some(HeadFeature::Skin),
+            ),
+            (
+                part("human_body", PartRole::Body, Shown::Always),
+                Some(HeadFeature::Skin),
+            ),
+            (other("human_eyes"), Some(HeadFeature::Eyes)),
+            (
+                part("human_eyelashes", PartRole::Lashes, Shown::Always),
+                Some(HeadFeature::Lashes),
+            ),
+            (other("human_tear_meniscus"), Some(HeadFeature::TearLine)),
+            (other("human_eyebrows"), Some(HeadFeature::Brows)),
+            (other("human_hair"), Some(HeadFeature::Hair)),
+            (
+                part(
+                    "human_hair",
+                    PartRole::Other,
+                    Shown::Hair(HairClipMode::UnderBrim),
+                ),
+                Some(HeadFeature::Hair),
+            ),
+            (other("human_hair_cards"), Some(HeadFeature::HairCards)),
+            (other("human_beard"), Some(HeadFeature::Beard)),
+            (other("human_beard_cards"), Some(HeadFeature::BeardCards)),
+            (other("teeth"), Some(HeadFeature::Mouth)),
+            (other("tongue"), Some(HeadFeature::Mouth)),
+            (other("tusk"), None),
+            (other("linen_tunic_upper"), None),
+            (
+                part("human_body_hips", PartRole::Other, head),
+                Some(HeadFeature::Skin),
+            ),
+        ] {
+            assert_eq!(found.head_feature(), wanted, "{}", found.name);
+        }
+        assert_eq!(
+            HeadFeature::named("human_body_hips"),
+            None,
+            "a skin piece is told by being skin, not by a name of its own"
+        );
+    }
 
     fn standard() -> CookedStandard {
         CookedStandard {

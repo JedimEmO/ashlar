@@ -27,7 +27,7 @@ use ashlar_people::{
     BodyRegion, BodyRegionMask,
     cooked::{
         CookedAttach, CookedDistant, CookedDrawn, CookedImage, CookedMesh, CookedPart, MapEncoding,
-        Shown,
+        Shown, part_names,
     },
 };
 use glam::{Affine2, Mat4, Quat, Vec2, Vec3};
@@ -72,7 +72,8 @@ pub const DISTANT_LEVELS: [DistantLevel; 2] = [
 /// triangles, and a belt is a stripe across a person seen from anywhere.
 #[must_use]
 pub fn drawn_far(part: &CookedPart) -> bool {
-    !part.name.contains("cards") && near_only(&part.name).is_none_or(|reach| reach >= 20.0)
+    !part.name.contains(part_names::CARDS)
+        && near_only(&part.name).is_none_or(|reach| reach >= 20.0)
 }
 
 /// One vertex as the simplifier sees it, in the skeleton's bind pose.
@@ -95,7 +96,7 @@ pub fn hair_as_cards(pieces: &mut [CookedDistant], drawn: &CookedDrawn) {
     let Some(cards) = drawn
         .parts
         .iter()
-        .find(|part| part.name.contains("hair_cards"))
+        .find(|part| part.name == part_names::HAIR_CARDS)
     else {
         return;
     };

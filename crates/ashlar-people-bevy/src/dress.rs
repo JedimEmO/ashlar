@@ -53,8 +53,8 @@ use crate::{
     known_bone_name,
     levels::{PartLevels, PersonLevel},
     materials::{
-        AshlarPersonMaterials, MaterialsInUse, PersonMaterialRequest, SkinVariant,
-        warn_late_materials,
+        AshlarPersonMaterials, DistantMaterialRequest, MaterialsInUse, PersonMaterialRequest,
+        SkinVariant, warn_late_materials,
     },
 };
 
@@ -103,6 +103,7 @@ impl Plugin for DressPlugin {
                         dress_people,
                         swap_heads,
                         let_go_of_skins,
+                        mark_ready,
                     )
                         .chain()
                         .after(crate::DrivePeople::Apply)
@@ -204,6 +205,49 @@ impl Held {
     }
 }
 
+/// Puts [`PersonReady`] on each spawned person all of whose parts are in their stores,
+/// and takes it off one who has something new to draw that is not.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+pub(crate) fn mark_ready(
+    mut commands: Commands,
+    people: Query<(Entity, Ref<Wearing>, Has<PersonReady>), With<PersonSpawned>>,
+    children: Query<&Children>,
+    parts: Query<(&Mesh3d, &PartMaterial), With<PersonPart>>,
+    server: Res<AssetServer>,
+) {
+    for (root, wearing, marked) in &people {
+        if marked && !wearing.is_changed() {
+            continue;
+        }
+        let ready = children
+            .iter_descendants(root)
+            .filter_map(|entity| parts.get(entity).ok())
+            .all(|(mesh, material)| {
+                loaded_or_failed(&server, mesh.0.id().untyped())
+                    && loaded_or_failed(&server, material.0)
+            });
+        if ready && !marked {
+            commands.entity(root).insert(PersonReady);
+        } else if !ready && marked {
+            commands.entity(root).remove::<PersonReady>();
+        }
+    }
+}
+
+/// Whether the server is done with `id` and everything it depends on, either way. An
+/// asset the server does not know, one added to its store directly, is in its store
+/// already. As `ashlar-bevy` decides it for a building.
+fn loaded_or_failed(server: &AssetServer, id: UntypedAssetId) -> bool {
+    use bevy::asset::{LoadState, RecursiveDependencyLoadState};
+    !matches!(
+        server.get_load_states(id),
+        Some(
+            (LoadState::Loading, _, _)
+                | (LoadState::Loaded, _, RecursiveDependencyLoadState::Loading)
+        )
+    )
+}
+
 /// Lets go of the game's skin variants that nobody wears any more, so they are freed as
 /// the people's own are.
 pub(crate) fn let_go_of_skins(mut tones: ResMut<SkinTones>, mut head_skins: ResMut<HeadSkins>) {
@@ -239,12 +283,9 @@ impl DistantStores<'_, '_> {
     /// gives one, otherwise the people's.
     fn material(&mut self) -> AnyMaterial {
         let game = self.game.get_or_insert_with(|| {
-            GameDistant(
-                self.provider
-                    .0
-                    .as_ref()
-                    .and_then(|provider| provider.distant(&self.server)),
-            )
+            GameDistant(self.provider.0.as_ref().and_then(|provider| {
+                provider.distant_material(&DistantMaterialRequest::new(&self.server))
+            }))
         });
         if let Some(material) = &game.0 {
             return AnyMaterial::Custom {
@@ -280,6 +321,33 @@ pub struct PersonPart {
     /// Which levels it is drawn at; [`crate::levels`] gives it the range they come to.
     pub levels: PartLevels,
 }
+
+/// The material a part of a person was spawned in, the people's or a game's, for
+/// [`PersonReady`] to wait on.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct PartMaterial(UntypedAssetId);
+
+/// On a spawned person's root while everything they draw is in its store.
+///
+/// That is, for every part they draw, their skin's pieces, their head's parts, what they
+/// wear, and the merged meshes of every level past street detail: its mesh, its material,
+/// the people's own or a game's (with the skin variants a provider makes as people are
+/// spawned, which reach their store a frame or more later), and the maps that material
+/// reads. For a game's material those are the fields its type marks `#[dependency]` and
+/// what its provider loads through [`crate::PersonMaterialRequest::load`]. A map that
+/// failed to load counts as done, so a missing file does not hold a loading screen
+/// forever; Bevy logs the failure.
+///
+/// It is looked at again whenever what they draw changes. It stays while a new outfit is
+/// still loading ([`Dressing`]), since they draw the old one until it has. It is taken off
+/// in the frame anything new they draw is not yet in its store, such as a [`CloseUp`] head
+/// whose skin a game's provider makes, and put back once it is. Every level is covered
+/// from the start, so a change of level never takes it off.
+///
+/// Like `ashlar_bevy::AshlarReady` for buildings, it says nothing of the render world: a
+/// pipeline still compiles on the first frames that draw a new material.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PersonReady;
 
 /// On a person once they have been spawned.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -1323,6 +1391,7 @@ fn spawn_levels(
             },
         ));
         distant.insert(&mut entity);
+        entity.insert(PartMaterial(distant.id()));
         if name == "far:faint" {
             entity.insert(NotShadowCaster);
         }
@@ -1489,7 +1558,7 @@ fn spawn_part(
     // only its volume.
     let to = if !leveled {
         PersonLevel::Far
-    } else if part.name.contains("cards") {
+    } else if part.name.contains(ashlar_people::cooked::part_names::CARDS) {
         PersonLevel::Mid
     } else {
         PersonLevel::Street
@@ -1506,6 +1575,7 @@ fn spawn_part(
         },
     ));
     material.insert(&mut entity);
+    entity.insert(PartMaterial(material.id()));
     if !part.casts_shadows {
         entity.insert(NotShadowCaster);
     }

@@ -103,7 +103,7 @@ pub use cooked::{
 pub use distant::DistantMaterial;
 pub use dress::{
     CloseUp, DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead,
-    PersonPart, PersonSocket, PersonSpawned, socket_named,
+    PersonPart, PersonReady, PersonSocket, PersonSpawned, socket_named,
 };
 pub use drive::{
     Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, PersonReach, Reach,
@@ -115,8 +115,8 @@ pub use levels::{
     Posed,
 };
 pub use materials::{
-    AshlarPersonMaterials, MaterialOf, PersonMaps, PersonMaterialRequest, PersonMaterials,
-    SkinVariant,
+    AshlarPersonMaterials, DistantMaterialRequest, HeadFeature, MaterialOf, PersonMaps,
+    PersonMaterialRequest, PersonMaterials, SkinVariant,
 };
 pub use person_build::PersonBuild;
 pub use presence::{PersonNear, PresencePeople, PresencePlugin, PresenceSettings};
@@ -659,21 +659,7 @@ impl PersonFeet {
 pub struct ThinShadows;
 
 /// The parts of a person whose shadows [`ThinShadows`] drops, by a word in their name.
-const SHADOWLESS: [&str; 13] = [
-    "eyes",
-    "eyelashes",
-    "tear",
-    "eyebrows",
-    "teeth",
-    "tongue",
-    "cards",
-    "fasteners",
-    "buckle",
-    "laces",
-    "binding",
-    "stud",
-    "band",
-];
+const SHADOWLESS: [&str; 13] = ashlar_people::cooked::part_names::THIN_SHADOW;
 
 /// Whether a part of that name still casts a shadow under [`ThinShadows`].
 #[must_use]

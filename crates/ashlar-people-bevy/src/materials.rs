@@ -14,8 +14,8 @@
 //!   person's colouring ([`SkinVariant::Toned`]) and a close-up head's own colour map
 //!   ([`SkinVariant::HeadMap`]). Each variant is asked once and shared by everybody who has
 //!   it, for as long as somebody wears it.
-//! - [`PersonMaterials::distant`] is asked once, for the one material everybody past street
-//!   detail is drawn in.
+//! - [`PersonMaterials::distant_material`] is asked once, for the one material everybody
+//!   past street detail is drawn in, with a [`DistantMaterialRequest`].
 //!
 //! A provider returns `None` to keep the people's own shader for that material.
 //!
@@ -45,6 +45,30 @@
 //!     .insert_resource(materials)
 //!     .add_plugins(ashlar_people_bevy::AshlarPeoplePlugin);
 //! ```
+//!
+//! A closure provider gives the distant levels a material with
+//! [`with_distant`](AshlarPersonMaterials::with_distant):
+//!
+//! ```no_run
+//! use ashlar_people_bevy::materials::AshlarPersonMaterials;
+//!
+//! let materials = AshlarPersonMaterials::from_fn(|request| {
+//!     let standard = request.standard_material();
+//!     Some(request.add(standard))
+//! })
+//! .with_distant(|request| {
+//!     // The people's own far material, a little rougher.
+//!     let mut standard = request.standard_material();
+//!     standard.perceptual_roughness = 0.95;
+//!     Some(request.add(standard))
+//! });
+//! ```
+//!
+//! Which feature of a head a material is drawn on, the eyes, the lashes, the tear line,
+//! the teeth, is [`PersonMaterialRequest::feature`].
+//!
+//! [`crate::PersonReady`] on a person's root says that everything they draw, in the
+//! people's materials or the game's, is in its store.
 //!
 //! Every entity drawn in a game's material carries [`ashlar_bevy::AshlarCustomSurface`].
 //!
@@ -76,8 +100,8 @@ use std::sync::Arc;
 pub use ashlar_bevy::{AshlarCustomSurface, CustomMaterial};
 /// The cooked material and parts a [`PersonMaterialRequest`] holds.
 pub use ashlar_people::cooked::{
-    CookedAlpha, CookedAttach, CookedMaterial, CookedPart, CookedStandard, MaterialKind, PartRole,
-    Shown,
+    CookedAlpha, CookedAttach, CookedMaterial, CookedPart, CookedStandard, HeadFeature,
+    MaterialKind, PartRole, Shown,
 };
 /// What [`Shown`] names: the body's regions a skin piece is of, and the cut of hair.
 pub use ashlar_people::{BodyRegionMask, HairClipMode};
@@ -97,14 +121,72 @@ pub trait PersonMaterials: Send + Sync + 'static {
     fn material(&self, request: &mut PersonMaterialRequest<'_, '_>) -> Option<CustomMaterial>;
 
     /// The one material everybody past street detail is drawn in, or `None` for the people's
-    /// own, [`crate::DistantMaterial`].
+    /// own, [`crate::DistantMaterial`]. The request says what those meshes carry and holds
+    /// the people's own material to start from.
     ///
-    /// Those meshes are merged from many parts. They have positions, normals, vertex colours
-    /// in linear `COLOR`, joints and weights, and no UVs. The built-in material takes its
-    /// colour from the vertex colours alone.
+    /// By default it asks [`distant`](Self::distant), so a provider written against that
+    /// still works.
+    fn distant_material(&self, request: &DistantMaterialRequest<'_>) -> Option<CustomMaterial> {
+        self.distant(request.server())
+    }
+
+    /// The material for the distant levels, told only the asset server. A provider
+    /// implements [`distant_material`](Self::distant_material) instead, which this crate
+    /// asks; this one is what it falls back on.
     fn distant(&self, server: &AssetServer) -> Option<CustomMaterial> {
         let _ = server;
         None
+    }
+}
+
+/// What a provider is told for the material everybody past street detail is drawn in.
+///
+/// A person past street detail is one mesh merged from the pieces their outfit shows,
+/// with [`DISTANT_ATTRIBUTES`]: positions, normals, linear vertex colours in `COLOR`,
+/// joints and weights. It has no UVs and no tangents, so a material reads no map by UV;
+/// the colour of each piece is in its vertex colours. Cloaks and skirts are thin and seen
+/// from inside, so the material is double sided.
+pub struct DistantMaterialRequest<'a> {
+    server: &'a AssetServer,
+}
+
+/// The vertex attributes of every merged mesh past street detail.
+pub const DISTANT_ATTRIBUTES: [bevy::mesh::MeshVertexAttribute; 5] = [
+    Mesh::ATTRIBUTE_POSITION,
+    Mesh::ATTRIBUTE_NORMAL,
+    Mesh::ATTRIBUTE_COLOR,
+    Mesh::ATTRIBUTE_JOINT_INDEX,
+    Mesh::ATTRIBUTE_JOINT_WEIGHT,
+];
+
+impl<'a> DistantMaterialRequest<'a> {
+    pub(crate) const fn new(server: &'a AssetServer) -> Self {
+        Self { server }
+    }
+
+    /// The people's own material for the distant levels, [`crate::DistantMaterial::material`]:
+    /// white, so the vertex colours are the colour, a little rough, double sided.
+    #[must_use]
+    pub fn standard_material(&self) -> StandardMaterial {
+        crate::DistantMaterial::material()
+    }
+
+    /// Adds `material` to the asset server and returns it as the handle the provider gives
+    /// back. It reaches its store a frame or more later, and [`crate::PersonReady`] waits
+    /// for it.
+    pub fn add<M: Material>(&self, material: M) -> CustomMaterial {
+        CustomMaterial::new(self.server.add(material))
+    }
+
+    /// Loads the asset at `path`, from the root of the game's assets.
+    pub fn load<'p, A: Asset>(&self, path: impl Into<AssetPath<'p>>) -> Handle<A> {
+        self.server.load(path)
+    }
+
+    /// The asset server.
+    #[must_use]
+    pub const fn server(&self) -> &'a AssetServer {
+        self.server
     }
 }
 
@@ -135,6 +217,40 @@ impl AshlarPersonMaterials {
         F: Fn(&mut PersonMaterialRequest<'_, '_>) -> Option<CustomMaterial> + Send + Sync + 'static,
     {
         Self(Arc::new(provider))
+    }
+}
+
+impl AshlarPersonMaterials {
+    /// This provider, with `distant` as its material for the distant levels in place of the
+    /// one it gives. For a provider made with [`from_fn`](Self::from_fn), which gives none.
+    #[must_use]
+    pub fn with_distant<F>(self, distant: F) -> Self
+    where
+        F: Fn(&DistantMaterialRequest<'_>) -> Option<CustomMaterial> + Send + Sync + 'static,
+    {
+        Self(Arc::new(WithDistant {
+            materials: self.0,
+            distant,
+        }))
+    }
+}
+
+/// A provider with a distant material of its own.
+struct WithDistant<F> {
+    materials: Arc<dyn PersonMaterials>,
+    distant: F,
+}
+
+impl<F> PersonMaterials for WithDistant<F>
+where
+    F: Fn(&DistantMaterialRequest<'_>) -> Option<CustomMaterial> + Send + Sync + 'static,
+{
+    fn material(&self, request: &mut PersonMaterialRequest<'_, '_>) -> Option<CustomMaterial> {
+        self.materials.material(request)
+    }
+
+    fn distant_material(&self, request: &DistantMaterialRequest<'_>) -> Option<CustomMaterial> {
+        (self.distant)(request)
     }
 }
 
@@ -272,6 +388,22 @@ impl<'a, 'c> PersonMaterialRequest<'a, 'c> {
             variant: asked.variant,
             adder,
         }
+    }
+
+    /// Which feature of a person's head the material is drawn on: the eyes, the lashes, the
+    /// tear line, the teeth. It is the [`CookedPart::head_feature`] its parts share, and
+    /// `None` for a garment's material, for parts of no feature (a tusk, a buckle) and for
+    /// a material whose parts are of more than one.
+    #[must_use]
+    pub fn feature(&self) -> Option<HeadFeature> {
+        if matches!(self.of, MaterialOf::Garment { .. }) {
+            return None;
+        }
+        let mut features = self.parts.iter().map(CookedPart::head_feature);
+        let first = features.next()??;
+        features
+            .all(|feature| feature == Some(first))
+            .then_some(first)
     }
 
     /// The standard material the people's own shader extends for this material, with its

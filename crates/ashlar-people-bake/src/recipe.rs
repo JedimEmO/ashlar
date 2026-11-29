@@ -9,7 +9,7 @@ use ashlar_people::{
     BakedMesh, MaterialBinding, PackAlpha, SPECIES_PART_KEY,
     cooked::{
         CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
-        CookedMorph, CookedPart, CookedStandard, MaterialKind, PartRole, Shown,
+        CookedMorph, CookedPart, CookedStandard, MaterialKind, PartRole, Shown, part_names,
     },
 };
 use ashlar_people_skin::{
@@ -144,11 +144,11 @@ impl PeopleWorkshop {
             },
         );
         drawn.parts.push(CookedPart {
-            name: "human_body".into(),
+            name: part_names::BODY.into(),
             mesh: mesh_i,
             material: mat_i,
             attach: CookedAttach::Skin,
-            casts_shadows: self.part_casts_shadows("human_body", true),
+            casts_shadows: self.part_casts_shadows(part_names::BODY, true),
             visible_to: None,
             morph_weights: count16(equipped.character.body_mesh.morph_targets.len()),
             role: PartRole::Body,
@@ -249,11 +249,11 @@ impl PeopleWorkshop {
                 },
             );
             drawn.parts.push(CookedPart {
-                name: "human_eyes".into(),
+                name: part_names::EYES.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
-                casts_shadows: self.part_casts_shadows("human_eyes", true),
+                casts_shadows: self.part_casts_shadows(part_names::EYES, true),
                 visible_to: None,
                 morph_weights: 0,
                 role: PartRole::Other,
@@ -285,7 +285,7 @@ impl PeopleWorkshop {
                 },
             );
             drawn.parts.push(CookedPart {
-                name: "human_eyelashes".into(),
+                name: part_names::EYELASHES.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
@@ -316,7 +316,7 @@ impl PeopleWorkshop {
                 },
             );
             drawn.parts.push(CookedPart {
-                name: "human_tear_meniscus".into(),
+                name: part_names::TEAR_LINE.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
@@ -353,7 +353,7 @@ impl PeopleWorkshop {
                 },
             );
             drawn.parts.push(CookedPart {
-                name: "human_eyebrows".into(),
+                name: part_names::EYEBROWS.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
@@ -413,11 +413,11 @@ impl PeopleWorkshop {
             );
             hair_mat_idx = Some(mat_i);
             drawn.parts.push(CookedPart {
-                name: "human_hair".into(),
+                name: part_names::HAIR.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
-                casts_shadows: self.part_casts_shadows("human_hair", true),
+                casts_shadows: self.part_casts_shadows(part_names::HAIR, true),
                 visible_to: None,
                 morph_weights: 0,
                 role: PartRole::Other,
@@ -457,11 +457,11 @@ impl PeopleWorkshop {
             );
             hair_cards_mat_idx = Some(mat_i);
             drawn.parts.push(CookedPart {
-                name: "human_hair_cards".into(),
+                name: part_names::HAIR_CARDS.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
-                casts_shadows: self.part_casts_shadows("human_hair_cards", true),
+                casts_shadows: self.part_casts_shadows(part_names::HAIR_CARDS, true),
                 visible_to: None,
                 morph_weights: 0,
                 role: PartRole::Other,
@@ -502,11 +502,11 @@ impl PeopleWorkshop {
                 },
             );
             drawn.parts.push(CookedPart {
-                name: "human_beard".into(),
+                name: part_names::BEARD.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
-                casts_shadows: self.part_casts_shadows("human_beard", true),
+                casts_shadows: self.part_casts_shadows(part_names::BEARD, true),
                 visible_to: None,
                 morph_weights: count16(beard_mesh.morph_targets.len()),
                 role: PartRole::Other,
@@ -544,7 +544,7 @@ impl PeopleWorkshop {
                 },
             );
             drawn.parts.push(CookedPart {
-                name: "human_beard_cards".into(),
+                name: part_names::BEARD_CARDS.into(),
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,

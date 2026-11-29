@@ -231,6 +231,18 @@ pub(crate) enum AnyMaterial {
 }
 
 impl AnyMaterial {
+    /// The material's asset.
+    pub(crate) fn id(&self) -> bevy::asset::UntypedAssetId {
+        match self {
+            Self::Standard(handle) => handle.id().untyped(),
+            Self::Skin(handle) => handle.id().untyped(),
+            Self::Hair(handle) => handle.id().untyped(),
+            Self::Eye(handle) => handle.id().untyped(),
+            Self::Cloth(handle) => handle.id().untyped(),
+            Self::Custom { material, .. } => material.id(),
+        }
+    }
+
     /// Puts the material on `entity`.
     pub(crate) fn insert(&self, entity: &mut EntityCommands<'_>) {
         match self {
@@ -810,7 +822,17 @@ pub(crate) fn material_value(cooked: &CookedMaterial, images: &[Handle<Image>]) 
         }),
         MaterialKind::Hair { params, tint } => MaterialValue::Hair(ExtendedMaterial {
             base,
-            extension: HairExtension::new(Vec4::from_array(params), Vec4::from_array(tint)),
+            // The shaders read soft edges from `tint.w`; it is set from the one rule a game
+            // reads too, so the two cannot disagree.
+            extension: HairExtension::new(
+                Vec4::from_array(params),
+                Vec4::new(
+                    tint[0],
+                    tint[1],
+                    tint[2],
+                    if cooked.soft_hair_edges() { 1.0 } else { 0.0 },
+                ),
+            ),
         }),
         MaterialKind::Eye { params } => MaterialValue::Eye(ExtendedMaterial {
             base,
@@ -839,5 +861,67 @@ fn material_of(
         MaterialValue::Hair(m) => AnyMaterial::Hair(context.add_labeled_asset(label, m)),
         MaterialValue::Eye(m) => AnyMaterial::Eye(context.add_labeled_asset(label, m)),
         MaterialValue::Cloth(m) => AnyMaterial::Cloth(context.add_labeled_asset(label, m)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hair_shader_is_told_soft_edges_by_the_rule_a_game_reads() {
+        let mut cooked = CookedMaterial {
+            kind: MaterialKind::Hair {
+                params: [0.5; 4],
+                tint: [0.2, 0.1, 0.05, 1.0],
+            },
+            base: ashlar_people::cooked::CookedStandard {
+                alpha: CookedAlpha::Mask(0.5),
+                ..standard_default()
+            },
+        };
+        let soft = |cooked: &CookedMaterial| match material_value(cooked, &[]) {
+            MaterialValue::Hair(hair) => hair.extension.uniform.tint.w,
+            _ => panic!("hair"),
+        };
+        assert!(cooked.soft_hair_edges());
+        assert_eq!(soft(&cooked), 1.0);
+        cooked.base.alpha = CookedAlpha::Blend;
+        assert!(!cooked.soft_hair_edges());
+        assert_eq!(soft(&cooked), 0.0, "a blended beard is never cut");
+    }
+
+    fn standard_default() -> ashlar_people::cooked::CookedStandard {
+        ashlar_people::cooked::CookedStandard {
+            base_color: [1.0; 4],
+            base_color_texture: None,
+            emissive: [0.0; 4],
+            emissive_texture: None,
+            perceptual_roughness: 0.5,
+            metallic: 0.0,
+            metallic_roughness_texture: None,
+            reflectance: 0.5,
+            specular_tint: [1.0; 4],
+            diffuse_transmission: 0.0,
+            specular_transmission: 0.0,
+            thickness: 0.0,
+            ior: 1.5,
+            attenuation_distance: f32::INFINITY,
+            attenuation_color: [1.0; 4],
+            normal_map_texture: None,
+            flip_normal_map_y: false,
+            occlusion_texture: None,
+            clearcoat: 0.0,
+            clearcoat_perceptual_roughness: 0.5,
+            anisotropy_strength: 0.0,
+            anisotropy_rotation: 0.0,
+            double_sided: false,
+            cull: 2,
+            unlit: false,
+            fog_enabled: true,
+            alpha: CookedAlpha::Opaque,
+            depth_bias: 0.0,
+            uv_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        }
     }
 }
