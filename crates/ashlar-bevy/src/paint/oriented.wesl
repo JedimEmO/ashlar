@@ -24,16 +24,21 @@ struct AshlarPaint {
     near: f32,
     near_scale: f32,
     camera_near: f32,
-    pad_a: f32,
-    pad_b: f32,
+    face_scale: f32,
+    pad: f32,
 };
 
 @group(0) @binding(0) var screen_texture: texture_2d<f32>;
 @group(0) @binding(1) var structure_texture: texture_2d<f32>;
 @group(0) @binding(2) var screen_sampler: sampler;
 @group(0) @binding(3) var<uniform> paint: AshlarPaint;
-// Only `fragment_near` reads it.
+// Only `fragment_prepass` reads these two.
 @group(0) @binding(4) var depth_texture: texture_depth_2d;
+// World normals as 0..1, and in alpha what the surface is: FACE_MARK on a face.
+@group(0) @binding(5) var normal_texture: texture_2d<f32>;
+
+// Keep in step with `FACE_MARK` in paint.rs.
+const FACE_MARK: f32 = 2.0 / 3.0;
 
 const SECTORS: i32 = 8;
 const ZERO_CROSSING: f32 = 0.58;
@@ -134,15 +139,37 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return painted(in.uv, 1.0);
 }
 
-// The same filter with a kernel that narrows toward the camera: from all
-// of its radius at `near` metres to `near_scale` of it at the camera, so a
-// face close by keeps its features.
+// How much of a face is round `p`, 0 to 1: the share of nine pixels, three
+// apart, whose surface marks itself as one. Read over a patch and not one
+// pixel, so the narrowing fades in over about six pixels and draws no seam
+// round a head.
+fn face_at(p: vec2<i32>, size: vec2<i32>) -> f32 {
+    var faces = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = clamp(p + vec2<i32>(x, y) * 3, vec2<i32>(0), size - 1);
+            let mark = textureLoad(normal_texture, q, 0).a;
+            faces += select(0.0, 1.0, abs(mark - FACE_MARK) < 1.0 / 6.0);
+        }
+    }
+    return faces / 9.0;
+}
+
+// The same filter with a kernel that changes across the frame, read from the
+// prepasses: it narrows toward the camera, from all of its radius at `near`
+// metres to `near_scale` of it at the camera, and on faces to `face_scale`.
 @fragment
-fn fragment_near(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+fn fragment_prepass(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(depth_texture));
     let p = clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
-    let distance = paint.camera_near / max(textureLoad(depth_texture, p, 0), 1.0e-7);
-    // Linear in distance, as a thing's size on screen falls with distance.
-    let scale = mix(paint.near_scale, 1.0, clamp(distance / paint.near, 0.0, 1.0));
+    var scale = 1.0;
+    if paint.near > 0.0 {
+        let distance = paint.camera_near / max(textureLoad(depth_texture, p, 0), 1.0e-7);
+        // Linear in distance, as a thing's size on screen falls with distance.
+        scale = mix(paint.near_scale, 1.0, clamp(distance / paint.near, 0.0, 1.0));
+    }
+    if paint.face_scale < 1.0 {
+        scale *= mix(1.0, paint.face_scale, face_at(p, size));
+    }
     return painted(in.uv, scale);
 }

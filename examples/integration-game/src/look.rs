@@ -362,19 +362,17 @@ impl Look {
             },
             paint: PaintLook {
                 // The owner's radius of 8 on the anisotropic filter, with
-                // sharper strokes than theirs. It narrows a little within 4 m,
-                // never below 65 % of it, so the paint does not fade out as
-                // the camera comes close and a face at talking distance still
-                // has eyes. A mask on people's faces would protect them
-                // without touching the world, but the people's skin does not
-                // mark itself in the prepass yet.
+                // sharper strokes than theirs, at every distance. On faces,
+                // which the people's skin and eyes mark in the prepass, it
+                // keeps half its radius, so eyes stay eyes and the face is
+                // still painted.
                 oil: Some(
                     AshlarOilPaint {
                         sharpness: 300.0,
                         ..AshlarOilPaint::BROAD
                     }
                     .with_mode(AshlarPaintMode::Anisotropic)
-                    .with_near(4.0, 0.65),
+                    .with_face(0.5),
                 ),
                 // A faint line round what stands in front of something else,
                 // from the depth, and almost none from the colour.

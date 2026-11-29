@@ -22,6 +22,24 @@
 //! shaders keep that crate's maths and its parameters' meaning and
 //! defaults. What changed is in the docs of each component.
 //!
+//! # How a surface marks itself
+//!
+//! A surface tells the frame passes what it is in the alpha of Bevy's normal
+//! prepass. That texture is `Rgb10a2Unorm`, so its alpha holds four values,
+//! and nothing in Bevy reads it:
+//!
+//! | alpha | meaning |
+//! |---|---|
+//! | 1 | an ordinary surface. Bevy's own prepass writes it, and so do ashlar's materials. |
+//! | [`FACE_MARK`], 2/3 | a face: [`AshlarOilPaint::face_scale`] narrows the paint on it. |
+//! | 1/3 and 0 | free for a game's own use. ashlar's sky and space domes write 0. |
+//!
+//! `ashlar-people-bevy` marks a person's skin and eyes with [`FACE_MARK`].
+//! A game's own material marks itself by writing it from a
+//! `prepass_fragment_shader` of its own, beside the normal. Only a value
+//! within a sixth of 2/3 is read as a face, so a game that writes 0 or 1/3
+//! for a purpose of its own is never taken for one.
+//!
 //! # Order
 //!
 //! The passes run in the post-process set after Bevy's tonemapper, as the
@@ -169,6 +187,11 @@ fn shader(index: usize) -> Handle<Shader> {
 /// owner's filter fixes it at 1.
 const TENSOR_SIGMA: f32 = 1.0;
 
+/// The alpha a surface writes into Bevy's normal prepass to mark itself as a
+/// face, 2/3; see the [module](self). Keep in step with `FACE_MARK` in
+/// `oriented.wesl` and in `ashlar-people-bevy`'s `face_prepass.wesl`.
+pub const FACE_MARK: f32 = 2.0 / 3.0;
+
 /// Which Kuwahara filter [`AshlarOilPaint`] draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AshlarPaintMode {
@@ -219,13 +242,22 @@ pub struct AshlarOilPaint {
     /// Within this many metres of the camera the anisotropic filter's radius
     /// narrows in proportion to the distance, to
     /// [`near_scale`](Self::near_scale) of itself at the camera, so a face at
-    /// talking distance keeps its eyes. 0 turns it off. It needs
-    /// Bevy's `DepthPrepass` on the camera and one sample a pixel; without
-    /// them the radius is the same everywhere. New in ashlar; the owner's
-    /// filter has no such field.
+    /// talking distance keeps its eyes. 0 turns it off. It needs Bevy's
+    /// `DepthPrepass` and `NormalPrepass` on the camera and one sample a
+    /// pixel; without them the radius is the same everywhere. New in ashlar;
+    /// the owner's filter has no such field. It narrows the world as well as
+    /// faces; [`face_scale`](Self::face_scale) narrows faces alone.
     pub near: f32,
     /// The share of the radius kept at the camera, 0 to 1.
     pub near_scale: f32,
+    /// The share of the radius kept on pixels that mark themselves as a face,
+    /// 0 to 1, for the anisotropic filter. 1, the default, treats a face as
+    /// any other surface. A surface marks itself with [`FACE_MARK`] in the
+    /// normal prepass; see the [module](self). The share fades in over a few
+    /// pixels round the mark, so a head has no seam. It needs Bevy's
+    /// `DepthPrepass` and `NormalPrepass` on the camera and one sample a
+    /// pixel; without them the radius is the same everywhere. New in ashlar.
+    pub face_scale: f32,
 }
 
 impl AshlarOilPaint {
@@ -242,6 +274,7 @@ impl AshlarOilPaint {
         zeta: 0.1,
         near: 0.0,
         near_scale: 1.0,
+        face_scale: 1.0,
     };
 
     /// The anisotropic filter with the owner's defaults.
@@ -283,9 +316,18 @@ impl AshlarOilPaint {
         }
     }
 
-    /// Whether the radius narrows toward the camera.
-    fn narrows(&self) -> bool {
-        self.mode == AshlarPaintMode::Anisotropic && self.near > 0.0 && self.near_scale < 1.0
+    /// The same paint keeping `face_scale` of its radius on faces; see
+    /// [`face_scale`](Self::face_scale).
+    #[must_use]
+    pub const fn with_face(self, face_scale: f32) -> Self {
+        Self { face_scale, ..self }
+    }
+
+    /// Whether the radius changes across the frame, by distance or on faces,
+    /// so the filter reads the prepasses.
+    fn reads_prepass(&self) -> bool {
+        self.mode == AshlarPaintMode::Anisotropic
+            && ((self.near > 0.0 && self.near_scale < 1.0) || self.face_scale < 1.0)
     }
 
     /// The uniform the shaders read, for a camera whose near plane is
@@ -302,7 +344,8 @@ impl AshlarOilPaint {
             near: self.near,
             near_scale: self.near_scale.clamp(0.0, 1.0),
             camera_near,
-            pad: Vec2::ZERO,
+            face_scale: self.face_scale.clamp(0.0, 1.0),
+            pad: 0.0,
         }
     }
 }
@@ -314,7 +357,8 @@ impl Default for AshlarOilPaint {
 }
 
 /// The oil paint's uniform: the owner's layout, its padding now the near
-/// distance, then the near scale and the camera's near plane. 48 bytes.
+/// distance, then the near scale, the camera's near plane and the face scale.
+/// 48 bytes.
 #[derive(Clone, Copy, Debug, ShaderType)]
 struct PaintUniform {
     radius: u32,
@@ -327,7 +371,8 @@ struct PaintUniform {
     near: f32,
     near_scale: f32,
     camera_near: f32,
-    pad: Vec2,
+    face_scale: f32,
+    pad: f32,
 }
 
 /// The tensor blur's uniform: a direction and a standard deviation.
@@ -572,7 +617,7 @@ enum Pass {
     Structure,
     Blur,
     Oriented,
-    OrientedNear,
+    OrientedPrepass,
     Sectors,
     Outline,
     OutlinePrepass,
@@ -588,7 +633,7 @@ struct PaintPipelines {
     screen: BindGroupLayoutDescriptor,
     blur: BindGroupLayoutDescriptor,
     oriented: BindGroupLayoutDescriptor,
-    oriented_near: BindGroupLayoutDescriptor,
+    oriented_prepass: BindGroupLayoutDescriptor,
     sectors: BindGroupLayoutDescriptor,
     outline: BindGroupLayoutDescriptor,
     outline_prepass: BindGroupLayoutDescriptor,
@@ -664,8 +709,8 @@ fn init_paint(
                 ),
             ),
         ),
-        oriented_near: BindGroupLayoutDescriptor::new(
-            "ashlar_paint_oriented_near",
+        oriented_prepass: BindGroupLayoutDescriptor::new(
+            "ashlar_paint_oriented_prepass",
             &BindGroupLayoutEntries::sequential(
                 fragment,
                 (
@@ -674,6 +719,7 @@ fn init_paint(
                     filtering(),
                     uniform_buffer::<PaintUniform>(true),
                     texture_depth_2d(),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
                 ),
             ),
         ),
@@ -736,11 +782,11 @@ impl PaintPipelines {
             Pass::Structure => ("ashlar_paint_structure", &self.screen, 0, "fragment"),
             Pass::Blur => ("ashlar_paint_blur", &self.blur, 1, "fragment"),
             Pass::Oriented => ("ashlar_paint_oriented", &self.oriented, 2, "fragment"),
-            Pass::OrientedNear => (
-                "ashlar_paint_oriented_near",
-                &self.oriented_near,
+            Pass::OrientedPrepass => (
+                "ashlar_paint_oriented_prepass",
+                &self.oriented_prepass,
                 2,
-                "fragment_near",
+                "fragment_prepass",
             ),
             Pass::Sectors => ("ashlar_paint_sectors", &self.sectors, 3, "fragment"),
             Pass::Outline => ("ashlar_paint_outline", &self.outline, 4, "fragment"),
@@ -857,7 +903,7 @@ fn queue_paint_pipelines(
                 pipelines.queue(&cache, Pass::Structure, TENSOR_FORMAT);
                 pipelines.queue(&cache, Pass::Blur, TENSOR_FORMAT);
                 pipelines.queue(&cache, Pass::Oriented, format);
-                pipelines.queue(&cache, Pass::OrientedNear, format);
+                pipelines.queue(&cache, Pass::OrientedPrepass, format);
             }
             Some(AshlarPaintMode::Classic) => {
                 pipelines.queue(&cache, Pass::Sectors, format);
@@ -927,9 +973,9 @@ fn draw_oil_paint(
 ) {
     let (target, extracted, paint, offset, textures, (prepass, msaa)) = view.into_inner();
     let single = msaa.is_none_or(|msaa| msaa.samples() == 1);
-    let depth = prepass
-        .filter(|_| single && paint.narrows())
-        .and_then(ViewPrepassTextures::depth_only_view);
+    let prepass = prepass
+        .filter(|_| single && paint.reads_prepass())
+        .and_then(|p| Some((p.depth_only_view()?, p.normal_view()?)));
     let (Some(pipelines), Some(binding)) = (pipelines, uniforms.0.binding()) else {
         return;
     };
@@ -941,7 +987,7 @@ fn draw_oil_paint(
                 &mut ctx,
                 (target, format),
                 (&pipelines, &cache, device.as_ref()),
-                (textures, depth),
+                (textures, prepass),
                 (binding, offset.0),
             );
         }
@@ -974,11 +1020,11 @@ fn draw_anisotropic(
     ctx: &mut RenderContext,
     (target, format): (&ViewTarget, TextureFormat),
     (pipelines, cache, device): (&PaintPipelines, &PipelineCache, &RenderDevice),
-    (textures, depth): (&PaintTextures, Option<&TextureView>),
+    (textures, prepass): (&PaintTextures, Option<(&TextureView, &TextureView)>),
     (binding, offset): (bevy::render::render_resource::BindingResource<'_>, u32),
 ) {
-    let near = if depth.is_some() {
-        Pass::OrientedNear
+    let oriented_pass = if prepass.is_some() {
+        Pass::OrientedPrepass
     } else {
         Pass::Oriented
     };
@@ -986,7 +1032,7 @@ fn draw_anisotropic(
     let (Some(structure), Some(blur), Some(oriented)) = (
         pipelines.get(cache, Pass::Structure, TENSOR_FORMAT),
         pipelines.get(cache, Pass::Blur, TENSOR_FORMAT),
-        pipelines.get(cache, near, format),
+        pipelines.get(cache, oriented_pass, format),
     ) else {
         return;
     };
@@ -1038,16 +1084,17 @@ fn draw_anisotropic(
         &down,
         &[],
     );
-    let filter = match depth {
-        Some(depth) => device.create_bind_group(
+    let filter = match prepass {
+        Some((depth, normal)) => device.create_bind_group(
             "ashlar_paint_oriented",
-            &layout(&pipelines.oriented_near),
+            &layout(&pipelines.oriented_prepass),
             &BindGroupEntries::sequential((
                 post.source,
                 &textures.down.default_view,
                 &pipelines.sampler,
                 binding,
                 depth,
+                normal,
             )),
         ),
         None => device.create_bind_group(
@@ -1220,6 +1267,7 @@ mod tests {
                     "near: f32",
                     "near_scale: f32",
                     "camera_near: f32",
+                    "face_scale: f32",
                 ][..],
             ),
             (
@@ -1257,6 +1305,13 @@ mod tests {
                 from += at + field.len();
             }
         }
+    }
+
+    #[test]
+    fn the_face_mark_is_two_thirds_in_the_shader_too() {
+        assert!((FACE_MARK - 2.0 / 3.0).abs() < f32::EPSILON);
+        assert!(ORIENTED_WESL.contains("const FACE_MARK: f32 = 2.0 / 3.0;"));
+        assert_eq!(AshlarOilPaint::DEFAULT.face_scale, 1.0, "off by default");
     }
 
     #[test]

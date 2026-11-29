@@ -55,7 +55,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if !is_front {
         n = -n;
     }
-    // Alpha tells the frame pass whether it may draw creases here.
+    // Alpha is 1 on most surfaces and 0 on skin. ashlar's paint reads only 2/3 as a
+    // face (`ashlar_bevy::paint::FACE_MARK`), so 0 is the game's own and the skin
+    // here is painted like the rest.
     out.normal = vec4<f32>(n * 0.5 + vec3<f32>(0.5), painterly.paint.w);
 }
 @if(MOTION_VECTOR_PREPASS)

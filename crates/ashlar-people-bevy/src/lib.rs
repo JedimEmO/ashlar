@@ -140,6 +140,17 @@ pub type ClothMaterial = ExtendedMaterial<StandardMaterial, ClothExtension>;
 /// standard material draws it with the rooms' bounce on it.
 pub type IndoorMaterial = ExtendedMaterial<StandardMaterial, IndoorExtension>;
 
+/// The prepass that [`SkinMaterial`] and [`EyeMaterial`] draw in: Bevy's standard prepass
+/// with one change. Where Bevy writes 1 into the alpha of the normal prepass, it writes
+/// 2/3, the mark [`ashlar_bevy::paint`] reads as a face, so a painted frame can spare the
+/// skin and the eyes. Depth, normals, motion vectors and the alpha cut are Bevy's. It
+/// binds nothing new and keeps the default vertex stage.
+///
+/// All of a person's skin is marked, the hands as well as the face, because a face is
+/// drawn in the body's skin material. The teeth, the brows and the lashes are plain
+/// standard materials and are not marked, nor is the hair.
+pub const FACE_PREPASS: &str = "embedded://ashlar_people_bevy/face_prepass.wesl";
+
 /// Packed single-UBO uniform for [`SkinExtension`].
 #[derive(ShaderType, Reflect, Debug, Clone, Copy, Default, PartialEq)]
 pub struct SkinUniform {
@@ -174,6 +185,11 @@ impl SkinExtension {
 impl MaterialExtension for SkinExtension {
     fn fragment_shader() -> ShaderRef {
         "embedded://ashlar_people_bevy/skin_sss.wesl".into()
+    }
+
+    /// Bevy's standard prepass, with the skin marked as a face; see [`FACE_PREPASS`].
+    fn prepass_fragment_shader() -> ShaderRef {
+        FACE_PREPASS.into()
     }
 }
 
@@ -256,6 +272,11 @@ impl MaterialExtension for EyeExtension {
     fn fragment_shader() -> ShaderRef {
         "embedded://ashlar_people_bevy/eye_wet.wesl".into()
     }
+
+    /// Bevy's standard prepass, with the eye marked as a face; see [`FACE_PREPASS`].
+    fn prepass_fragment_shader() -> ShaderRef {
+        FACE_PREPASS.into()
+    }
 }
 
 /// Packed single-UBO uniform for [`ClothExtension`].
@@ -331,6 +352,7 @@ impl Plugin for AshlarPeoplePlugin {
         embedded_asset!(app, "skin_sss.wesl");
         embedded_asset!(app, "hair_kajiya.wesl");
         embedded_asset!(app, "hair_prepass.wesl");
+        embedded_asset!(app, "face_prepass.wesl");
         embedded_asset!(app, "eye_wet.wesl");
         embedded_asset!(app, "cloth_sheen.wesl");
         embedded_asset!(app, "plain_indoor.wesl");
@@ -1356,6 +1378,22 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
 
     use super::*;
+
+    #[test]
+    fn skin_and_eyes_mark_themselves_with_the_paints_face_mark() {
+        let text = include_str!("face_prepass.wesl");
+        assert!(text.contains("const FACE_MARK: f32 = 2.0 / 3.0;"));
+        assert!((ashlar_bevy::paint::FACE_MARK - 2.0 / 3.0).abs() < f32::EPSILON);
+        for shader in [
+            SkinExtension::prepass_fragment_shader(),
+            EyeExtension::prepass_fragment_shader(),
+        ] {
+            assert!(
+                matches!(shader, ShaderRef::Path(ref path) if path.to_string() == FACE_PREPASS),
+                "skin and eyes are drawn in the face prepass"
+            );
+        }
+    }
 
     #[test]
     fn a_face_laid_over_the_preset_moves_the_shapes_it_names_and_no_others() {

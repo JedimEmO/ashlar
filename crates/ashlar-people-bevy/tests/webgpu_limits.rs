@@ -1,9 +1,9 @@
 //! The browser floor for people's materials, held without a browser.
 //!
-//! A person is drawn with six shaders: `skin_sss.wesl`, `hair_kajiya.wesl` and its
-//! `hair_prepass.wesl`, `eye_wet.wesl`, `cloth_sheen.wesl` and `plain_indoor.wesl`. Each
-//! extends `StandardMaterial` with one uniform block at binding 100 and no texture of its
-//! own. A person's meshes are skinned and carry morph targets, so the mesh group holds the
+//! A person is drawn with seven shaders: `skin_sss.wesl`, `hair_kajiya.wesl` and its
+//! `hair_prepass.wesl`, `eye_wet.wesl`, `face_prepass.wesl` (the prepass of skin and eyes),
+//! `cloth_sheen.wesl` and `plain_indoor.wesl`. Each extends `StandardMaterial` with one
+//! uniform block at binding 100 and no texture of its own. A person's meshes are skinned and carry morph targets, so the mesh group holds the
 //! joint matrices and the morph targets, and those count against the per-stage limits too.
 //!
 //! Both tests open Bevy's renderer on wgpu's noop device, held to [`BROWSER_LIMITS`] and
@@ -14,7 +14,7 @@
 //! [`people_layouts_fit_both_floors`] asks wgpu for the pipeline layout of each material
 //! over Bevy's view layouts and its skinned, morphed mesh layout, which is the call a
 //! browser refuses. [`every_people_shader_compiles_on_both_floors`] draws a skinned,
-//! morphed triangle in each material on each device, asks that each of the six shaders
+//! morphed triangle in each material on each device, asks that each of the seven shaders
 //! was drawn by name on each, with skinning and morph targets, and composes every stage
 //! and writes it as WGSL the way wgpu's WebGPU backend does. Both use the browser camera
 //! without motion vectors, and the phone's camera as the game has it.
@@ -67,12 +67,13 @@ use bevy::{
     winit::WinitPlugin,
 };
 
-/// The six shaders a person is drawn with, by file.
-const SHADERS: [&str; 6] = [
+/// The seven shaders a person is drawn with, by file.
+const SHADERS: [&str; 7] = [
     "skin_sss.wesl",
     "hair_kajiya.wesl",
     "hair_prepass.wesl",
     "eye_wet.wesl",
+    "face_prepass.wesl",
     "cloth_sheen.wesl",
     "plain_indoor.wesl",
 ];
@@ -623,11 +624,11 @@ fn browser_wgsl(module: &naga::Module) -> Result<String, String> {
 }
 
 /// What goes wrong when a skinned, morphed person in each material is drawn at `limits`:
-/// what wgpu refused, a pipeline that failed, one of the six shaders not drawn by name,
+/// what wgpu refused, a pipeline that failed, one of the seven shaders not drawn by name,
 /// or a stage that does not validate or write as WGSL.
 #[expect(
     clippy::too_many_lines,
-    reason = "a device, its camera, its lights and the six shaders it must draw"
+    reason = "a device, its camera, its lights and the seven shaders it must draw"
 )]
 fn pipeline_problems(
     tier: &str,
@@ -729,7 +730,13 @@ fn pipeline_problems(
             failed.join("\n")
         ));
     }
+    // The phone's camera has a depth prepass only, where an opaque surface has no
+    // prepass fragment stage, so skin and eyes draw no prepass shader there.
+    let phone = limits == HANDHELD_LIMITS;
     for wanted in SHADERS {
+        if phone && wanted == "face_prepass.wesl" {
+            continue;
+        }
         if !drawn.contains(wanted) {
             problems.push(format!(
                 "on {tier}, no pipeline drew {wanted} on a skinned, morphed mesh, so the \
