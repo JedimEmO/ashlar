@@ -203,6 +203,7 @@ pub mod haze;
 pub mod impostor;
 pub mod joints;
 pub mod levels;
+pub mod paint;
 pub mod particles;
 pub mod portals;
 pub mod space;
@@ -220,7 +221,8 @@ pub mod prelude {
         AshlarBounds, AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders,
         AshlarFailed, AshlarGltfMount, AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarReady,
         AshlarRootCollider, AshlarShadowCaster, AshlarShadows, AshlarSpaces, AshlarSpawnBeyond,
-        AshlarSpawned, BakedBuildingAsset, Bands, MapCopy, MaterialLibraryAsset, level_range,
+        AshlarSpawned, BakedBuildingAsset, Bands, FarLevels, MapCopy, MaterialLibraryAsset,
+        level_range,
     };
     pub use crate::browser::{BROWSER_LIMITS, FLOOR_FEATURES, HANDHELD_FEATURES, HANDHELD_LIMITS};
     pub use crate::clock::{AshlarClock, AshlarClockPlugin};
@@ -248,6 +250,9 @@ pub mod prelude {
         AshlarJointPhysicsKind, AshlarJoints, AshlarNode, AshlarShutPortals,
     };
     pub use crate::levels::AshlarLevelHold;
+    pub use crate::paint::{
+        AshlarOilPaint, AshlarOutline, AshlarPaintMode, AshlarPaintPlugin, AshlarTiltShift,
+    };
     pub use crate::particles::{
         AshlarEffect, AshlarEmitter, AshlarEmitterSlots, AshlarParticleBudget, AshlarParticleWind,
         AshlarParticlesPlugin, MAX_EMITTER_CAPACITY, ParticleBlend, ParticleLight, ParticleSprite,

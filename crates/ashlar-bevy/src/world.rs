@@ -152,7 +152,9 @@ pub const FAR_UNLOAD_FACTOR: f32 = 1.12;
 /// spawned *far*: its terrain, structures and props as usual, but each root
 /// carries [`AshlarSpawnBeyond`] at `load − overhang`, so it spawns only the
 /// pieces drawn that far away: coarse terrain, a structure's far levels, a
-/// tree's coarse levels and impostor.
+/// tree's coarse levels and impostor, or with
+/// [`FarLevels::LastMeshLevel`](crate::baked::FarLevels::LastMeshLevel) its
+/// last mesh level in the impostor's place.
 ///
 /// When the chunk comes within the load distance its near self spawns, and the
 /// far self is despawned on the frame after the near self is ready

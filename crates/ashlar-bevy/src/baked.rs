@@ -595,6 +595,39 @@ pub struct AshlarPlugin {
     /// in its own material sets [`CookedVertex::Standard`](crate::CookedVertex::Standard).
     /// See [`custom`](crate::custom).
     pub vertex: crate::CookedVertex,
+    /// What draws past a cooked asset's last mesh level: its impostor, as
+    /// cooked, or that mesh level on to every distance. See [`FarLevels`].
+    pub far_levels: FarLevels,
+}
+
+/// What draws a cooked asset at the distances its impostor level covers.
+///
+/// Set once for every building, prop, loose thing and world structure an app
+/// spawns, through [`AshlarPlugin::far_levels`]. A world's far ring spawns
+/// whatever this leaves past the ring's distance, so it follows too.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FarLevels {
+    /// The impostor, a camera-facing quad wearing baked pictures of the asset
+    /// in ashlar's impostor material, as the cook wrote it.
+    #[default]
+    Impostor,
+    /// No impostor. The last level that has mesh pieces draws on to where the
+    /// impostor level would have ended, which is every distance unless the
+    /// cook gave that level an end too. No impostor quad, material or atlas
+    /// is made or loaded.
+    ///
+    /// It is for a game that draws cooked pieces in its own material
+    /// ([`AshlarPieceMaterials`](crate::AshlarPieceMaterials)): an impostor is
+    /// drawn in ashlar's material from an atlas baked in ashlar's, so a far
+    /// building would otherwise change look where its impostor takes over.
+    ///
+    /// The cost is triangles far away: every asset with an impostor draws its
+    /// coarsest mesh level out to the horizon, one draw per piece of that
+    /// level, where the impostor was one quad. A game sets shorter level
+    /// distances, a far cull of its own, or a smaller far ring to pay for it.
+    /// An asset with no impostor level is drawn as it always was.
+    LastMeshLevel,
 }
 
 impl Default for AshlarPlugin {
@@ -606,6 +639,7 @@ impl Default for AshlarPlugin {
             stand_in_shadows: None,
             thing_reach: 1.0,
             vertex: crate::CookedVertex::Compact,
+            far_levels: FarLevels::Impostor,
         }
     }
 }
@@ -750,6 +784,7 @@ impl Plugin for AshlarPlugin {
                 crossfade: self.crossfade,
                 bands: self.bands,
             })
+            .insert_resource(self.far_levels)
             .insert_resource(AshlarShadows {
                 stand_in_layer: self.stand_in_shadows,
             })
@@ -880,6 +915,9 @@ pub struct AshlarReady;
 /// the asset however far it is drawn from. Loose things and glTF mounts are
 /// not in it. A file that records no bounds gives a box of zero size at the
 /// origin.
+///
+/// [`in_world`](Self::in_world) and [`world_center`](Self::world_center) place
+/// it with the root's [`GlobalTransform`], for a camera or a spawn point.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct AshlarBounds {
     /// The lowest corner, metres.
@@ -909,10 +947,46 @@ impl AshlarBounds {
         self.max - self.min
     }
 
-    /// The box as Bevy's [`Aabb`].
+    /// The box as Bevy's [`Aabb`], still in the root's frame.
     #[must_use]
     pub fn aabb(&self) -> Aabb {
         Aabb::from_min_max(self.min, self.max)
+    }
+
+    /// The eight corners of the box, in the root's frame.
+    #[must_use]
+    pub fn corners(&self) -> [Vec3; 8] {
+        let (min, max) = (self.min, self.max);
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|bits: u8| {
+            Vec3::new(
+                if bits & 1 == 0 { min.x } else { max.x },
+                if bits & 2 == 0 { min.y } else { max.y },
+                if bits & 4 == 0 { min.z } else { max.z },
+            )
+        })
+    }
+
+    /// The middle of the box in the world, for the root's `transform`.
+    #[must_use]
+    pub fn world_center(&self, transform: &GlobalTransform) -> Vec3 {
+        transform.transform_point(self.center())
+    }
+
+    /// The axis-aligned box around this one in the world, for the root's
+    /// `transform`: the box around its eight corners once they are placed,
+    /// so a turned root gives a larger box than its own.
+    #[must_use]
+    pub fn in_world(&self, transform: &GlobalTransform) -> bevy::shape::Aabb3d {
+        let affine = transform.affine();
+        let centre = affine.transform_point3a(self.center().into());
+        let half = bevy::math::Vec3A::from(self.size() * 0.5);
+        let m = affine.matrix3;
+        // How far each world axis reaches across the turned, scaled box.
+        let reach = m.x_axis.abs() * half.x + m.y_axis.abs() * half.y + m.z_axis.abs() * half.z;
+        bevy::shape::Aabb3d {
+            min: centre - reach,
+            max: centre + reach,
+        }
     }
 }
 
@@ -1291,6 +1365,7 @@ pub(crate) fn spawn_buildings(
     mut impostor_materials: ResMut<Assets<ImpostorMaterial>>,
     mut cache: ResMut<AshlarCache>,
     lod: Res<AshlarCrossfade>,
+    far_levels: Res<FarLevels>,
     shadows: Res<AshlarShadows>,
     thing_reach: Res<crate::things::AshlarThingReach>,
     provider: Option<Res<crate::AshlarPieceMaterials>>,
@@ -1357,7 +1432,7 @@ pub(crate) fn spawn_buildings(
             None => resolve(
                 (request.building.id(), building),
                 (request.materials.id(), &library.0),
-                (lod.crossfade, shadows.stand_in_layer.is_some()),
+                (lod.crossfade, shadows.stand_in_layer.is_some(), *far_levels),
                 &mut cache,
                 (&mut cx, provider),
                 &mut impostor_materials,
@@ -1922,7 +1997,7 @@ fn hand_over(
 fn resolve(
     (building_id, asset): (AssetId<BakedBuildingAsset>, &BakedBuildingAsset),
     (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
-    (crossfade, stand_in_shadows): (f32, bool),
+    (crossfade, stand_in_shadows, far_levels): (f32, bool, FarLevels),
     cache: &mut AshlarCache,
     (cx, provider): (
         &mut crate::UploadContext<'_>,
@@ -1939,7 +2014,11 @@ fn resolve(
         .into_iter()
         .map(|(id, pivot)| (id, Vec3::from(pivot)))
         .collect();
-    let untils: Vec<Option<f32>> = cooked.levels.iter().map(|level| level.until).collect();
+    let mut untils: Vec<Option<f32>> = cooked.levels.iter().map(|level| level.until).collect();
+    let impostors_drawn = far_levels == FarLevels::Impostor;
+    if !impostors_drawn {
+        last_mesh_level_draws_on(cooked, &mut untils);
+    }
     let stand_ins: HashMap<&str, Vec<&str>> = cooked
         .instances
         .iter()
@@ -1990,7 +2069,7 @@ fn resolve(
     for (index, level) in cooked.levels.iter().enumerate() {
         let range = band(&untils, index, crossfade);
         let cast_shadows = level.cast_shadows;
-        if let Some(impostor) = &level.impostor {
+        if let Some(impostor) = level.impostor.as_ref().filter(|_| impostors_drawn) {
             let (quad, material, impostor_waits) = cache.impostor(
                 building_id,
                 index,
@@ -2243,6 +2322,25 @@ fn resolve(
         waits: waiting.done(),
         bounds: AshlarBounds::of(cooked),
     })
+}
+
+/// The level ends of an asset drawn without its impostor
+/// ([`FarLevels::LastMeshLevel`]): the last level with mesh pieces ends where
+/// the ladder ends, and the levels after it, which hold only impostors, have
+/// no band. An asset with no impostor is left as it is.
+fn last_mesh_level_draws_on(cooked: &CookedBuilding, untils: &mut Vec<Option<f32>>) {
+    if cooked.levels.iter().all(|level| level.impostor.is_none()) {
+        return;
+    }
+    let Some(last) = (0..cooked.levels.len())
+        .rev()
+        .find(|&index| cooked.pieces(index).next().is_some())
+    else {
+        return;
+    };
+    let end = untils.last().copied().flatten();
+    untils.truncate(last + 1);
+    untils[last] = end;
 }
 
 /// A swaying piece's box, grown by 0.7 of its largest extent across X and Z,
@@ -2821,5 +2919,45 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_turned_root_bounds_every_placed_corner() {
+        let bounds = AshlarBounds {
+            min: Vec3::new(-1.0, 0.0, -2.0),
+            max: Vec3::new(3.0, 5.0, 4.0),
+        };
+        let transform = GlobalTransform::from(
+            Transform::from_xyz(10.0, -1.0, 7.0)
+                .with_rotation(Quat::from_euler(EulerRot::YXZ, 0.7, 0.2, -0.1))
+                .with_scale(Vec3::new(1.0, 2.0, 0.5)),
+        );
+        let placed = bounds
+            .corners()
+            .map(|corner| transform.transform_point(corner));
+        let low = placed.iter().copied().fold(Vec3::INFINITY, Vec3::min);
+        let high = placed.iter().copied().fold(Vec3::NEG_INFINITY, Vec3::max);
+        let world = bounds.in_world(&transform);
+        assert!(
+            Vec3::from(world.min).abs_diff_eq(low, 1e-4),
+            "{world:?} {low}"
+        );
+        assert!(
+            Vec3::from(world.max).abs_diff_eq(high, 1e-4),
+            "{world:?} {high}"
+        );
+        assert!(
+            bounds
+                .world_center(&transform)
+                .abs_diff_eq(transform.transform_point(Vec3::new(1.0, 2.5, 1.0)), 1e-4)
+        );
+        // Unmoved, the box is its own.
+        let still = bounds.in_world(&GlobalTransform::IDENTITY);
+        assert_eq!(
+            (Vec3::from(still.min), Vec3::from(still.max)),
+            (bounds.min, bounds.max)
+        );
+        let corners = bounds.corners();
+        assert!(corners.contains(&bounds.min) && corners.contains(&bounds.max));
     }
 }

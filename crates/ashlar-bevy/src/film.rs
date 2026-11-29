@@ -189,6 +189,8 @@ pub struct AshlarFilmPlugin;
 
 impl Plugin for AshlarFilmPlugin {
     fn build(&self, app: &mut App) {
+        // The paint passes are ordered against this one, so they come with it.
+        app.add_plugins(crate::paint::AshlarPaintPlugin);
         lens::build(app);
         if app.is_plugin_added::<FullscreenMaterialPlugin<AshlarFilm>>() {
             return;

@@ -21,8 +21,8 @@ use ashlar_bevy::{
     ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SURFACE,
     baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCache, AshlarColliders, AshlarFailed,
-        AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarSpawned, BakedBuildingAsset, level_range,
-        mesh_label,
+        AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarSpawnBeyond, AshlarSpawned,
+        BakedBuildingAsset, FarLevels, level_range, mesh_label,
     },
 };
 use bevy::math::DVec3;
@@ -167,6 +167,10 @@ fn fixture() -> TempDir {
 }
 
 fn app(root: &Path) -> App {
+    app_drawing(root, FarLevels::Impostor)
+}
+
+fn app_drawing(root: &Path, far_levels: FarLevels) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -179,7 +183,10 @@ fn app(root: &Path) -> App {
     .init_asset::<Mesh>()
     .init_asset::<Image>()
     .init_asset::<StandardMaterial>()
-    .add_plugins(AshlarPlugin::default());
+    .add_plugins(AshlarPlugin {
+        far_levels,
+        ..AshlarPlugin::default()
+    });
     app
 }
 
@@ -555,4 +562,78 @@ fn a_changed_prop_is_spawned_again() {
         impostors(&mut app, one).is_empty(),
         "the truncated prop despawned its old impostor child"
     );
+}
+
+#[test]
+fn without_impostors_the_last_mesh_level_draws_to_every_distance() {
+    let root = fixture();
+    let mut drawn = app(root.path());
+    let with = spawned(&mut drawn);
+    let mut app = app_drawing(root.path(), FarLevels::LastMeshLevel);
+    let one = spawned(&mut app);
+
+    // No impostor entity, quad, material or atlas.
+    assert!(impostors(&mut app, one).is_empty());
+    let world = app.world_mut();
+    assert_eq!(world.query::<&AshlarImpostor>().iter(world).count(), 0);
+    assert_eq!(world.resource::<Assets<ImpostorMaterial>>().len(), 0);
+    assert_eq!(world.resource::<AshlarCache>().impostors(), 0);
+    let server = world.resource::<AssetServer>();
+    for atlas in [
+        "impostors/tree/albedo.ktx2",
+        "impostors/tree/normal-depth.ktx2",
+    ] {
+        assert!(server.get_path_ids(atlas).is_empty(), "{atlas} was loaded");
+    }
+
+    // The same pieces, and every band the same but the coarse bark's end.
+    let without = children(&mut app, one);
+    let cooked = children(&mut drawn, with);
+    assert_eq!(without.len(), cooked.len());
+    for (index, (a, b)) in without.iter().zip(&cooked).enumerate() {
+        assert_eq!(a.0.label, b.0.label);
+        assert_eq!(a.0.level, b.0.level);
+        let band = |range: &Option<VisibilityRange>| range.clone().expect("every piece has a band");
+        let (a, b) = (band(&a.1), band(&b.1));
+        assert_eq!(a.start_margin, b.start_margin);
+        if index == 2 {
+            assert_eq!(
+                b.end_margin,
+                100.0..110.0,
+                "cooked, it ends at the impostor"
+            );
+            assert_eq!(a.end_margin, f32::MAX..f32::MAX, "no far cutoff");
+        } else {
+            assert_eq!(a.end_margin, b.end_margin);
+        }
+    }
+}
+
+#[test]
+fn a_far_root_without_impostors_spawns_the_last_mesh_level() {
+    let root = fixture();
+    let far = |far_levels| {
+        let mut app = app_drawing(root.path(), far_levels);
+        let server = app.world().resource::<AssetServer>().clone();
+        let one = app
+            .world_mut()
+            .spawn((
+                AshlarBuilding {
+                    building: server.load("props/tree.ashlar"),
+                    materials: server.load("materials/library.materials.ron"),
+                },
+                AshlarSpawnBeyond(500.0),
+            ))
+            .id();
+        settle(&mut app, &[one]);
+        let pieces: Vec<usize> = children(&mut app, one)
+            .iter()
+            .map(|(piece, ..)| piece.level)
+            .collect();
+        (pieces, impostors(&mut app, one).len())
+    };
+    // As a far ring spawns it: past 500 m only the impostor, or in its place
+    // the coarse bark.
+    assert_eq!(far(FarLevels::Impostor), (Vec::new(), 1));
+    assert_eq!(far(FarLevels::LastMeshLevel), (vec![2], 0));
 }

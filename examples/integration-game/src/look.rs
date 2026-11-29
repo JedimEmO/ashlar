@@ -5,7 +5,7 @@
 //! sky lights the world, the light that has bounced round a room, the room
 //! lights' own [`LampLook`], and the [`AirLook`]: the haze the sun's beams
 //! and the shadowed lamps' cones show in, and the motes in them. The slice
-//! carries three, in the order `F4` steps through them:
+//! carries four, in the order `F4` steps through them:
 //!
 //! - `plain`: the slice's old camera and lamp colours, with the faults fixed.
 //! - `soft`, the default: warm lamps in pools, rooms that fall off into
@@ -13,6 +13,9 @@
 //!   in the houses and a trace of grain.
 //! - `heavy`: `soft` pushed further on `AgX`: darker rooms and a thicker
 //!   haze by night, with the street's colour kept by day.
+//! - `paint`: `soft`'s light and colour, laid on in oil paint by
+//!   [`AshlarOilPaint`] over the lit frame, with no depth of field. The
+//!   world and its materials are the same; only the camera paints it.
 //!
 //! Each look also carries a [`LensLook`]: the camera's temporal resolve and
 //! depth of field, how soft the sun's and the lamps' shadows are, and the
@@ -29,6 +32,7 @@
 use ashlar_bevy::{
     environment::AshlarSoftShadow,
     film::{AshlarDepthOfField, AshlarLens},
+    paint::{AshlarOilPaint, AshlarOutline, AshlarPaintMode, AshlarTiltShift},
     prelude::{
         AshlarAtmosphere, AshlarFilm, AshlarInteriorLight, AshlarWetness, AtmosphereCamera,
         AtmosphereKeyLight, SurfaceQuality,
@@ -92,6 +96,29 @@ pub struct Look {
     pub air: AirLook,
     /// What the look does with the lens and the shadows.
     pub lens: LensLook,
+    /// The paint the camera lays over the frame; none in the photographic looks.
+    pub paint: PaintLook,
+}
+
+/// The painted frame's passes a look turns on: oil paint, an outline and
+/// tilt shift, each off when `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PaintLook {
+    /// The oil-paint filter.
+    pub oil: Option<AshlarOilPaint>,
+    /// The sketchy outline.
+    pub outline: Option<AshlarOutline>,
+    /// Tilt shift.
+    pub tilt_shift: Option<AshlarTiltShift>,
+}
+
+impl PaintLook {
+    /// No paint: the frame as the camera takes it.
+    pub const NONE: Self = Self {
+        oil: None,
+        outline: None,
+        tilt_shift: None,
+    };
 }
 
 /// What a look does with the lens and the shadows.
@@ -229,6 +256,7 @@ impl Look {
             lamps: LampLook::PLAIN,
             air: AirLook::PLAIN,
             lens: LensLook::PLAIN,
+            paint: PaintLook::NONE,
         }
     }
 
@@ -269,6 +297,7 @@ impl Look {
             },
             air: AirLook::SOFT,
             lens: LensLook::SOFT,
+            paint: PaintLook::NONE,
         }
     }
 
@@ -310,6 +339,55 @@ impl Look {
             },
             air: AirLook::HEAVY,
             lens: LensLook::HEAVY,
+            paint: PaintLook::NONE,
+        }
+    }
+
+    /// `soft`'s light, colour, lamps and air, painted: the oil-paint filter
+    /// over the lit frame, no depth of field for it to smear, and less grain,
+    /// since the paint leaves little for grain to sit on.
+    #[must_use]
+    pub fn paint() -> Self {
+        let soft = Self::soft();
+        Self {
+            name: "paint",
+            // The filter averages away the small darks and lights that give a
+            // photograph its contrast, so the grade gives some back.
+            grade: grade(0.018, -0.013, 1.0, 0.0, 0.0, 1.06, 1.0, [0.96, 1.0, 0.96]),
+            bloom: [Some(bloom(0.12)), Some(bloom(0.2))],
+            film: AshlarFilm::new(0.012, 1.5, 0.18, 0.55).with_fringe(0.0),
+            lens: LensLook {
+                lens: AshlarLens::TEMPORAL,
+                ..LensLook::SOFT
+            },
+            paint: PaintLook {
+                // The owner's radius of 8 on the anisotropic filter, with
+                // sharper strokes than theirs. It narrows a little within 4 m,
+                // never below 65 % of it, so the paint does not fade out as
+                // the camera comes close and a face at talking distance still
+                // has eyes. A mask on people's faces would protect them
+                // without touching the world, but the people's skin does not
+                // mark itself in the prepass yet.
+                oil: Some(
+                    AshlarOilPaint {
+                        sharpness: 300.0,
+                        ..AshlarOilPaint::BROAD
+                    }
+                    .with_mode(AshlarPaintMode::Anisotropic)
+                    .with_near(4.0, 0.65),
+                ),
+                // A faint line round what stands in front of something else,
+                // from the depth, and almost none from the colour.
+                outline: Some(AshlarOutline {
+                    threshold: 0.4,
+                    depth: 1.0,
+                    depth_step: 0.05,
+                    normal: 0.0,
+                    ..AshlarOutline::SUBTLE.with_intensity(0.35)
+                }),
+                tilt_shift: None,
+            },
+            ..soft
         }
     }
 
@@ -412,10 +490,10 @@ pub struct Looks {
 }
 
 impl Default for Looks {
-    /// `plain`, `soft` and `heavy`, with `soft` on.
+    /// `plain`, `soft`, `heavy` and `paint`, with `soft` on.
     fn default() -> Self {
         Self {
-            all: vec![Look::plain(), Look::soft(), Look::heavy()],
+            all: vec![Look::plain(), Look::soft(), Look::heavy(), Look::paint()],
             current: 1,
         }
     }
@@ -541,6 +619,19 @@ fn dress_camera(
             wanted,
             lens.lens,
         ));
+        let paint = look.paint;
+        match paint.oil {
+            Some(oil) => camera.insert(oil),
+            None => camera.remove::<AshlarOilPaint>(),
+        };
+        match paint.outline {
+            Some(outline) => camera.insert(outline),
+            None => camera.remove::<AshlarOutline>(),
+        };
+        match paint.tilt_shift {
+            Some(tilt) => camera.insert(tilt),
+            None => camera.remove::<AshlarTiltShift>(),
+        };
         if lens.lens.temporal {
             camera.remove::<Fxaa>();
         } else {

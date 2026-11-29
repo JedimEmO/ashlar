@@ -808,4 +808,10 @@ fn a_spawned_root_carries_the_cooked_bounds() {
     // The yard: two crates and a plinth, the plinth 3 m back.
     assert!(bounds.size().z > 3.0 && bounds.size().y > 0.8, "{bounds:?}");
     assert_eq!(bounds.aabb().min(), bounds.min.into());
+    // The root stands at (1, 0.5, -2), unturned.
+    let at = *world.get::<GlobalTransform>(fixture.roots[0]).unwrap();
+    let placed = bounds.in_world(&at);
+    let offset = Vec3::new(1.0, 0.5, -2.0);
+    assert!(Vec3::from(placed.min).abs_diff_eq(bounds.min + offset, 1e-5));
+    assert!(Vec3::from(placed.max).abs_diff_eq(bounds.max + offset, 1e-5));
 }

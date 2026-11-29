@@ -338,6 +338,7 @@ fn f4_steps_through_the_looks_and_wraps() {
     app.update();
     for (name, tone, film) in [
         ("heavy", Tonemapping::AgX, Look::heavy().film),
+        ("paint", Look::paint().tonemapping, Look::paint().film),
         ("plain", Tonemapping::AcesFitted, AshlarFilm::OFF),
         ("soft", Tonemapping::TonyMcMapface, Look::soft().film),
     ] {

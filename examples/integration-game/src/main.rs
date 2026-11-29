@@ -21,7 +21,7 @@
 //! | `P` | Portal culling off and on |
 //! | `F` | Fly the camera free of the walker, `Space` and `C` up and down |
 //! | `F3` | The debug line |
-//! | `F4` | Step the look: plain, soft, heavy |
+//! | `F4` | Step the look: plain, soft, heavy, paint |
 //! | `G` | Play the watch changing at the bridge |
 //! | `Enter` | Skip the scene that plays |
 //!
