@@ -67,6 +67,11 @@
 //!   each weighed into eight sectors, plus 9 taps for the tensor and 14 for
 //!   its blur: about 120 taps at radius 4 and 360 at radius 8. Its three
 //!   intermediate textures are `Rgba16Float` at the frame's size.
+//!   With [`AshlarPaintTaps::Spokes`] it reads only along the eight
+//!   sectors' own strips, 130 to 180 taps at radius 8, with the same radius
+//!   and the same strokes. At 2560 by 1600 on an RTX 4090 the last pass took
+//!   4.1 ms reading the kernel and 0.8 ms reading the spokes. It is how a
+//!   browser affords the paint.
 //! - The outline reads 9 taps, and 10 more of depth and normals with the
 //!   prepasses. Tilt shift reads up to 97 in the blurred part of the frame
 //!   and 1 in the band.
@@ -112,8 +117,8 @@ use bevy::{
         render_resource::{
             BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
             BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, ColorTargetState,
-            ColorWrites, DynamicUniformBuffer, Extent3d, FragmentState, Operations, PipelineCache,
-            RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
+            ColorWrites, DynamicUniformBuffer, Extent3d, FilterMode, FragmentState, Operations,
+            PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
             RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
             ShaderType, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
             TextureUsages, TextureView,
@@ -208,6 +213,36 @@ pub enum AshlarPaintMode {
     Anisotropic,
 }
 
+/// Which texels the anisotropic [`AshlarOilPaint`] reads under its kernel.
+///
+/// The filter weighs each texel into eight sectors, and a sector's weight
+/// falls to nothing a little way off its centre line: at `sqrt(zeta / eta)`
+/// of the radius, where `eta` is `(zeta + 1) / 0.58^2`. With a zeta of 0.05
+/// that is an eighth of the radius, so at radius 8 a sector is a strip two
+/// texels wide and the kernel is eight spokes with nothing between them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AshlarPaintTaps {
+    /// Every texel in the square round the kernel, `(2r + 3)^2` of them, each
+    /// tried against all eight sectors: the owner's filter as written, and
+    /// right for any zeta.
+    #[default]
+    Kernel,
+    /// Only along each sector's own strip: two lanes, one either side of
+    /// its centre line, a texel a step, read between texels through a
+    /// bilinear sampler. That is 130 to 180 texels at radius 8 in place of
+    /// 361, each weighed once and not tried against eight sectors, and about
+    /// a fifth of the pass's time. The radius is the same, so the strokes are
+    /// the same size, and a still of one beside the other is hard to tell
+    /// apart.
+    ///
+    /// For a small zeta, about 0.1 and under, where a sector is no wider
+    /// than the two lanes. With a wide zeta it reads the middle of each
+    /// sector and misses its sides. It leaves out
+    /// [`AshlarOilPaint::hardness`], which weighs a sector by how much of
+    /// the kernel it covers: the spokes all cover the same.
+    Spokes,
+}
+
 /// The oil-paint filter on a camera: a Kuwahara filter after Kyprianidis et
 /// al., ported from the owner's `cozy-trains` project.
 ///
@@ -258,6 +293,9 @@ pub struct AshlarOilPaint {
     /// `DepthPrepass` and `NormalPrepass` on the camera and one sample a
     /// pixel; without them the radius is the same everywhere. New in ashlar.
     pub face_scale: f32,
+    /// Which texels the anisotropic filter reads under its kernel; every
+    /// one by default. See [`AshlarPaintTaps`]. New in ashlar.
+    pub taps: AshlarPaintTaps,
 }
 
 impl AshlarOilPaint {
@@ -275,6 +313,7 @@ impl AshlarOilPaint {
         near: 0.0,
         near_scale: 1.0,
         face_scale: 1.0,
+        taps: AshlarPaintTaps::Kernel,
     };
 
     /// The anisotropic filter with the owner's defaults.
@@ -323,6 +362,13 @@ impl AshlarOilPaint {
         Self { face_scale, ..self }
     }
 
+    /// The same paint reading other texels under its kernel; see
+    /// [`AshlarPaintTaps`].
+    #[must_use]
+    pub const fn with_taps(self, taps: AshlarPaintTaps) -> Self {
+        Self { taps, ..self }
+    }
+
     /// Whether the radius changes across the frame, by distance or on faces,
     /// so the filter reads the prepasses.
     fn reads_prepass(&self) -> bool {
@@ -345,7 +391,10 @@ impl AshlarOilPaint {
             near_scale: self.near_scale.clamp(0.0, 1.0),
             camera_near,
             face_scale: self.face_scale.clamp(0.0, 1.0),
-            pad: 0.0,
+            taps: match self.taps {
+                AshlarPaintTaps::Kernel => 0,
+                AshlarPaintTaps::Spokes => 1,
+            },
         }
     }
 }
@@ -357,8 +406,8 @@ impl Default for AshlarOilPaint {
 }
 
 /// The oil paint's uniform: the owner's layout, its padding now the near
-/// distance, then the near scale, the camera's near plane and the face scale.
-/// 48 bytes.
+/// distance, then the near scale, the camera's near plane, the face scale and
+/// which taps are read. 48 bytes.
 #[derive(Clone, Copy, Debug, ShaderType)]
 struct PaintUniform {
     radius: u32,
@@ -372,7 +421,7 @@ struct PaintUniform {
     near_scale: f32,
     camera_near: f32,
     face_scale: f32,
-    pad: f32,
+    taps: u32,
 }
 
 /// The tensor blur's uniform: a direction and a standard deviation.
@@ -630,6 +679,9 @@ enum Pass {
 struct PaintPipelines {
     fullscreen: FullscreenShader,
     sampler: Sampler,
+    /// The oriented filter's sampler when it reads along its spokes, between
+    /// texels.
+    bilinear: Sampler,
     screen: BindGroupLayoutDescriptor,
     blur: BindGroupLayoutDescriptor,
     oriented: BindGroupLayoutDescriptor,
@@ -686,6 +738,11 @@ fn init_paint(
     commands.insert_resource(PaintPipelines {
         fullscreen: fullscreen.clone(),
         sampler: device.create_sampler(&SamplerDescriptor::default()),
+        bilinear: device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..default()
+        }),
         screen: BindGroupLayoutDescriptor::new(
             "ashlar_paint_screen",
             &BindGroupLayoutEntries::sequential(fragment, (colour(), filtering())),
@@ -988,7 +1045,7 @@ fn draw_oil_paint(
                 (target, format),
                 (&pipelines, &cache, device.as_ref()),
                 (textures, prepass),
-                (binding, offset.0),
+                (binding, offset.0, paint.taps == AshlarPaintTaps::Spokes),
             );
         }
         (AshlarPaintMode::Classic, _) => {
@@ -1021,7 +1078,11 @@ fn draw_anisotropic(
     (target, format): (&ViewTarget, TextureFormat),
     (pipelines, cache, device): (&PaintPipelines, &PipelineCache, &RenderDevice),
     (textures, prepass): (&PaintTextures, Option<(&TextureView, &TextureView)>),
-    (binding, offset): (bevy::render::render_resource::BindingResource<'_>, u32),
+    (binding, offset, spokes): (
+        bevy::render::render_resource::BindingResource<'_>,
+        u32,
+        bool,
+    ),
 ) {
     let oriented_pass = if prepass.is_some() {
         Pass::OrientedPrepass
@@ -1084,6 +1145,13 @@ fn draw_anisotropic(
         &down,
         &[],
     );
+    // The kernel's taps land on texel centres and are read as they are; a
+    // spoke's land between texels and are read as the mean of four.
+    let sampler = if spokes {
+        &pipelines.bilinear
+    } else {
+        &pipelines.sampler
+    };
     let filter = match prepass {
         Some((depth, normal)) => device.create_bind_group(
             "ashlar_paint_oriented",
@@ -1091,7 +1159,7 @@ fn draw_anisotropic(
             &BindGroupEntries::sequential((
                 post.source,
                 &textures.down.default_view,
-                &pipelines.sampler,
+                sampler,
                 binding,
                 depth,
                 normal,
@@ -1103,7 +1171,7 @@ fn draw_anisotropic(
             &BindGroupEntries::sequential((
                 post.source,
                 &textures.down.default_view,
-                &pipelines.sampler,
+                sampler,
                 binding,
             )),
         ),
@@ -1121,13 +1189,18 @@ fn draw_anisotropic(
 /// The outline, with the prepasses' edges where the view has them.
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
 fn draw_outline(
-    view: ViewQuery<(
-        &ViewTarget,
-        &ExtractedView,
-        &DynamicUniformIndex<AshlarOutline>,
-        Option<&ViewPrepassTextures>,
-        Option<&Msaa>,
-    )>,
+    // `With` the component itself: Bevy leaves a view's uniform index behind when the
+    // component goes, and fills the uniform with whatever its staging held.
+    view: ViewQuery<
+        (
+            &ViewTarget,
+            &ExtractedView,
+            &DynamicUniformIndex<AshlarOutline>,
+            Option<&ViewPrepassTextures>,
+            Option<&Msaa>,
+        ),
+        With<AshlarOutline>,
+    >,
     pipelines: Option<Res<PaintPipelines>>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<AshlarOutline>>,
@@ -1184,11 +1257,15 @@ fn draw_outline(
 /// Tilt shift.
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
 fn draw_tilt_shift(
-    view: ViewQuery<(
-        &ViewTarget,
-        &ExtractedView,
-        &DynamicUniformIndex<AshlarTiltShift>,
-    )>,
+    // `With` the component itself, for the outline's reason.
+    view: ViewQuery<
+        (
+            &ViewTarget,
+            &ExtractedView,
+            &DynamicUniformIndex<AshlarTiltShift>,
+        ),
+        With<AshlarTiltShift>,
+    >,
     pipelines: Option<Res<PaintPipelines>>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<AshlarTiltShift>>,
@@ -1268,6 +1345,7 @@ mod tests {
                     "near_scale: f32",
                     "camera_near: f32",
                     "face_scale: f32",
+                    "taps: u32",
                 ][..],
             ),
             (
@@ -1312,6 +1390,11 @@ mod tests {
         assert!((FACE_MARK - 2.0 / 3.0).abs() < f32::EPSILON);
         assert!(ORIENTED_WESL.contains("const FACE_MARK: f32 = 2.0 / 3.0;"));
         assert_eq!(AshlarOilPaint::DEFAULT.face_scale, 1.0, "off by default");
+        assert_eq!(
+            AshlarOilPaint::DEFAULT.taps,
+            AshlarPaintTaps::Kernel,
+            "every texel by default"
+        );
     }
 
     #[test]

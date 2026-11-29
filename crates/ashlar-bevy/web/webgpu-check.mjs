@@ -18,6 +18,11 @@
 // `content="full handheld"` (the web demo). With both, the handheld floor
 // applies when the query asks for `quality=handheld`, or names no quality on a
 // touch screen, which is the rule the web demo's `main.rs` picks its tier by.
+//
+// A page that ships only the block-compressed copy of its maps adds the word
+// `bc`: `content="full bc"`. The check then also refuses an adapter without
+// `texture-compression-bc`, which would ask for a raw copy that is not there.
+// Every desktop GPU has it; a phone's does not.
 
 export const FLOOR = { full: { maxSampledTexturesPerShaderStage: 24, maxStorageTexturesPerShaderStage: 8 }, handheld: {} };
 
@@ -48,6 +53,11 @@ const NO_ADAPTER =
   "This browser has WebGPU but would not give the page a graphics adapter. " +
   "Hardware acceleration may be off in its settings, or the GPU may be on its block list; " +
   "chrome://gpu says which.";
+
+const NO_BC =
+  "This page ships its textures block-compressed, as desktop GPUs sample them, " +
+  "and this browser's WebGPU does not offer texture-compression-bc. " +
+  "It is a page for a desktop or a laptop.";
 
 // The floors the page offers, from its `ashlar-webgpu` meta.
 function offered() {
@@ -154,6 +164,9 @@ async function check() {
       ...lacking.map((name) => `no ${name}`),
     ].join(", ");
     refuse(`below the floor: ${named}`, html);
+  }
+  if (floors.has("bc") && !found.features.has("texture-compression-bc")) {
+    refuse("no texture-compression-bc", NO_BC);
   }
   const info = found.info ?? {};
   console.info(
