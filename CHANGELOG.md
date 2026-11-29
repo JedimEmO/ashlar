@@ -12,6 +12,28 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **A metropolis you can walk** (2026-11-29, ADR 0036).
+  - Added: the template's third place, `--place metropolis` on `integration-content` and `integration-game`: three by three blocks of the city kit at night in the rain, streamed a block a chunk, with a skyline round it.
+  - Added: `ashlar_showcase::city::{district, street_cell, skyline, footprints}`, which lay the city a building a block. `metropolis` lays what it laid.
+  - Changed: a lobby's leaves are the part `city:lobby-doors`, on sliders that close the entrance; a billboard has a proxy for each post; a vending machine stands clear of a tower's door.
+  - Added: sixteen people of the city, with a `RoleTable`, an `ActivityTable` and routines in `integration_content::metropolis::cast`, a village derived from the blocks in `metropolis::village`, and a crowd of 40.
+  - Added: `integration_game::city`, the lights of lamps, signs and shopfronts read from the cooked files, and `SkyShare`.
+  - Added: `CollisionWorld::set_deck_rise`, so people stand on a road, a kerb and a lobby's floor in a place with no height field.
+  - Fixed: the walker stood still a step short of a lowered kerb. Its snap to the ground takes the feet down and no longer takes a push back from the edge below.
+- **The template game is the live demo** (2026-11-29).
+  - Changed: the site's `demo/` is `examples/integration-game` built for the browser, the hamlet and the station with their people. The viewer of single scenes and materials, `examples/web`, is at `demo/gallery/`.
+  - Added: `ashlar_bevy::paint::AshlarPaintTaps` and `AshlarOilPaint::taps`. `Spokes` reads the anisotropic filter along its sectors' own strips, about a fifth of the last pass's time for the same strokes at a small zeta. `Kernel`, the default, draws as before.
+  - Added: the template's panel, `integration_game::panel`: buttons for the place, the look, the time of day and the weather in every window, `F1` to hide it, and none in a still. `--no-panel` leaves it out.
+  - Added: the template's `Tier`, `--tier desktop|browser`. A browser build draws the `paint` look with `AshlarPaintTaps::Spokes`; nothing else differs from the desktop's frame.
+  - Added: a browser build of the template reads its options from the page's query string, `?place=station&look=paint`, and `--shot NAME` or `--hour H` without `--screenshot` opens a window standing there.
+  - Changed: `just slice-web` cooks the settlement and the station, builds the body pack when it is missing, and runs wasm-opt at `-O1`. `ASHLAR_PLACES` names the places a browser build is cooked and compiled with.
+  - Added: `examples/web/site/game.sh` and `bodypack.sh`, which `just site` and the Pages workflow run. The body pack is built from `naver/anny` at a pinned commit. `examples/web/site/places.sh` names the places the site ships.
+  - Changed: `integration_content::people::cook`, `cook_station` and `cook_metropolis` take a `PeopleMaps`, `Full` or `Half`; `integration-content --people-maps half` cooks every person's maps at half the side. The site's build asks for it.
+  - Added: a browser's page asks only for the people within 30 m while the place loads, and for the rest once the loading screen has gone (`Tier::people_waited_for`). The hamlet is 90 MB before the first walk and the station 69 MB, from 170 MB and 93 MB.
+  - Added: `--inside` and `Place::inside`: a visit that starts past the station's airlock, in the dock. A browser's page does; `?inside=0` starts in the collar.
+  - Added: `budgets --game-wasm` and a `game_wasm` ceiling in `budgets.ron`. The `Web` workflow builds the game with trunk, holds its module to the ceiling, opens its page on SwiftShader for the refusal, and measures the station's chunks beside the settlement's.
+  - Fixed: the smoke test on SwiftShader. Chrome 158 could not present a WebGPU canvas there and the device was lost on the first frame; `--angle swiftshader` also passes `--use-vulkan=swiftshader --enable-features=Vulkan`.
+  - Added: `tools/web-probe/probe.mjs --app slice` measures the template game, `--capture` reads the canvas back from the GPU as a PNG, `--click` presses points of the page, and `--mbps` holds the downloads to a connection's speed and reports what had arrived when the loading screen went.
 - **A game's own material** (2026-11-29, ADR 0035). Breaking changes first.
   - Changed: `ashlar_bevy::MaterialHandle` has a `Custom` variant and is non-exhaustive; `AshlarPiece` has a `binding` field; `AshlarPlugin` and `BakedBuildingLoader` have a `vertex` field; `ashlar_people::cooked::MaterialKind` is non-exhaustive.
   - Added: `ashlar_bevy::AshlarPieceMaterials`, a provider asked once per library and binding for a Bevy `Material` of the game's own, with `PieceMaterialRequest` giving the definition's constants and maps and `needs_ashlar_shader()` saying which bindings to leave alone.

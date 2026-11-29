@@ -60,6 +60,8 @@ The pictures below come from the repository's examples. They are there to copy f
 
 The template is two crates to copy and then gut: a content step and a game.
 Cook once, then walk the demo hamlet or the demo station.
+The [live demo](https://jedimemo.github.io/ashlar/demo/) is this game built for the browser,
+and it needs a desktop browser with WebGPU.
 When you have seen how it fits together, replace the buildings, the tables and the look with your own.
 
 People need a body pack, which is built and not committed.
@@ -198,7 +200,7 @@ Twenty-six crates, and a game links only the ones marked *game* or *both*.
 | `examples/integration-content`, `examples/integration-game` | The template a game copies: a demo hamlet and a demo station, cooked and walked |
 | `examples/people-studio` | The character editor |
 | `examples/showcase` | Demo kits and worlds: hero gallery, keep, cottage, river kingdom, corporate, dark city, sci-fi frontier |
-| `examples/web` | The browser demo |
+| `examples/web` | The gallery of single scenes and materials, and the scripts that build the site |
 | `consumers/painterly` | A game outside the workspace that draws ashlar's content in a material of its own |
 | `tools/ashlar-preview` | The authoring tool for buildings and materials |
 | `docs/` | The manual: guides, the [decisions](docs/adr/README.md) behind the design, and material references |

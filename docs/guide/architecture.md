@@ -117,7 +117,7 @@ That is what the preview and the web demo use, and what a game should not.
 
 `crates/` holds the thirteen crates, each with its own README and its own examples.
 `examples/showcase` is the kits and their scenes, `examples/integration-content` and `examples/integration-game` are the split a game copies,
-and `examples/web` is the browser demo.
+and `examples/web` is the gallery of single scenes and materials in a browser.
 `tools/ashlar-preview` is the authoring tool.
 
 `docs/guide` is this manual's chapters, `docs/adr` the decision records,

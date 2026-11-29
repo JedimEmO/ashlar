@@ -4002,6 +4002,7 @@ dependencies = [
  "ashlar-people-scene-bevy",
  "bevy",
  "ron",
+ "web-sys",
 ]
 
 [[package]]

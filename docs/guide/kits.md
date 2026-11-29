@@ -5,7 +5,7 @@ They are there to be read and copied, not to be a style you inherit.
 A game brings its own look; what it takes from here is how a kit is put together.
 
 Every scene below opens in the preview with `just preview --scene <name>`,
-and most of them are in the [live demo](https://jedimemo.github.io/ashlar/demo/) as well.
+and most of them are in the [gallery](https://jedimemo.github.io/ashlar/demo/gallery/) as well.
 
 ## The study pieces
 

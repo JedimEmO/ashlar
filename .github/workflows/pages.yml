@@ -1,7 +1,8 @@
 name: Pages
 
-# The project site: the web demo, the manual and the API docs, built by
-# `just site` exactly as it is built locally and deployed to GitHub Pages.
+# The project site: the template game as the demo, the gallery under it, the
+# manual and the API docs, built by `just site` exactly as it is built locally
+# and deployed to GitHub Pages.
 on:
   push:
     branches: [main]
@@ -28,6 +29,13 @@ jobs:
   build:
     name: Build the site
     runs-on: ubuntu-latest
+    # About an hour cold on four cores, inferred from a workstation's times
+    # and not yet measured on a runner. The game is about 25 minutes of it:
+    # 12 of compiling its content step and its wasm module, 10 of cooking its
+    # two places, and 3 of wasm-opt at -O1. The rest is what the site took
+    # before: the gallery's content step, its module with wasm-opt at -Oz,
+    # and the docs.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -63,6 +71,14 @@ jobs:
         # mdBook pinned to the 0.4 series the manual is built with locally; 0.5
         # changed its configuration format.
         run: cargo binstall --no-confirm trunk mdbook@0.4
+
+      # The template game's people are cooked from a body pack that is not in
+      # the repository. It is made from naver/anny, Apache-2.0 with MakeHuman's
+      # CC0 body data, cloned at the commit the script names. `just site` would
+      # run the script itself; its own step says where the time and the
+      # download went.
+      - name: Build the body pack
+        run: examples/web/site/bodypack.sh
 
       - name: Build the site
         run: just site

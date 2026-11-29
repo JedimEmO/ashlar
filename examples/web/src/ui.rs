@@ -18,9 +18,11 @@ pub(crate) fn plugin(app: &mut App) {
     app.add_systems(EguiPrimaryContextPass, panel);
 }
 
-/// Where the rest of the site is, relative to the demo's own page.
-const MANUAL: &str = "../book/";
-const API: &str = "../api/ashlar/index.html";
+/// Where the rest of the site is, relative to the gallery's own page, which
+/// is `demo/gallery/`; the template game is the page above it.
+const GAME: &str = "../";
+const MANUAL: &str = "../../book/";
+const API: &str = "../../api/ashlar/index.html";
 const REPOSITORY: &str = "https://github.com/JedimEmO/ashlar";
 
 /// The panel's width, in points, where the window has room for it.
@@ -127,6 +129,8 @@ fn panel(
                     ui.hyperlink_to("GitHub", REPOSITORY);
                     ui.hyperlink_to("API", API);
                     ui.hyperlink_to("Manual", MANUAL);
+                    ui.hyperlink_to("Game", GAME)
+                        .on_hover_text("The template game: a hamlet and a station to walk through");
                 });
             });
             if *folded {

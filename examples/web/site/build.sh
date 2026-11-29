@@ -2,15 +2,18 @@
 # Build the project site into target/site. `just site` runs this, and so does
 # the GitHub Pages workflow, so the two cannot drift apart.
 #
-#   target/site/index.html   the landing page (examples/web/site/index.html)
-#   target/site/demo/        the web demo: trunk's build and the content step's files
-#   target/site/book/        the manual, from mdBook
-#   target/site/api/         rustdoc for the published crates
+#   target/site/index.html    the landing page (examples/web/site/index.html)
+#   target/site/demo/         the template game: trunk's build and the places it walks
+#   target/site/demo/gallery/ the gallery: single scenes and the material library
+#   target/site/book/         the manual, from mdBook
+#   target/site/api/          rustdoc for the published crates
 #
-# Nothing here writes into the repository. The content step stages its files
-# under target/web/assets, trunk builds into target/web/dist, and both are
-# copied into place. CARGO_BUILD_JOBS bounds every cargo invocation; it
-# defaults to four.
+# Nothing here writes a file git tracks. The gallery's content step stages its
+# files under target/web/assets and trunk builds it into target/web/dist. The
+# game's content step writes under examples/integration-game/assets, which git
+# ignores, and trunk builds it into target/slice/dist. All of it is copied
+# into place. CARGO_BUILD_JOBS bounds every cargo invocation; it defaults to
+# four.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -22,7 +25,17 @@ site="$root/target/site"
 
 step() { printf '\n== %s\n' "$*"; }
 
-step "content: the demo's scenes and materials, into $stage/assets"
+# The places the game is cooked and compiled with; game.sh reads the same
+# file.
+# shellcheck source=places.sh
+source "$root/examples/web/site/places.sh"
+
+step "game: the template game's places ($places) and its build, into $root/target/slice/dist"
+# The people's maps at half the side: a visitor downloads every one, and at
+# the distances the game shows people the two sizes cannot be told apart.
+ASHLAR_PLACES="$places" ASHLAR_PEOPLE_MAPS=half CARGO_BUILD_JOBS="$jobs" "$root/examples/web/site/game.sh"
+
+step "content: the gallery's scenes and materials, into $stage/assets"
 # A deploy bakes and cooks everything again rather than replaying a cache,
 # on as many threads as cargo builds on.
 # It writes three copies of the maps: raw for any GPU, BC for desktop GPUs and
@@ -36,7 +49,7 @@ for copy in raw bc astc; do
         || { echo "the content step wrote no $copy copy of the maps" >&2; exit 1; }
 done
 
-step "app: the demo compiled to WebAssembly by trunk, into $stage/dist"
+step "app: the gallery compiled to WebAssembly by trunk, into $stage/dist"
 CARGO_BUILD_JOBS="$jobs" "$root/examples/web/site/app.sh"
 
 rm -rf "$site"
@@ -76,15 +89,55 @@ cargo doc -j "$jobs" --no-deps \
 mkdir -p "$site/api"
 cp -r "$root/target/doc/." "$site/api/"
 
-step "demo and landing page"
-mkdir -p "$site/demo"
-cp -r "$stage/dist/." "$site/demo/"
-cp -r "$stage/assets" "$site/demo/assets"
+step "demo, gallery and landing page"
+# The game at demo/. Trunk copied the whole asset root beside the module, and
+# a developer's root also holds places this site does not offer and whatever
+# an earlier cook left, so the page and the module are copied and then each
+# place's own files: the settlement's are at the root, and any other place's
+# are under a directory of its name.
+#
+# Only the block-compressed copy of the maps goes up. A desktop GPU loads
+# that one and never asks for the raw one, which is as large again, and the
+# site has to stay under GitHub Pages' gigabyte. So a place is its world, its
+# `materials-bc`, its `people-bc`, and the one file the game reads from
+# `people` whichever copy it draws: the village. The page's check is told, so
+# an adapter that cannot sample BC gets a message and not a missing file.
+game="$root/target/slice/dist"
+mkdir -p "$site/demo/assets"
+find "$game" -maxdepth 1 -type f -exec cp {} "$site/demo/" \;
+place_files() {
+    local from="$1" to="$2" part
+    mkdir -p "$to/people"
+    for part in world materials-bc people-bc scenes buildings; do
+        if [ -d "$from/$part" ]; then
+            cp -r "$from/$part" "$to/$part"
+        fi
+    done
+    find "$from/people" -maxdepth 1 -name '*.village.ron' -exec cp {} "$to/people/" \;
+    for part in world materials-bc people-bc; do
+        [ -d "$to/$part" ] || { echo "$from has no $part; was the place cooked with --features bc and the body pack?" >&2; exit 1; }
+    done
+}
+for place in ${places//,/ }; do
+    if [ "$place" = settlement ]; then
+        place_files "$game/assets" "$site/demo/assets"
+    else
+        place_files "$game/assets/$place" "$site/demo/assets/$place"
+    fi
+done
+sed -i 's/<meta name="ashlar-webgpu" content="full" \/>/<meta name="ashlar-webgpu" content="full bc" \/>/' "$site/demo/index.html"
+grep -q 'name="ashlar-webgpu" content="full bc"' "$site/demo/index.html" \
+    || { echo "the game's page has no ashlar-webgpu meta to add bc to" >&2; exit 1; }
+[ -f "$site/demo/index.html" ] || { echo "trunk wrote no page for the game" >&2; exit 1; }
+# The gallery under it.
+mkdir -p "$site/demo/gallery"
+cp -r "$stage/dist/." "$site/demo/gallery/"
+cp -r "$stage/assets" "$site/demo/gallery/assets"
 cp "$root/examples/web/site/index.html" "$site/index.html"
 # GitHub Pages runs Jekyll over an upload unless told not to, and Jekyll
 # drops every path starting with an underscore — rustdoc has some.
 touch "$site/.nojekyll"
 
 step "done"
-du -sh "$site"/* | sed 's/^/  /'
+du -sh "$site"/* "$site/demo/gallery" | sed 's/^/  /'
 echo "  serve it with: just serve"

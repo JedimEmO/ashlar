@@ -37,10 +37,10 @@ jobs:
   web:
     name: Web demo budgets and smoke test
     runs-on: ubuntu-latest
-    # A release build, a trunk build, a cold content step and the world
-    # scenes' cooks: about 40 minutes cold (inferred, not yet measured on a
+    # A release build, two trunk builds, a cold content step and the world
+    # scenes' cooks: about 50 minutes cold (inferred, not yet measured on a
     # runner), less with the cache.
-    timeout-minutes: 90
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
 
@@ -61,8 +61,8 @@ jobs:
           cache-on-failure: true
           key: ${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml') }}
 
-      # The template game's browser build after the cache is restored, including its wasm32-only paths.
-      # Nothing below runs it in a browser; `just slice-web` is the local run.
+      # The template game's browser build after the cache is restored, including its wasm32-only paths:
+      # a quick answer before the trunk build of it further down.
       - name: Check the template game for wasm32
         run: cargo check --target wasm32-unknown-unknown -p integration-game
 
@@ -95,6 +95,21 @@ jobs:
         env:
           TRUNK_SKIP_VERSION_CHECK: "true"
         run: examples/web/site/app.sh
+
+      # The template game's module as the site builds it, into
+      # target/slice/dist, for its size ceiling and the smoke test below.
+      # Trunk copies the game's asset root beside the module and the root is
+      # not in the repository, so an empty one stands in: the smoke test is
+      # given the settlement `slice-stats` cooks, and the page is refused
+      # before it asks for a file anyway.
+      - name: Build the template game with trunk
+        id: game
+        env:
+          TRUNK_SKIP_VERSION_CHECK: "true"
+        run: |
+          mkdir -p examples/integration-game/assets
+          cd examples/integration-game
+          CFLAGS="" CXXFLAGS="" BINARYEN_CORES="$CARGO_BUILD_JOBS" trunk build --release
 
       # The world scenes the demo does not carry, cooked as the preview cooks
       # them, for the budget check below. The list is read from `budget_world`
@@ -133,6 +148,7 @@ jobs:
           --chunks target/budgets/slice/chunks.ron
           --chunks target/budgets/station/chunks.ron
           --wasm target/web/dist
+          --game-wasm target/slice/dist
 
       # The template game's walker over the settlement slice-stats cooked: the
       # walk from the spawn to the keep gate, the bridge, the doors and the
@@ -149,6 +165,17 @@ jobs:
         run: |
           node --test tools/web-probe/smoke.test.mjs
           node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle swiftshader --scenes interior:phone,stone-bridge:refused --chrome "$(command -v google-chrome)"
+
+      # The template game's page on the same adapter. SwiftShader is below
+      # the game's floor, so what is held is the refusal: the page says why,
+      # the module never starts, and nothing is downloaded after. That the
+      # game draws on a real GPU is `just browser-check`, on a workstation.
+      - name: Smoke test the template game's page
+        if: ${{ !cancelled() && steps.game.outcome == 'success' && hashFiles('target/budgets/slice/assets/world/manifest.world.ron') != '' }}
+        run: >
+          node tools/web-probe/smoke.mjs --app slice --dist target/slice/dist
+          --assets target/budgets/slice/assets --angle swiftshader --scenes slice:refused
+          --chrome "$(command -v google-chrome)"
 
       - name: Keep the smoke test's screenshots and logs
         if: ${{ !cancelled() }}

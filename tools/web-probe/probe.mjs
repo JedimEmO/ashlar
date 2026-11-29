@@ -40,6 +40,8 @@ const usage = `node probe.mjs [options]
                       draw entry points, so frame times from this run are not
                       the baseline)
   --headful           show the browser
+  --mbps N            hold the page's downloads to N megabits a second, as a
+                      visitor's connection would
   --click X,Y[;X,Y]   click these points, in CSS pixels, a second apart, after
                       loading and before the window: a button of the game's panel
   --capture           read the canvas's own texture back from the GPU after the
@@ -52,7 +54,7 @@ function parse(argv) {
     build: "names", app: "demo", dist: join(repo, "target/slice/dist"), scene: "metropolis", material: null, query: "", label: null,
     out: join(repo, "target/web-probe/results"), angle: "vulkan", uncapped: false,
     window: 5, settle: 1, quiet: 2000, timeout: 120, size: "1600x900", phone: false,
-    dpr: null, profile: false, draws: false, headful: false, capture: false, click: "",
+    dpr: null, profile: false, draws: false, headful: false, capture: false, click: "", mbps: 0,
   };
   const flags = { uncapped: 1, phone: 1, profile: 1, draws: 1, headful: 1, capture: 1 };
   for (let i = 0; i < argv.length; i++) {
@@ -310,7 +312,13 @@ async function main() {
     if (o.phone) {
       await page.setUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36");
     }
-    page.on("console", (m) => console_.push(`[${m.type()}] ${m.text()}`));
+    // The template game says when its loading screen goes; what had arrived
+    // by then is what a visitor waited for.
+    let walkable = null;
+    page.on("console", (m) => {
+      console_.push(`[${m.type()}] ${m.text()}`);
+      if (walkable === null && /loading: the \w+ is in/.test(m.text())) walkable = { ms: Date.now() - t0, bytes, requests };
+    });
     page.on("pageerror", (e) => console_.push(`[pageerror] ${e.message}`));
     const inflight = new Set();
     let lastNet = 0;
@@ -331,6 +339,12 @@ async function main() {
     page.on("requestfailed", (r) => { inflight.delete(r); lastNet = Date.now(); console_.push(`[requestfailed] ${r.url()}`); });
     await page.evaluateOnNewDocument(instrument, { draws: o.draws, capture: o.capture });
     const cdp = await page.createCDPSession();
+    if (o.mbps > 0) {
+      await cdp.send("Network.enable");
+      await cdp.send("Network.emulateNetworkConditions", {
+        offline: false, latency: 20, downloadThroughput: (o.mbps * 1e6) / 8, uploadThroughput: (o.mbps * 1e6) / 8,
+      });
+    }
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: o.timeout * 1000 });
     const navStart = await page.evaluate(() => performance.timeOrigin);
 
@@ -363,6 +377,7 @@ async function main() {
     load.requests = requests;
     load.transferBytes = bytes;
     load.transferByKind = byKind;
+    load.walkable = walkable;
     const round = (x) => (x == null ? x : Math.round(x));
     for (const k of Object.keys(load)) if (typeof load[k] === "number") load[k] = round(load[k]);
     result.load = load;

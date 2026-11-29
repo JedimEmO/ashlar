@@ -1,8 +1,12 @@
 # ashlar-web
 
-The explorable demo: ashlar's baked scenes and its material library,
+The gallery: ashlar's baked scenes one at a time, and its material library,
 in a browser tab or a native window.
-It is one Bevy app, and the project site's `demo/`.
+It is one Bevy app, and the project site's `demo/gallery/`.
+
+The site's `demo/` itself is the template game, `examples/integration-game`:
+a hamlet and a station to walk through, with their people.
+This directory also holds the site's scripts, in `site/`, which build both.
 
 - **Scenes.** A baked `.ashlar` building and the file-backed material library it wears,
   loaded through `AshlarPlugin` exactly as a game loads them,
@@ -23,8 +27,8 @@ only the materials those scenes wear, and the gallery's maps, into an asset root
 ## Run it
 
 ```sh
-just site          # content step, wasm build, manual, API docs -> target/site
-just serve         # http://localhost:8080/demo/
+just site          # the game, the gallery, manual, API docs -> target/site
+just serve         # http://localhost:8080/demo/gallery/, and the game at /demo/
 ```
 
 Natively, over the files `just site` staged in `target/web/assets`:
@@ -39,7 +43,7 @@ just web --scene city-alley --screenshot out.png # one frame, then exit
 ```
 
 The browser build reads the same options from the page's query string:
-`demo/?scene=city-alley&night=1`, `demo/?material=rusted-steel`.
+`demo/gallery/?scene=city-alley&night=1`, `demo/gallery/?material=rusted-steel`.
 
 | Option | What it does |
 | --- | --- |
@@ -69,6 +73,27 @@ The browser build reads the same options from the page's query string:
 | `examples/content.rs` | the web content step |
 | `index.html`, `Trunk.toml`, `.cargo/config.toml` | the web build, and the `web-release` profile it compiles with |
 | `site/` | the landing page and `build.sh`, which `just site` and `.github/workflows/pages.yml` run |
+| `site/app.sh` | the gallery's own build, which the `Web` workflow also runs |
+| `site/game.sh`, `site/bodypack.sh` | the template game's places and its build, and the body pack its people are cooked from |
+
+## The site
+
+`site/build.sh` puts four things under `target/site`:
+the template game at `demo/`, the gallery at `demo/gallery/`, the manual at `book/` and the API docs at `api/`.
+Each page links to the other: the game has a row of links in its top left corner, and the gallery's panel has a `Game` link.
+
+The game's people are cooked from a body pack, which is not in the repository.
+`site/bodypack.sh` builds it when it is missing: it fetches one commit of `naver/anny`, which is Apache-2.0 with MakeHuman's CC0 body data,
+into `target/people/upstream/anny`, and runs `ashlar-people-packer pack-anny` over it.
+The commit is pinned in the script, so every build packs the same bytes.
+
+`site/game.sh` then cooks the places and builds the game with trunk.
+`site/places.sh` names them, the settlement and the station, and a place is added to the site by adding its name there;
+`ASHLAR_PLACES` overrides the list for one run. `build.sh` copies only those places into the site.
+
+The site's build cooks the people's maps at half the side, `ASHLAR_PEOPLE_MAPS=half`, and ships only the block-compressed copies of every map.
+That cook writes into the game's own asset root, so after `just site` the people there are the half-size ones
+until `integration-content` next runs without the option and cooks them again.
 
 ## Sizes
 

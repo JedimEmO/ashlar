@@ -690,16 +690,19 @@ station-repeat:
     cargo run --release -p integration-game -- --compare target/slice/station/repeat/a target/slice/station/repeat/b
     rm -rf target/slice/station/repeat
 
-# The template game for the browser: the content step with its
-# block-compressed copy, then trunk into target/slice/dist with the assets
-# beside the module. Needs `trunk` and the wasm32-unknown-unknown target.
+# The template game for the browser: the body pack if it is not there, the
+# content step for the settlement and the station with their block-compressed
+# copies, then trunk into target/slice/dist with the assets beside the module.
+# It is the script the site builds its demo/ with, examples/web/site/game.sh.
+# `ASHLAR_PLACES=settlement,station,metropolis just slice-web` cooks and
+# offers other places. Needs `trunk` and the wasm32-unknown-unknown target.
 [doc('The template game built for the browser into target/slice/dist.')]
 slice-web:
-    cargo run --release -p integration-content --features bc
-    cd examples/integration-game && CFLAGS="" CXXFLAGS="" BINARYEN_CORES="${CARGO_BUILD_JOBS:-4}" trunk build --release
+    examples/web/site/game.sh
 
 # Serve a browser build locally: `site` (the default) serves target/site on
-# port 8080 as GitHub Pages would, the demo at /demo/; `slice` serves
+# port 8080 as GitHub Pages would, the game at /demo/ and the gallery at
+# /demo/gallery/; `slice` serves
 # target/slice/dist, the template game, on port 8081. A port after it
 # overrides: `just serve slice 9000`. WebGPU needs a secure context, so
 # localhost works and a LAN address needs HTTPS.
@@ -727,6 +730,7 @@ slice-check:
     cargo test --release -p ashlar-web-probe --test slice_walk -- --ignored --test-threads 1
     cargo test --release -p ashlar-web-probe --test slice_jump -- --ignored --test-threads 1
     cargo test --release -p ashlar-web-probe --test station_walk -- --ignored --test-threads 1
+    cargo test --release -p ashlar-web-probe --test metropolis_walk -- --ignored --test-threads 1
 
 # The built demo in headless Chrome on SwiftShader's WebGPU, no GPU needed:
 # each scene must load and keep drawing, and a "Quitting the application", a
@@ -773,11 +777,15 @@ references *args:
     taskset -c 0-3 nice -n 10 ./target/debug/ashlar-preview \
         --references target/references {{args}}
 
-# The project site into target/site: the web demo (examples/web) with its
-# content step's files, the manual from mdBook and the API docs. Needs `trunk`,
-# `mdbook` and the wasm32-unknown-unknown target. Everything it writes is under
-# target/; the GitHub Pages workflow runs this same recipe.
-[doc('Build the project site into target/site: web demo, manual and API docs.')]
+# The project site into target/site: the template game at demo/ with the
+# places it walks, the gallery (examples/web) at demo/gallery/ with its content
+# step's files, the manual from mdBook and the API docs. Needs `trunk`,
+# `mdbook`, the wasm32-unknown-unknown target, and `git` and the network once,
+# for the body pack. What it writes is under target/, but for the game's
+# cooked places under examples/integration-game/assets and the body pack under
+# assets/people, both ignored by git. The GitHub Pages workflow runs this same
+# recipe.
+[doc('Build the project site into target/site: the game, the gallery, manual and API docs.')]
 site:
     examples/web/site/build.sh
 

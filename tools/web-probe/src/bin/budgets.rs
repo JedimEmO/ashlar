@@ -40,7 +40,8 @@
 //! not checked, and `--time-advisory` prints it against its ceiling without
 //! failing on it. `--showcase` is the `buildings/` directory `scene-stats`
 //! wrote for the world scenes the demo does not carry; without it they are not
-//! checked. `--wasm` is the module trunk built, or the directory holding it.
+//! checked. `--wasm` is the module trunk built, or the directory holding it,
+//! and `--game-wasm` is the template game's.
 //!
 //! `check` exits 1 and prints a table of every quantity over its ceiling; when
 //! nothing is, it prints each scene's tightest quantity and its headroom, and
@@ -163,6 +164,9 @@ struct Budgets {
     /// The WebAssembly module as trunk writes it.
     #[serde(default)]
     wasm: Option<Bytes>,
+    /// The template game's module as trunk writes it.
+    #[serde(default)]
+    game_wasm: Option<Bytes>,
     /// Every file the content step wrote, in bytes.
     #[serde(default)]
     assets_bytes: Option<u64>,
@@ -239,6 +243,7 @@ const P95: &str = "walk p95 ms";
 enum Group {
     Content,
     Wasm,
+    GameWasm,
     Assets,
     Scene,
     Showcase,
@@ -267,6 +272,7 @@ const GALLERY: &str = "(gallery)";
 const ASSETS: &str = "(all assets)";
 const CONTENT: &str = "(content step)";
 const WASM: &str = "(wasm)";
+const GAME_WASM: &str = "(game wasm)";
 
 impl Budgets {
     /// Every whole-number figure, in a fixed order, with where it is and what
@@ -298,6 +304,10 @@ impl Budgets {
         if let Some(wasm) = &mut self.wasm {
             visit(Group::Wasm, WASM, "raw bytes", &mut wasm.raw);
             visit(Group::Wasm, WASM, "gzip bytes", &mut wasm.gzip);
+        }
+        if let Some(wasm) = &mut self.game_wasm {
+            visit(Group::GameWasm, GAME_WASM, "raw bytes", &mut wasm.raw);
+            visit(Group::GameWasm, GAME_WASM, "gzip bytes", &mut wasm.gzip);
         }
         if let Some(bytes) = &mut self.assets_bytes {
             visit(Group::Assets, ASSETS, "disk bytes", bytes);
@@ -417,6 +427,9 @@ impl Budgets {
         if self.wasm.is_some() {
             groups.insert(Group::Wasm);
         }
+        if self.game_wasm.is_some() {
+            groups.insert(Group::GameWasm);
+        }
         if !self.showcase.is_empty() {
             groups.insert(Group::Showcase);
         }
@@ -476,6 +489,9 @@ fn merge(
     }
     if out.wasm.is_none() {
         out.wasm = old.wasm;
+    }
+    if out.game_wasm.is_none() {
+        out.game_wasm = old.game_wasm;
     }
     if out.showcase.is_empty() {
         out.showcase.clone_from(&old.showcase);
@@ -1165,6 +1181,7 @@ fn measure(
     Ok(Budgets {
         content_seconds,
         wasm: module.map(wasm).transpose()?,
+        game_wasm: None,
         assets_bytes: Some(tree_bytes(root)?),
         chunk_spawns: BTreeMap::new(),
         native: BTreeMap::new(),
@@ -1258,6 +1275,13 @@ fn proposal(ceilings: &Budgets, provenance: &Provenance) -> String {
     }
     if let Some(wasm) = ceilings.wasm {
         let _ = writeln!(out, "    wasm: (raw: {}, gzip: {}),", wasm.raw, wasm.gzip);
+    }
+    if let Some(wasm) = ceilings.game_wasm {
+        let _ = writeln!(
+            out,
+            "    game_wasm: (raw: {}, gzip: {}),",
+            wasm.raw, wasm.gzip
+        );
     }
     if let Some(bytes) = ceilings.assets_bytes {
         let _ = writeln!(out, "    assets_bytes: {bytes},");
@@ -1368,6 +1392,7 @@ struct Options {
     threads: usize,
     time_advisory: bool,
     wasm: Option<PathBuf>,
+    game_wasm: Option<PathBuf>,
     /// One `chunks.ron` a world; `--chunks` given once for each.
     chunks: Vec<PathBuf>,
     native: Option<PathBuf>,
@@ -1412,6 +1437,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
         threads: 3,
         time_advisory: false,
         wasm: None,
+        game_wasm: None,
         chunks: Vec::new(),
         native: None,
         only: None,
@@ -1435,6 +1461,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
             "--content" => options.content = Some(value("--content")?.into()),
             "--threads" => options.threads = number("--threads", &value("--threads")?)?,
             "--wasm" => options.wasm = Some(value("--wasm")?.into()),
+            "--game-wasm" => options.game_wasm = Some(value("--game-wasm")?.into()),
             "--chunks" => options.chunks.push(value("--chunks")?.into()),
             "--native" => options.native = Some(value("--native")?.into()),
             "--only" => options.only = Some(Section::parse(&value("--only")?)?),
@@ -1461,7 +1488,8 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
                 root.is_none()
                     && options.content.is_none()
                     && options.showcase.is_none()
-                    && options.wasm.is_none(),
+                    && options.wasm.is_none()
+                    && options.game_wasm.is_none(),
                 "--only {} measures that section alone: no asset root, --content, --showcase \
                  or --wasm",
                 section.field()
@@ -1512,6 +1540,9 @@ fn measure_all(options: &Options) -> Result<(Budgets, Option<f64>)> {
             seconds,
             options.wasm.as_deref(),
         )?;
+    }
+    if let Some(path) = &options.game_wasm {
+        measured.game_wasm = Some(wasm(path)?);
     }
     for path in &options.chunks {
         for (world, spawns) in read_chunks(path)? {
@@ -1693,6 +1724,7 @@ mod tests {
         Budgets {
             content_seconds: Some(100.0),
             wasm: None,
+            game_wasm: None,
             assets_bytes: Some(5000),
             gallery_raw: Some(Maps {
                 disk: 300,

@@ -71,6 +71,7 @@ Without `--uncapped` the interval sits on the display's refresh and says little.
 | `--profile` | a V8 CPU profile over the window, summarised as self and inclusive time per function |
 | `--app slice`, `--dist` | measures the template game from `target/slice/dist`, or the directory `--dist` names; it takes no scene, and `--query` takes the game's own keys (`place`, `look`, `shot`, `hour`, `storm`, `tier`, `panel`) |
 | `--capture` | reads the canvas's own texture back from the GPU after the window and writes it as `<label>.canvas.png` |
+| `--mbps N` | holds the page's downloads to N megabits a second; with the template game, `load.walkable` is the time, bytes and requests when its loading screen went |
 | `--click X,Y;X,Y` | clicks those points of the page, in CSS pixels and a second apart, after loading and before the window |
 | `--draws` | counts draw calls per frame; it wraps `GPURenderPassEncoder`'s draw entry points, which costs little but is not nothing |
 

@@ -1144,21 +1144,26 @@ because Bevy picks SSAO's storage format from what the adapter says and a device
 So it does not catch a format a browser cannot store or filter; the noop test does.
 
 The template game has a browser build: `index.html` and `Trunk.toml` sit beside it, and
-`just slice-web` runs the content step with its block-compressed copy and then `trunk build --release` into `target/slice/dist`.
+`just slice-web` runs the content step for the settlement and the station with their block-compressed copies and then `trunk build --release` into `target/slice/dist`.
+It is the build the project site serves as its demo.
 These are the things in the game that differ for the browser:
 
 - The asset root is `assets` beside the page on `wasm32`, and the crate's own `assets` directory natively.
   A browser has no manifest directory, and a `.meta` file would be a request and a 404 for every asset,
   so the asset plugin never checks for one.
-- There is no command line, so `options()` reads nothing there.
+- There is no command line, so `options()` reads the page's query string: `?place=station&look=paint` (`src/page.rs`).
+- The `paint` look's filter reads its kernel along its sectors' strips, `AshlarPaintTaps::Spokes`, for a fifth of the pass's time.
+  It is the one thing the browser's `Tier` draws cheaper (`src/tier.rs`), and `--tier browser` draws it natively.
 - The compressed maps load when the adapter samples them, and a copy that fails to load falls back to the raw maps.
   The raw copy stores height as `R16Unorm`, which wgpu's WebGPU backend cannot name;
   on a device without `TEXTURE_FORMAT_16BIT_NORM` the plugin narrows such an image to `R16Float` as it arrives.
   The block-compressed copies carry no height map.
 - The module is single-threaded, and the adapter's limits are the floor's or more, which the page check makes sure of.
 
-The slice's module was 42,920,330 bytes raw and 13,125,565 gzipped from `just slice-web` on 2026-11-19,
-with the feature list in its `Cargo.toml` and wasm-opt at `-Oz`.
+The slice's module was 63,169,447 bytes raw and 14,327,152 gzipped from `just slice-web` on 2026-11-29,
+with the feature list in its `Cargo.toml` and wasm-opt at `-O1`.
+On four cores `-O1` took 107 s, `-Os` 440 s and `-Oz` 727 s; `-Oz` left 50,430,362 bytes raw and 14,859,316 gzipped, no smaller on the wire,
+and the frame was no shorter with any of them, so the template takes the quick one.
 The web demo's module is held under a ceiling in `tools/web-probe/budgets.ron`, with Bevy's features cut down further and its own size-optimised profile;
 a game that ships the template to the browser has that choice to make.
 
