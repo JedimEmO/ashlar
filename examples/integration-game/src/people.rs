@@ -22,8 +22,8 @@
 use ashlar_bevy::prelude::{AshlarBuilding, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
     AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleGround, PeopleGroundPlugin,
-    PeopleInteriorLightShare, PeopleLevels, PersonAsset, PersonDrive, PersonFailed, PersonFile,
-    PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
+    PeopleInteriorLightShare, PeopleLevels, PersonAsset, PersonBuild, PersonDrive, PersonFailed,
+    PersonFile, PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
 };
 use ashlar_people_life_bevy::{
     CarryToolsPlugin, Footing, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin, Presence,
@@ -42,7 +42,8 @@ use crate::{
     walk::Shape,
 };
 
-/// How wide a person is to the walker: the radius of the capsule that stands for them.
+/// How wide a person of [`PersonBuild::PERSON`]'s build is to the walker: the radius of the
+/// capsule that stands for them. One wider or narrower has it as much wider or narrower.
 const GIRTH: f32 = 0.26;
 /// A person is spawned within this many metres of the camera, and taken away ten metres
 /// further: the ground under them is known within about a hundred, and nobody is shown
@@ -707,27 +708,29 @@ fn count_people(
 }
 
 /// To the walker a person in sight (villager or crowd extra) is a capsule from the shins to
-/// the shoulders.
+/// the shoulders, a tenth of a metre under their eyes, as wide as their build.
 #[allow(clippy::type_complexity)]
 fn stand_in_the_way(
     mut bystanders: ResMut<Bystanders>,
     people: Query<
-        (Entity, &Transform, &Visibility),
+        (Entity, &Transform, &Visibility, Option<&PersonBuild>),
         Or<(With<Villager>, With<crate::crowd::Extra>)>,
     >,
 ) {
     bystanders.0.clear();
-    for (person, transform, visibility) in &people {
+    for (person, transform, visibility, build) in &people {
         if *visibility == Visibility::Hidden {
             continue;
         }
+        let build = PersonBuild::or_person(build);
+        let girth = (GIRTH + build.half_width - PersonBuild::PERSON.half_width).max(0.05);
         let feet = transform.translation;
         bystanders.0.push((
             person.to_bits(),
             Shape::Round {
-                a: feet + Vec3::Y * (GIRTH + 0.1),
-                b: feet + Vec3::Y * 1.45,
-                radius: GIRTH,
+                a: feet + Vec3::Y * (girth + 0.1),
+                b: feet + Vec3::Y * (build.eyes - 0.1).max(girth + 0.1),
+                radius: girth,
             },
         ));
     }

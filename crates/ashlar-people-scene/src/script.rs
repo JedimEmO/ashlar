@@ -77,7 +77,8 @@ pub struct Mark {
 /// Something to face or look at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
-    /// A mark, at the height of a person's eyes.
+    /// A mark, level with the eyes of whoever looks at it, or at [`EYES`](crate::EYES)
+    /// for a shot aimed at it.
     Mark(String),
     /// A role's eyes.
     Role(String),

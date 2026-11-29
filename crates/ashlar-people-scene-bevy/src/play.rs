@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ashlar_people_bevy::{
-    AshlarPerson, Claims, CloseUp, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonFace,
+    Claims, CloseUp, Leaving, LookAt, Motion, PersonBuild, PersonClips, PersonDrive, PersonFace,
     PersonFailed,
 };
 use ashlar_people_scene::{
@@ -67,31 +67,10 @@ fn start_of(drive: &PersonDrive) -> Start {
     }
 }
 
-/// How far above the bone of the head a person's eyes are, metres.
-const EYES_ABOVE_HEAD: f32 = 0.09;
-
-/// How high `person`'s eyes are above their feet: their head's bone, as they stand, and a
-/// little above it. A person with no skeleton has the scene's own guess.
-fn eyes_of(person: Entity, bodies: &Query<&AshlarPerson>, places: &Query<&GlobalTransform>) -> f32 {
-    let Ok(body) = bodies.get(person) else {
-        return scene::EYES;
-    };
-    let head = body
-        .bone_entities
-        .iter()
-        .find(|(name, _)| ashlar_people_bevy::known_bone_name(name) == "head")
-        .and_then(|(_, bone)| places.get(*bone).ok());
-    match (head, places.get(person)) {
-        (Some(head), Ok(root)) => {
-            let above = head.translation().y - root.translation().y + EYES_ABOVE_HEAD;
-            if (1.0..2.2).contains(&above) {
-                above
-            } else {
-                scene::EYES
-            }
-        }
-        _ => scene::EYES,
-    }
+/// How high `person`'s eyes are above their feet: their [`PersonBuild`]'s, or the
+/// scene's own guess for somebody not yet measured.
+fn eyes_of(person: Entity, builds: &Query<&PersonBuild>) -> f32 {
+    builds.get(person).map_or(scene::EYES, |build| build.eyes)
 }
 
 /// Somebody as a scene casts them: how they stand, their walk, their clips and how high
@@ -190,7 +169,7 @@ pub(crate) fn start_scenes<S: SceneStage>(
     server: Res<AssetServer>,
     mut plays: Query<(Entity, &mut ScenePlay)>,
     mut people: People,
-    (bodies, places): (Query<&AshlarPerson>, Query<&GlobalTransform>),
+    builds: Query<&PersonBuild>,
     mut events: MessageWriter<SceneEvent>,
     mut commands: Commands,
 ) {
@@ -273,8 +252,7 @@ pub(crate) fn start_scenes<S: SceneStage>(
             }
             match clips {
                 Some(clips) => {
-                    let eyes =
-                        person.map_or(scene::EYES, |person| eyes_of(person, &bodies, &places));
+                    let eyes = person.map_or(scene::EYES, |person| eyes_of(person, &builds));
                     debug!("a scene casts {} with their eyes {eyes:.2} m up", role.name);
                     cast.insert(role.name.clone(), (person, actor_of(&drive, clips, eyes)));
                 }

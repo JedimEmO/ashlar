@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use ashlar_bevy::prelude::AshlarClock;
 use ashlar_people_bevy::{
-    Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonRig, PersonSpawned,
-    anim::Side, drive::EYES,
+    Claims, Leaving, LookAt, Motion, PersonBuild, PersonClips, PersonDrive, PersonRig,
+    PersonSpawned, anim::Side,
 };
 use ashlar_people_life::{
     ActivityId, ActivityTable, Gait, Moment, SAY, Voice,
@@ -494,6 +494,17 @@ fn in_the_way(at: Vec2, heading: Vec2, feet: Vec3, settings: &LifeSettings) -> b
     Vec2::new(feet.x, feet.z).distance(ahead) < settings.way_clear
 }
 
+/// A walker's radius for crowd steering: [`LifeSettings::avoid_radius`] for one of the
+/// default build, and as much more as their [`PersonBuild::half_width`] is past its.
+/// Nothing when steering is off.
+fn avoid_radius(settings: &LifeSettings, build: Option<&PersonBuild>) -> f32 {
+    if settings.avoid_radius <= 0.0 {
+        return 0.0;
+    }
+    let wider = PersonBuild::or_person(build).half_width - PersonBuild::PERSON.half_width;
+    (settings.avoid_radius + wider).max(0.05)
+}
+
 /// Two people further apart than this up or down, metres, are on different storeys and
 /// do not steer round one another.
 const STOREY_APART: f32 = 1.2;
@@ -536,7 +547,13 @@ impl Steer {
         dt: f32,
         settings: &LifeSettings,
     ) -> Steered {
-        self.step_among(moment, neighbours, None, facing_now, dt, settings)
+        self.step_among(
+            moment,
+            (neighbours, None),
+            facing_now,
+            dt,
+            (settings, settings.avoid_radius),
+        )
     }
 
     /// One frame of `dt` seconds. A walker given `neighbours` steers round them; anybody
@@ -544,17 +561,16 @@ impl Steer {
     /// onto their plan when a walk ends or the day stops.
     ///
     /// `walls` are the walls near the walker where the ways know where theirs are. Steering
-    /// keeps the walker off them, and takes them up to 2.5 of their radii off their line
-    /// as long as it keeps them clear of every wall. Where the ways know no walls, `None`,
-    /// a walker is kept within [`LifeSettings::avoid_most`] of their line.
+    /// keeps the walker off them, and takes them up to 2.5 of their `radius` off their
+    /// line as long as it keeps them clear of every wall. Where the ways know no walls,
+    /// `None`, a walker is kept within [`LifeSettings::avoid_most`] of their line.
     pub(crate) fn step_among(
         &mut self,
         moment: &Moment,
-        neighbours: Option<&[CrowdAgent]>,
-        walls: Option<&[(Vec2, Vec2)]>,
+        (neighbours, walls): (Option<&[CrowdAgent]>, Option<&[(Vec2, Vec2)]>),
         facing_now: Vec2,
         dt: f32,
-        settings: &LifeSettings,
+        (settings, radius): (&LifeSettings, f32),
     ) -> Steered {
         let planned = moment.facing.normalize_or(Vec2::X);
         let Some(neighbours) = neighbours else {
@@ -568,11 +584,7 @@ impl Steer {
                 progress: None,
             };
         };
-        let me = CrowdAgent::walker(
-            moment.at + self.offset,
-            self.velocity,
-            settings.avoid_radius,
-        );
+        let me = CrowdAgent::walker(moment.at + self.offset, self.velocity, radius);
         let wanted = planned * moment.pace - self.offset * 1.5;
         let safe = avoid_velocity(
             me,
@@ -588,9 +600,9 @@ impl Steer {
             None => (self.offset + lateral * dt).clamp_length_max(settings.avoid_most),
             Some(walls) => kept_off(
                 moment.at,
-                (self.offset + lateral * dt).clamp_length_max(2.5 * settings.avoid_radius),
+                (self.offset + lateral * dt).clamp_length_max(2.5 * radius),
                 walls,
-                settings.avoid_radius,
+                radius,
             ),
         };
         let facing = if safe.length_squared() > 0.09 {
@@ -753,7 +765,13 @@ pub(crate) fn drive_villagers<F: Footing>(
     mut village: ResMut<VillageLife>,
     mut crowd: Local<CrowdScratch>,
     mut people: Query<
-        (&mut Villager, &PersonClips, &Claims, &mut PersonDrive),
+        (
+            &mut Villager,
+            &PersonClips,
+            &Claims,
+            &mut PersonDrive,
+            Option<&PersonBuild>,
+        ),
         With<PersonSpawned>,
     >,
 ) {
@@ -784,7 +802,7 @@ pub(crate) fn drive_villagers<F: Footing>(
     crowd.agents.clear();
     crowd.cells.clear();
     if settings.avoid_radius > 0.0 {
-        for (villager, _, _, drive) in &people {
+        for (villager, _, _, drive, build) in &people {
             if drive.seen {
                 let stationary = villager.steer.velocity.length_squared() < 0.02;
                 crowd
@@ -798,7 +816,7 @@ pub(crate) fn drive_villagers<F: Footing>(
                     CrowdAgent {
                         position: drive.at.xz(),
                         velocity: villager.steer.velocity,
-                        radius: settings.avoid_radius,
+                        radius: avoid_radius(&settings, build),
                         stationary,
                     },
                 ));
@@ -806,8 +824,9 @@ pub(crate) fn drive_villagers<F: Footing>(
         }
     }
 
-    for (mut villager, clips, claims, mut drive) in &mut people {
+    for (mut villager, clips, claims, mut drive, build) in &mut people {
         let index = villager.index;
+        let eyes = PersonBuild::or_person(build).eyes;
         let mine = villager.time(now);
         if !claims.drives(LIFE) {
             if !villager.taken {
@@ -867,11 +886,13 @@ pub(crate) fn drive_villagers<F: Footing>(
         }
         let steered = villager.steer.step_among(
             &moment,
-            steering.then_some(crowd.neighbors.as_slice()),
-            walled.then_some(crowd.wall_near.as_slice()),
+            (
+                steering.then_some(crowd.neighbors.as_slice()),
+                walled.then_some(crowd.wall_near.as_slice()),
+            ),
             drive.facing,
             dt,
-            &settings,
+            (&settings, avoid_radius(&settings, build)),
         );
         let (steered_at, steered_facing) = (steered.at, steered.facing);
         let ahead = |at: Vec2| {
@@ -925,20 +946,20 @@ pub(crate) fn drive_villagers<F: Footing>(
         drive.facing = steered_facing;
         let attends = moment
             .heeds
-            .map(|heeds| Vec3::new(heeds.x, height + EYES, heeds.y));
+            .map(|heeds| Vec3::new(heeds.x, height + eyes, heeds.y));
         drive.look = match (presence.eyes, attends) {
-            (Some(eyes), Some(attends)) => {
-                let away = eyes.distance(drive.at + Vec3::Y * EYES);
+            (Some(seen_from), Some(attends)) => {
+                let away = seen_from.distance(drive.at + Vec3::Y * eyes);
                 let near = ((settings.notice_far - away)
                     / (settings.notice_far - settings.notice_near))
                     .clamp(0.0, 1.0);
                 Some(LookAt::always(
-                    attends.lerp(eyes, near * near * (3.0 - 2.0 * near)),
+                    attends.lerp(seen_from, near * near * (3.0 - 2.0 * near)),
                 ))
             }
             (None, Some(attends)) => Some(LookAt::always(attends)),
-            (eyes, None) => eyes.map(|eyes| LookAt {
-                at: eyes,
+            (seen_from, None) => seen_from.map(|at| LookAt {
+                at,
                 near: settings.notice_near,
                 far: settings.notice_far,
             }),
@@ -1406,11 +1427,10 @@ mod tests {
                 let on = Vec2::new(frame as f32 * 1.2 * dt, 0.0);
                 let steered = steer.step_among(
                     &walking(on),
-                    Some(&stander),
-                    Some(&walls),
+                    (Some(&stander), Some(&walls)),
                     facing,
                     dt,
-                    &settings,
+                    (&settings, settings.avoid_radius),
                 );
                 aside = aside.max(steered.at.distance(on));
                 wall = wall.min(half - steered.at.y.abs());
@@ -1427,6 +1447,35 @@ mod tests {
         // In a passage 1.2 m across they keep off its walls as far as their own radius.
         let (_, wall) = pass(1.2);
         assert!(wall >= settings.avoid_radius - 1e-3, "{wall} m from a wall");
+    }
+
+    #[test]
+    fn a_wider_villager_steers_further_round_others_and_nobody_steers_with_it_off() {
+        let settings = LifeSettings::default();
+        assert_eq!(avoid_radius(&settings, None), settings.avoid_radius);
+        assert_eq!(
+            avoid_radius(&settings, Some(&PersonBuild::PERSON)),
+            settings.avoid_radius
+        );
+        let ogre = PersonBuild {
+            half_width: 0.35,
+            ..PersonBuild::PERSON
+        };
+        let child = PersonBuild {
+            half_width: 0.12,
+            ..PersonBuild::PERSON
+        };
+        assert!(
+            (avoid_radius(&settings, Some(&ogre)) - (settings.avoid_radius + 0.15)).abs() < 1e-6
+        );
+        assert!(
+            (avoid_radius(&settings, Some(&child)) - (settings.avoid_radius - 0.08)).abs() < 1e-6
+        );
+        let off = LifeSettings {
+            avoid_radius: 0.0,
+            ..LifeSettings::default()
+        };
+        assert!(avoid_radius(&off, Some(&ogre)).abs() < f32::EPSILON);
     }
 
     #[test]

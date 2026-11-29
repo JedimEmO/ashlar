@@ -21,14 +21,15 @@ use std::{borrow::Cow, f32::consts::TAU};
 
 use bevy::prelude::*;
 
-use crate::{AnimatePeople, Leaving, PersonAnimation, PersonClips, anim::Side};
+use crate::{AnimatePeople, Leaving, PersonAnimation, PersonBuild, PersonClips, anim::Side};
 
-/// The height of a person's eyes above their feet, near enough, metres.
-pub const EYES: f32 = 1.55;
 /// How far a head turns to either side to look at something, radians.
 pub const HEAD_TURN: f32 = 1.05;
 /// How far it tips up or down, radians.
 pub const HEAD_TIP: f32 = 0.35;
+/// How far to either side a point may be and still be looked at, radians: a right angle
+/// and a little. Between [`HEAD_TURN`] and this the look lets go by degrees.
+const LOOK_ASIDE: f32 = 1.75;
 /// How fast a person's feet go up or down a step a driver puts them over, metres a
 /// second: a driver's ground can rise by a doorstep's height between two frames, and
 /// the body does not leap it.
@@ -263,11 +264,12 @@ impl Plugin for DrivePlugin {
     }
 }
 
-/// How a person at `feet`, facing by `facing`, turns their head towards `look`: to their
-/// left and downward, in radians. Nothing when the point is far off or behind them.
+/// How a person at `feet` with their eyes `eyes` metres above them, facing by `facing`,
+/// turns their head towards `look`: to their left and downward, in radians. Nothing when
+/// the point is far off or behind them.
 #[must_use]
-pub fn head_turn(feet: Vec3, facing: Quat, look: LookAt) -> Vec2 {
-    let to = facing.inverse() * (look.at - (feet + Vec3::Y * EYES));
+pub fn head_turn(feet: Vec3, eyes: f32, facing: Quat, look: LookAt) -> Vec2 {
+    let to = facing.inverse() * (look.at - (feet + Vec3::Y * eyes));
     let distance = to.length();
     if !distance.is_finite() || distance < 0.2 {
         return Vec2::ZERO;
@@ -282,7 +284,7 @@ pub fn head_turn(feet: Vec3, facing: Quat, look: LookAt) -> Vec2 {
     let aside = to.x.atan2(to.z);
     // Past what a neck turns, the look lets go by degrees and is gone at a right angle
     // and a little.
-    let reach = ((1.75 - aside.abs()) / (1.75 - HEAD_TURN)).clamp(0.0, 1.0);
+    let reach = ((LOOK_ASIDE - aside.abs()) / (LOOK_ASIDE - HEAD_TURN)).clamp(0.0, 1.0);
     let weight = near * near * (3.0 - 2.0 * near) * reach;
     let down = -(to.y / distance).clamp(-1.0, 1.0).asin();
     Vec2::new(
@@ -293,7 +295,8 @@ pub fn head_turn(feet: Vec3, facing: Quat, look: LookAt) -> Vec2 {
 
 /// Puts each driven person where their drive has them, and in its clip. One who was
 /// drawn last frame, stands a stride from it and is driven up or down by a step's height
-/// goes up or down to it at [`STEP_RATE`].
+/// goes up or down to it at [`STEP_RATE`]. Their head turns to the look from the eyes of
+/// their [`PersonBuild`].
 ///
 /// A value is written only when it differs from what is there, so a person standing
 /// still marks nothing as changed; any difference at all is written.
@@ -309,10 +312,11 @@ fn apply_drives(
         &mut Visibility,
         Option<&mut PersonAnimation>,
         Option<&PersonClips>,
+        Option<&PersonBuild>,
     )>,
 ) {
     let rise = time.map_or(f32::INFINITY, |time| STEP_RATE * time.delta_secs());
-    for (drive, mut transform, mut visibility, animation, clips) in &mut people {
+    for (drive, mut transform, mut visibility, animation, clips, build) in &mut people {
         if !drive.seen {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
@@ -336,9 +340,10 @@ fn apply_drives(
         let Some(mut animation) = animation else {
             continue;
         };
+        let eyes = PersonBuild::or_person(build).eyes;
         let look = drive
             .look
-            .map_or(Vec2::ZERO, |look| head_turn(at, facing, look));
+            .map_or(Vec2::ZERO, |look| head_turn(at, eyes, facing, look));
         if animation.look != look {
             animation.look = look;
         }
@@ -389,24 +394,83 @@ mod tests {
         };
         let feet = Vec3::ZERO;
         let facing = Quat::IDENTITY;
-        let before = head_turn(feet, facing, near(Vec3::new(0.6, EYES, 1.5)));
+        let eyes = PersonBuild::PERSON.eyes;
+        let before = head_turn(feet, eyes, facing, near(Vec3::new(0.6, eyes, 1.5)));
         assert!(before.x > 0.2, "to their left: {before}");
-        let behind = head_turn(feet, facing, near(Vec3::new(0.0, EYES, -1.5)));
+        let behind = head_turn(feet, eyes, facing, near(Vec3::new(0.0, eyes, -1.5)));
         assert!(
             behind.length() < 1e-3,
             "nobody turns their head right round"
         );
-        let far = head_turn(feet, facing, near(Vec3::new(0.0, EYES, 9.0)));
+        let far = head_turn(feet, eyes, facing, near(Vec3::new(0.0, eyes, 9.0)));
         assert_eq!(far, Vec2::ZERO);
-        let always = head_turn(feet, facing, LookAt::always(Vec3::new(4.0, EYES, 9.0)));
+        let always = head_turn(
+            feet,
+            eyes,
+            facing,
+            LookAt::always(Vec3::new(4.0, eyes, 9.0)),
+        );
         assert!(always.x > 0.3, "a look from any distance: {always}");
         // A point straight overhead is a look up as far as a head tips, not a NaN.
         let zenith = head_turn(
             feet,
+            eyes,
             facing,
-            LookAt::always(Vec3::new(0.0, EYES + 5.0, 0.0)),
+            LookAt::always(Vec3::new(0.0, eyes + 5.0, 0.0)),
         );
         assert!(zenith.x.is_finite() && zenith.y.is_finite());
+    }
+
+    #[test]
+    fn a_short_person_looks_up_at_what_a_tall_one_sees_level() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let face = Vec3::new(0.0, 1.6, 1.5);
+        let person = |world: &mut World, build: Option<PersonBuild>| {
+            let mut person = world.spawn((
+                PersonDrive {
+                    seen: true,
+                    look: Some(LookAt::always(face)),
+                    ..default()
+                },
+                Transform::default(),
+                Visibility::Inherited,
+                PersonAnimation::default(),
+            ));
+            if let Some(build) = build {
+                person.insert(build);
+            }
+            person.id()
+        };
+        let child = person(
+            &mut world,
+            Some(PersonBuild {
+                eyes: 1.0,
+                ..PersonBuild::PERSON
+            }),
+        );
+        let tall = person(
+            &mut world,
+            Some(PersonBuild {
+                eyes: 1.6,
+                ..PersonBuild::PERSON
+            }),
+        );
+        let unmeasured = person(&mut world, None);
+        world
+            .run_system_once(apply_drives)
+            .expect("the system runs");
+        let look = |person: Entity| world.get::<PersonAnimation>(person).expect("posed").look;
+        assert!(look(child).y < -0.3, "up: {}", look(child));
+        assert!(look(tall).y.abs() < 1e-5, "level: {}", look(tall));
+        assert!(
+            (look(unmeasured).y
+                - head_turn(Vec3::ZERO, 1.55, Quat::IDENTITY, LookAt::always(face)).y)
+                .abs()
+                < 1e-6,
+            "by the library's old eyes: {}",
+            look(unmeasured)
+        );
     }
 
     #[test]

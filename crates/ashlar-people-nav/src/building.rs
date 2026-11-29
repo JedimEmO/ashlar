@@ -6,7 +6,7 @@
 //!   along.
 //! - A portal is a doorway when a body can pass through it on a room's floor: its bottom
 //!   is within a step of the floor, and no collision proxy crosses it at the shin, the hip,
-//!   the chest or the head. A window has its wall's proxy under the sill, and a pane may
+//!   the chest or the head of the [`Walker`] the ways are for. A window has its wall's proxy under the sill, and a pane may
 //!   have its own. A doorway gets a node on the wall's middle plane, which a walker goes
 //!   straight over, and a node a step in on each side. Two portals facing the same way
 //!   within 0.8 m of each other are one doorway through a thick wall.
@@ -19,7 +19,7 @@
 //!   straight line.
 //!
 //! What stands in the way is every collision proxy cut at the shin, the hip, the chest and
-//! the head above each floor, and on an upper floor wherever no proxy holds the floor up,
+//! the head above each floor, at the heights of the [`Walker`] the ways are for, and on an upper floor wherever no proxy holds the floor up,
 //! as over a stair's well. Those cuts are also the walls the ways hold, so a walk that
 //! leaves or joins the ways does not cut through one. A doorway is the gap the proxies
 //! leave and is never a wall.
@@ -34,22 +34,14 @@ use crate::{
     plane::{area, convex_outline, cut_at, inside, segment_to_outline, to_edges, to_outline},
 };
 
-/// Half a person's width at the hips and shoulders, metres: how far a way keeps from
-/// anything that stands in it.
-pub const HALF_WIDTH: f32 = 0.2;
-/// How far a node keeps from what stands in the way, metres: [`HALF_WIDTH`] and a
-/// little.
-const CLEAR: f32 = HALF_WIDTH + 0.02;
-/// Heights above a floor at which a body is in the way of something: the shin, the hip,
-/// the chest and the head.
-pub const BODY: [f32; 4] = [0.25, 0.9, 1.45, 1.75];
-/// How far a doorway's bottom, a flight's end or a room's floor may be from the floor
-/// they meet and still be stepped onto, metres.
-const STEP: f32 = 0.3;
+/// How much further than a walker's half width a node keeps from what stands in the way,
+/// metres.
+const CLEAR: f32 = 0.02;
 /// How far below a floor a proxy's cut is taken to find what holds the floor up.
 const UNDERFOOT: f32 = 0.03;
-/// How far in from a doorway's middle its nodes either side stand, metres.
-const APPROACH: f32 = 0.55;
+/// How much further than a walker's half width the nodes either side of a doorway stand
+/// in from its middle, metres.
+const APPROACH: f32 = 0.35;
 /// How far past each end of a flight its nodes stand, on the floor it meets, metres.
 const STAIR_OFF: f32 = 0.3;
 /// The side of a cell of the grid a room's insides are searched over, metres.
@@ -60,11 +52,60 @@ const CORRIDOR: f64 = 2.5;
 /// How far apart two portals facing the same way may be and still be one doorway through
 /// a thick wall, as a bulkhead's two hatches are, metres.
 const THROUGH: f32 = 0.8;
-/// How far from what stands in a room a way round it keeps where the room lets it, metres.
-const ROOMY: f32 = 0.6;
-/// How much further than [`HALF_WIDTH`] a way that bends keeps from what it bends round,
-/// metres: a walker cuts the inside of a bend a little.
+/// How much further than a walker's half width a way round what stands in a room keeps
+/// from it where the room lets it, metres.
+const ROOMY: f32 = 0.4;
+/// How much further than a walker's half width a way that bends keeps from what it bends
+/// round, metres: a walker cuts the inside of a bend a little.
 const BEND: f32 = 0.15;
+
+/// Who walks a building's ways: how wide they are, the heights at which they meet what
+/// stands in the way, and the highest step they take.
+///
+/// The ways are derived for one walker. A game whose people are of very different sizes
+/// derives the ways once for each, and walks each person on the ways of their size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Walker {
+    /// Half their width at the hips and shoulders, metres: how far a way keeps from
+    /// anything that stands in it.
+    pub half_width: f32,
+    /// Heights above a floor at which their body meets what stands in the way, metres:
+    /// the shin, the hip, the chest and the top of the head. A doorway is one where
+    /// nothing crosses it at any of them.
+    pub heights: [f32; 4],
+    /// How far a doorway's bottom, a flight's end or a room's floor may be above or below
+    /// the floor they meet and still be stepped onto, metres.
+    pub step: f32,
+}
+
+impl Walker {
+    /// A person 1.75 m tall: 0.2 m half across, met at 0.25, 0.9, 1.45 and 1.75 m, who
+    /// steps 0.3 m.
+    pub const PERSON: Self = Self {
+        half_width: 0.2,
+        heights: [0.25, 0.9, 1.45, 1.75],
+        step: 0.3,
+    };
+
+    /// A walker `height` metres tall and `half_width` metres half across, met at the
+    /// same shares of their height as [`PERSON`](Self::PERSON), and stepping the same
+    /// share of it.
+    #[must_use]
+    pub fn sized(height: f32, half_width: f32) -> Self {
+        let scale = height / Self::PERSON.heights[3];
+        Self {
+            half_width,
+            heights: Self::PERSON.heights.map(|rise| rise * scale),
+            step: Self::PERSON.step * scale,
+        }
+    }
+}
+
+impl Default for Walker {
+    fn default() -> Self {
+        Self::PERSON
+    }
+}
 
 /// A portal of a building: an opening's rectangle in the building's frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,8 +164,8 @@ pub struct BuildingNav {
 }
 
 impl BuildingNav {
-    /// The ways of `building`, placed in the world at `world_offset` and turned by
-    /// `world_yaw` radians about `+Y`.
+    /// The ways of `building` for a [`Walker::PERSON`], placed in the world at
+    /// `world_offset` and turned by `world_yaw` radians about `+Y`.
     ///
     /// The proxies are the building's own. Its loose things stand in nobody's way unless
     /// they are added with [`RoomNavBuilder::thing`].
@@ -155,6 +196,7 @@ pub struct RoomNavBuilder {
     world_offset: Vec3,
     world_yaw: f32,
     lane: f32,
+    walker: Walker,
 }
 
 impl RoomNavBuilder {
@@ -171,6 +213,7 @@ impl RoomNavBuilder {
             world_offset: Vec3::ZERO,
             world_yaw: 0.0,
             lane: KEEP_RIGHT,
+            walker: Walker::PERSON,
         }
     }
 
@@ -269,6 +312,15 @@ impl RoomNavBuilder {
     #[must_use]
     pub const fn lane(mut self, metres: f32) -> Self {
         self.lane = metres;
+        self
+    }
+
+    /// Derives the ways for `walker`: how wide a way is kept, at which heights what
+    /// stands in the way is met, and how high a step is taken ([`Walker::PERSON`] by
+    /// default).
+    #[must_use]
+    pub const fn walker(mut self, walker: Walker) -> Self {
+        self.walker = walker;
         self
     }
 
@@ -417,10 +469,10 @@ struct Level {
 }
 
 impl Level {
-    fn new(floor: f32, solids: &[&[Vec3]]) -> Self {
+    fn new(floor: f32, solids: &[&[Vec3]], heights: [f32; 4]) -> Self {
         let mut blocks = Vec::new();
         for solid in solids {
-            for rise in BODY {
+            for rise in heights {
                 if let Some(cut) = cut_at(solid, floor + rise)
                     && !blocks.contains(&cut)
                 {
@@ -465,6 +517,8 @@ struct Grid {
     size: [usize; 2],
     /// The room about each cell, or `None` for a cell nobody stands in.
     room: Vec<Option<f32>>,
+    /// How far from what stands in the room a way round it keeps where the room lets it.
+    roomy: f32,
 }
 
 impl Grid {
@@ -474,7 +528,11 @@ impl Grid {
         clippy::cast_precision_loss,
         reason = "a room is a few hundred cells a side"
     )]
-    fn new(space: &Space, level: &Level) -> Self {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass over a room's cells, and one over the holes in its floor"
+    )]
+    fn new(space: &Space, level: &Level, half: f32) -> Self {
         let (mut low, mut high) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
         for p in &space.ring {
             low = low.min(*p);
@@ -510,14 +568,14 @@ impl Grid {
                     continue;
                 }
                 let edge = to_edges(p, &space.ring);
-                if edge < HALF_WIDTH {
+                if edge < half {
                     continue;
                 }
                 let blocked = near
                     .iter()
                     .map(|block| to_outline(p, block))
                     .fold(f32::INFINITY, f32::min);
-                if blocked < CLEAR {
+                if blocked < half + CLEAR {
                     continue;
                 }
                 let k = z * size[0] + x;
@@ -570,7 +628,7 @@ impl Grid {
                 if !held[k] {
                     *cell = None;
                 } else if let Some(room) = cell {
-                    *room = room.min(far[k] + HALF_WIDTH - CELL * 0.5);
+                    *room = room.min(far[k] + half - CELL * 0.5);
                 }
             }
         }
@@ -578,6 +636,7 @@ impl Grid {
             origin: low,
             size,
             room: cells,
+            roomy: half + ROOMY,
         }
     }
 
@@ -718,7 +777,7 @@ impl Grid {
                 };
                 // A way keeps off what stands in the room where the room lets it: a walk
                 // sampled every half second cuts the inside of each bend.
-                let tight = ((ROOMY - self.room[next].unwrap_or(0.0)) / ROOMY).max(0.0);
+                let tight = ((self.roomy - self.room[next].unwrap_or(0.0)) / self.roomy).max(0.0);
                 let reached = cost[k] + step * (1.0 + 3.0 * tight);
                 if reached < cost[next] {
                     cost[next] = reached;
@@ -747,6 +806,7 @@ struct Derivation {
     decks: Vec<Deck>,
     levels: Vec<Level>,
     statics: Vec<Vec<Vec3>>,
+    walker: Walker,
 }
 
 impl Derivation {
@@ -827,7 +887,7 @@ impl Derivation {
         let solids: Vec<&[Vec3]> = statics.iter().map(Vec::as_slice).collect();
         let levels = floors
             .iter()
-            .map(|floor| Level::new(*floor, &solids))
+            .map(|floor| Level::new(*floor, &solids, from.walker.heights))
             .collect();
         let decks = statics
             .iter()
@@ -857,6 +917,7 @@ impl Derivation {
             decks,
             levels,
             statics,
+            walker: from.walker,
         }
     }
 
@@ -929,7 +990,7 @@ impl Derivation {
     /// over `floor`, keeping `half` metres either side.
     fn passable(&self, a: Vec2, b: Vec2, floor: f32, half: f32) -> bool {
         self.statics.iter().all(|solid| {
-            BODY.iter().all(|rise| {
+            self.walker.heights.iter().all(|rise| {
                 cut_at(solid, floor + rise).is_none_or(|cut| segment_to_outline(a, b, &cut) >= half)
             })
         })
@@ -945,6 +1006,12 @@ impl Derivation {
         let turn = DQuat::from_rotation_y(f64::from(from.world_yaw));
         let offset = from.world_offset.as_dvec3();
         let world = |p: Vec3| (offset + turn * p.as_dvec3()).as_vec3();
+        let Walker {
+            half_width,
+            step: climb,
+            ..
+        } = self.walker;
+        let approach = half_width + APPROACH;
 
         // Doorways. Two portals facing the same way close together are one, through a
         // thick wall.
@@ -979,22 +1046,22 @@ impl Derivation {
                     let to = across * (other - middle).dot(across).signum();
                     (
                         middle.midpoint(other),
-                        [middle - to * APPROACH, other + to * APPROACH],
+                        [middle - to * approach, other + to * approach],
                     )
                 }
                 None => (
                     middle,
-                    [middle + across * APPROACH, middle - across * APPROACH],
+                    [middle + across * approach, middle - across * approach],
                 ),
             };
-            let rooms = sides.map(|side| self.standing(side, bottom, STEP, STEP));
+            let rooms = sides.map(|side| self.standing(side, bottom, climb, climb));
             let Some((_, floor)) = rooms[0].or(rooms[1]) else {
                 continue;
             };
             let off = |on: &Option<(On, f32)>| matches!(on, Some((On::Room(k), _)) if self.spaces[*k].off);
             if off(&rooms[0])
                 || off(&rooms[1])
-                || !self.passable(sides[0], sides[1], floor, HALF_WIDTH)
+                || !self.passable(sides[0], sides[1], floor, half_width)
             {
                 continue;
             }
@@ -1032,8 +1099,8 @@ impl Derivation {
             .filter_map(|solid| flight_of(solid))
             .collect::<Vec<_>>()
         {
-            let low = self.standing(flight.low.xz(), flight.low.y, STEP + 0.15, 0.05);
-            let high = self.standing(flight.high.xz(), flight.high.y, 0.15, STEP);
+            let low = self.standing(flight.low.xz(), flight.low.y, climb + 0.15, 0.05);
+            let high = self.standing(flight.high.xz(), flight.high.y, 0.15, climb);
             let (Some((low_on, low_y)), Some((high_on, high_y))) = (low, high) else {
                 continue;
             };
@@ -1070,7 +1137,7 @@ impl Derivation {
         for at in &from.points {
             let at = world(*at);
             let Some((on, floor)) = self
-                .standing(at.xz(), at.y, STEP, STEP)
+                .standing(at.xz(), at.y, climb, climb)
                 .filter(|(on, _)| !matches!(on, On::Room(k) if self.spaces[*k].off))
             else {
                 points.push(None);
@@ -1126,13 +1193,14 @@ impl Derivation {
         let Some(level) = self.level_of(floor) else {
             return self.node(Vec3::new(centroid.x, floor, centroid.y), storey, false);
         };
-        let grid = Grid::new(&self.spaces[k], &self.levels[level]);
+        let half = self.walker.half_width;
+        let grid = Grid::new(&self.spaces[k], &self.levels[level], half);
         let open = |grid: &Grid, at: Vec2| {
             grid.cell(at)
                 .and_then(|cell| grid.room[cell])
                 .unwrap_or(0.0)
         };
-        let wide = HALF_WIDTH + 2.0 * lane;
+        let wide = half + 2.0 * lane;
 
         // Each anchor reaches the free cells, by a step of its own where it stands too
         // close to something.
@@ -1150,7 +1218,7 @@ impl Derivation {
                 continue;
             };
             let step = grid.centre(cell);
-            if !self.levels[level].clear(at, step, HALF_WIDTH) {
+            if !self.levels[level].clear(at, step, half) {
                 continue;
             }
             let node = self.node(Vec3::new(step.x, floor, step.y), storey, true);
@@ -1180,7 +1248,7 @@ impl Derivation {
         for (i, &a) in reached.iter().enumerate() {
             for &b in &reached[i + 1..] {
                 let (pa, pb) = (self.at(a).xz(), self.at(b).xz());
-                if grid.walkable(pa, pb, 0.0) && self.levels[level].clear(pa, pb, HALF_WIDTH) {
+                if grid.walkable(pa, pb, 0.0) && self.levels[level].clear(pa, pb, half) {
                     self.join(a, b);
                 }
             }
@@ -1206,7 +1274,7 @@ impl Derivation {
             .find(|s| (s.floor - floor).abs() < 0.02)
             .and_then(|s| s.storey));
         let across = along.perp();
-        let reach = (half - HALF_WIDTH).max(0.0);
+        let reach = (half - self.walker.half_width).max(0.0);
         // The free point on the middle nearest `t` along it, or across from it.
         let middle = |t: f32| -> Option<Vec2> {
             let on = centre + along * t.clamp(-reach, reach);
@@ -1259,11 +1327,12 @@ impl Derivation {
     /// is in the way by the free cells, with a node at each bend. Whether it could.
     fn route(&mut self, grid: &Grid, level: usize, a: u16, b: u16, wide: f32) -> bool {
         let (from, to) = (self.at(a).xz(), self.at(b).xz());
+        let half = self.walker.half_width;
         let seen = |this: &Self, p: Vec2, q: Vec2| {
-            grid.walkable(p, q, 0.0) && this.levels[level].clear(p, q, HALF_WIDTH)
+            grid.walkable(p, q, 0.0) && this.levels[level].clear(p, q, half)
         };
         let seen_bending = |this: &Self, p: Vec2, q: Vec2| {
-            grid.walkable(p, q, 0.0) && this.levels[level].clear(p, q, HALF_WIDTH + BEND)
+            grid.walkable(p, q, 0.0) && this.levels[level].clear(p, q, half + BEND)
         };
         if seen(self, from, to) {
             self.join(a, b);
@@ -1343,7 +1412,7 @@ impl Derivation {
                 let lanes_clear = [1.0_f32, -1.0].iter().all(|side| {
                     let at_a = pa.xz() + across * *side * f32::from(u8::from(keep_a));
                     let at_b = pb.xz() + across * *side * f32::from(u8::from(keep_b));
-                    self.levels[level].clear(at_a, at_b, HALF_WIDTH + 0.05)
+                    self.levels[level].clear(at_a, at_b, self.walker.half_width + 0.05)
                 });
                 if !lanes_clear {
                     for node in [a, b] {
@@ -1565,6 +1634,44 @@ mod tests {
         );
     }
 
+    /// Two rooms with a doorway between them at `x = 4`, from `z = 1.7` to `2.3` and up
+    /// to `top`, the wall's proxy over it from there.
+    fn low_door(top: f32) -> RoomNavBuilder {
+        let hall = Room::new("hall", [4.0, 2.6, 4.0]).group("ground");
+        let cellar = Room::new("cellar", [4.0, 2.6, 4.0])
+            .placed(Pose::at([4.0, 0.0, 0.0]))
+            .group("ground");
+        let door = opening("door", 4.0, [1.7, 2.3], [0.0, top]);
+        RoomNavBuilder::new(&[hall, cellar], &[door])
+            .solid(cube([3.9, 0.0, -0.1], [4.1, 2.6, 1.7]))
+            .solid(cube([3.9, 0.0, 2.3], [4.1, 2.6, 4.1]))
+            .solid(cube([3.9, top, 1.7], [4.1, 2.6, 2.3]))
+    }
+
+    #[test]
+    fn a_doorway_is_one_for_whoever_fits_through_it() {
+        let dwarf = Walker::sized(1.2, 0.22);
+        let ogre = Walker::sized(2.1, 0.32);
+        assert!((dwarf.heights[3] - 1.2).abs() < 1e-6 && dwarf.step < Walker::PERSON.step);
+        let ways = |top: f32, walker: Walker| {
+            let nav = low_door(top).walker(walker).build().expect("ways");
+            let joined = nav
+                .ways
+                .nodes_joined(nav.room_nodes["hall"], nav.room_nodes["cellar"]);
+            (nav.portal_nodes.len(), joined)
+        };
+        // A door 1.4 m high is a way for a dwarf, and none for a person or an ogre, whose
+        // heads meet its lintel.
+        assert_eq!(ways(1.4, dwarf), (1, true));
+        assert_eq!(ways(1.4, Walker::PERSON), (0, false));
+        assert_eq!(ways(1.4, ogre), (0, false));
+        // One 2.2 m high and 0.6 m wide lets a person through, and the ogre's shoulders
+        // meet its jambs.
+        assert_eq!(ways(2.2, Walker::PERSON), (1, true));
+        assert_eq!(ways(2.2, ogre), (0, false));
+        assert_eq!(Walker::default(), Walker::PERSON);
+    }
+
     #[test]
     fn a_portal_is_a_door_by_its_proxies_not_its_height() {
         // A window as tall as the door, down to the floor, with a pane's proxy in it.
@@ -1682,7 +1789,10 @@ mod tests {
         // walked down the middle.
         assert!(nav.ways.is_narrow(nav.room_nodes["corridor"]));
         for p in walk.points() {
-            assert!(p.y > 0.65 + HALF_WIDTH || !(3.4..4.6).contains(&p.x), "{p}");
+            assert!(
+                p.y > 0.65 + Walker::PERSON.half_width || !(3.4..4.6).contains(&p.x),
+                "{p}"
+            );
         }
         // With nobody keeping right, nothing need be gone straight over.
         let free = corridor().lane(0.0).build().expect("ways");
@@ -1734,7 +1844,7 @@ mod tests {
                     Vec2::new(block[0].x, block[1].y),
                 ]);
                 assert!(
-                    segment_to_outline(pa, pb, &outline) >= HALF_WIDTH - 1e-4,
+                    segment_to_outline(pa, pb, &outline) >= Walker::PERSON.half_width - 1e-4,
                     "the way {pa}-{pb} cuts the corner"
                 );
             }

@@ -36,6 +36,11 @@
 //! clip; [`Claims`] says which driver has them, and a [`PersonReach`] puts a hand
 //! somewhere. The [`drive`] module has the whole of it.
 //!
+//! Each spawned person carries a [`PersonBuild`], their measures read from their
+//! skeleton: where their eyes are for a look, how tall they are for the levels, how far a
+//! foot finds ground, how wide they are for a crowd. A dwarf and an ogre on bodies of
+//! their own are measured as theirs are.
+//!
 //! A person costs what their size on screen deserves. Past street detail they are one
 //! mesh merged from the pieces their outfit shows, posed less often, and out of the
 //! camera's view they are not posed; the [`levels`] module has how. A world can hold many
@@ -56,6 +61,7 @@ pub mod dress;
 pub mod drive;
 mod indoor;
 pub mod levels;
+mod person_build;
 pub mod presence;
 #[cfg(feature = "preview")]
 pub mod preview;
@@ -97,6 +103,7 @@ pub use levels::{
     LevelDistances, LevelPeople, LevelsPlugin, PartLevels, PeopleLevels, PeopleView, PersonLevel,
     Posed,
 };
+pub use person_build::PersonBuild;
 pub use presence::{PersonNear, PresencePeople, PresencePlugin, PresenceSettings};
 #[cfg(feature = "preview")]
 pub use preview::{
@@ -331,7 +338,8 @@ impl Plugin for AshlarPeoplePlugin {
 }
 
 /// Poses each spawned person from their [`PersonAnimation`] in [`AnimatePeople`], on level
-/// ground unless a [`PeopleGroundPlugin`] gives them the game's.
+/// ground unless a [`PeopleGroundPlugin`] gives them the game's, and gives each the
+/// [`PersonBuild`] their body measures when they are spawned.
 #[derive(Default)]
 pub struct AnimatePlugin;
 
@@ -339,9 +347,15 @@ impl Plugin for AnimatePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            animate_people::<LevelGround>
-                .in_set(AnimatePeople)
-                .run_if(not(resource_exists::<GroundOfPeople>)),
+            (
+                animate_people::<LevelGround>
+                    .in_set(AnimatePeople)
+                    .run_if(not(resource_exists::<GroundOfPeople>)),
+                person_build::measure_people
+                    .after(dress::spawn_bodies)
+                    .before(levels::LevelPeople)
+                    .before(AnimatePeople),
+            ),
         );
     }
 }
@@ -362,9 +376,9 @@ pub trait PeopleGround: Send + Sync + 'static {
 /// [`ground`](PeopleGround::ground), at the height of the person's root, and
 /// stood on what it answers: a foot over a step is lifted onto it, and over lower ground
 /// the pelvis is let down so the foot reaches it. The root stays where the driver put it.
-/// Ground more than [`FOOT_GROUND`] above or below the root is taken to be something
-/// else, a wall's top or a drop, and the foot stays level with the root there, as it does
-/// where `G` answers that it is level or does not know. Without this plugin, or before
+/// Ground more than the person's [`PersonBuild::foot_ground`] above or below the root is
+/// taken to be something else, a wall's top or a drop, and the foot stays level with the
+/// root there, as it does where `G` answers that it is level or does not know. Without this plugin, or before
 /// `G` is inserted, every foot stands level with the root.
 ///
 /// Add it beside [`AshlarPeoplePlugin`] or [`AnimatePlugin`], once.
@@ -390,10 +404,6 @@ impl<G: PeopleGround + Resource> Plugin for PeopleGroundPlugin<G> {
         );
     }
 }
-
-/// How far above or below a person's root the ground under a foot may be and still be
-/// stood on, metres: a stair's rise and more, short of a bench's seat.
-pub const FOOT_GROUND: f32 = 0.3;
 
 /// Says a [`PeopleGroundPlugin`] poses people, in place of [`AnimatePlugin`]'s level ground.
 #[derive(Resource)]
@@ -821,10 +831,10 @@ fn turn(pose: &mut anim::Pose, index: Option<usize>, over: Quat) {
 }
 
 /// Where the ground under a foot at `at` is, for a person whose root is at height `y`:
-/// what `ground` answers, unless that is further from `y` than [`FOOT_GROUND`].
-fn foot_ground(ground: &dyn PeopleGround, at: Vec3, y: f32) -> (f32, Vec3) {
+/// what `ground` answers, unless that is further from `y` than `within`.
+fn foot_ground(ground: &dyn PeopleGround, at: Vec3, y: f32, within: f32) -> (f32, Vec3) {
     match ground.ground(Vec3::new(at.x, y, at.z)) {
-        Some((height, normal)) if (height - y).abs() <= FOOT_GROUND => {
+        Some((height, normal)) if (height - y).abs() <= within => {
             (height, normal.normalize_or(Vec3::Y))
         }
         _ => (y, Vec3::Y),
@@ -908,6 +918,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                 Option<&PersonRig>,
                 Option<&mut PersonFeet>,
                 Option<&PersonReach>,
+                Option<&PersonBuild>,
             ),
         ),
         Without<BoneRestPose>,
@@ -934,7 +945,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         posed,
         level,
         face,
-        (rig, mut feet, reaching),
+        (rig, mut feet, reaching, build),
     ) in &mut chars
     {
         if anim.playing {
@@ -1101,9 +1112,10 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                 match ground {
                     Some(ground) => {
                         let y = root.translation.y;
+                        let within = PersonBuild::or_person(build).foot_ground;
                         feet.lock
                             .hold_on_ground(&rig.0, &mut s.pose, placed, down, dt, |at| {
-                                foot_ground(ground, at, y)
+                                foot_ground(ground, at, y, within)
                             });
                     }
                     None => feet.lock.hold(&rig.0, &mut s.pose, placed, down, dt),

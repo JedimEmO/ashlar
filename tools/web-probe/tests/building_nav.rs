@@ -22,9 +22,7 @@ use std::{collections::BTreeMap, fmt::Write as _, sync::OnceLock};
 
 use ashlar::{CookedBuilding, glam::DVec3};
 use ashlar_manifold::{ManifoldMesher, mesh_building};
-use ashlar_people_nav::{
-    BuildingNav, End, NavPortal, NavSolid, Navigator, RoomNavBuilder, building::BODY,
-};
+use ashlar_people_nav::{BuildingNav, End, NavPortal, NavSolid, Navigator, RoomNavBuilder, Walker};
 use bevy::math::{Affine3A, Vec2, Vec3, Vec3Swizzles};
 use integration_content::houses::{self, House};
 use integration_game::walk::{CollisionWorld, WalkerSettings};
@@ -429,7 +427,7 @@ fn cuts(drawn: &[(&CookedBuilding, ashlar::Pose)], floor: f32) -> Vec<(Vec<Vec2>
             }
         }
         for (points, colour) in solids {
-            for rise in BODY {
+            for rise in Walker::PERSON.heights {
                 let at = floor + rise;
                 let mut cut: Vec<Vec2> = Vec::new();
                 for (i, a) in points.iter().enumerate() {

@@ -96,7 +96,13 @@ pub struct LifeSettings {
     pub way_clear: f32,
     /// How far ahead of their own feet that ground is, metres.
     pub way_ahead: f32,
-    /// Personal radius used for local ORCA crowd steering, metres (`0.0` disables steering).
+    /// Personal radius used for local ORCA crowd steering, metres (`0.0` disables steering),
+    /// for a walker as wide as [`PersonBuild::PERSON`]. A villager whose
+    /// [`PersonBuild::half_width`] is more keeps as much further off, and one whose is less
+    /// as much nearer.
+    ///
+    /// [`PersonBuild::PERSON`]: ashlar_people_bevy::PersonBuild::PERSON
+    /// [`PersonBuild::half_width`]: ashlar_people_bevy::PersonBuild::half_width
     pub avoid_radius: f32,
     /// The furthest crowd steering takes a walker to the side of their planned line,
     /// metres, where the village's ways know no walls and so nothing of how wide a lane

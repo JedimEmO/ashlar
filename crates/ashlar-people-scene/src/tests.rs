@@ -710,3 +710,36 @@ fn a_walk_reaches_a_mark_on_an_upper_floor_shots_blend_and_a_face_never_jumps() 
     let cut = staged.moment(1.7, &OpenStage, 1.6).camera.expect("camera");
     assert!((cut.eye.x - 6.0).abs() < 1e-3, "{}", cut.eye);
 }
+
+#[test]
+fn a_mark_is_looked_at_level_with_the_lookers_own_eyes() {
+    let script = Script::from_ron(
+        r#"(
+            roles: [(name: "child")],
+            marks: {
+                "lamp": (at: (3.0, 0.0)),
+            },
+            tracks: {
+                "child": [
+                    Look(Some(Mark("lamp"))),
+                    Wait(For(3.0)),
+                ],
+            },
+        )"#,
+    )
+    .expect("parses");
+    script.check().expect("valid");
+    let mut cast = BTreeMap::new();
+    let mut child = actor(Vec3::ZERO, Vec2::X, Motion::Rest);
+    child.eyes = 1.0;
+    cast.insert("child".to_owned(), child);
+    let staged = Staged::plan(&script, &cast, &BTreeMap::new(), &OpenStage).expect("plans");
+    let look = staged.moment(2.5, &OpenStage, 1.6).actors["child"]
+        .look
+        .expect("a look");
+    assert!(
+        (look.at - Vec3::new(3.0, 1.0, 0.0)).length() < 1e-3,
+        "{}",
+        look.at
+    );
+}

@@ -835,7 +835,8 @@ impl Staged {
             match look {
                 LookTo::Start(gaze) => gaze.at,
                 LookTo::Ahead => ahead,
-                LookTo::At(Target::Mark(mark)) => mark_point(mark, EYES).unwrap_or(ahead),
+                // A mark is looked at level with the looker's own eyes.
+                LookTo::At(Target::Mark(mark)) => mark_point(mark, own.2).unwrap_or(ahead),
                 LookTo::At(Target::Role(role)) => poses
                     .get(role.as_str())
                     .map_or(ahead, |(feet, _, eyes)| *feet + Vec3::Y * *eyes),

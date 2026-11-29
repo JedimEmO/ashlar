@@ -56,8 +56,8 @@ pub use script::{
 };
 pub use stage::{Actor, ClipFacts, Gaze, Ground, Motion, OpenStage, Stage, Start};
 
-/// The height of a person's eyes above their feet, near enough, metres: what a look at
-/// somebody and a shot of them aim at.
+/// The height of a person's eyes above their feet, near enough, metres: the eyes of an
+/// actor the stage gives none, and how high above a mark a shot aimed at it aims.
 pub const EYES: f32 = 1.55;
 
 /// The longest a person takes to turn where they stand, seconds: a turn right about.

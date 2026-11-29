@@ -13,7 +13,9 @@
 //!
 //! The sizes are [`PeopleLevels`], in pixels; the library turns them into metres for the
 //! camera's field of view and its height in pixels, and each part of a person is given the
-//! [`VisibilityRange`] of its levels. One level gives way to the next over a band, in which
+//! [`VisibilityRange`] of its levels. The metres are for a person [`TALL`]; one of another
+//! [`PersonBuild::height`] has them in proportion, so a child goes to the mid level nearer
+//! the camera than their father. One level gives way to the next over a band, in which
 //! Bevy dithers the two together. A part cooked to be drawn only near, the lashes, has its
 //! reach in metres for [`REFERENCE_VIEW`], and as much further as a longer lens or a taller
 //! screen draws it larger. A person neither in the camera's view nor near is not posed at
@@ -32,7 +34,9 @@ use bevy::{
     transform::helper::TransformHelper,
 };
 
-use crate::{AnimatePeople, AshlarPerson, PersonAnimation, PersonPart, drive::DrivePeople};
+use crate::{
+    AnimatePeople, AshlarPerson, PersonAnimation, PersonBuild, PersonPart, drive::DrivePeople,
+};
 
 /// The height of the person the sizes in [`PeopleLevels`] are of, metres.
 pub const TALL: f32 = 1.7;
@@ -168,7 +172,7 @@ impl LevelDistances {
         end * (1.0 - self.margin)..end * (1.0 + self.margin)
     }
 
-    /// Where a part drawn at `levels` is drawn.
+    /// Where a part drawn at `levels` of a person [`TALL`] is drawn.
     #[must_use]
     pub fn range(&self, levels: PartLevels) -> VisibilityRange {
         let shadows = self.shadows..self.shadows * 1.01;
@@ -192,10 +196,25 @@ impl LevelDistances {
         }
     }
 
-    /// The level a person `distance` metres off is at, who was at `was`: they keep it
-    /// until they are past the band in which it gives way to the next, so a person at its
-    /// edge does not change back and forth; past it they are at the level whose distances
-    /// they are in.
+    /// Where a part drawn at `levels` of a person `height` metres tall is drawn: as far off
+    /// as [`range`](Self::range) is for a person [`TALL`], in proportion.
+    #[must_use]
+    pub fn range_of(&self, levels: PartLevels, height: f32) -> VisibilityRange {
+        let size = size_of(height);
+        let range = self.range(levels);
+        let scaled = |r: std::ops::Range<f32>| r.start * size..r.end * size;
+        VisibilityRange {
+            start_margin: scaled(range.start_margin),
+            end_margin: scaled(range.end_margin),
+            use_aabb: range.use_aabb,
+        }
+    }
+
+    /// The level a person [`TALL`] and `distance` metres off is at, who was at `was`: they
+    /// keep it until they are past the band in which it gives way to the next, so a person
+    /// at its edge does not change back and forth; past it they are at the level whose
+    /// distances they are in. A person of another height is at the level a person [`TALL`]
+    /// is at as many of their heights off.
     #[must_use]
     pub fn level(&self, was: PersonLevel, distance: f32) -> PersonLevel {
         let street = self.band(PersonLevel::Street);
@@ -214,6 +233,16 @@ impl LevelDistances {
         } else {
             PersonLevel::Far
         }
+    }
+}
+
+/// How many times as large on screen as a person [`TALL`] a person `height` metres tall
+/// stands.
+fn size_of(height: f32) -> f32 {
+    if height.is_finite() && height > 0.0 {
+        height / TALL
+    } else {
+        1.0
     }
 }
 
@@ -293,29 +322,50 @@ fn measure(
     }
 }
 
-/// Gives each part of a person the range of its levels: every part when the distances
-/// change, and a new part when it is spawned.
+/// Gives each part of a person the range of its levels for the person's height: every
+/// part when the distances change, a new part when it is spawned, and a person's parts
+/// when their [`PersonBuild`] is given or changed.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 fn range_parts(
     mut commands: Commands,
     distances: Res<LevelDistances>,
     parts: Query<(Entity, Ref<PersonPart>, Option<&VisibilityRange>)>,
+    builds: Query<(Entity, Ref<PersonBuild>)>,
+    parents: Query<&ChildOf>,
+    children: Query<&Children>,
 ) {
     let all = distances.is_changed();
-    for (entity, part, had) in &parts {
-        if !all && !part.is_changed() {
-            continue;
+    // A part's height is its person's: the nearest of its ancestors that has a build.
+    let height_of = |part: Entity| {
+        parents
+            .iter_ancestors(part)
+            .find_map(|up| builds.get(up).ok())
+            .map_or(PersonBuild::PERSON.height, |(_, build)| build.height)
+    };
+    let mut give = |part: Entity, height: f32| {
+        if let Ok((_, levels, had)) = parts.get(part) {
+            let range = distances.range_of(levels.levels, height);
+            if had != Some(&range) {
+                commands.entity(part).try_insert(range);
+            }
         }
-        let range = distances.range(part.levels);
-        if had != Some(&range) {
-            commands.entity(entity).try_insert(range);
+    };
+    for (person, build) in &builds {
+        if !all && build.is_changed() {
+            for part in children.iter_descendants(person) {
+                give(part, build.height);
+            }
+        }
+    }
+    for (part, levels, _) in &parts {
+        if all || levels.is_changed() {
+            give(part, height_of(part));
         }
     }
 }
-
-/// How far a person's middle is above their feet, and how far round it they reach,
-/// metres, for whether the camera sees them.
-const MIDDLE: f32 = 0.9;
-const REACH: f32 = 1.4;
 
 /// Gives each person their level, and says whether they are posed this frame: one near or
 /// in the camera's view is, every frame at street detail and every few further off.
@@ -342,6 +392,7 @@ fn place_people(
             Has<ChildOf>,
             Option<&mut PersonLevel>,
             Option<&mut Posed>,
+            Option<&PersonBuild>,
         ),
         (With<AshlarPerson>, With<PersonAnimation>),
     >,
@@ -351,7 +402,8 @@ fn place_people(
     *frame = frame.wrapping_add(1);
     let view = view_of(&marked, &any);
     let mut seen_now = bevy::ecs::entity::EntityHashSet::default();
-    for (entity, transform, parented, level, posed) in &mut people {
+    for (entity, transform, parented, level, posed, build) in &mut people {
+        let build = PersonBuild::or_person(build);
         let feet = if parented {
             placed
                 .compute_global_transform(entity)
@@ -363,10 +415,12 @@ fn place_people(
             Some((_, _, eye, frustum)) => {
                 let distance = eye.translation().distance(feet);
                 let was = level.as_deref().copied().unwrap_or_default();
-                let now = distances.level(was, distance);
+                let now = distances.level(was, distance / size_of(build.height));
+                // Whether the camera sees them: the ball about their middle that holds
+                // them in any pose.
                 let middle = Sphere {
-                    center: Vec3A::from(feet + Vec3::Y * MIDDLE),
-                    radius: REACH,
+                    center: Vec3A::from(feet + Vec3::Y * build.middle),
+                    radius: build.reach,
                 };
                 (
                     now,
@@ -511,6 +565,71 @@ mod tests {
         );
         // The default for no camera at all, 1080 pixels at 60°, draws a person larger.
         assert!(LevelDistances::default().reach_scale > 1.0);
+    }
+
+    #[test]
+    fn a_person_twice_as_tall_keeps_their_detail_twice_as_far_off() {
+        let d = distances();
+        let near = PartLevels::Near {
+            to: PersonLevel::Street,
+            reach: None,
+        };
+        let (same, was) = (d.range_of(near, TALL), d.range(near));
+        assert_eq!(
+            (same.start_margin, same.end_margin),
+            (was.start_margin, was.end_margin)
+        );
+        let giant = d.range_of(near, 2.0 * TALL);
+        assert_eq!(giant.end_margin, 18.0..22.0);
+        let child = d.range_of(PartLevels::Mid, 0.5 * TALL);
+        assert_eq!(child.start_margin, 4.5..5.5);
+        assert_eq!(child.end_margin, 11.25..13.75);
+    }
+
+    #[test]
+    fn a_persons_parts_are_ranged_for_their_height_and_again_when_it_changes() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(range_parts);
+        world.insert_resource(distances());
+        let part = |world: &mut World, person: Entity| {
+            let part = world
+                .spawn(PersonPart {
+                    triangles: 1,
+                    levels: PartLevels::Near {
+                        to: PersonLevel::Street,
+                        reach: None,
+                    },
+                })
+                .id();
+            world.entity_mut(person).add_child(part);
+            part
+        };
+        let child = world
+            .spawn(PersonBuild {
+                height: 0.85,
+                ..PersonBuild::PERSON
+            })
+            .id();
+        // A part hangs from a bone, not from the root.
+        let bone = world.spawn_empty().id();
+        world.entity_mut(child).add_child(bone);
+        let lash = part(&mut world, bone);
+        let unmeasured = world.spawn_empty().id();
+        let cape = part(&mut world, unmeasured);
+        schedule.run(&mut world);
+        let end = |world: &World, part: Entity| {
+            world
+                .get::<VisibilityRange>(part)
+                .expect("ranged")
+                .end_margin
+                .clone()
+        };
+        assert_eq!(end(&world, lash), 4.5..5.5);
+        assert_eq!(end(&world, cape), 9.0..11.0, "as for a person TALL");
+        world.get_mut::<PersonBuild>(child).expect("built").height = 1.7;
+        schedule.run(&mut world);
+        assert_eq!(end(&world, lash), 9.0..11.0, "the distances did not change");
     }
 
     #[test]

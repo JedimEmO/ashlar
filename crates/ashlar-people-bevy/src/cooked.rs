@@ -64,7 +64,7 @@ pub struct BodyAsset {
     pub(crate) parts: Vec<Drawable>,
     pub(crate) inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
     pub(crate) clips: Arc<MotionBank>,
-    fit: u64,
+    pub(crate) fit: u64,
     /// The skin below the neck past street detail, a piece a region.
     pub(crate) distant: Vec<CookedDistant>,
     /// The base colour of the body's own skin, linear, which its pieces past street

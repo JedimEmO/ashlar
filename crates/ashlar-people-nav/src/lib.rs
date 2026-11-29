@@ -5,7 +5,8 @@
 //!   joined, which storey each is on, and which walls a walker must not cut through when
 //!   it leaves or joins the graph.
 //! - [`BuildingNav`]: the ways of an `ashlar` building, derived from its rooms, its
-//!   portals, its storeys and its stairs.
+//!   portals, its storeys and its stairs, for a [`Walker`] of a given width, height and
+//!   step.
 //! - [`avoid`]: ORCA, the velocity two walkers take to pass each other.
 //!
 //! Plain Rust: no Bevy and no solid kernel.
@@ -19,7 +20,7 @@ mod ways;
 use glam::{Vec2, Vec3};
 
 pub use avoid::{AvoidanceConfig, CrowdAgent, avoid_velocity};
-pub use building::{BuildingNav, NavPortal, NavSolid, RoomNavBuilder};
+pub use building::{BuildingNav, NavPortal, NavSolid, RoomNavBuilder, Walker};
 pub use walk::Walk;
 pub use ways::{Ways, WaysError};
 
