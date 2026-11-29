@@ -35,10 +35,12 @@
 //! more, cooks again the houses those world points stand in, and runs the
 //! whole step when one stands in none. `--threads N` bakes and cooks on N
 //! threads in place of three, so `--threads 1` cooks one structure at a time.
+//! `--people-maps half` cooks every person's maps at half the side, a quarter
+//! of the bytes, which is what the site asks for.
 //!
-//! `integration-content diary [DAY] [--at HOUR] [--place station]` prints what the
-//! village's people, or the station's crew, do on a day, or where each of them is at an
-//! hour, from the village's file.
+//! `integration-content diary [DAY] [--at HOUR] [--place station|metropolis]` prints what
+//! the village's people, the station's crew or the city's people do on a day, or where
+//! each of them is at an hour, from the place's village file.
 //!
 //! `integration-content populated` writes nothing into the game's assets: it
 //! prints how full each room and yard is, what `just populated` shows (see
@@ -50,7 +52,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use ashlar_content::{Content, MaterialOutput, TextureEncoding};
 use integration_content::{
-    ASSETS, CACHE, CookOptions, cook_jobs, cook_only, cook_with, stages_line,
+    ASSETS, CACHE, CookOptions, cook_jobs, cook_only, cook_with, people::PeopleMaps, stages_line,
 };
 
 /// Bytes as megabytes, for a progress line.
@@ -197,12 +199,14 @@ fn list(value: Option<String>) -> Vec<String> {
 }
 
 /// The step's own arguments: the structures `--only` and `--at` name, empty
-/// for the whole step, the threads, and the place, `settlement` unless
-/// `--place` names another.
+/// for the whole step, the threads, the place, `settlement` unless
+/// `--place` names another, and how large the people's maps are, full unless
+/// `--people-maps half`.
 fn step_arguments(
     mut arguments: impl Iterator<Item = String>,
-) -> Result<(Vec<String>, usize, String)> {
+) -> Result<(Vec<String>, usize, String, PeopleMaps)> {
     let mut place = "settlement".to_owned();
+    let mut people_maps = PeopleMaps::Full;
     let mut only: Vec<String> = Vec::new();
     let mut at_points: Vec<[f64; 2]> = Vec::new();
     // Three threads: the step is a background job on a developer's machine,
@@ -229,9 +233,17 @@ fn step_arguments(
                     .context("--threads takes a count")?;
             }
             "--place" => place = arguments.next().context("--place takes a name")?,
+            "--people-maps" => {
+                people_maps = arguments
+                    .next()
+                    .as_deref()
+                    .and_then(PeopleMaps::parse)
+                    .context("--people-maps takes full or half")?;
+            }
             other => {
                 bail!(
-                    "unknown argument {other:?}; the step takes --only, --at, --threads and --place"
+                    "unknown argument {other:?}; the step takes --only, --at, --threads, \
+                     --place and --people-maps"
                 )
             }
         }
@@ -253,23 +265,26 @@ fn step_arguments(
         }
     }
     match place.as_str() {
-        "settlement" | "station" => Ok((only, threads, place)),
-        other => bail!("there is no place {other:?}; the places are settlement and station"),
+        "settlement" | "station" | "metropolis" => Ok((only, threads, place, people_maps)),
+        other => {
+            bail!("there is no place {other:?}; the places are settlement, station and metropolis")
+        }
     }
 }
 
 /// The copies of the maps a build writes, under `station/` for the station,
 /// and the directories of the copies it does not, which an earlier build
 /// with the feature may have left.
-fn map_outputs(station: bool) -> (Vec<MaterialOutput<'static>>, Vec<&'static str>) {
+fn map_outputs(place: &str) -> (Vec<MaterialOutput<'static>>, Vec<&'static str>) {
     let maps = |directory: &'static str| -> &'static str {
-        if !station {
-            return directory;
-        }
-        match directory {
-            "materials" => "station/materials",
-            "materials-bc" => "station/materials-bc",
-            _ => "station/materials-astc",
+        match (place, directory) {
+            ("station", "materials") => "station/materials",
+            ("station", "materials-bc") => "station/materials-bc",
+            ("station", _) => "station/materials-astc",
+            ("metropolis", "materials") => "metropolis/materials",
+            ("metropolis", "materials-bc") => "metropolis/materials-bc",
+            ("metropolis", _) => "metropolis/materials-astc",
+            _ => directory,
         }
     };
     let mut outputs = vec![MaterialOutput {
@@ -308,7 +323,7 @@ fn station_step(
     only: &[String],
     outputs: &[MaterialOutput<'_>],
     stale: &[&str],
-    threads: usize,
+    (threads, people_maps): (usize, PeopleMaps),
     started: Instant,
 ) -> Result<()> {
     use integration_content::station;
@@ -349,6 +364,7 @@ fn station_step(
         Path::new(ASSETS),
         Path::new(integration_content::people::SOURCE),
         threads,
+        people_maps,
         &sections,
     )?;
     say_people(
@@ -358,6 +374,53 @@ fn station_step(
     );
     println!(
         "station step: {:.1?} ({})",
+        started.elapsed(),
+        stages_line(&cooked.stages)
+    );
+    Ok(())
+}
+
+/// `--place metropolis`: the metropolis's whole step, under `metropolis/`.
+fn metropolis_step(
+    content: &Content,
+    outputs: &[MaterialOutput<'_>],
+    stale: &[&str],
+    (threads, people_maps): (usize, PeopleMaps),
+    started: Instant,
+) -> Result<()> {
+    use integration_content::metropolis;
+    for directory in stale {
+        let stale = Path::new(ASSETS).join(directory);
+        if stale.exists() {
+            std::fs::remove_dir_all(&stale)?;
+        }
+    }
+    let cooked = metropolis::cook(content, outputs, cook_jobs(threads))?;
+    println!(
+        "{} chunks, {} structures, {:.1} MB; {} loose thing files, {:.2} MB; {} bound materials, {:.1} MB",
+        cooked.world.chunks_written,
+        cooked.world.structures_written,
+        megabytes(cooked.world.bytes),
+        cooked.things.len(),
+        megabytes(cooked.things.iter().map(|thing| thing.bytes).sum()),
+        cooked.bound.len(),
+        megabytes(cooked.material_bytes)
+    );
+    let people_started = Instant::now();
+    let people = integration_content::people::cook_metropolis(
+        Path::new(ASSETS),
+        Path::new(integration_content::people::SOURCE),
+        threads,
+        people_maps,
+        &metropolis::blocks()?,
+    )?;
+    say_people(
+        &people,
+        integration_content::people::METROPOLIS,
+        people_started,
+    );
+    println!(
+        "metropolis step: {:.1?} ({})",
         started.elapsed(),
         stages_line(&cooked.stages)
     );
@@ -403,9 +466,13 @@ fn diary(mut arguments: impl Iterator<Item = String>) -> Result<()> {
         if argument == "--place" {
             file_name = match arguments.next().as_deref() {
                 Some("station") => integration_content::station::village::VILLAGE_FILE,
+                Some("metropolis") => integration_content::metropolis::village::VILLAGE_FILE,
                 Some("settlement") => integration_content::village::VILLAGE_FILE,
                 other => {
-                    bail!("there is no place {other:?}; the places are settlement and station")
+                    bail!(
+                        "there is no place {other:?}; the places are settlement, station and \
+                         metropolis"
+                    )
                 }
             };
         } else if argument == "--at" {
@@ -450,12 +517,13 @@ fn diary(mut arguments: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// Cooks the settlement's people and says what was written.
-fn cook_people(threads: usize, lamps: &[[f64; 2]]) -> Result<()> {
+fn cook_people(threads: usize, maps: PeopleMaps, lamps: &[[f64; 2]]) -> Result<()> {
     let people_started = Instant::now();
     let people = integration_content::people::cook(
         Path::new(ASSETS),
         Path::new(integration_content::people::SOURCE),
         threads,
+        maps,
         lamps,
     )?;
     say_people(&people, integration_content::people::HAMLET, people_started);
@@ -481,17 +549,27 @@ fn main() -> Result<()> {
     if arguments.peek().map(String::as_str) == Some("diary") {
         return diary(arguments.skip(1));
     }
-    let (only, threads, place) = step_arguments(arguments)?;
+    let (only, threads, place, people_maps) = step_arguments(arguments)?;
     let content = Content::new(ASSETS)
         .resolution(Some(512))
         .threads(NonZeroUsize::new(threads))
         .cache(Some(CACHE));
     let station = place == "station";
-    let (outputs, stale) = map_outputs(station);
+    let (outputs, stale) = map_outputs(&place);
 
     let started = Instant::now();
+    if place == "metropolis" {
+        return metropolis_step(&content, &outputs, &stale, (threads, people_maps), started);
+    }
     if station {
-        return station_step(&content, &only, &outputs, &stale, threads, started);
+        return station_step(
+            &content,
+            &only,
+            &outputs,
+            &stale,
+            (threads, people_maps),
+            started,
+        );
     }
     if !only.is_empty() {
         let cooked = cook_only(&content, &only, &outputs, cook_jobs(threads))?;
@@ -553,7 +631,7 @@ fn main() -> Result<()> {
         directories.join(" and "),
         megabytes(cooked.material_bytes)
     );
-    cook_people(threads, &cooked.lamps)?;
+    cook_people(threads, people_maps, &cooked.lamps)?;
     println!(
         "content step: {:.1?} ({})",
         started.elapsed(),

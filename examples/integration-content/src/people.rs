@@ -213,6 +213,39 @@ pub const CREW: [Villager; 8] = [
     villager("dock-hand", 2, Role::DockHand, "walk", &STATION_WORK),
 ];
 
+/// The takes of the city's work, which its people are given beside the ones everybody has.
+const CITY_WORK: &[&str] = &crate::metropolis::cast::WORK;
+
+/// Who lives in the metropolis: sixteen people on nine bodies, each with a head of their
+/// own, eight men and eight women. Two who share a body are of one sex and near one
+/// height, and mostly keep different hours. The seeds were picked for a street of
+/// different ages and colouring, and for coats and tops that differ.
+pub const CITIZENS: [Villager; 16] = [
+    villager("clerk", 6, Role::Clerk, "walk", CITY_WORK),
+    villager("late-clerk", 17, Role::Clerk, "stroll", CITY_WORK).on("clerk"),
+    villager("analyst", 39, Role::Clerk, "walk-elegant", CITY_WORK),
+    villager("noodle-vendor", 14, Role::Vendor, "stroll", CITY_WORK),
+    villager("tea-vendor", 36, Role::Vendor, "walk", CITY_WORK).on("noodle-vendor"),
+    villager("news-vendor", 9, Role::Vendor, "stroll", CITY_WORK),
+    villager("courier", 1, Role::Courier, "walk", CITY_WORK),
+    villager(
+        "night-courier",
+        40,
+        Role::Courier,
+        "walk-elegant",
+        CITY_WORK,
+    )
+    .on("courier"),
+    villager("patrol", 0, Role::Patrol, "stroll", CITY_WORK),
+    villager("night-patrol", 19, Role::Patrol, "walk", CITY_WORK).on("patrol"),
+    villager("tenant", 0, Role::Tenant, "stroll", CITY_WORK),
+    villager("neighbour", 23, Role::Tenant, "walk-elegant", CITY_WORK),
+    villager("night-owl", 36, Role::Tenant, "walk", CITY_WORK).on("tenant"),
+    villager("student", 18, Role::Tenant, "walk", CITY_WORK).on("neighbour"),
+    villager("works", 2, Role::Works, "walk", CITY_WORK),
+    villager("night-works", 35, Role::Works, "stroll", CITY_WORK).on("works"),
+];
+
 /// Whom a cook makes and where it writes them.
 #[derive(Clone, Copy, Debug)]
 pub struct Cast {
@@ -236,6 +269,13 @@ pub const STATION: Cast = Cast {
     villagers: &CREW,
     dir: "station/people",
     bc_dir: "station/people-bc",
+};
+
+/// The metropolis's people.
+pub const METROPOLIS: Cast = Cast {
+    villagers: &CITIZENS,
+    dir: "metropolis/people",
+    bc_dir: "metropolis/people-bc",
 };
 
 const fn villager(
@@ -285,7 +325,7 @@ impl Villager {
         takes.extend(STANDING);
         takes.extend(GESTURES);
         takes.extend(COMMON_WORK);
-        if !self.role.is_crew() {
+        if !self.role.is_crew() && !self.role.is_city() {
             takes.extend(WORK);
         }
         takes.extend(self.work);
@@ -309,6 +349,7 @@ impl Villager {
         VILLAGERS
             .iter()
             .chain(&CREW)
+            .chain(&CITIZENS)
             .find(|villager| villager.name == self.body)
             .unwrap_or_else(|| panic!("no villager is called {}", self.body))
     }
@@ -398,7 +439,8 @@ pub fn asset_path(name: &str) -> String {
 }
 
 /// Cooks every villager into `assets`, reading the pack and the takes from `source`, and
-/// writes the village they live in beside them, with the street's lamps at `lamps`.
+/// writes the village they live in beside them, with the street's lamps at `lamps`. Their
+/// maps are as large as `maps` says.
 ///
 /// With the `bc` feature every body and garment is written twice: as baked under
 /// [`PEOPLE_DIR`], and with BC7 maps under [`PEOPLE_BC_DIR`], a quarter the size on disk
@@ -416,9 +458,10 @@ pub fn cook(
     assets: &Path,
     source: &Path,
     threads: usize,
+    maps: PeopleMaps,
     lamps: &[[f64; 2]],
 ) -> Result<CookedPeople> {
-    let mut cooked = cook_files(&HAMLET, assets, source, threads)?;
+    let mut cooked = cook_files(&HAMLET, assets, source, threads, maps)?;
     if cooked.skipped.is_none() {
         write_village(assets, lamps)?;
         cook_close_ups(assets, source, threads, &mut cooked)?;
@@ -651,9 +694,10 @@ pub fn cook_station(
     assets: &Path,
     source: &Path,
     threads: usize,
+    maps: PeopleMaps,
     sections: &[crate::station::Section],
 ) -> Result<CookedPeople> {
-    let cooked = cook_files(&STATION, assets, source, threads)?;
+    let cooked = cook_files(&STATION, assets, source, threads, maps)?;
     if cooked.skipped.is_none() {
         let walks = walks_of(assets, &STATION)?;
         let mut village = crate::station::village::village(
@@ -677,6 +721,37 @@ pub fn cook_station(
         fs::write(assets.join(crate::station::village::VILLAGE_FILE), text)?;
     }
     write_scenes(assets)?;
+    Ok(cooked)
+}
+
+/// Cooks the metropolis's people into `assets`, as [`cook`] cooks the hamlet's, and writes
+/// the city's village beside them, its places read from `blocks`.
+///
+/// # Errors
+///
+/// As [`cook`], or a village that does not hold together.
+pub fn cook_metropolis(
+    assets: &Path,
+    source: &Path,
+    threads: usize,
+    maps: PeopleMaps,
+    blocks: &[ashlar_showcase::city::DistrictBlock],
+) -> Result<CookedPeople> {
+    let cooked = cook_files(&METROPOLIS, assets, source, threads, maps)?;
+    if cooked.skipped.is_none() {
+        let walks = walks_of(assets, &METROPOLIS)?;
+        let mut village = crate::metropolis::village::village(blocks, |name| {
+            walks
+                .iter()
+                .find(|(known, ..)| *known == name)
+                .map_or([1.2, 0.0], |(_, pace, ..)| *pace)
+        })?;
+        walk_residents(&mut village, &walks);
+        ashlar_people_life::Life::new(village.clone()).context("the metropolis's village")?;
+        let text = ron::ser::to_string_pretty(&village, ron::ser::PrettyConfig::default())
+            .context("the village did not write")?;
+        fs::write(assets.join(crate::metropolis::village::VILLAGE_FILE), text)?;
+    }
     Ok(cooked)
 }
 
@@ -727,6 +802,63 @@ fn garment_file(body: &str, garment: &CookedGarment, cut_in: &WardrobeSpec) -> S
     format!("{body}.{}.{}.{GARMENT_EXTENSION}", garment.slot, &hash[..8])
 }
 
+/// How large the people's maps are cooked.
+///
+/// A person's files are almost all maps, and block compression is all the squeezing they
+/// take: no host compresses them further on the wire. So the size of a download is set
+/// here. At [`PeopleMaps::Half`] every map has half the side and a quarter of the bytes,
+/// which is what the site's cook asks for, since a visitor waits for every byte.
+/// `integration-content --people-maps half` picks it.
+///
+/// The heads cooked for a scene's close-ups keep their own detail either way: they are
+/// asked for only when a scene plays, and a face that fills the frame is what they are for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PeopleMaps {
+    /// [`PeopleDetail::STREET`] as it is written: skin at 1024, garments at 256.
+    #[default]
+    Full,
+    /// Every map at half the side: skin at 512, garments at 128.
+    Half,
+}
+
+impl PeopleMaps {
+    /// `"full"` or `"half"`; `None` for any other name.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "full" => Some(Self::Full),
+            "half" => Some(Self::Half),
+            _ => None,
+        }
+    }
+
+    /// The name [`PeopleMaps::parse`] reads back.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Half => "half",
+        }
+    }
+
+    /// The detail everybody in a place is cooked at.
+    #[must_use]
+    pub const fn detail(self) -> PeopleDetail {
+        let street = PeopleDetail::STREET;
+        match self {
+            Self::Full => street,
+            Self::Half => PeopleDetail {
+                skin: street.skin / 2,
+                eye: street.eye / 2,
+                hair: street.hair / 2,
+                cards: street.cards / 2,
+                garments: street.garments / 2,
+                ..street
+            },
+        }
+    }
+}
+
 /// One file to write: its name, its bytes, and its bytes with BC7 maps when there are
 /// such.
 type File = (String, Vec<u8>, Option<Vec<u8>>);
@@ -762,7 +894,13 @@ enum Job<'a> {
     clippy::too_many_lines,
     reason = "one pass over the keys, the cook and the files"
 )]
-fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
+fn cook_files(
+    cast: &Cast,
+    assets: &Path,
+    source: &Path,
+    threads: usize,
+    maps: PeopleMaps,
+) -> Result<CookedPeople> {
     let pack_path = source.join("canonical.bodypack");
     let Ok(pack_bytes) = fs::read(&pack_path) else {
         return Ok(CookedPeople {
@@ -786,7 +924,7 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
             fs::remove_dir_all(&stale_bc)?;
         }
     }
-    let detail = PeopleDetail::STREET;
+    let detail = maps.detail();
     let takes = read_takes(cast, source)?;
     let pack_hash = blake3::hash(&pack_bytes);
     // The cook's revision and the levels past street detail are in every key, so a change
@@ -1384,10 +1522,36 @@ mod tests {
     }
 
     #[test]
+    fn half_maps_are_half_the_side_and_nothing_else_changes() {
+        let (full, half) = (PeopleMaps::Full.detail(), PeopleMaps::Half.detail());
+        assert_eq!(full, PeopleDetail::STREET);
+        assert_eq!(
+            [half.skin, half.eye, half.hair, half.cards, half.garments],
+            [512, 128, 128, 256, 128]
+        );
+        assert_eq!(
+            PeopleDetail {
+                skin: full.skin,
+                eye: full.eye,
+                hair: full.hair,
+                cards: full.cards,
+                garments: full.garments,
+                ..half
+            },
+            full
+        );
+        for maps in [PeopleMaps::Full, PeopleMaps::Half] {
+            assert_eq!(PeopleMaps::parse(maps.name()), Some(maps));
+        }
+        assert_eq!(PeopleMaps::parse("quarter"), None);
+    }
+
+    #[test]
     fn without_the_body_pack_no_people_are_cooked_and_the_step_says_why() {
         let nowhere = std::env::temp_dir().join("ashlar-no-such-people-source");
         let assets = std::env::temp_dir().join("ashlar-no-such-people-assets");
-        let cooked = cook(&assets, &nowhere, 1, &[]).expect("a missing pack is not an error");
+        let cooked = cook(&assets, &nowhere, 1, PeopleMaps::Full, &[])
+            .expect("a missing pack is not an error");
         assert_eq!(cooked.written, Vec::<PathBuf>::new());
         assert!(cooked.skipped.is_some_and(|why| why.contains("pack-anny")));
     }
@@ -1410,7 +1574,8 @@ mod tests {
                 dir: PEOPLE_DIR,
                 bc_dir: PEOPLE_BC_DIR,
             };
-            cook_files(&empty_cast, &root, Path::new(SOURCE), 1).expect("cook empty cast");
+            cook_files(&empty_cast, &root, Path::new(SOURCE), 1, PeopleMaps::Full)
+                .expect("cook empty cast");
             assert!(
                 !bc_dir.exists(),
                 "stale people-bc directory must be removed when `bc` feature is off"

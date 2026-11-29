@@ -66,6 +66,28 @@ The ship's clock is the day, and from 22:00 to 06:00 the strips fall and turn am
 `--tour DIR --place station` takes the station's 26 stills, `just station-tour` takes them in `soft`, and `just station-look station-cabin` retakes a few beside their accepted ones.
 The handheld tier runs the station and was not tuned for it.
 
+## The metropolis
+
+```sh
+cargo run --release -p integration-content -- --place metropolis
+cargo run --release -p integration-game -- --place metropolis
+```
+
+The third place is a district of a dark city: three by three blocks of towers, tenements, a night market and a landmark of 64 storeys, with a skyline round it.
+It is the showcase's city kit, laid a building a block so it streams: the blocks within 40 m are drawn whole and the rest from their far levels.
+You start on a pavement at 21:00 in the rain. `N` and `R` give you the day and a dry night.
+
+A city has no ground under it but its streets, so the walker and the people stand on the kit's own proxies: the carriageway, a kerb above it, a lobby's floor a step above that.
+Lamps, signs, stalls and shopfronts throw light, which the game hangs from the cooked files; the 72 nearest burn.
+
+- `E` slides a lobby's doors, and people open them as they come.
+- Sixteen people live here and keep their own hours: clerks, stallholders, couriers, the patrol, residents and the street works. Half of them keep the night.
+- A crowd of 40 more walks the pavements and stands in the market; `--crowd N` sets another number, and `--crowd 0` leaves the streets to the residents.
+- `integration-content diary --place metropolis --at 21` says where everybody is at an hour.
+
+`--tour DIR --place metropolis` takes its 18 stills.
+The place has no haze, no rain that falls and no traffic, and the handheld tier was not tuned for it.
+
 ## Controls
 
 | Key | Does |
@@ -86,8 +108,16 @@ The handheld tier runs the station and was not tuned for it.
 | `F` | Fly the camera free of the walker; `Space` and `C` go up and down |
 | `F3` | Show the debug line |
 | `F4` | Step the look: `plain`, `soft`, `heavy`, `paint` |
+| `F1` | Hide the panel, or show it |
 | `G` | Play the watch changing at the bridge; it also plays by itself as the clock passes 17:36 |
 | `Enter` | Skip the scene that plays |
+
+A window also has a small panel in the bottom right corner, for somebody who has not read this table.
+It has a row of buttons each for the place, the look, the time of day and the weather, and two lines on how to move.
+The mouse cannot press a button while it looks around; `Esc` frees it, and a click on the panel does not capture it again.
+A place's button starts the game again in that place, with the look that is on,
+and a place whose files are not cooked is greyed.
+No still has the panel, and `--no-panel` leaves it out of a window.
 
 Look at a door, a chest or a shelf and a label under the crosshair says what it is and which key uses it.
 A jump spends fatigue and a walker with too little left is too winded to jump; stand, walk or hold `Z` to get it back.
@@ -100,14 +130,18 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | Option | Does |
 | --- | --- |
 | `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax, and `AshlarParticleBudget::HANDHELD` with no haze |
-| `--place NAME` | Walk `settlement`, the default, or `station`; every other option applies to either |
+| `--place NAME` | Walk `settlement`, the default, `station` or `metropolis`; every other option applies to each |
 | `--look NAME` | Start in a look, `soft` by default |
+| `--tier desktop\|browser` | Draw what a browser build draws, `browser`, or every look as written, `desktop`, the default natively |
+| `--no-panel` | Open the window without the panel |
+| `--inside` | Start the station past its airlock, in the dock, as a browser's page does |
 | `--tour DIR` | Take the tour's 69 stills into `DIR` and exit; with `--place station`, the station's 26 |
 | `--looks a,b,c` | With `--tour`, take each still in each look, and put them side by side in `<still>.compare.png` |
 | `--shots a,b` | With `--tour`, take only the stills named |
 | `--play-tour DIR` | Take eight stills of the play layer, HUD drawn, into `DIR` and exit |
 | `--screenshot PATH` | Take one still and exit; `--shot NAME` picks one of the tour's |
 | `--at X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M`, `--hour H`, `--storm 0\|1`, `--doors open\|shut` | Take any still |
+| `--shot NAME`, or any of the row above, without `--screenshot` | Open the window standing there, the day held at its hour |
 | `--air on\|off` | The haze and every emitter, on by default; `off` for an A/B |
 | `--flicker DIR` | Count the shadow flicker of each shot named by `--shots`, one frame of the day apart, and fail past `--flicker-ceiling N` (by default each shot's own, 1,200 on `sun-patch` and 850 on `beam`) or when a pair steps the whole frame; it starts in `plain` unless `--look` is given |
 | `--time DIR` | Time 300 frames of each shot into `DIR/time.jsonl` |
@@ -142,14 +176,67 @@ just slice-web
 just serve slice
 ```
 
-The first cooks the settlement with its block-compressed copy and runs `trunk build --release` into `target/slice/dist`.
+The first builds the body pack if it is not there, cooks the settlement and the station with their block-compressed copies,
+and runs `trunk build --release` into `target/slice/dist`.
 The second serves it on port 8081.
 You need `trunk` and the `wasm32-unknown-unknown` target.
-Open `http://localhost:8081/` in a browser with WebGPU, walk to the bridge, and read the console.
+Open `http://localhost:8081/` in a desktop browser with WebGPU.
+This build is the project site's `demo/`; `examples/web/site/game.sh` makes it for both.
 
-The browser draws the frame the desktop draws: `Hdr`, SSAO, the sky's environment light, three shadow cascades, the 28 room lights with their shadows, the haze, the particles, bloom and the film pass.
+A browser has no command line, so the page's query string carries the options (`src/page.rs`):
+
+| Key | Does |
+| --- | --- |
+| `place` | `settlement`, `station` or `metropolis`; the panel's place buttons open the page with it |
+| `look` | The look to start in |
+| `tier` | `browser`, the default in a browser, or `desktop` |
+| `panel` | `0` leaves the panel out |
+| `inside` | `0` starts the station in its docking collar, as the game does natively; a page starts past the airlock |
+| `shot` | Stand where a tour's still is taken, at its hour, with the day held |
+| `at`, `yaw`, `pitch`, `hour`, `storm` | Or stand at `X,Z`, facing degrees, at an hour, in a storm (`1`) |
+
+`?place=station&look=paint` is the station, painted.
+`ASHLAR_PLACES=settlement,station,metropolis just slice-web` cooks other places,
+and the game is compiled with the list, because a browser cannot look for a place's files before it asks for them.
+
+The browser draws the frame the desktop draws: `Hdr`, SSAO, the sky's environment light, three shadow cascades, the 28 room lights with their shadows, the haze, the particles, bloom, the film pass and the paint.
 Bevy's `webgpu` feature is the only browser backend the manifest names; its `default` features are written out without the GL backend that `default_platform` brings.
-`just slice-web` on 2026-11-19 wrote a module of 42,920,330 bytes raw and 13,125,565 gzipped, with wasm-opt at `-Oz`.
+
+A page does two things otherwise than the desktop, and `src/tier.rs` is where they are written down.
+The first is the wait. While the place is coming in, the game asks only for the people within 30 m,
+so their files do not share the connection with the place itself, and for the rest once the loading screen has gone.
+They walk in as they arrive.
+
+The second is the `paint` look.
+The `paint` look's filter reads 361 texels a pixel at its radius of 8, and tries each against eight sectors.
+On an RTX 4090 that pass took 1.1 ms at 1280 by 800 and 4.1 ms at 2560 by 1600, and a visitor's GPU may be ten times slower.
+In a browser the filter reads the same kernel along its sectors' own strips, `AshlarPaintTaps::Spokes`,
+which took 0.8 ms at 2560 by 1600 and paints the same strokes, since the radius is the same.
+`--tier browser` draws it natively, to set a still beside the desktop's.
+
+In Chrome the kernel costs far more than it does natively.
+With `?tier=desktop` the station's mess drew a frame in 84 ms at 1280 by 800 on that GPU, against 8.5 ms with the spokes,
+so the browser tier is what makes the look usable there at all.
+
+Measured 2026-11-29 in headless Chrome 158 on an RTX 4090 at 1280 by 800, served from the same machine.
+The frame times are from `just slice-web`; the downloads are the site's build,
+which cooks the people's maps at half the side (`integration-content --people-maps half`) and ships the block-compressed copies alone.
+
+| | Hamlet | Station |
+| --- | --- | --- |
+| Module | 63.2 MB raw, 14.3 MB gzipped | the same module |
+| Fetched before the first walk, at 50 Mbit/s | 90 MB: the module, 44 MB of maps, 31 MB of buildings and terrain | 69 MB: the module, 25 MB of maps, 9 MB of the station, 21 MB of crew |
+| Fetched after it | 51 MB of people | 8 MB of crew |
+| The wait at 50 Mbit/s | 24 s | 21 s |
+| First frame and the loading screen gone, from a local server | 3.4 s and 7.1 s | 3.6 s and 7.1 s |
+| A frame in `plain`, `soft`, `heavy`, `paint` | 7.4, 7.3, 7.5 and 7.9 ms | 6.4, 7.6, 7.7 and 8.5 ms |
+
+The frame is the main thread's on that machine and not the GPU's: the time between frames is the time spent in the frame's callback.
+At 3840 by 2160 the hamlet took 9.7 ms in `soft` and 9.1 ms in `paint`.
+
+With the people's maps at their full size the hamlet's people are 80 MB and the station's 44 MB.
+At half the side a person at arm's length in `soft` looks the same; a body's file goes from 4.2 MB to 2.3 MB, since about half of it is its mesh and its clips.
+The hamlet's wait is the place itself now, and the maps cannot be baked smaller without coarsening the material graphs, whose lattices are 512 cells.
 
 Before the page fetches the module, `crates/ashlar-bevy/web/webgpu-check.mjs` asks the browser for a WebGPU adapter and holds its limits to the browser floor, 24 sampled and 8 storage textures per shader stage, and its features to `rg11b10ufloat-renderable` and `float32-filterable`.
 When the browser has no WebGPU, no adapter or a smaller one, the page says which in place of the game, and the module never starts.
@@ -157,6 +244,7 @@ WebGPU runs only in a secure context, so serve the page over HTTPS or open it fr
 Chrome on Linux under X11 with an NVIDIA GPU offers no WebGPU adapter until `chrome://flags/#enable-unsafe-webgpu` is on; under Wayland it does.
 
 Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integration-game` checks that the module builds, and `just browser-check` loads it in headless Chrome on this machine's GPU.
+`node tools/web-probe/probe.mjs --app slice --query "place=station&look=paint" --capture` times its frames there and reads the canvas back from the GPU as a PNG, which a headless screenshot does not show.
 [The integration guide](../../docs/guide/integration.md#in-the-browser) has all the checks.
 
 ## Where things are
@@ -174,12 +262,16 @@ Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integ
 | `src/fixtures.rs` | Where each light goes, read from a building's cooked furniture ids and its rooms |
 | `src/air.rs` | The haze by look, hour and weather, and the fires, smoke and dust, read from the same ids and rooms |
 | `src/hud.rs` | The loading test, the loading screen and the debug line |
+| `src/panel.rs` | The panel: the place, the look, the time of day and the weather as buttons |
+| `src/tier.rs` | `Tier`: what a browser draws cheaper than the desktop |
+| `src/page.rs` | The options in a browser page's query string, and a window that opens standing at a shot |
 | `src/scenes.rs` | The staged scenes: who plays which role, when one plays, the ground under it, and its lines on screen |
 | `src/play/` | The game on top: `target`, `things`, `devices`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
 | `src/landmarks.rs` | The settlement's numbers, and `landmarks::station`'s, as `f32` twins of `integration_content::settlement` and `integration_content::station`; tests in `tools/web-probe` hold them equal |
-| `src/place.rs` | `Place`: which manifest and maps, where the player starts and which tour; a browser build picks it from `ASHLAR_PLACE` |
+| `src/place.rs` | `Place`: which manifest and maps, where the player starts and which tour; a browser page picks it with `?place=` |
 | `src/space.rs` | The station's sky, its fixed sun and environment light, and the night shift |
+| `src/city.rs` | The metropolis's lights, read from the cooked files, the share of the night sky a street keeps, and its crowd |
 | `play/station.rs` | The airlock, the breaker, the card lock, the lockers and the consoles |
 
 `just slice-check` runs the walker over the cooked settlement and `tools/web-probe/tests/slice_jump.rs`, which checks that no roof is within a jump of anything a walker can stand on, and [Testing and CI](../../docs/guide/testing.md#the-template-settlement) says what else holds it.

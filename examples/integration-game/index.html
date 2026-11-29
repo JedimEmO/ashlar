@@ -3,16 +3,20 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ashlar — the settlement</title>
+    <title>ashlar — the template game</title>
+    <meta name="description" content="A hamlet and a space station to walk through, with their people, weather and four looks: the ashlar template game in a browser, on WebGPU." />
     <!-- The floor the page checks before it fetches the module: the slice
          has one frame, so `full` only. -->
     <meta name="ashlar-webgpu" content="full" />
-    <!-- The game, built in release and then wasm-opt at -Oz; the content
-         step's files are copied beside it as `assets/`, which is where the
-         game reads them. The initializer runs before the loader fetches the
-         module, and throws with a message on the page when this browser's
-         WebGPU cannot draw it. -->
-    <link data-trunk rel="rust" data-bin="integration-game" data-cargo-profile="release" data-wasm-opt="z"
+    <!-- The game, built in release and then wasm-opt at -O1, which strips
+         the module and takes two minutes on four cores. -Os took seven and
+         -Oz longer, for a module that is no smaller gzipped and frames that
+         are no shorter: the frame is the main thread's, and rustc has
+         optimised it already. The content step's files are copied beside it
+         as `assets/`, which is where the game reads them. The initializer
+         runs before the loader fetches the module, and throws with a message
+         on the page when this browser's WebGPU cannot draw it. -->
+    <link data-trunk rel="rust" data-bin="integration-game" data-cargo-profile="release" data-wasm-opt="1"
           data-initializer="../../crates/ashlar-bevy/web/webgpu-check.mjs" />
     <link data-trunk rel="copy-dir" href="assets" />
     <style>
@@ -20,6 +24,20 @@
       html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
       canvas#slice { display: block; width: 100%; height: 100%; outline: none; }
+      /* Shown until the module starts; the game's own loading screen takes
+         over from there and counts the files. */
+      #loading { position: fixed; inset: 0; display: grid; place-items: center; text-align: center;
+        pointer-events: none; transition: opacity 0.6s ease; }
+      #loading h1 { font-weight: 600; letter-spacing: 0.04em; color: var(--accent); margin: 0 0 0.3em; font-size: 2.2rem; }
+      #loading p { margin: 0.2em 0; color: #8b8f98; }
+      #loading.gone { opacity: 0; }
+      /* The rest of the site, out of the picture's way. The game's own panel
+         is in the other bottom corner. */
+      #links { position: fixed; top: 8px; left: 12px; z-index: 5; font-size: 13px; opacity: 0.55; }
+      #links:hover { opacity: 1; }
+      #links a { color: var(--ink); text-decoration: none; margin-right: 0.9em; text-shadow: 0 1px 2px #000; }
+      #links a:hover { color: var(--accent); }
+      noscript { position: fixed; inset: 0; display: grid; place-items: center; }
       #ashlar-webgpu-message { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center;
         padding: 0 16px; background: var(--bg); color: var(--ink); text-align: center; }
       #ashlar-webgpu-message > * { max-width: 34em; }
@@ -29,9 +47,30 @@
   </head>
   <body>
     <canvas id="slice" tabindex="0"></canvas>
+    <div id="loading">
+      <div>
+        <h1>ashlar</h1>
+        <p>Loading the template game: a Bevy game compiled to WebAssembly.</p>
+        <p>It needs WebGPU and a desktop. The hamlet is a 90 MB download before you can walk, and the station 70 MB.</p>
+      </div>
+    </div>
+    <!-- Relative to the site's demo/: the gallery is the older viewer of
+         single scenes and materials. From `just serve slice` only the last
+         link leads anywhere. -->
+    <nav id="links">
+      <a href="gallery/">Gallery</a>
+      <a href="../book/">Manual</a>
+      <a href="../api/ashlar/index.html">API</a>
+      <a href="https://github.com/JedimEmO/ashlar">GitHub</a>
+    </nav>
+    <noscript>The game is a WebAssembly app and needs JavaScript.</noscript>
     <script>
-      // Keys go to the canvas once the module has started.
-      addEventListener("TrunkApplicationStarted", () => document.getElementById("slice").focus());
+      // Keys go to the canvas once the module has started, and the page's
+      // own loading line gives way to the game's.
+      addEventListener("TrunkApplicationStarted", () => {
+        document.getElementById("loading").classList.add("gone");
+        document.getElementById("slice").focus();
+      });
     </script>
   </body>
 </html>

@@ -22,6 +22,7 @@
 //! | `F` | Fly the camera free of the walker, `Space` and `C` up and down |
 //! | `F3` | The debug line |
 //! | `F4` | Step the look: plain, soft, heavy, paint |
+//! | `F1` | Hide the panel, or show it |
 //! | `G` | Play the watch changing at the bridge |
 //! | `Enter` | Skip the scene that plays |
 //!
@@ -29,7 +30,11 @@
 //! pool and no haze. `--look NAME` starts in that look, `soft` by default.
 //! `--place station` walks the station the content step writes with
 //! `--place station`, and `--tour` then takes the station's stills; a
-//! browser build takes its place from `ASHLAR_PLACE` when it is compiled.
+//! browser page takes its place, its look and the rest from its query
+//! string (`integration_game::page`). `--tier browser` draws what a browser
+//! build draws, `--no-panel` opens the window without the panel, and
+//! `--inside` starts the station past its airlock. A shot
+//! named or placed without `--screenshot` opens the window standing there.
 //! `--tour <dir>` takes its 50 stills
 //! headless and exits, and `--shots a,b` takes only those of them; `--shot
 //! <name> --screenshot <path>` takes one, and `--screenshot <path>` with `--at
@@ -160,7 +165,7 @@ fn options() -> Options {
                 }
             }
             "--crowd" => {
-                options.crowd = arguments.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                options.crowd = Some(arguments.next().and_then(|n| n.parse().ok()).unwrap_or(0));
             }
             "--model" => {
                 options.model = arguments
@@ -210,6 +215,15 @@ fn options() -> Options {
                 }
             }
             "--look" => options.look = arguments.next(),
+            "--tier" => {
+                let name = arguments.next().unwrap_or_default();
+                options.tier = integration_game::tier::Tier::parse(&name);
+                if options.tier.is_none() {
+                    warn!("no tier called {name:?}; drawing the desktop's");
+                }
+            }
+            "--no-panel" => options.panel = false,
+            "--inside" => options.inside = true,
             "--looks" | "--shots" => {
                 let names: Vec<String> = arguments
                     .next()
@@ -383,14 +397,15 @@ fn size(value: Option<String>) -> Option<[u32; 2]> {
     }
 }
 
-/// A browser has no command line: the place is the one the build was
-/// compiled for (`ASHLAR_PLACE`).
+/// A browser has no command line: the page's query string carries the
+/// options (`integration_game::page`), over the place the build was compiled
+/// for (`ASHLAR_PLACE`).
 #[cfg(target_arch = "wasm32")]
 fn options() -> Options {
-    Options {
-        place: integration_game::place::Place::from_build(),
-        ..Options::default()
-    }
+    let search = web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .unwrap_or_default();
+    integration_game::page::options(&search)
 }
 
 /// The renderer: a headless capture compiles each pipeline before the frame
@@ -689,6 +704,19 @@ fn shots_where(list: &str) -> AppExit {
     AppExit::Success
 }
 
+/// What a run with a window has and a still does not: the panel, and a
+/// start at the shot the options name, which a still would take instead.
+fn dress_window(app: &mut App, options: &Options) {
+    if let Some(shot) = options.shot.clone() {
+        app.insert_resource(integration_game::page::Stand(shot));
+    } else if let Some((at, yaw)) = options.place.inside().filter(|_| options.inside) {
+        app.insert_resource(integration_game::page::Arrive { at, yaw });
+    }
+    if options.panel {
+        app.add_plugins(integration_game::panel::plugin);
+    }
+}
+
 fn main() -> AppExit {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -718,7 +746,11 @@ fn main() -> AppExit {
     if let Some(cascades) = options.cascades {
         app.insert_resource(cascades);
     }
-    app.insert_resource(options.lens);
+    app.insert_resource(options.lens).insert_resource(
+        options
+            .tier
+            .unwrap_or(integration_game::tier::Tier::of_build()),
+    );
     add_host_plugins(&mut app, headless, options.size, options.place);
     // A phone draws loose things to 0.6 of their reach: a cup goes at 12 m.
     let thing_reach = if options.handheld { 0.6 } else { 1.0 };
@@ -737,8 +769,10 @@ fn main() -> AppExit {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin)
             .init_resource::<integration_game::people::PeopleDrawn>();
     }
-    if options.crowd > 0 {
-        app.insert_resource(integration_game::people::Crowd(options.crowd));
+    // Given, it is the crowd, zero too: the metropolis has one of its own
+    // when nothing is said.
+    if let Some(crowd) = options.crowd {
+        app.insert_resource(integration_game::people::Crowd(crowd));
     }
     if let Some(model) = options.model.clone() {
         app.insert_resource(model);
@@ -767,6 +801,9 @@ fn main() -> AppExit {
     }
     let captures = options.captures();
     app.insert_resource(capture::Compares::new(options.compares()));
+    if !headless {
+        dress_window(&mut app, &options);
+    }
     // play: begin. The game on top, and its stills under `--play-tour`. The
     // slice's own stills run without it, so they draw what they always drew.
     // The crate documentation says what goes with this block when it goes.

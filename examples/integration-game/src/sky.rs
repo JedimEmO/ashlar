@@ -322,9 +322,17 @@ pub fn write_atmosphere(
     weather: Res<Weather>,
     looks: Option<Res<Looks>>,
     mut atmosphere: ResMut<AshlarAtmosphere>,
+    canyon: Option<Res<crate::city::SkyShare>>,
 ) {
     let haze = looks.map_or([1.0; 3], |looks| looks.look().haze);
-    atmosphere.set_if_neq(atmosphere_at(day.hour, weather.level, haze));
+    let mut wanted = atmosphere_at(day.hour, weather.level, haze);
+    // A city's night mist is lit by the same sky its streets are, and keeps
+    // a share of it: the settlement's storm mist between towers is a grey
+    // veil over every lamp.
+    if let Some(share) = canyon {
+        wanted.mist_density *= share.mist_at(wanted.sun_elevation);
+    }
+    atmosphere.set_if_neq(wanted);
 }
 
 #[cfg(test)]

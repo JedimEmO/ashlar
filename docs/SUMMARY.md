@@ -60,6 +60,7 @@
   - [0033 An outside](adr/0033-an-outside.md)
   - [0034 People on the rest of ashlar](adr/0034-unified-metahuman-foundation.md)
   - [0035 A game's own material](adr/0035-a-games-own-material.md)
+  - [0036 A metropolis](adr/0036-a-metropolis.md)
 
 ---
 

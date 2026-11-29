@@ -110,8 +110,8 @@ pub fn place(index: usize) -> Extra {
     place_in(index, Place::Settlement)
 }
 
-/// Where the crowd's `index`th person is put for `place` (settlement roads/green or
-/// station corridor/bays).
+/// Where the crowd's `index`th person is put for `place` (settlement roads/green,
+/// station corridor/bays, or the metropolis's pavements, market and forecourt).
 #[must_use]
 pub fn place_in(index: usize, place: Place) -> Extra {
     const BAYS: [([f32; 2], [f32; 2]); 8] = [
@@ -163,6 +163,9 @@ pub fn place_in(index: usize, place: Place) -> Extra {
             clip: STANDING[slot % STANDING.len()],
             facing: Some(Vec2::from(dir)),
         };
+    }
+    if place == Place::Metropolis {
+        return crate::city::crowd_place(index);
     }
     if index.is_multiple_of(2) {
         // Along the road east of the spawn, in lanes either side of its crown.

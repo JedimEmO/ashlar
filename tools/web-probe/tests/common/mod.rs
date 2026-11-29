@@ -118,6 +118,26 @@ pub fn station() -> &'static Settlement {
     })
 }
 
+/// The cooked metropolis: its manifest and every file it names, read once.
+///
+/// Cooked afresh under `target/web-probe/metropolis-walk/assets` on every
+/// run, with no maps and through the cache `slice-stats` shares, as the
+/// station is.
+pub fn metropolis() -> &'static Settlement {
+    static COOKED: OnceLock<Settlement> = OnceLock::new();
+    COOKED.get_or_init(|| {
+        let root = target().join("web-probe/metropolis-walk/assets");
+        let content = Content::new(&root)
+            .threads(NonZeroUsize::new(3))
+            .cache(Some(target().join("budgets/slice-cache")));
+        integration_content::metropolis::cook(&content, &[], NonZeroUsize::new(3).unwrap())
+            .unwrap();
+        let manifest =
+            Path::new(integration_content::metropolis::WORLD_DIR).join(ashlar_content::WORLD_FILE);
+        read_world(&root, &manifest)
+    })
+}
+
 pub fn affine(pose: &Pose, scale: f64) -> Affine3A {
     Affine3A::from_scale_rotation_translation(
         Vec3::splat(scale as f32),

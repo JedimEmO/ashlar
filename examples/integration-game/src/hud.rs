@@ -360,6 +360,12 @@ fn loading_screen(
     let place = place.map_or(Place::Settlement, |place| *place);
     for (screen, children) in &screens {
         if loading.ready {
+            // One line a probe can time a visit's wait by.
+            info!(
+                "loading: the {} is in, {} files",
+                place.name(),
+                loading.files
+            );
             commands.entity(screen).despawn();
             for mut player in &mut players {
                 player.controlled = true;

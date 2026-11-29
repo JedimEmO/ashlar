@@ -95,6 +95,11 @@ impl Files {
                 bc_dir: "station/people-bc",
                 village: "station/people/station.village.ron",
             },
+            Place::Metropolis => Self {
+                dir: "metropolis/people",
+                bc_dir: "metropolis/people-bc",
+                village: "metropolis/people/metropolis.village.ron",
+            },
         }
     }
 
@@ -247,10 +252,11 @@ pub(crate) fn deck_at(world: &crate::walk::CollisionWorld, at: Vec2) -> Option<f
     if !world.anything_below(at.x, deck + DECK_ABOVE, at.y, DECK_ABOVE + DECK_BELOW) {
         return None;
     }
+    let rise = world.deck_rise();
     Some(
         world
-            .floor_near(at.x, at.y, deck)
-            .filter(|top| (deck - DECK_ABOVE..=deck + DECK_ABOVE).contains(top))
+            .floor_near(at.x, at.y, deck + rise)
+            .filter(|top| (deck - DECK_ABOVE..=deck + rise + DECK_ABOVE).contains(top))
             .unwrap_or(deck),
     )
 }
@@ -267,7 +273,7 @@ fn passed_through(id: &str) -> bool {
 fn interior_share(place: Place) -> PeopleInteriorLightShare {
     match place {
         Place::Station => PeopleInteriorLightShare(1.0),
-        Place::Settlement => PeopleInteriorLightShare(0.0),
+        Place::Settlement | Place::Metropolis => PeopleInteriorLightShare(0.0),
     }
 }
 
@@ -309,6 +315,7 @@ pub fn plugin(app: &mut App) {
         (
             call_people,
             fall_back_to_plain,
+            ask_for_those_at_hand_first.after(hold_loading),
             hold_loading
                 .after(hud::check_loading)
                 .before(crate::colliders::drive_walker),
@@ -480,6 +487,40 @@ fn fall_back_to_plain(
         {
             person.insert(StormClothes::at(storm));
         }
+    }
+}
+
+/// While a browser's place is still coming in, people are asked for only within
+/// [`Tier::people_waited_for`](crate::tier::Tier::people_waited_for) of the camera, so
+/// the files of those far off do not share the connection with the place itself. Once
+/// the loading screen has gone the distance is the run's own again, and the rest are
+/// asked for and walk in as they arrive. The desktop's tier asks for everybody from the
+/// start.
+fn ask_for_those_at_hand_first(
+    loading: Res<Loading>,
+    tier: Option<Res<crate::tier::Tier>>,
+    mut settings: ResMut<PresenceSettings>,
+    mut own: Local<Option<PresenceSettings>>,
+    mut done: Local<bool>,
+) {
+    let Some(within) = tier.and_then(|tier| tier.people_waited_for()) else {
+        return;
+    };
+    if *done {
+        return;
+    }
+    if loading.ready {
+        if let Some(own) = own.take() {
+            *settings = own;
+        }
+        *done = true;
+    } else if own.is_none() && settings.within > within {
+        *own = Some(settings.clone());
+        *settings = PresenceSettings {
+            within,
+            beyond: within + 10.0,
+            ..settings.clone()
+        };
     }
 }
 

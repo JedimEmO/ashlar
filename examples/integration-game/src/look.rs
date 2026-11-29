@@ -52,6 +52,7 @@ use crate::{
     lights::{LampLook, Lamps, SoftLamps, StationDark, night_at},
     place::Place,
     sky::{self, DayCycle, Weather},
+    tier::Tier,
 };
 
 /// A blackbody's colour at 4000 K, linear RGB with its brightest channel 1.
@@ -541,6 +542,8 @@ pub struct Dressed {
     pub parts: LensParts,
     /// Whether the app draws the handheld tier.
     pub handheld: bool,
+    /// What the frame may cost.
+    pub tier: Tier,
 }
 
 /// Registers the looks, `F4`, and the systems that write the look to the
@@ -592,16 +595,18 @@ fn dress_camera(
     parts: Option<Res<LensParts>>,
     quality: Option<Res<SurfaceQuality>>,
     cameras: Query<(Entity, Option<&Dressed>), With<SliceCamera>>,
-    place: Option<Res<Place>>,
+    (place, tier): (Option<Res<Place>>, Option<Res<Tier>>),
 ) {
     let (hour, _) = hour_and_storm(day.as_deref(), None);
-    let n = night_at(place.map_or(Place::Settlement, |place| *place), hour);
+    let place = place.map_or(Place::Settlement, |place| *place);
+    let n = night_at(place, hour);
     let parts = parts.map_or(LensParts::ALL, |parts| *parts);
     let wanted = Dressed {
         look: looks.current,
         night: n >= 0.5,
         parts,
         handheld: is_handheld(quality.as_deref()),
+        tier: tier.map_or_else(Tier::default, |tier| *tier),
     };
     let look = looks.look();
     let (lens, film) = lens_for(look, parts, wanted.handheld);
@@ -617,7 +622,7 @@ fn dress_camera(
             wanted,
             lens.lens,
         ));
-        let paint = look.paint;
+        let paint = wanted.tier.paint(look.paint);
         match paint.oil {
             Some(oil) => camera.insert(oil),
             None => camera.remove::<AshlarOilPaint>(),
@@ -638,6 +643,9 @@ fn dress_camera(
         match look.bloom_at(n) {
             Some(bloom) => camera.insert(Bloom {
                 scale: Vec2::new(lens.bloom_stretch, 1.0),
+                // A place's night may ask for more: a city's lamps and signs
+                // are its light, and they halo.
+                intensity: bloom.intensity * if n >= 0.5 { place.night_bloom() } else { 1.0 },
                 ..bloom.clone()
             }),
             None => camera.remove::<Bloom>(),
@@ -659,7 +667,11 @@ fn dress_camera(
 fn light_sky(
     mut commands: Commands,
     looks: Res<Looks>,
-    (parts, quality): (Option<Res<LensParts>>, Option<Res<SurfaceQuality>>),
+    (parts, quality, canyon): (
+        Option<Res<LensParts>>,
+        Option<Res<SurfaceQuality>>,
+        Option<Res<crate::city::SkyShare>>,
+    ),
     weather: Option<Res<Weather>>,
     atmosphere: Option<Res<AshlarAtmosphere>>,
     wetness: Option<Res<AshlarWetness>>,
@@ -678,7 +690,9 @@ fn light_sky(
     let look = looks.look();
     let wet = wetness.map(|w| *w);
     let (_, level) = hour_and_storm(None, weather.as_deref());
-    let key = atmosphere.key_illuminance(wet) * storm_key(level);
+    // Between a city's towers the night keeps a share of the sky's light.
+    let canyon = canyon.map_or(1.0, |share| share.at(atmosphere.sun_elevation));
+    let key = atmosphere.key_illuminance(wet) * storm_key(level) * canyon;
     let shadows = level < STORM_SHADOWLESS;
     let parts = parts.map_or(LensParts::ALL, |parts| *parts);
     let (lens, _) = lens_for(look, parts, is_handheld(quality.as_deref()));
@@ -711,7 +725,7 @@ fn light_sky(
             light.shadow_maps_enabled = shadows;
         }
     }
-    let ibl = atmosphere.environment_illuminance(wet) * look.ibl_gain;
+    let ibl = atmosphere.environment_illuminance(wet) * look.ibl_gain * canyon;
     for mut camera in &mut cameras {
         if camera
             .fixed_ibl_intensity
@@ -721,7 +735,7 @@ fn light_sky(
         }
     }
     if let Some(mut light) = ambient {
-        let brightness = look.ambient_at(atmosphere.sun_elevation);
+        let brightness = look.ambient_at(atmosphere.sun_elevation) * canyon;
         let [r, g, b] = look.ambient.1;
         let colour = Color::linear_rgb(r, g, b);
         if (light.brightness - brightness).abs() > 0.05 || light.color != colour {

@@ -1256,7 +1256,7 @@ pub fn night(hour: f32) -> f32 {
 #[must_use]
 pub fn night_at(place: Place, hour: f32) -> f32 {
     match place {
-        Place::Settlement => night(hour),
+        Place::Settlement | Place::Metropolis => night(hour),
         Place::Station => crate::space::night_shift(hour),
     }
 }
@@ -1935,7 +1935,7 @@ pub fn adapt_exposure(
 
     let n = night_at(place, day.map_or(12.0, |day| day.hour));
     let [day_ev, night_ev] = match place {
-        Place::Settlement => lamps.0.open_ev,
+        Place::Settlement | Place::Metropolis => lamps.0.open_ev,
         // The night shift's strips are an eighth of the day's, where a
         // house's lamps burn brighter by night, so the eye opens a little
         // further; not so far that the night reads as the day.
@@ -1947,6 +1947,9 @@ pub fn adapt_exposure(
     }
     let outdoor = match place {
         Place::Settlement => OUTDOOR_EV,
+        // A city at night is exposed for its lamps and signs, not for its
+        // sky: a stop and a half down, so the canyon between them is dark.
+        Place::Metropolis => OUTDOOR_EV + crate::city::NIGHT_STOPS * n,
         Place::Station => STATION_OUTDOOR_EV,
     };
     let target = if now { OUTDOOR_EV - open } else { outdoor };

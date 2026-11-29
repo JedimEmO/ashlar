@@ -303,6 +303,8 @@ pub struct CollisionWorld {
     limits: Option<[Vec2; 2]>,
     /// The height of the deck a place stands on when it has no ground: the station's.
     deck: Option<f32>,
+    /// How far over the deck the place's floor may stand: a kerb.
+    deck_rise: f32,
 }
 
 /// What a ray met first.
@@ -672,6 +674,19 @@ impl CollisionWorld {
     /// ground is a height field.
     pub fn set_deck(&mut self, deck: Option<f32>) {
         self.deck = deck;
+    }
+
+    /// How far over its deck a place's floor may stand, metres: zero for a deck
+    /// that is one level, a kerb's height for a city whose pavements stand over
+    /// its carriageways.
+    pub fn set_deck_rise(&mut self, rise: f32) {
+        self.deck_rise = rise.max(0.0);
+    }
+
+    /// See [`set_deck_rise`](Self::set_deck_rise).
+    #[must_use]
+    pub fn deck_rise(&self) -> f32 {
+        self.deck_rise
     }
 
     /// See [`set_deck`](Self::set_deck).
@@ -1216,8 +1231,13 @@ impl Walker {
             lift_onto_terrain(world, &mut probe, &mut velocity, walkable, &mut contacts);
             if contacts.iter().any(|normal| normal.y >= walkable) {
                 self.events.stepped += probe.y - self.feet.y;
-                self.feet = probe;
-                self.velocity = velocity;
+                // The snap takes the feet down and nothing else. Lowered, the
+                // foot's round is under the top edge of the next slab down a
+                // ramp, which then reads as a wall; taking the probe whole
+                // pushed the walker back from it and took its speed, and it
+                // stood still a step short of a lowered kerb.
+                self.feet.y = probe.y;
+                self.velocity.y = velocity.y;
                 grounded = true;
             }
         }

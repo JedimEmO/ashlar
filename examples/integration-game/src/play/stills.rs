@@ -345,6 +345,7 @@ pub fn stills_in(place: Place) -> Vec<(Shot, Stage)> {
     match place {
         Place::Settlement => stills(),
         Place::Station => station_stills(),
+        Place::Metropolis => Vec::new(),
     }
 }
 

@@ -401,6 +401,7 @@ pub fn drive_walker(
     mut cameras: Query<&mut Transform, With<SliceCamera>>,
     mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
     mut was_frozen: Local<bool>,
+    panels: Query<&bevy::picking::hover::Hovered, With<crate::panel::PanelRoot>>,
 ) {
     let held = |key: KeyCode| keys.as_ref().is_some_and(|keys| keys.pressed(key));
     let pressed = |key: KeyCode| keys.as_ref().is_some_and(|keys| keys.just_pressed(key));
@@ -419,9 +420,12 @@ pub fn drive_walker(
         } else if thaws {
             grab(&mut cursor, true);
         } else if !gate.frozen {
+            // A click on the panel presses a button; anywhere else it
+            // captures the mouse.
             if buttons
                 .as_ref()
                 .is_some_and(|b| b.just_pressed(MouseButton::Left))
+                && !crate::panel::over_panel(&panels)
             {
                 grab(&mut cursor, true);
             }

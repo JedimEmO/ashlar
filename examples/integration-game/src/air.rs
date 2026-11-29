@@ -1274,7 +1274,13 @@ pub fn drive_haze(
             .map(|(_, _, filled)| AshlarHazeBox(filled));
         // Outside the station's hull is vacuum: no haze.
         let outside = indoors.as_deref().is_some_and(|indoors| !indoors.0);
-        let wanted = if place.as_deref() == Some(&Place::Station) && outside {
+        // A city block's box is its towers and the streets between them, so
+        // the nearest "house" would fill the whole canyon with a room's haze,
+        // and a street lamp's two million lumens in it paint the frame one
+        // colour. The metropolis has no haze.
+        let city = place.as_deref() == Some(&Place::Metropolis);
+        let house = house.filter(|_| !city);
+        let wanted = if city || (place.as_deref() == Some(&Place::Station) && outside) {
             AshlarHaze::OFF
         } else if place.as_deref() == Some(&Place::Station) {
             station_haze(&look)

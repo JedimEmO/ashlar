@@ -101,6 +101,18 @@ pub enum Role {
     Cook,
     /// Station dock hand.
     DockHand,
+    /// City office worker: a long coat over a dark suit.
+    Clerk,
+    /// City stallholder: a short-sleeved top and a money belt.
+    Vendor,
+    /// City courier: a bright short jacket.
+    Courier,
+    /// City patrol: a dark suit under a harness.
+    Patrol,
+    /// City resident: a zipped top and trousers.
+    Tenant,
+    /// City street works: a coverall with a bright yoke.
+    Works,
 }
 
 impl Role {
@@ -125,6 +137,16 @@ impl Role {
         Self::DockHand,
     ];
 
+    /// All six metropolis roles.
+    pub const CITY: [Self; 6] = [
+        Self::Clerk,
+        Self::Vendor,
+        Self::Courier,
+        Self::Patrol,
+        Self::Tenant,
+        Self::Works,
+    ];
+
     /// Stable string key in the data-driven [`RoleTable`].
     #[must_use]
     pub const fn key(self) -> &'static str {
@@ -142,6 +164,12 @@ impl Role {
             Self::Medic => "medic",
             Self::Cook => "cook",
             Self::DockHand => "dock_hand",
+            Self::Clerk => "clerk",
+            Self::Vendor => "vendor",
+            Self::Courier => "courier",
+            Self::Patrol => "patrol",
+            Self::Tenant => "tenant",
+            Self::Works => "works",
         }
     }
 
@@ -149,6 +177,12 @@ impl Role {
     #[must_use]
     pub fn is_crew(self) -> bool {
         Self::CREW.contains(&self)
+    }
+
+    /// Whether this role belongs to the metropolis.
+    #[must_use]
+    pub fn is_city(self) -> bool {
+        Self::CITY.contains(&self)
     }
 
     /// Department colour for station crew roles.
@@ -272,14 +306,23 @@ pub fn station_role_table() -> RoleTable {
 pub fn cast_person(seed: u64, role: Role) -> CastPerson {
     static HAMLET: OnceLock<RoleTable> = OnceLock::new();
     static STATION: OnceLock<RoleTable> = OnceLock::new();
+    static CITY: OnceLock<RoleTable> = OnceLock::new();
     let table = if role.is_crew() {
         STATION.get_or_init(station_role_table)
+    } else if role.is_city() {
+        CITY.get_or_init(crate::metropolis::cast::role_table)
     } else {
         HAMLET.get_or_init(hamlet_role_table)
     };
-    table
+    let mut person = table
         .cast(seed, role.key())
-        .expect("role is present in vertical-slice RoleTable")
+        .expect("role is present in vertical-slice RoleTable");
+    if role.is_city() {
+        // The table picks a preset and its colours; the cut that makes it a
+        // city's clothes is the metropolis's own.
+        person.wardrobe = crate::metropolis::cast::cut(role, person.wardrobe);
+    }
+    person
 }
 
 fn hamlet_outfit(role: Role) -> OutfitRule {

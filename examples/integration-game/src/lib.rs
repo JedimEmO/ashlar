@@ -27,8 +27,14 @@
 //! - [`air`]: the haze the light shows in, the fires' flames and embers,
 //!   chimney smoke and the dust in a sunbeam.
 //! - [`hud`]: the loading screen and the debug line.
+//! - [`panel`]: the small panel a stranger steers the demo with: the place,
+//!   the look, the hour and the weather.
+//! - [`tier`]: what the frame may cost, the desktop's or a browser's.
+//! - [`page`]: the options a browser's link carries.
 //! - [`capture`]: stills, taken headless.
 //! - [`landmarks`]: the settlement's numbers the game needs.
+//! - [`city`]: the metropolis's lamps, signs and shopfronts as lights, and
+//!   its crowd.
 //! - [`play`]: the game on top, looking at things and using them, what you
 //!   carry, fatigue and rest, breaking, and its HUD. It is its own plugin,
 //!   [`play::PlayPlugin`], and can be deleted whole: the `play/` directory,
@@ -58,6 +64,7 @@ use bevy::{
 
 pub mod air;
 pub mod capture;
+pub mod city;
 pub mod colliders;
 pub mod crowd;
 pub mod doors;
@@ -67,12 +74,15 @@ pub mod hud;
 pub mod landmarks;
 pub mod lights;
 pub mod look;
+pub mod page;
+pub mod panel;
 pub mod people;
 pub mod place;
 pub mod play;
 pub mod scenes;
 pub mod sky;
 pub mod space;
+pub mod tier;
 pub mod view;
 pub mod walk;
 
@@ -81,6 +91,7 @@ use place::Place;
 /// The options `main.rs` reads from the command line (natively) and nothing
 /// else.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools, reason = "one switch an option")]
 pub struct Options {
     /// `SurfaceQuality::HANDHELD`: no stochastic lattice and no parallax.
     pub handheld: bool,
@@ -130,8 +141,10 @@ pub struct Options {
     /// The place walked, and whose tour `--tour` takes.
     pub place: Place,
     /// How many people `--crowd N` stands on the green and along the road beside the
-    /// hamlet's own, to measure a crowd; none by default.
-    pub crowd: usize,
+    /// hamlet's own, to measure a crowd; none by default. In the metropolis it is
+    /// how many walk and stand beside its residents, [`city::CROWD`] when `None`,
+    /// and `--crowd 0` leaves the streets to the residents.
+    pub crowd: Option<usize>,
     /// `--model NAME@X,Z,FACING`: one more person, standing, to look at.
     pub model: Option<crowd::Model>,
     /// `--levels street|mid|far`: every person drawn at that level whatever their
@@ -153,6 +166,16 @@ pub struct Options {
     /// How long it is filmed, how often a frame is written, the step, and who the camera
     /// follows.
     pub film_plan: film::Film,
+    /// `--tier desktop|browser`: what the frame may cost; the build's own,
+    /// [`tier::Tier::of_build`], when `None`.
+    pub tier: Option<tier::Tier>,
+    /// Whether a window gets the panel of [`panel`]; `--no-panel` and
+    /// `?panel=0` leave it out.
+    pub panel: bool,
+    /// `--inside`: start a window's visit past the place's way in
+    /// ([`Place::inside`]), the station's airlock. A browser's page does
+    /// unless its link says `?inside=0`.
+    pub inside: bool,
 }
 
 /// Which parts of the lens a run draws: `--lens all` (the default), `--lens
@@ -288,7 +311,7 @@ impl Default for Options {
             ghost: None,
             compare: None,
             place: Place::Settlement,
-            crowd: 0,
+            crowd: None,
             model: None,
             levels: None,
             near: None,
@@ -296,6 +319,9 @@ impl Default for Options {
             film: None,
             log: None,
             film_plan: film::Film::default(),
+            tier: None,
+            panel: true,
+            inside: false,
         }
     }
 }
@@ -563,7 +589,7 @@ impl Plugin for SlicePlugin {
         ))
         .add_systems(Startup, start)
         .add_systems(Update, (spawn_world, report_failures));
-        app.add_plugins(people::plugin);
+        app.add_plugins((people::plugin, page::plugin));
         if self.place == Place::Station {
             // The station has no ground: people and the walker stand on its deck.
             app.world_mut()
@@ -574,6 +600,20 @@ impl Plugin for SlicePlugin {
                 app.world().get_resource::<SurfaceQuality>() == Some(&SurfaceQuality::HANDHELD);
             app.insert_resource(lights::RoomLights::station(handheld))
                 .init_resource::<lights::StationPower>();
+        }
+        if self.place == Place::Metropolis {
+            // A city has no height field: people and the walker stand on its
+            // carriageways, and a kerb, a plinth or a lobby's floor above them.
+            let mut collisions = app.world_mut().resource_mut::<colliders::Collisions>();
+            collisions.0.set_deck(Some(landmarks::metropolis::ROAD));
+            collisions.0.set_deck_rise(landmarks::metropolis::RISE);
+            app.add_plugins(city::plugin);
+            // The city is met at night, in the rain.
+            app.insert_resource(sky::DayCycle {
+                hour: landmarks::metropolis::HOUR,
+                ..default()
+            })
+            .insert_resource(sky::Weather::settled(true));
         }
     }
 }
@@ -657,7 +697,7 @@ fn start(
     let cascades = cascades.map_or_else(Cascades::default, |cascades| *cascades);
     let (at, yaw, deck) = place.spawn();
     let camera = match place {
-        Place::Settlement => spawn_view_in(
+        Place::Settlement | Place::Metropolis => spawn_view_in(
             &mut commands,
             &mut images,
             &mut meshes,
@@ -891,5 +931,6 @@ fn content_command(place: Place) -> &'static str {
     match place {
         Place::Settlement => "cargo run --release -p integration-content",
         Place::Station => "cargo run --release -p integration-content -- --place station",
+        Place::Metropolis => "cargo run --release -p integration-content -- --place metropolis",
     }
 }

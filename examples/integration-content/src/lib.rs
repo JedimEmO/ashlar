@@ -47,6 +47,7 @@ use ashlar_world::{GeneratedWorld, generate_world};
 pub mod cast_tables;
 pub mod houses;
 pub mod kit;
+pub mod metropolis;
 pub mod palette;
 pub mod people;
 pub mod populated;

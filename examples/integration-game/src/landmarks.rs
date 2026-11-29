@@ -98,6 +98,187 @@ pub fn house_view(name: &str) -> Option<View> {
     HOUSE_VIEWS.into_iter().find(|view| view.0 == name)
 }
 
+/// The metropolis's numbers: the twins of `integration_content::metropolis`.
+pub mod metropolis {
+    /// The carriageways' height, metres: the place's deck.
+    pub const ROAD: f32 = 0.0;
+    /// The pavements' height over the carriageways, metres.
+    pub const KERB: f32 = 0.15;
+    /// The grid's pitch: a carriageway and a block.
+    pub const PITCH: f32 = 60.0;
+    /// The side of a block, kerb to kerb.
+    pub const BLOCK: f32 = 48.0;
+    /// The width of a carriageway.
+    pub const ROAD_WIDTH: f32 = 12.0;
+    /// How far in from the kerb the pavements are walked.
+    pub const WALK_LINE: f32 = 1.95;
+    /// How far over the carriageways a floor people stand on may be: a
+    /// kerb, a tram stop's plinth, a lobby's floor.
+    pub const RISE: f32 = 0.5;
+    /// World `[x, z]` where the player starts: on the pavement at the
+    /// district's south-west corner, under the first block's towers.
+    pub const SPAWN: [f32; 2] = [12.0, 8.2];
+    /// Facing `+X`, east along the pavement.
+    pub const SPAWN_YAW: f32 = -std::f32::consts::FRAC_PI_2;
+    /// The hour the place is met at: night.
+    pub const HOUR: f32 = 21.0;
+
+    /// One still of the metropolis's tour: its name, the feet's world
+    /// `[x, z]`, the point looked at, world `[x, y, z]`, the hour, whether
+    /// it rains, and whether the lobbies' doors stand open.
+    pub type Shot = (&'static str, [f32; 2], [f32; 3], f32, bool, bool);
+
+    /// The metropolis's stills, in the order the tour takes them: the walk
+    /// from the spawn in the rain at night, the market and its people, the
+    /// landmark, then the same city on a dry night and by day.
+    pub const SHOTS: [Shot; 18] = [
+        (
+            "metropolis-spawn",
+            SPAWN,
+            [60.0, 5.0, 7.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-street",
+            [0.5, 30.0],
+            [0.0, 16.0, 180.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-crossing",
+            [51.5, 8.3],
+            [80.0, 3.0, 8.3],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-lobby",
+            [18.0, 6.6],
+            [18.0, 2.2, 12.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-lobby-open",
+            [18.0, 6.6],
+            [18.0, 2.2, 12.0],
+            HOUR,
+            true,
+            true,
+        ),
+        (
+            "metropolis-lobby-inside",
+            [18.0, 12.5],
+            [14.0, 1.6, 22.0],
+            HOUR,
+            true,
+            true,
+        ),
+        (
+            "metropolis-shop",
+            [22.2, 11.6],
+            [25.5, 1.4, 14.2],
+            HOUR,
+            true,
+            true,
+        ),
+        (
+            "metropolis-bar",
+            [154.5, 11.2],
+            [158.5, 1.3, 17.5],
+            HOUR,
+            true,
+            true,
+        ),
+        (
+            "metropolis-alley",
+            [30.0, 11.0],
+            [30.0, 4.0, 45.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-market",
+            [10.5, 90.0],
+            [40.0, 2.2, 90.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-noodle-bar",
+            [16.0, 86.6],
+            [14.0, 1.5, 83.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-landmark",
+            [57.0, 57.0],
+            [90.0, 45.0, 90.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-forecourt",
+            [90.0, 68.6],
+            [90.0, 5.0, 78.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-tenements",
+            [150.0, -2.0],
+            [150.0, 9.0, 9.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-skyline",
+            [176.0, 60.0],
+            [90.0, 50.0, 90.0],
+            HOUR,
+            true,
+            false,
+        ),
+        (
+            "metropolis-dry",
+            [0.5, 30.0],
+            [0.0, 16.0, 180.0],
+            23.0,
+            false,
+            false,
+        ),
+        (
+            "metropolis-day",
+            [57.0, 57.0],
+            [90.0, 45.0, 90.0],
+            14.0,
+            false,
+            false,
+        ),
+        (
+            "metropolis-day-market",
+            [10.5, 90.0],
+            [40.0, 2.2, 90.0],
+            14.0,
+            false,
+            false,
+        ),
+    ];
+}
+
 /// The station's numbers, each the twin of one in
 /// `integration_content::station`.
 ///
@@ -114,6 +295,9 @@ pub mod station {
     pub const SPAWN: [f32; 2] = [-15.6, 0.0];
     /// Facing `+X`, east along the spine at the airlock's outer door.
     pub const SPAWN_YAW: f32 = -std::f32::consts::FRAC_PI_2;
+    /// World `[x, z]` just inside the dock, past the airlock's inner door,
+    /// facing the same way: where a visit starts that skips the airlock.
+    pub const INSIDE: [f32; 2] = [-9.0, 0.0];
 
     /// How the doors stand for a still: as the content left them, all
     /// shut, or all open.

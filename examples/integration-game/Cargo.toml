@@ -49,6 +49,12 @@ bevy = { workspace = true, features = [
     "webgpu",
 ] }
 
+# A browser's command line is the page's query string, and a place's button
+# opens the page again with another one. `web-sys` is in Bevy's own tree
+# already; this names the two interfaces the game calls.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["Window", "Location"] }
+
 [dev-dependencies]
 # The scene the residents' test plays, written inline.
 ron.workspace = true

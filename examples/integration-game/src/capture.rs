@@ -160,6 +160,7 @@ impl Shot {
         tour()
             .into_iter()
             .chain(station_tour())
+            .chain(metropolis_tour())
             .find(|shot| shot.name == name)
     }
 
@@ -381,6 +382,7 @@ pub fn ghost_tour_in(place: crate::place::Place) -> Vec<Shot> {
     match place {
         crate::place::Place::Settlement => settlement_ghost_tour(),
         crate::place::Place::Station => station_ghost_tour(),
+        crate::place::Place::Metropolis => Vec::new(),
     }
 }
 
@@ -816,6 +818,25 @@ pub fn station_tour() -> Vec<Shot> {
             .map(|&(name, eye, look, hour)| from_eye(name, (eye, look), hour, &outside)),
     );
     shots
+}
+
+/// The metropolis's stills, [`crate::landmarks::metropolis::SHOTS`] in that order: each from
+/// the walker's eye, looking at its point, at its hour, in the rain or dry,
+/// the lobbies' doors as the recipes left them, shut, or open.
+/// `--place metropolis --tour <dir>` takes them.
+#[must_use]
+pub fn metropolis_tour() -> Vec<Shot> {
+    use crate::landmarks::metropolis;
+    let base = Shot::spawn();
+    metropolis::SHOTS
+        .iter()
+        .map(|&(name, at, look, hour, storm, open)| Shot {
+            height: Some(metropolis::KERB),
+            doors: open.then_some(Doors::Open),
+            storm,
+            ..looking_at(name, (at, look), metropolis::KERB, hour, &base)
+        })
+        .collect()
 }
 
 /// The image a headless app draws into, 1280 × 800.
