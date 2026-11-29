@@ -38,8 +38,8 @@ jobs:
     name: Web demo budgets and smoke test
     runs-on: ubuntu-latest
     # A release build, two trunk builds, a cold content step and the world
-    # scenes' cooks: about 50 minutes cold (inferred, not yet measured on a
-    # runner), less with the cache.
+    # scenes' cooks: 51 minutes on a hosted runner on 2026-11-29, with the
+    # cargo cache of the run before it.
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4

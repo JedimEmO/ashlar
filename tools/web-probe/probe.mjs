@@ -20,6 +20,8 @@ const usage = `node probe.mjs [options]
   --app NAME          demo (default) or slice: the template game, served from
                       --dist, which takes no scene and reads --query
   --dist DIR          with --app slice, trunk's output (default target/slice/dist)
+  --url URL           with --app slice, a page already served somewhere, the live
+                      site's for one, in place of a local build; --query is added
   --scene NAME        a scene from examples/web/src/catalog.rs (default metropolis)
   --material NAME     open the material stage on this library material instead
   --query STRING      more query parameters, e.g. "night=0&walk=1&lod=bands"
@@ -51,7 +53,7 @@ const usage = `node probe.mjs [options]
 
 function parse(argv) {
   const o = {
-    build: "names", app: "demo", dist: join(repo, "target/slice/dist"), scene: "metropolis", material: null, query: "", label: null,
+    build: "names", app: "demo", dist: join(repo, "target/slice/dist"), url: "", scene: "metropolis", material: null, query: "", label: null,
     out: join(repo, "target/web-probe/results"), angle: "vulkan", uncapped: false,
     window: 5, settle: 1, quiet: 2000, timeout: 120, size: "1600x900", phone: false,
     dpr: null, profile: false, draws: false, headful: false, capture: false, click: "", mbps: 0,
@@ -273,7 +275,8 @@ async function main() {
   if (o.app !== "demo" && o.app !== "slice") throw new Error(`--app wants demo or slice, not ${o.app}`);
   const slice = o.app === "slice";
   const www = slice ? resolve(o.dist) : join(repo, "target/web-probe/www", o.build);
-  if (!existsSync(join(www, "index.html"))) {
+  if (o.url && !slice) throw new Error("--url goes with --app slice");
+  if (!o.url && !existsSync(join(www, "index.html"))) {
     throw new Error(slice ? `no build at ${www}; run just slice-web` : `no build at ${www}; run build.sh ${o.build}`);
   }
   mkdirSync(o.out, { recursive: true });
@@ -288,8 +291,10 @@ async function main() {
     o.phone ? "phone" : null, o.angle, o.uncapped ? "uncapped" : "vsync",
   ].filter(Boolean).join("_");
 
-  const server = await serve(www);
-  const url = `http://127.0.0.1:${server.address().port}/?${params}`;
+  const server = o.url ? null : await serve(www);
+  const url = o.url
+    ? `${o.url}${params.size ? `${o.url.includes("?") ? "&" : "?"}${params}` : ""}`
+    : `http://127.0.0.1:${server.address().port}/?${params}`;
   const args = [
     "--no-first-run", "--no-default-browser-check",
     `--window-size=${viewport.width},${viewport.height}`, ...chromeFlags(o.angle),
@@ -435,7 +440,7 @@ async function main() {
   } finally {
     result.console = console_.slice(0, 200);
     await browser.close();
-    server.close();
+    server?.close();
     rmSync(profileDir, { recursive: true, force: true });
   }
   writeFileSync(join(o.out, `${label}.json`), JSON.stringify(result, null, 2));

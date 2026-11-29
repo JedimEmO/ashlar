@@ -29,12 +29,10 @@ jobs:
   build:
     name: Build the site
     runs-on: ubuntu-latest
-    # About an hour cold on four cores, inferred from a workstation's times
-    # and not yet measured on a runner. The game is about 25 minutes of it:
-    # 12 of compiling its content step and its wasm module, 10 of cooking its
-    # two places, and 3 of wasm-opt at -O1. The rest is what the site took
-    # before: the gallery's content step, its module with wasm-opt at -Oz,
-    # and the docs.
+    # 46 minutes on a hosted runner on 2026-11-29, with the cargo cache of the
+    # run before it. The site without the game took 15: the game is the rest,
+    # its content step and wasm module compiled, its two places cooked cold
+    # and wasm-opt at -O1.
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
