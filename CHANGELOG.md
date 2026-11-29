@@ -21,6 +21,10 @@ been released yet, so this section is the whole story so far.
   - Added: `ashlar_bevy::CustomMaterial`, the one handle both use, and `AshlarCustomSurface` on every entity drawn in a game's material.
   - Added: `consumers/painterly`, a game outside the workspace that draws a cottage and a traveller in its own material through the public API, and `just consumer`.
   - Fixed: on an unpacked mesh with a vertex colour, ashlar's own material no longer tints by it or reads it as terrain weights.
+  - Added: `ashlar_bevy::paint`, three camera passes ported from the `cozy-trains` project's `bevy_camera_filters`: `AshlarOilPaint` (Kuwahara's filter, classic or anisotropic), `AshlarOutline` and `AshlarTiltShift`. `AshlarFilmPlugin` adds them, and a camera without the components draws as before. The template has a `paint` look, `integration-game --look paint`.
+  - Added: `AshlarPlugin::far_levels`. `FarLevels::LastMeshLevel` draws a far building's last mesh level in the impostor's place, so it wears the game's material.
+  - Added: `AshlarBounds::corners`, `world_center` and `in_world`.
+  - Added: `AshlarPersonMaterials::with_distant` and `DistantMaterialRequest`, `PersonMaterialRequest::feature` with `HeadFeature`, `PersonReady` on a person's root, and the cooked part names as constants in `ashlar_people::cooked::part_names`.
 - **Species, and bodies of any size** (2026-11-29, ADR 0034). Breaking changes first.
   - Removed: `ashlar_people_bevy::drive::EYES`, `FOOT_GROUND` and the levels' `MIDDLE` and `REACH`; `ashlar_people_nav::building::HALF_WIDTH` and `BODY`. A person's measures are `ashlar_people_bevy::PersonBuild`, taken from their skeleton at spawn, and a building's ways are derived for an `ashlar_people_nav::Walker` through `RoomNavBuilder::walker`. `head_turn` takes the eyes' height.
   - Changed: the template's people are measured, not assumed 1.75 m: eyes at 1.53 to 1.72 m against 1.55, level-of-detail ranges 3.5% nearer to 8% further, and scene close-ups aim about 5 cm lower.

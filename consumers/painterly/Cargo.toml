@@ -1,0 +1,42 @@
+[package]
+name = "painterly"
+description = "A game outside the workspace that draws a cooked building and a cooked person in a material of its own."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: this crate is not a member of the ashlar workspace, and it
+# builds against the library crates as a downstream game would, by path.
+[workspace]
+
+[dependencies]
+ashlar-bevy = { path = "../../crates/ashlar-bevy" }
+ashlar-people-bevy = { path = "../../crates/ashlar-people-bevy" }
+# The template game's list, less the browser backend and the UI.
+bevy = { version = "0.20.1", default-features = false, features = [
+    "default_app",
+    "3d_bevy_render",
+    "scene",
+    "std",
+    "bevy_winit",
+    "multi_threaded",
+    "x11",
+    "wayland",
+] }
+
+[profile.release]
+debug = false
+incremental = false
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+needless_pass_by_value = "allow"
+type_complexity = "allow"
+unwrap_used = "warn"

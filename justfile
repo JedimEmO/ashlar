@@ -804,3 +804,14 @@ sweep hours="12":
     find deps examples -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.d' -size +20M -mmin +"$minutes" -delete 2>/dev/null || true
     after=$(du -sm . | cut -f1)
     echo "target/debug: ${before} MB -> ${after} MB"
+
+# A game outside the workspace, built against the library crates by path and
+# with public API only: `consumers/<name>`. Release only, into
+# target/consumers. `just consumer painterly --plain --check`.
+[doc('Build and run a consumer game outside the workspace: `just consumer [name] [args]`.')]
+consumer name="painterly" *args:
+    CARGO_TARGET_DIR="$PWD/target/consumers" CARGO_BUILD_JOBS=12 taskset -c 0-11 cargo run --release --manifest-path consumers/{{name}}/Cargo.toml -- {{args}}
+
+[doc('Delete the build output of the consumer games, target/consumers.')]
+consumer-clean:
+    rm -rf target/consumers

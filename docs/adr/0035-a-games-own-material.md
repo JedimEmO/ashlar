@@ -35,6 +35,11 @@ No library crate knows any style by name.
   `CookedVertex::Standard` uploads Bevy's own `NORMAL` and `TANGENT`, so any material with the default vertex stage draws a cooked piece.
   `CookedVertex::Compact` is the default and is byte for byte what it was.
 - A piece records its `binding`. The building's root carries `AshlarBounds`, and `AshlarReady` once every material it wears has loaded with its maps.
+  `AshlarBounds` gives its `corners()`, and its `world_center()` and `in_world()` under a transform, so a game frames a building without the maths.
+- `AshlarPlugin::far_levels` says what a building is past its last mesh level.
+  `FarLevels::Impostor` is the default and is what it was.
+  `FarLevels::LastMeshLevel` draws the last mesh level in the impostor's place, in the game's material.
+  An impostor is a quad drawn by ashlar's own shader, so a painted game would otherwise see its far houses turn photographic.
 
 ### People
 
@@ -43,7 +48,27 @@ No library crate knows any style by name.
   so an outfit change or a head swap asks nothing new.
 - It is asked again for the variants of a body's skin: a person's colouring, and a close-up head's own map.
 - `distant()` gives the one material everybody past street detail is drawn in.
+  `AshlarPersonMaterials::with_distant` sets it beside a closure, and its `DistantMaterialRequest` names the vertex attributes a far body has, `DISTANT_ATTRIBUTES`.
+- A request for a head's material says which feature it is through `feature()`, a `HeadFeature`: skin, eyes, lashes, brows, hair and the rest.
+  The names the cook gives those parts are constants in `ashlar_people::cooked::part_names`, and the cook, the packer and the game path read the same ones.
+- A person's root carries `PersonReady` once every material they wear has loaded with its maps.
 - The module re-exports every cooked type a provider names, so a game depends on `ashlar-people-bevy` alone.
+
+### A painted frame
+
+A material is half of a look. The other half is what the camera does to the frame.
+
+- `ashlar_bevy::paint` has three passes a camera turns on with a component: `AshlarOilPaint`, `AshlarOutline` and `AshlarTiltShift`.
+  They are ported from the `bevy_camera_filters` crate of the `cozy-trains` project, and keep its maths and the meaning of its parameters.
+- The oil paint is Kuwahara's filter, classic or anisotropic. The anisotropic one is four passes, and its strokes follow the image.
+- The passes run after the tonemapper and before FXAA, SMAA, sharpening and `AshlarFilm`.
+- `AshlarOilPaint::with_near` narrows the strokes toward the camera, down to a share of their radius and no further.
+  It is off by default.
+- The template's `paint` look is the lit hamlet with these passes on: `integration-game --look paint`.
+  The world and its materials are the same as in the other looks.
+
+The first painted look was a material that banded the light and flattened each surface, and it looked like two styles in one frame.
+The filter needs a rich, lit frame to paint from, so the look that works keeps the lighting and paints in the camera.
 
 ### One handle
 
@@ -82,8 +107,14 @@ What it found awkward was fixed in the library, and it was then written again wi
 
 ## What is still short
 
-- Impostor far levels, strands, cards and the hand upload path (`drawables`) are not asked. A far building is still a PBR quad.
-- People have no `AshlarReady` of their own.
+- Strands, cards and the hand upload path (`drawables`) are not asked.
+- An impostor is not asked either. A provider for it needs a public shader contract for the atlas, its frames and its depth, which is not small.
+  `FarLevels::LastMeshLevel` is the way round it until then, and it costs the triangles of the last mesh level on every far building.
+- The oil paint has no mask. Up close a face is painted as broadly as a wall, and the eyes lose their pupils.
+  The fix is for skin and head materials to mark themselves in the prepass, so the filter narrows on them alone.
+  A star is one bright pixel and is filtered away at night.
+- A radius of 8 at 1280 by 800 is about 360 texture reads a pixel. It is a desktop look.
+- A game cannot yet order a pass of its own against the film and the paint by a public system set.
 - The studio's preview does not ask the provider.
 - Every map of a person's file is loaded even when the game's material uses none.
 - A WESL module that decodes the compact vertex, so a game's shader keeps 32-byte vertices, occlusion and sway. The unpacked layout came first because it asks nothing of a game's shader.

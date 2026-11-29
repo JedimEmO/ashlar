@@ -4,6 +4,8 @@ resolver = "3"
 # `cargo check --workspace --all-targets` and `just ci` cover them; both set
 # `publish = false`.
 members = ["crates/*", "examples/*", "tools/*"]
+# A game outside the workspace, with its own lockfile and target directory.
+exclude = ["consumers"]
 
 [workspace.package]
 edition = "2024"
