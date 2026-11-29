@@ -55,6 +55,12 @@ jobs:
       - name: Clippy
         run: just lint
 
+      # `crates/ashlar-bevy/tests/boundary.rs` reads `cargo tree --target all
+      # --offline`, which needs every platform's packages in the registry
+      # cache, not only this runner's.
+      - name: Fetch the packages of every target
+        run: cargo fetch --locked
+
       - name: Test
         run: just test
 
