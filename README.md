@@ -1,48 +1,66 @@
 # ashlar
 
-Buildings, worlds, materials and people for Rust games, all made in code.
+A toolkit for making buildings, worlds, materials and people in code, for Rust games.
 
-We describe a building as ordinary Rust data, a material as a graph and a person as a set of sliders.
-A content step cooks them into files,
-and a Bevy game loads those files with levels of detail, collision, rooms, weather and a population that lives a day.
-There is no model file and no painted texture anywhere in the repository.
+ashlar is not a content pack.
+It gives a game the tools to make its own content:
+a building is ordinary Rust data, a material is a graph, a person is a set of sliders,
+and a content step cooks whatever you describe into files a Bevy game loads.
+The hamlet, the station, the kits and the villagers on this page are demos made with those tools.
+Nothing in them is a model file or a painted texture, and none of it is a style you inherit.
 
 **[Live demo](https://jedimemo.github.io/ashlar/demo/)** ·
 **[Manual](https://jedimemo.github.io/ashlar/book/)** ·
 **[API docs](https://jedimemo.github.io/ashlar/api/ashlar/)** ·
 **[Roadmap](ROADMAP.md)**
 
-![A hamlet in the painted look: cottages, a green and trees, drawn in oil-paint strokes](docs/images/hamlet-paint.jpg)
+![A demo hamlet in the painted look: cottages, a green and trees, drawn in oil-paint strokes](docs/images/hamlet-paint.jpg)
 
-The same hamlet, the same files, two looks: the default on the left and `paint` on the right.
+One set of cooked files, two looks: the default on the left and a painted one on the right.
 
-![One view of the hamlet in the default look and in the painted look](docs/images/look-compare.jpg)
+![One view of the demo hamlet in the default look and in the painted look](docs/images/look-compare.jpg)
 
-## What a game gets
+## The tools
+
+Each of these is a library you write your own content with.
+
+| To make | You write | ashlar gives you |
+| --- | --- | --- |
+| **Buildings** | Parts made of solids, placed as instances, with slots, sockets and rooms | Meshes at every level of detail, collision proxies, rooms and portals, from the one recipe |
+| **Whole settlements** | Generators over the recipe: footprints, roofs, facade grammars, a lot solver, a seed | A city or a village as data you can loop over |
+| **Materials** | Graphs of tiled fields, or parameters on the fifty-three in the default library | Baked KTX2 maps, with weathering, wetness and anti-tiling in one shader |
+| **Worlds** | Chunks of terrain with rivers, roads and building pads, and biome rules | Stitched, streamed chunks with rocks, trees, ivy and grass |
+| **Things** | Families of things and rules for where they go | Furnished rooms and dressed yards, each thing with a stable id |
+| **Characters** | Sliders in an editor or a `CharacterSpec`, a species as data, garments by pattern | Cooked bodies, heads and garments that share a skeleton and its clips |
+| **A population** | Tables of your game's roles and activities, or your own driver | People cast from a seed, ways through your buildings, crowds with levels of detail |
+| **Scenes** | A script of roles, marks, beats and shots | Actors claimed, played and given back, with a camera |
+| **A look** | A grade, a painted frame, or a Bevy `Material` of your own | The same cooked files drawn in your style |
+
+Every layer stands alone.
+A game can take the buildings and bring its own characters,
+or take the characters and drive them with its own AI:
+a person is moved through one component that any driver writes.
+
+## What the demos show
+
+The pictures below come from the repository's examples. They are there to copy from and to prove the tools, not to ship.
 
 | | |
 | --- | --- |
 | ![Two villagers working the vegetable beds by a timber house](docs/images/people-street.jpg) | ![A human, an elf and an orc made in the same editor](docs/images/people-species.jpg) |
-| **A population.** People are cast from a seed and a role, dressed by pattern, and follow a planned day: they work, eat, sit, talk and go home. | **Species.** An elf or an orc is data on the same body as a human, so every slider, face, garment and clip works on it. |
+| **The hamlet's villagers.** Their roles, clothes and daily schedule are tables in the template's content crate. A game writes its own tables, or skips the planner and drives people itself. | **Three species.** The elf and the orc are a data file in the template. The library ships the human alone, and a game brings whatever humanoids it has. |
 | ![A dark metropolis by night](docs/images/metropolis-night.jpg) | ![A kitchen with a laid table, a hearth and a hanging lamp](docs/images/kitchen.jpg) |
-| **Any setting.** A seeded city, a medieval keep, a timber cottage, a sci-fi colony. The kits are examples to copy, not a style you inherit. | **Insides.** Rooms, storeys and portals are part of a building, with furniture, light through glazing and doors that open for whoever passes. |
+| **A seeded city.** One of the showcase kits, beside a keep, a timber cottage and a sci-fi colony. Each is a few Rust files. | **A furnished house.** Rooms, storeys and portals belong to the building; the table is laid by rule. |
 | ![A wet street and a back alley by night](docs/images/street-night.jpg) | ![A cottage with smoking chimneys in a storm](docs/images/storm.jpg) |
-| **Materials.** Fifty-three surfaces as graphs, baked to KTX2, with weathering, wetness and anti-tiling in one shader. | **Weather and time.** A sky, sun and moon, clouds, rain, wind in the trees and smoke, air you can see a beam of light in. |
+| **Materials.** Every surface here is a graph, wet because the weather says so. | **Weather and time.** A sky, a sun and a moon, clouds, rain, wind in the trees and the smoke. |
 | ![A space station of round modules and a truss above the Earth](docs/images/station-outside.jpg) | ![The station's crew in the mess](docs/images/station.jpg) |
-| **Not only houses.** The station is pressure modules made from its floorplans, with the same rooms, portals and levels of detail. | **A crew.** Eight people in uniforms cut by the same patterns, on a day planned from the station's plan. |
-
-And for all of it:
-
-- **Levels of detail, collision and rooms** come out of the same recipe as the mesh. Nobody authors them.
-- **Streamed worlds.** Terrain chunks with rivers, roads and graded building pads, loaded and unloaded around the player.
-- **A look of your own.** A game steps through looks, paints the frame in the camera,
-  or draws every building and person in a Bevy `Material` it wrote. [A look of your own](docs/guide/looks.md) shows how.
-- **The browser.** The demo above is the same code on WebGPU.
+| **A station.** The second place in the template, made with the same recipe API from its floorplans, to show the tools are not about cottages. | **Its crew.** Uniforms cut by the same patterns, and a day planned from another set of tables. |
 
 ## Start from a game that runs
 
-The template is two crates to copy: a content step and a game.
-Cook once, then walk a hamlet with people living their day, or a space station with a crew of eight.
+The template is two crates to copy and then gut: a content step and a game.
+Cook once, then walk the demo hamlet or the demo station.
+When you have seen how it fits together, replace the buildings, the tables and the look with your own.
 
 People need a body pack, which is built and not committed.
 Without it the template cooks the places and no people. [People](docs/guide/people.md) has the one command that builds it.
@@ -177,9 +195,9 @@ Twenty-six crates, and a game links only the ones marked *game* or *both*.
 | Where | What |
 | --- | --- |
 | `crates/` | The twenty-six crates, each with a README |
-| `examples/integration-content`, `examples/integration-game` | The template a game copies: a hamlet and a station, cooked and walked |
+| `examples/integration-content`, `examples/integration-game` | The template a game copies: a demo hamlet and a demo station, cooked and walked |
 | `examples/people-studio` | The character editor |
-| `examples/showcase` | The kits and worlds: hero gallery, keep, cottage, river kingdom, corporate, dark city, sci-fi frontier |
+| `examples/showcase` | Demo kits and worlds: hero gallery, keep, cottage, river kingdom, corporate, dark city, sci-fi frontier |
 | `examples/web` | The browser demo |
 | `consumers/painterly` | A game outside the workspace that draws ashlar's content in a material of its own |
 | `tools/ashlar-preview` | The authoring tool for buildings and materials |

@@ -282,6 +282,12 @@ and `cook_garments` cuts it for the body.
 A cast and cooked villager still only stands there.
 `ashlar-people-life` plans a day for each of them, ahead of time, from three things the game writes.
 
+The planner is optional, and the hamlet's schedule is a demo of it.
+The activities, routines and places in the template are example data in its content crate,
+and a game writes tables for its own world.
+A game with its own AI skips these two crates:
+a person is driven through `PersonDrive`, which any system of yours can write.
+
 An `ActivityTable` says what each activity reads as and the clips it is played in:
 
 ```rust

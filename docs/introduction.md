@@ -4,7 +4,7 @@ ashlar is a toolkit for buildings, worlds, materials and people in Rust games, a
 We describe a building as ordinary Rust data, a material as a graph of tiled fields and a person as a set of sliders,
 and a content step turns them into files a Bevy game loads.
 
-![A hamlet in the painted look](images/hamlet-paint.jpg)
+![A demo hamlet in the painted look](images/hamlet-paint.jpg)
 
 An *ashlar* is a squared, dressed block of stone.
 That is roughly what these crates hand you: blocks you assemble into whatever your game needs.
@@ -34,7 +34,15 @@ and an elf or an orc is data on the same body.
 - People: an editor, a cook, a runtime, ways through buildings, planned days and staged scenes.
 - A look of its own: looks to step through, a frame painted in the camera, or every surface in the game's own material.
 
-The kits and the template's hamlet are examples to copy, not a style we are stuck with.
+## Tools, not content
+
+ashlar is not a content pack.
+The kits, the template's hamlet and station, and the villagers with their daily schedule are demos made with the tools.
+They are there to copy from, and none of them is a style or a design a game inherits.
+
+A game writes its own buildings, its own materials and its own people.
+It writes its own tables of roles and activities, or it leaves the day planner out and drives people with its own AI.
+Every layer stands alone, so a game takes the ones it wants.
 
 ## Two halves
 
