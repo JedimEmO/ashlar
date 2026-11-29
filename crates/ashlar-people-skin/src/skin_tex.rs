@@ -543,8 +543,21 @@ pub fn generate_skin_planes_cached(
     let mouth_y = lm.mouth_y;
     let chin_y = lm.chin_y;
 
-    let base_lin = appearance.skin_albedo_linear();
-    let base_rgb = Vec3::new(base_lin[0], base_lin[1], base_lin[2]);
+    // The face and body are coloured as human skin, and a pigment, where a species has
+    // one, filters the result: so lips, creases and blush keep their shading but take the
+    // pigment's hue, where colouring from a green base would turn them human pink.
+    let human_lin = AppearanceSpec {
+        pigment: None,
+        ..*appearance
+    }
+    .skin_albedo_linear();
+    let base_rgb = Vec3::new(human_lin[0], human_lin[1], human_lin[2]);
+    let pigment_filter = if appearance.pigment.is_some() {
+        let own = appearance.skin_albedo_linear();
+        Vec3::new(own[0], own[1], own[2]) / base_rgb.max(Vec3::splat(1e-4))
+    } else {
+        Vec3::ONE
+    };
     let melanin = appearance.melanin.clamp(0.0, 1.0);
     let hemo = appearance.hemoglobin.clamp(0.0, 1.0);
     let base_rough = appearance.skin_roughness.clamp(0.30, 0.72);
@@ -1025,6 +1038,15 @@ pub fn generate_skin_planes_cached(
                             // Body limbs slightly less oily than face.
                             rough += 0.06;
                         }
+
+                        // The pigment filters the skin as coloured so far. The scalp under
+                        // hair is coloured after, so it stays the hair's colour.
+                        let (col_filtered, base_rgb) = if appearance.pigment.is_some() {
+                            (col * pigment_filter, base_rgb * pigment_filter)
+                        } else {
+                            (col, base_rgb)
+                        };
+                        let mut col = col_filtered;
 
                         // Ears and scalp are part of the head, so they are coloured after
                         // the face zones and not instead of them.

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::species::Species;
+
 /// High-level anthropometric phenotype sliders.
 ///
 /// Ranges are normalized so `0.0` is a neutral adult baseline, while negative
@@ -177,6 +179,10 @@ pub struct AppearanceSpec {
     pub eye_color: [f32; 3],
     /// Hair pigment tint.
     pub hair_color: [f32; 3],
+    /// A pigment in the skin that melanin and hemoglobin cannot make, such as the green
+    /// or grey of a species that is not human. `None` is human skin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pigment: Option<SkinPigment>,
 }
 
 impl Default for AppearanceSpec {
@@ -189,8 +195,25 @@ impl Default for AppearanceSpec {
             beard: BeardStyle::CleanShaven,
             eye_color: [0.22, 0.36, 0.45],
             hair_color: [0.22, 0.13, 0.07],
+            pigment: None,
         }
     }
+}
+
+/// A pigment laid over human skin. It sets the hue; melanin still sets how dark the skin
+/// is, and hemoglobin how much blood shows.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkinPigment {
+    /// Linear RGB colour of the pigment. Only its hue and saturation count: it is scaled
+    /// to the brightness of the skin under it.
+    pub color: [f32; 3],
+    /// How much of the skin's colour is the pigment's, `0.0..=1.0`.
+    pub share: f32,
+}
+
+/// Rec. 709 luminance of a linear RGB colour.
+fn luminance(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
 }
 
 impl AppearanceSpec {
@@ -222,12 +245,21 @@ impl AppearanceSpec {
         };
         // Dermal blood adds subtle reddish warmth, attenuated naturally at higher melanin.
         let blood_weight = h * 0.14 * (1.0 - 0.65 * m);
-        [
+        let human = [
             (base[0] * (1.0 - blood_weight) + 0.62 * blood_weight).clamp(0.01, 0.95),
             (base[1] * (1.0 - blood_weight) + 0.11 * blood_weight).clamp(0.01, 0.95),
             (base[2] * (1.0 - blood_weight) + 0.08 * blood_weight).clamp(0.01, 0.95),
-            1.0,
-        ]
+        ];
+        let Some(pigment) = self.pigment else {
+            return [human[0], human[1], human[2], 1.0];
+        };
+        // The pigment's hue at the brightness of the human skin under it.
+        let share = pigment.share.clamp(0.0, 1.0);
+        let hue = pigment.color.map(|c| c.max(0.0));
+        let scale = luminance(human) / luminance(hue).max(1e-4);
+        let mixed =
+            [0, 1, 2].map(|i| (human[i] + (hue[i] * scale - human[i]) * share).clamp(0.01, 0.95));
+        [mixed[0], mixed[1], mixed[2], 1.0]
     }
 }
 
@@ -284,6 +316,10 @@ pub struct CharacterSpec {
     /// Target mesh LOD.
     #[serde(default)]
     pub lod: LodLevel,
+    /// The species the person is, with the anatomy, colours and parts it gives them.
+    /// `None` is a human as the library makes one. See [`Species`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub species: Option<Species>,
 }
 
 impl Default for CharacterSpec {
@@ -298,7 +334,101 @@ impl Default for CharacterSpec {
             appearance: AppearanceSpec::default(),
             rig: RigProfile::GameStandard,
             lod: LodLevel::Lod1Gameplay,
+            species: None,
         }
+    }
+}
+
+/// Lists the library's named controls once, and makes from the list the table of their
+/// names and the two ways of reaching a control by name.
+macro_rules! library_controls {
+    ($($name:literal => $($field:ident).+),* $(,)?) => {
+        /// The names of the library's own controls, as a [`Species`] and
+        /// [`CharacterSpec::control`] name them. Any other name is a slider the pack declares.
+        pub const LIBRARY_CONTROLS: &[&str] = &[$($name),*];
+
+        impl CharacterSpec {
+            fn library_control(&self, name: &str) -> Option<f32> {
+                match name {
+                    $($name => Some(self.$($field).+),)*
+                    _ => None,
+                }
+            }
+
+            fn library_control_mut(&mut self, name: &str) -> Option<&mut f32> {
+                match name {
+                    $($name => Some(&mut self.$($field).+),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+library_controls! {
+    "phenotype.height_m" => phenotype.height_m,
+    "phenotype.weight" => phenotype.weight,
+    "phenotype.muscle" => phenotype.muscle,
+    "phenotype.age" => phenotype.age,
+    "phenotype.sex" => phenotype.sex,
+    "phenotype.shoulder_width" => phenotype.shoulder_width,
+    "phenotype.hip_width" => phenotype.hip_width,
+    "phenotype.asymmetry" => phenotype.asymmetry,
+    "body.bust_volume" => body_sculpt.bust_volume,
+    "body.bust_lift" => body_sculpt.bust_lift,
+    "body.bust_spacing" => body_sculpt.bust_spacing,
+    "body.bust_firmness" => body_sculpt.bust_firmness,
+    "body.waist" => body_sculpt.waist,
+    "body.seat" => body_sculpt.seat,
+    "body.thigh" => body_sculpt.thigh,
+    "face.chin_width" => face.chin_width,
+    "face.cheek_height" => face.cheek_height,
+    "face.cupids_bow" => face.cupids_bow,
+    "face.face_width" => face.face_width,
+    "face.jaw_width" => face.jaw_width,
+    "face.chin_prominence" => face.chin_prominence,
+    "face.chin_height" => face.chin_height,
+    "face.cheekbones" => face.cheekbones,
+    "face.cheek_fullness" => face.cheek_fullness,
+    "face.nose_width" => face.nose_width,
+    "face.nose_length" => face.nose_length,
+    "face.nose_bridge" => face.nose_bridge,
+    "face.eye_size" => face.eye_size,
+    "face.eye_tilt" => face.eye_tilt,
+    "face.brow_ridge" => face.brow_ridge,
+    "face.lip_fullness" => face.lip_fullness,
+    "face.mouth_width" => face.mouth_width,
+    "appearance.melanin" => appearance.melanin,
+    "appearance.hemoglobin" => appearance.hemoglobin,
+    "appearance.skin_roughness" => appearance.skin_roughness,
+    "appearance.freckles" => appearance.freckles,
+}
+
+impl CharacterSpec {
+    /// The value of the control `name`: one of [`LIBRARY_CONTROLS`], or a slider the pack
+    /// declares, read from [`Self::sliders`]. `None` for a pack slider the spec leaves at
+    /// the pack's default.
+    #[must_use]
+    pub fn control(&self, name: &str) -> Option<f32> {
+        self.library_control(name)
+            .or_else(|| self.sliders.get(name).copied())
+    }
+
+    /// Sets the control `name`. A name that is not one of [`LIBRARY_CONTROLS`] sets the
+    /// pack slider of that name in [`Self::sliders`].
+    pub fn set_control(&mut self, name: &str, value: f32) {
+        match self.library_control_mut(name) {
+            Some(slot) => *slot = value,
+            None => {
+                self.sliders.insert(name.to_owned(), value);
+            }
+        }
+    }
+
+    /// Whether `name` is one of [`LIBRARY_CONTROLS`].
+    #[must_use]
+    pub fn is_library_control(name: &str) -> bool {
+        LIBRARY_CONTROLS.contains(&name)
     }
 }
 
@@ -465,9 +595,11 @@ impl CharacterSpec {
                     0.04 + rng.next_f32() * 0.30,
                     0.02 + rng.next_f32() * 0.18,
                 ],
+                pigment: None,
             },
             rig: RigProfile::GameStandard,
             lod: LodLevel::Lod1Gameplay,
+            species: None,
         }
     }
 }

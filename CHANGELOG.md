@@ -12,6 +12,12 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Species, and bodies of any size** (2026-11-29, ADR 0034). Breaking changes first.
+  - Removed: `ashlar_people_bevy::drive::EYES`, `FOOT_GROUND` and the levels' `MIDDLE` and `REACH`; `ashlar_people_nav::building::HALF_WIDTH` and `BODY`. A person's measures are `ashlar_people_bevy::PersonBuild`, taken from their skeleton at spawn, and a building's ways are derived for an `ashlar_people_nav::Walker` through `RoomNavBuilder::walker`. `head_turn` takes the eyes' height.
+  - Changed: the template's people are measured, not assumed 1.75 m: eyes at 1.53 to 1.72 m against 1.55, level-of-detail ranges 3.5% nearer to 8% further, and scene close-ups aim about 5 cm lower.
+  - Changed: the canonical pack is made as `.bodypack` version 3 by `pack-anny`: 280 morphs and 46 declared sliders, per-corner UVs. A human comes out as before.
+  - Added: `ashlar_people::Species`, data a game brings: control ranges, a skin pigment, eye and hair colours, beards, and parts such as tusks, on the canonical body. `CharacterSpec::species` carries it and `AppearanceSpec::pigment` tints the baked skin. The library ships `Species::human()` alone; the template's elf and orc are in `examples/integration-content/species.ron`.
+  - Added: the studio's Kind tab, with the species picker and the pack's sliders, and its `--species`, `--species-table`, `--outfit` and `--expression` flags.
 - **People on the rest of ashlar** (2026-11-29, ADR 0034). Breaking changes first. The entries below this one describe the people crates as they were when each was written; where they name something this entry removes, this entry is right.
   - Changed: every cooked person is cooked again, `COOK_REVISION` 8, `BODY_VERSION` 7 and `PERSON_VERSION` 8, and everybody is cast afresh: a person is drawn from their seed and the hash of their role's key, so the same seed gives another body, face, hair and dyes.
   - Removed: the enums `ashlar_people_cast::Role` and `Department` and `ashlar_people_life::Activity`, with `Routine`'s named days. A game writes an `ashlar_people_cast::RoleTable` and an `ashlar_people_life::ActivityTable`; the hamlet's and the station's are in `examples/integration-content/src/cast_tables.rs`. A village that names an activity its table lacks is refused, `VillageError::Activity`.

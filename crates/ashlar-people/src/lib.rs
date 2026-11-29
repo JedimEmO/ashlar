@@ -27,6 +27,7 @@ pub mod mask;
 pub mod material;
 pub mod pack;
 pub mod spec;
+pub mod species;
 pub mod subdiv;
 pub mod synthetic;
 
@@ -37,7 +38,7 @@ pub const MAX_MORPH_TARGETS: usize = 256;
 
 pub use eval::{
     BakedMesh, BodyCollider, EvalError, EyeAnchor, FittedBone, FittedSkeleton, GeneratedCharacter,
-    RuntimeMorphTarget, SocketTable, SolvedSocket, compute_mikktspace_tangents,
+    RuntimeMorphTarget, SPECIES_PART_KEY, SocketTable, SolvedSocket, compute_mikktspace_tangents,
     compute_smooth_normals, crosses_uv_seam, generate_character, generate_character_with_head,
     normalize_weights, seam_density_bound,
 };
@@ -53,8 +54,11 @@ pub use pack::{
     encode_body_pack, populate_standard_landmarks, upgrade_v2_to_v3,
 };
 pub use spec::{
-    AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec, LodLevel,
-    Phenotype, RigProfile,
+    AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec,
+    LIBRARY_CONTROLS, LodLevel, Phenotype, RigProfile, SkinPigment,
+};
+pub use species::{
+    ColourRange, ControlRange, PigmentRange, Species, SpeciesPart, SpeciesTable, Tusks,
 };
 pub use subdiv::{
     MorphSource, SubdividedCage, subdivide_catmull_clark, subdivide_catmull_clark_split_uv,

@@ -6,7 +6,7 @@
 //! loads.
 
 use ashlar_people::{
-    BakedMesh, MaterialBinding, PackAlpha,
+    BakedMesh, MaterialBinding, PackAlpha, SPECIES_PART_KEY,
     cooked::{
         CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
         CookedMorph, CookedPart, CookedStandard, MaterialKind, PartRole, Shown,
@@ -157,10 +157,13 @@ impl PeopleWorkshop {
     }
 
     pub(crate) fn push_mouth_aux(&self, drawn: &mut CookedDrawn, equipped: &EquippedCharacter) {
+        // A part a species grows, such as a tusk, is outside the mouth and lit as it is.
+        let outside = |aux: &BakedMesh| aux.material.material.starts_with(SPECIES_PART_KEY);
         let mouth_front = equipped
             .character
             .aux_meshes
             .iter()
+            .filter(|aux| !outside(aux))
             .flat_map(|aux| &aux.positions)
             .map(|p| p.z)
             .fold(f32::NEG_INFINITY, f32::max);
@@ -168,17 +171,23 @@ impl PeopleWorkshop {
             if aux.positions.is_empty() || aux.indices.is_empty() {
                 continue;
             }
-            let colors = mouth_shade(aux, mouth_front);
-            let mesh_i = push_mesh(drawn, aux, Some(colors), Order::Cache);
-            let mut base = fallback_standard(&aux.material);
-            base.base_color = [
-                base.base_color[0] * MOUTH_INTERIOR_LIGHT,
-                base.base_color[1] * MOUTH_INTERIOR_LIGHT,
-                base.base_color[2] * MOUTH_INTERIOR_LIGHT,
-                1.0,
-            ];
-            base.clearcoat = 0.0;
-            base.reflectance = 0.15;
+            let (mesh_i, base) = if outside(aux) {
+                let mesh_i = push_mesh(drawn, aux, None, Order::Cache);
+                (mesh_i, fallback_standard(&aux.material))
+            } else {
+                let colors = mouth_shade(aux, mouth_front);
+                let mesh_i = push_mesh(drawn, aux, Some(colors), Order::Cache);
+                let mut base = fallback_standard(&aux.material);
+                base.base_color = [
+                    base.base_color[0] * MOUTH_INTERIOR_LIGHT,
+                    base.base_color[1] * MOUTH_INTERIOR_LIGHT,
+                    base.base_color[2] * MOUTH_INTERIOR_LIGHT,
+                    1.0,
+                ];
+                base.clearcoat = 0.0;
+                base.reflectance = 0.15;
+                (mesh_i, base)
+            };
             let mat_i = push_material(
                 drawn,
                 CookedMaterial {

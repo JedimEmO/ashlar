@@ -22,6 +22,7 @@ use crate::{
         HeightPolicy, MorphCategory, SliderRule, SocketId, TwistDriver,
     },
     spec::{CharacterSpec, LodLevel, RigProfile},
+    species::{SpeciesPart, Tusks},
     subdiv::{MorphSource, SubdividedCage, subdivide_catmull_clark_split_uv},
 };
 
@@ -970,6 +971,13 @@ fn generate(
     head: Option<&CharacterSpec>,
     hidden_regions: BodyRegionMask,
 ) -> Result<GeneratedCharacter, EvalError> {
+    // A species holds the spec inside its ranges first. A spec with no species is used as
+    // it is, so a human is made as before species existed.
+    let shaped_body = spec.shaped();
+    let spec: &CharacterSpec = &shaped_body;
+    let shaped_head = head.map(CharacterSpec::shaped);
+    let head = shaped_head.as_deref();
+
     // `RigProfile::HeroRig` adds twist and eye bones. Only the bones, skin weights and
     // eye bindings are built anew; the pack's mesh and morphs are read where they are.
     let hero = if spec.rig == RigProfile::HeroRig {
@@ -1224,7 +1232,7 @@ fn generate(
     };
 
     // 9. Build auxiliary anatomical submeshes with consistent morph filtering.
-    let aux_meshes: Vec<BakedMesh> = pack
+    let mut aux_meshes: Vec<BakedMesh> = pack
         .aux_submeshes
         .iter()
         .map(|aux| {
@@ -1239,6 +1247,24 @@ fn generate(
             )
         })
         .collect();
+
+    // 10. The parts the head's species grows.
+    if let Some(species) = &active_spec.species {
+        for part in &species.parts {
+            let built = match part {
+                SpeciesPart::Tusks(tusks) => build_tusks(
+                    tusks,
+                    pack,
+                    &rigging,
+                    &deformed,
+                    active_spec.phenotype.height_m,
+                    &|morph| morph_height_scale * unbaked_share(&baked_expr_weights, morph),
+                    filter_hero,
+                ),
+            };
+            aux_meshes.extend(built);
+        }
+    }
 
     Ok(GeneratedCharacter {
         spec: active_spec,
@@ -1481,6 +1507,259 @@ fn aux_shapes(
         });
     }
     morph_targets
+}
+
+/// The start of the material key of a part a species grows. Such a part is outside the
+/// mouth, so the cook does not shade it as the mouth's inside.
+pub const SPECIES_PART_KEY: &str = "part:";
+
+/// Rings along a tusk, and corners round each ring.
+const TUSK_RINGS: usize = 12;
+const TUSK_SIDES: usize = 10;
+
+/// The two tusks `tusks` describes, as one part skinned as the lower teeth at their roots
+/// are. Each stands on the front of the lower lip ahead of its root, set into it, and
+/// rises in front of the upper lip. Under every shape it moves as the lower lip under it
+/// does, so it drops with the jaw and stays on the lip. `None` when the pack lacks the
+/// landmarks the tusks grow from.
+fn build_tusks(
+    tusks: &Tusks,
+    pack: &BodyPack,
+    rigging: &Rigging<'_>,
+    deformed: &[Vec3],
+    height_m: f32,
+    delta_scale: &dyn Fn(&str) -> f32,
+    filter_hero: bool,
+) -> Option<BakedMesh> {
+    let stature = (height_m / 1.75).clamp(0.3, 3.0);
+    let mut positions = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+    let mut joint_indices = Vec::new();
+    let mut joint_weights = Vec::new();
+    // The canonical vertices each tusk vertex moves with.
+    let mut roots_of: Vec<usize> = Vec::new();
+    let mut root_vertices: Vec<Vec<u32>> = Vec::new();
+    for (side_index, root_name) in tusks.roots.iter().enumerate() {
+        let rule = pack.landmarks.get(root_name)?;
+        let first = *rule.vertices.first()?;
+        let root = rule.evaluate(deformed);
+        let side = if root.x < 0.0 { -1.0 } else { 1.0 };
+        let radius = tusks.radius_m * stature;
+        let lips = lip_front(pack, deformed, root, 0.006 * stature).max(root.z);
+        let out = lips + radius * 0.6;
+        // Set into the lower lip, then up in front of the upper lip.
+        let base = Vec3::new(root.x, root.y - 0.005 * stature, lips - radius * 0.5);
+        let p0 = base;
+        let p1 = Vec3::new(root.x, root.y + tusks.length_m * stature * 0.2, out);
+        let p2 = Vec3::new(
+            root.x + side * tusks.spread_m * stature * 0.3,
+            root.y + tusks.length_m * stature * 0.55,
+            out + tusks.lean_m * stature * 0.4,
+        );
+        let p3 = Vec3::new(
+            root.x + side * tusks.spread_m * stature,
+            root.y + tusks.length_m * stature,
+            out + tusks.lean_m * stature,
+        );
+        push_tusk_tube(
+            [p0, p1, p2, p3],
+            radius,
+            &mut positions,
+            &mut uvs,
+            &mut indices,
+        );
+        let count = positions.len() - roots_of.len();
+        let weights = rigging.joint_weights[first as usize];
+        let (joints, weights) = if weights.iter().sum::<f32>() > 1e-4 {
+            (
+                rigging.joint_indices[first as usize],
+                normalize_weights(weights),
+            )
+        } else {
+            let head = pack.bone_by_role(&BoneRole::Head).unwrap_or(0);
+            ([head, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+        };
+        joint_indices.extend(std::iter::repeat_n(joints, count));
+        joint_weights.extend(std::iter::repeat_n(weights, count));
+        roots_of.extend(std::iter::repeat_n(side_index, count));
+        let lip = lower_lip_under(pack, deformed, base, 4);
+        root_vertices.push(if lip.is_empty() {
+            rule.vertices.clone()
+        } else {
+            lip
+        });
+    }
+    let normals = compute_smooth_normals(&positions, &indices);
+    let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+
+    let morph_targets = tusk_shapes(pack, &roots_of, &root_vertices, delta_scale, filter_hero);
+
+    Some(BakedMesh {
+        name: "tusks".into(),
+        positions,
+        normals,
+        tangents,
+        uvs,
+        indices,
+        joint_indices,
+        joint_weights,
+        morph_targets,
+        material: MaterialBinding::new(
+            format!("{SPECIES_PART_KEY}tusk"),
+            PbrFallback {
+                base_color: [tusks.color[0], tusks.color[1], tusks.color[2], 1.0],
+                metallic: 0.0,
+                roughness: 0.42,
+                ior: 1.5,
+                clearcoat: 0.3,
+                clearcoat_roughness: 0.25,
+            },
+        ),
+    })
+}
+
+/// The shapes of the tusks: each tusk, whose vertices `roots_of` gives, moves as the mean
+/// of its `root_vertices` does under each of the pack's live shapes.
+fn tusk_shapes(
+    pack: &BodyPack,
+    roots_of: &[usize],
+    root_vertices: &[Vec<u32>],
+    delta_scale: &dyn Fn(&str) -> f32,
+    filter_hero: bool,
+) -> Vec<RuntimeMorphTarget> {
+    let mut morph_targets = Vec::new();
+    for morph in &pack.morphs {
+        if morph.category == MorphCategory::Identity
+            || (filter_hero && !HERO_CORE_ARKIT.contains(&morph.name.as_str()))
+        {
+            continue;
+        }
+        let scale = delta_scale(morph.name.as_str());
+        let moves: Vec<Vec3> = root_vertices
+            .iter()
+            .map(|vertices| {
+                let mut sum = Vec3::ZERO;
+                for delta in &morph.deltas {
+                    if vertices.contains(&delta.vertex) {
+                        sum += morph.decode_delta(*delta);
+                    }
+                }
+                sum * scale / vertices.len().max(1) as f32
+            })
+            .collect();
+        if moves.iter().all(|m| m.length() < AUX_SHAPE_LEAST_M) {
+            continue;
+        }
+        morph_targets.push(RuntimeMorphTarget {
+            name: morph.name.clone(),
+            position_deltas: roots_of.iter().map(|&side| moves[side]).collect(),
+            normal_deltas: vec![Vec3::ZERO; roots_of.len()],
+        });
+    }
+    morph_targets
+}
+
+/// A tube along the cubic curve through `curve`'s four points, `radius` thick for its
+/// first third and narrowing to a blunt point, with a cap on the tip.
+fn push_tusk_tube(
+    curve: [Vec3; 4],
+    radius: f32,
+    positions: &mut Vec<Vec3>,
+    uvs: &mut Vec<Vec2>,
+    indices: &mut Vec<u32>,
+) {
+    let [p0, p1, p2, p3] = curve;
+    let point = |t: f32| {
+        let u = 1.0 - t;
+        p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+    };
+    let tangent = |t: f32| {
+        let u = 1.0 - t;
+        ((p1 - p0) * (3.0 * u * u) + (p2 - p1) * (6.0 * u * t) + (p3 - p2) * (3.0 * t * t))
+            .normalize_or(Vec3::Y)
+    };
+    let ring_start = positions.len() as u32;
+    // A frame carried along the curve without twisting.
+    let mut normal = tangent(0.0).cross(Vec3::X).normalize_or(Vec3::Y);
+    let mut last = tangent(0.0);
+    for ring in 0..=TUSK_RINGS {
+        let t = ring as f32 / TUSK_RINGS as f32;
+        let along = tangent(t);
+        let turn = Quat::from_rotation_arc(last, along);
+        normal = (turn * normal).normalize_or(Vec3::Y);
+        last = along;
+        let binormal = along.cross(normal).normalize_or(Vec3::X);
+        let taper = ((t - 0.3) / 0.7).clamp(0.0, 1.0);
+        let r = radius * (1.0 - 0.82 * taper.powf(1.4));
+        let centre = point(t);
+        for corner in 0..=TUSK_SIDES {
+            let angle = corner as f32 / TUSK_SIDES as f32 * std::f32::consts::TAU;
+            positions.push(centre + (normal * angle.cos() + binormal * angle.sin()) * r);
+            uvs.push(Vec2::new(corner as f32 / TUSK_SIDES as f32, t));
+        }
+    }
+    let row = (TUSK_SIDES + 1) as u32;
+    for ring in 0..TUSK_RINGS as u32 {
+        for corner in 0..TUSK_SIDES as u32 {
+            let a = ring_start + ring * row + corner;
+            let b = a + 1;
+            let c = a + row;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    let tip = positions.len() as u32;
+    positions.push(p3 + tangent(1.0) * radius * 0.15);
+    uvs.push(Vec2::new(0.5, 1.0));
+    let last_ring = ring_start + TUSK_RINGS as u32 * row;
+    for corner in 0..TUSK_SIDES as u32 {
+        indices.extend_from_slice(&[last_ring + corner, tip, last_ring + corner + 1]);
+    }
+}
+
+/// The `count` vertices of the face nearest `at` and no higher, which on a tusk's base are
+/// the lower lip's.
+fn lower_lip_under(pack: &BodyPack, deformed: &[Vec3], at: Vec3, count: usize) -> Vec<u32> {
+    let mut near: Vec<(f32, u32)> = Vec::new();
+    for (quad, &region) in pack.mesh.quads.iter().zip(&pack.mesh.face_regions) {
+        if region != BodyRegion::Face {
+            continue;
+        }
+        for &vertex in quad {
+            if let Some(p) = deformed.get(vertex as usize)
+                && p.y <= at.y + 0.001
+            {
+                near.push((p.distance_squared(at), vertex));
+            }
+        }
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    near.dedup_by_key(|(_, vertex)| *vertex);
+    near.into_iter()
+        .take(count)
+        .map(|(_, vertex)| vertex)
+        .collect()
+}
+
+/// How far forward the skin of the face reaches within `reach` of `at`, across and up:
+/// the front of the lips in front of a tooth.
+fn lip_front(pack: &BodyPack, deformed: &[Vec3], at: Vec3, reach: f32) -> f32 {
+    let mut front = f32::NEG_INFINITY;
+    for (quad, &region) in pack.mesh.quads.iter().zip(&pack.mesh.face_regions) {
+        if region != BodyRegion::Face {
+            continue;
+        }
+        for &vertex in quad {
+            if let Some(p) = deformed.get(vertex as usize)
+                && (p.x - at.x).abs() < reach
+                && (p.y - at.y).abs() < reach
+            {
+                front = front.max(p.z);
+            }
+        }
+    }
+    front
 }
 
 fn fit_eye(tpl: &EyeTemplate, deformed: &[Vec3]) -> EyeAnchor {

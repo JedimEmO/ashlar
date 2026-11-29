@@ -30,9 +30,9 @@ use anyhow::{Context, Result, bail};
 use ashlar_people::{
     AuxSubmeshTemplate, BodyPack, BodyRegion, BoneTemplate, CanonicalMesh, ColliderTemplate,
     EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, MorphCategory,
-    MorphTargetDef, RegionDef, SocketId, SocketTemplate, build_synthetic_pack, decode_body_pack,
-    encode_body_pack, ensure_hero_rig, infer_bone_role, normalize_weights,
-    populate_standard_landmarks,
+    MorphTargetDef, RegionDef, SliderDef, SliderRule, SocketId, SocketTemplate,
+    build_synthetic_pack, decode_body_pack, encode_body_pack, ensure_hero_rig, infer_bone_role,
+    normalize_weights, populate_standard_landmarks,
 };
 use clap::{Parser, Subcommand};
 use flate2::read::GzDecoder;
@@ -123,6 +123,9 @@ enum Command {
     Inspect {
         /// Path to `.bodypack` file.
         path: PathBuf,
+        /// Also list the names of the pack's morphs, sliders and landmarks.
+        #[arg(long)]
+        list: bool,
     },
     /// Write a character's baked skin, eye and brow maps as PNG files for inspection.
     Textures {
@@ -274,7 +277,7 @@ fn main() -> Result<()> {
             }
             write_pack(&pack, &out)?;
         }
-        Command::Inspect { path } => {
+        Command::Inspect { path, list } => {
             let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
             let pack = decode_body_pack(&bytes)?;
             println!("Pack:       {}", pack.name);
@@ -292,6 +295,20 @@ fn main() -> Result<()> {
             println!("Landmarks:  {}", pack.landmarks.len());
             println!("Has Eyes:   {}", pack.eyes.is_some());
             println!("Aux Meshes: {}", pack.aux_submeshes.len());
+            if list {
+                for morph in &pack.morphs {
+                    println!("morph {:?} {}", morph.category, morph.name);
+                }
+                for slider in &pack.sliders {
+                    println!(
+                        "slider {} {}..{} {:?}",
+                        slider.name, slider.min, slider.max, slider.rule
+                    );
+                }
+                for name in pack.landmarks.keys() {
+                    println!("landmark {name}");
+                }
+            }
         }
         Command::Textures {
             character,
@@ -1141,6 +1158,9 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         }
     }
 
+    // The shapes species are made of, each reached through a slider the pack declares.
+    let sliders = load_species_sliders(&mpfb, v_count, &mut morphs)?;
+
     // All 54 CC0 faceunits01 ARKit facial expressions!
     let faceunits_dir = data_dir.join("faceunits01/targets/faceunits");
     load_targets(
@@ -1152,6 +1172,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
     )?;
 
     let face_region_ids: Vec<u16> = face_regions.iter().map(|r| *r as u16).collect();
+    let landmarks = lower_canine_landmarks(&group_verts, &positions);
     let mut pack = BodyPack {
         name: "makehuman-hm08-anny-v3".into(),
         license: "CC0-1.0 AND Apache-2.0".into(),
@@ -1169,11 +1190,11 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
             face_materials: Vec::new(),
         },
         morphs,
-        sliders: Vec::new(),
+        sliders,
         bones,
         sockets,
         colliders,
-        landmarks: BTreeMap::new(),
+        landmarks,
         head_swap: Some(HeadSwapSpec {
             head_regions: vec![
                 BodyRegion::Scalp as u16,
@@ -1194,6 +1215,363 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
     populate_standard_landmarks(&mut pack);
     pack.validate()?;
     Ok(pack)
+}
+
+/// The sliders the canonical pack declares for species, each with the `MakeHuman` targets
+/// it moves towards at +1 and at -1, under `targets/` and without `.target.gz`. A slider
+/// with no targets at -1 goes one way, from 0.
+const SPECIES_SLIDERS: &[(&str, &[&str], &[&str])] = &[
+    (
+        "ears.pointed",
+        &["ears/l-ear-shape-pointed", "ears/r-ear-shape-pointed"],
+        &[],
+    ),
+    (
+        "ears.size",
+        &["ears/l-ear-scale-incr", "ears/r-ear-scale-incr"],
+        &["ears/l-ear-scale-decr", "ears/r-ear-scale-decr"],
+    ),
+    (
+        "ears.length",
+        &["ears/l-ear-scale-vert-incr", "ears/r-ear-scale-vert-incr"],
+        &["ears/l-ear-scale-vert-decr", "ears/r-ear-scale-vert-decr"],
+    ),
+    (
+        "ears.depth",
+        &["ears/l-ear-scale-depth-incr", "ears/r-ear-scale-depth-incr"],
+        &["ears/l-ear-scale-depth-decr", "ears/r-ear-scale-depth-decr"],
+    ),
+    (
+        "ears.angle",
+        &["ears/l-ear-rot-backward", "ears/r-ear-rot-backward"],
+        &["ears/l-ear-rot-forward", "ears/r-ear-rot-forward"],
+    ),
+    (
+        "ears.wing",
+        &["ears/l-ear-wing-incr", "ears/r-ear-wing-incr"],
+        &["ears/l-ear-wing-decr", "ears/r-ear-wing-decr"],
+    ),
+    (
+        "ears.lobe",
+        &["ears/l-ear-lobe-incr", "ears/r-ear-lobe-incr"],
+        &["ears/l-ear-lobe-decr", "ears/r-ear-lobe-decr"],
+    ),
+    (
+        "ears.height",
+        &["ears/l-ear-trans-up", "ears/r-ear-trans-up"],
+        &["ears/l-ear-trans-down", "ears/r-ear-trans-down"],
+    ),
+    (
+        "ears.flap",
+        &["ears/l-ear-flap-incr", "ears/r-ear-flap-incr"],
+        &["ears/l-ear-flap-decr", "ears/r-ear-flap-decr"],
+    ),
+    (
+        "head.height",
+        &["head/head-scale-vert-incr"],
+        &["head/head-scale-vert-decr"],
+    ),
+    (
+        "head.depth",
+        &["head/head-scale-depth-incr"],
+        &["head/head-scale-depth-decr"],
+    ),
+    (
+        "head.back",
+        &["head/head-back-scale-depth-incr"],
+        &["head/head-back-scale-depth-decr"],
+    ),
+    ("head.square", &["head/head-square"], &[]),
+    ("head.oval", &["head/head-oval"], &[]),
+    (
+        "head.inverted_triangle",
+        &["head/head-invertedtriangular"],
+        &[],
+    ),
+    (
+        "forehead.slope",
+        &["forehead/forehead-trans-backward"],
+        &["forehead/forehead-trans-forward"],
+    ),
+    (
+        "forehead.height",
+        &["forehead/forehead-scale-vert-incr"],
+        &["forehead/forehead-scale-vert-decr"],
+    ),
+    (
+        "forehead.temples",
+        &["forehead/forehead-temple-incr"],
+        &["forehead/forehead-temple-decr"],
+    ),
+    (
+        "brows.angle",
+        &["eyebrows/eyebrows-angle-up"],
+        &["eyebrows/eyebrows-angle-down"],
+    ),
+    (
+        "eyes.inner_corner",
+        &["eyes/l-eye-corner1-up", "eyes/r-eye-corner1-up"],
+        &["eyes/l-eye-corner1-down", "eyes/r-eye-corner1-down"],
+    ),
+    (
+        "jaw.forward",
+        &["chin/chin-prognathism-incr"],
+        &["chin/chin-prognathism-decr"],
+    ),
+    (
+        "jaw.drop",
+        &["chin/chin-jaw-drop-incr"],
+        &["chin/chin-jaw-drop-decr"],
+    ),
+    (
+        "mouth.forward",
+        &["mouth/mouth-trans-forward"],
+        &["mouth/mouth-trans-backward"],
+    ),
+    (
+        "mouth.depth",
+        &["mouth/mouth-scale-depth-incr"],
+        &["mouth/mouth-scale-depth-decr"],
+    ),
+    (
+        "mouth.corners",
+        &["mouth/mouth-angles-up"],
+        &["mouth/mouth-angles-down"],
+    ),
+    (
+        "nose.flare",
+        &["nose/nose-flaring-incr"],
+        &["nose/nose-flaring-decr"],
+    ),
+    (
+        "nose.tip",
+        &["nose/nose-point-up"],
+        &["nose/nose-point-down"],
+    ),
+    (
+        "nose.volume",
+        &["nose/nose-volume-incr"],
+        &["nose/nose-volume-decr"],
+    ),
+    (
+        "nose.straight",
+        &["nose/nose-greek-incr"],
+        &["nose/nose-greek-decr"],
+    ),
+    (
+        "cheeks.inner",
+        &["cheek/l-cheek-inner-incr", "cheek/r-cheek-inner-incr"],
+        &["cheek/l-cheek-inner-decr", "cheek/r-cheek-inner-decr"],
+    ),
+    (
+        "neck.thickness",
+        &["neck/measure-neck-circ-incr"],
+        &["neck/measure-neck-circ-decr"],
+    ),
+    (
+        "neck.length",
+        &["neck/measure-neck-height-incr"],
+        &["neck/measure-neck-height-decr"],
+    ),
+    (
+        "torso.vshape",
+        &["torso/torso-vshape-incr"],
+        &["torso/torso-vshape-decr"],
+    ),
+    (
+        "torso.depth",
+        &["torso/torso-scale-depth-incr"],
+        &["torso/torso-scale-depth-decr"],
+    ),
+    (
+        "chest.pectorals",
+        &["torso/torso-muscle-pectoral-incr"],
+        &["torso/torso-muscle-pectoral-decr"],
+    ),
+    (
+        "back.lats",
+        &["torso/torso-muscle-dorsi-incr"],
+        &["torso/torso-muscle-dorsi-decr"],
+    ),
+    (
+        "shoulders.deltoids",
+        &[
+            "arms/l-upperarm-shoulder-muscle-incr",
+            "arms/r-upperarm-shoulder-muscle-incr",
+        ],
+        &[
+            "arms/l-upperarm-shoulder-muscle-decr",
+            "arms/r-upperarm-shoulder-muscle-decr",
+        ],
+    ),
+    (
+        "arms.upper_length",
+        &["arms/measure-upperarm-length-incr"],
+        &["arms/measure-upperarm-length-decr"],
+    ),
+    (
+        "arms.lower_length",
+        &["arms/measure-lowerarm-length-incr"],
+        &["arms/measure-lowerarm-length-decr"],
+    ),
+    (
+        "arms.thickness",
+        &["arms/measure-upperarm-circ-incr"],
+        &["arms/measure-upperarm-circ-decr"],
+    ),
+    (
+        "arms.muscle",
+        &[
+            "arms/l-upperarm-muscle-incr",
+            "arms/r-upperarm-muscle-incr",
+            "arms/l-lowerarm-muscle-incr",
+            "arms/r-lowerarm-muscle-incr",
+        ],
+        &[
+            "arms/l-upperarm-muscle-decr",
+            "arms/r-upperarm-muscle-decr",
+            "arms/l-lowerarm-muscle-decr",
+            "arms/r-lowerarm-muscle-decr",
+        ],
+    ),
+    (
+        "legs.upper_length",
+        &["legs/measure-upperleg-height-incr"],
+        &["legs/measure-upperleg-height-decr"],
+    ),
+    (
+        "legs.lower_length",
+        &["legs/measure-lowerleg-height-incr"],
+        &["legs/measure-lowerleg-height-decr"],
+    ),
+    (
+        "hands.size",
+        &["hands/l-hand-scale-incr", "hands/r-hand-scale-incr"],
+        &["hands/l-hand-scale-decr", "hands/r-hand-scale-decr"],
+    ),
+    (
+        "hands.fingers",
+        &[
+            "hands/l-hand-fingers-length-incr",
+            "hands/r-hand-fingers-length-incr",
+        ],
+        &[
+            "hands/l-hand-fingers-length-decr",
+            "hands/r-hand-fingers-length-decr",
+        ],
+    ),
+    (
+        "feet.size",
+        &["feet/l-foot-scale-incr", "feet/r-foot-scale-incr"],
+        &["feet/l-foot-scale-decr", "feet/r-foot-scale-decr"],
+    ),
+];
+
+/// The furthest a species slider goes either way. `MakeHuman`'s own sliders stop at 1; a
+/// species may take a shape half as far again.
+const SPECIES_SLIDER_REACH: f32 = 1.5;
+
+/// Reads the targets of [`SPECIES_SLIDERS`] into `morphs` as identity shapes named
+/// `anatomy.<slider>_incr` and `anatomy.<slider>_decr`, and returns the sliders that reach
+/// them. A slider whose targets are all missing is left out.
+fn load_species_sliders(
+    mpfb: &Path,
+    v_count: usize,
+    morphs: &mut Vec<MorphTargetDef>,
+) -> Result<Vec<SliderDef>> {
+    let files = |names: &[&str]| -> Vec<String> {
+        names
+            .iter()
+            .map(|name| format!("targets/{name}.target.gz"))
+            .collect()
+    };
+    let mut sliders = Vec::new();
+    for &(name, up, down) in SPECIES_SLIDERS {
+        let up_files = files(up);
+        let down_files = files(down);
+        let up_rel: Vec<&str> = up_files.iter().map(String::as_str).collect();
+        let down_rel: Vec<&str> = down_files.iter().map(String::as_str).collect();
+        let pos = format!("anatomy.{name}_incr");
+        let neg = format!("anatomy.{name}_decr");
+        let up_morph =
+            parse_combined_targets(mpfb, &up_rel, &pos, MorphCategory::Identity, v_count)?;
+        let down_morph = if down.is_empty() {
+            None
+        } else {
+            parse_combined_targets(mpfb, &down_rel, &neg, MorphCategory::Identity, v_count)?
+        };
+        let rule = match (up_morph, down_morph) {
+            (Some(up), Some(down)) => {
+                morphs.push(up);
+                morphs.push(down);
+                SliderRule::Bipolar {
+                    pos,
+                    neg,
+                    bias: 0.0,
+                }
+            }
+            (Some(up), None) if down.is_empty() => {
+                morphs.push(up);
+                SliderRule::Direct {
+                    target: pos,
+                    bias: 0.0,
+                }
+            }
+            _ => bail!("the targets of the species slider {name} are missing"),
+        };
+        let min = if matches!(rule, SliderRule::Direct { .. }) {
+            0.0
+        } else {
+            -SPECIES_SLIDER_REACH
+        };
+        sliders.push(SliderDef {
+            name: name.to_owned(),
+            min,
+            max: SPECIES_SLIDER_REACH,
+            default: 0.0,
+            rule,
+        });
+    }
+    Ok(sliders)
+}
+
+/// Landmarks on the tips of the lower canines, `canine_lower_l` and `canine_lower_r`, that
+/// a species' tusks grow from: on each side, the two highest vertices of the lower teeth
+/// between 16 and 24 mm from the midline. Left is the side of `helper-l-eye`.
+fn lower_canine_landmarks(
+    groups: &HashMap<String, BTreeSet<u32>>,
+    positions: &[Vec3],
+) -> BTreeMap<String, LandmarkRule> {
+    let mut landmarks = BTreeMap::new();
+    let Some(teeth) = groups.get("helper-lower-teeth") else {
+        return landmarks;
+    };
+    let left_sign = group_centroid(groups, "helper-l-eye", positions).x.signum();
+    for (name, sign) in [
+        ("canine_lower_l", left_sign),
+        ("canine_lower_r", -left_sign),
+    ] {
+        let mut side: Vec<u32> = teeth
+            .iter()
+            .copied()
+            .filter(|&v| {
+                let x = positions[v as usize].x * sign;
+                (0.016..=0.024).contains(&x)
+            })
+            .collect();
+        side.sort_by(|&a, &b| positions[b as usize].y.total_cmp(&positions[a as usize].y));
+        side.truncate(2);
+        if !side.is_empty() {
+            landmarks.insert(
+                name.to_owned(),
+                LandmarkRule {
+                    vertices: side,
+                    offset: Vec3::ZERO,
+                },
+            );
+        }
+    }
+    landmarks
 }
 
 fn topo_sort_bones(rig: &BTreeMap<String, RigBoneJson>) -> Result<Vec<String>> {

@@ -31,7 +31,8 @@ use std::{
 };
 
 use ashlar_people::{
-    BodyPack, CharacterSpec, LodLevel, build_synthetic_pack, cooked::CookedDrawn, decode_body_pack,
+    BodyPack, CharacterSpec, LodLevel, SliderDef, SpeciesTable, build_synthetic_pack,
+    cooked::CookedDrawn, decode_body_pack,
 };
 use ashlar_people_bake::{PeopleDetail, PeopleWorkshop};
 use ashlar_people_bevy::{
@@ -153,6 +154,10 @@ impl WindMode {
 pub(crate) struct ViewerState {
     workshop: Arc<PeopleWorkshop>,
     role_table: RoleTable,
+    /// The species a person can be, from the game's table.
+    species_table: SpeciesTable,
+    /// The sliders the pack declares.
+    pub(crate) pack_sliders: Vec<SliderDef>,
     seed: u64,
     pub(crate) spec: CharacterSpec,
     pub(crate) hair_style: HairStyle,
@@ -479,6 +484,58 @@ fn load_best_pack(custom: Option<&Path>) -> (BodyPack, String) {
     }
 }
 
+/// The template game's species table, which the studio reads when given no other.
+const DEFAULT_SPECIES_TABLE: &str = "examples/integration-content/species.ron";
+
+/// The species table at `custom`, or the template game's, or the library's human alone
+/// when neither reads. The second value names what was read, and any control a species
+/// sets that neither the library nor the pack knows.
+fn load_species_table(custom: Option<&Path>, sliders: &[SliderDef]) -> (SpeciesTable, String) {
+    let path = custom.unwrap_or(Path::new(DEFAULT_SPECIES_TABLE));
+    let read = fs::read_to_string(path)
+        .map_err(|err| err.to_string())
+        .and_then(|text| {
+            if path.extension().is_some_and(|e| e == "json") {
+                serde_json::from_str::<SpeciesTable>(&text).map_err(|err| err.to_string())
+            } else {
+                ron::from_str::<SpeciesTable>(&text).map_err(|err| err.to_string())
+            }
+        });
+    match read {
+        Ok(mut table) => {
+            if table.get("human").is_none() {
+                table.species.insert(0, ashlar_people::Species::human());
+            }
+            let names: Vec<&str> = sliders.iter().map(|s| s.name.as_str()).collect();
+            let unknown: Vec<String> = table
+                .species
+                .iter()
+                .flat_map(|species| {
+                    species
+                        .unknown_controls(&names)
+                        .into_iter()
+                        .map(|name| format!("{}:{name}", species.key))
+                })
+                .collect();
+            let mut message = format!("{} species from {}", table.species.len(), path.display());
+            if !unknown.is_empty() {
+                message = format!(
+                    "{message}; controls this pack lacks: {}",
+                    unknown.join(", ")
+                );
+                warn!("{message}");
+            }
+            (table, message)
+        }
+        Err(err) => {
+            if custom.is_some() {
+                warn!("Could not read species table {}: {err}", path.display());
+            }
+            (SpeciesTable::human_only(), "human only".to_owned())
+        }
+    }
+}
+
 fn load_role_table(custom: Option<&Path>) -> RoleTable {
     let Some(path) = custom else {
         return default_studio_role_table();
@@ -524,6 +581,10 @@ fn setup_scene(
     let workshop =
         Arc::new(PeopleWorkshop::new(pack, PeopleDetail::PORTRAIT).with_threads(BAKE_THREADS));
     let role_table = load_role_table(cli.cast_table.as_deref());
+    let pack_sliders = workshop.pack().sliders.clone();
+    let (species_table, species_msg) =
+        load_species_table(cli.species_table.as_deref(), &pack_sliders);
+    let load_msg = format!("{load_msg}; {species_msg}");
     let (spec, initial_hair) = HeroPreset::Warden.build();
     let initial_wardrobe = OutfitPreset::Traveler.build();
     let initial_wind = WindMode::Breeze;
@@ -561,11 +622,13 @@ fn setup_scene(
         ));
 
     // Spawn collapsible right-hand Character Creator Studio UI (open on Gear & Wardrobe tab)
-    spawn_creator_ui(&mut commands, CreatorTab::Gear);
+    spawn_creator_ui(&mut commands, CreatorTab::Gear, &pack_sliders);
 
     let mut state = ViewerState {
         workshop,
         role_table,
+        species_table,
+        pack_sliders,
         seed: spec.seed,
         spec,
         hair_style: initial_hair,
@@ -829,17 +892,68 @@ fn handle_creator_ui(
         match action {
             UiAction::SelectTab(tab) => state.active_tab = tab,
             UiAction::SliderStep(id, dir) => {
-                id.step(&mut state.spec, dir);
+                let ViewerState {
+                    spec, pack_sliders, ..
+                } = &mut *state;
+                id.step(spec, pack_sliders, dir);
                 needs_rebuild = true;
             }
             UiAction::SliderSet(id, fraction) => {
-                id.set_fraction(&mut state.spec, fraction);
+                let ViewerState {
+                    spec, pack_sliders, ..
+                } = &mut *state;
+                id.set_fraction(spec, pack_sliders, fraction);
                 needs_rebuild = true;
             }
+            UiAction::SetSpecies(key) => {
+                if let Some(species) = state.species_table.get(&key).cloned() {
+                    species.adopt(&mut state.spec);
+                    apply_camera_preset(
+                        state.camera_preset,
+                        state.spec.phenotype.height_m,
+                        &mut cams,
+                    );
+                    state.status_line = format!("Species: {}", species.label);
+                    needs_rebuild = true;
+                    debounced = false;
+                } else {
+                    state.status_line = format!("Unknown species `{key}` in the species table");
+                }
+            }
+            UiAction::CycleSpecies => {
+                let table = &state.species_table.species;
+                let current = state
+                    .spec
+                    .species
+                    .as_ref()
+                    .and_then(|own| table.iter().position(|s| s.key == own.key))
+                    .unwrap_or(0);
+                if let Some(next) = table.get((current + 1) % table.len().max(1)).cloned() {
+                    next.adopt(&mut state.spec);
+                    apply_camera_preset(
+                        state.camera_preset,
+                        state.spec.phenotype.height_m,
+                        &mut cams,
+                    );
+                    state.status_line = format!("Species: {}", next.label);
+                    needs_rebuild = true;
+                    debounced = false;
+                }
+            }
+            UiAction::Undress => {
+                state.wardrobe = bare_wardrobe();
+                state.status_line = "No clothes".into();
+                needs_rebuild = true;
+                debounced = false;
+            }
             UiAction::ApplyBase(base) => {
+                let species = state.spec.species.take();
                 state.spec.sculpt_overrides.clear();
                 base.apply(&mut state.spec);
                 state.spec.appearance.beard = ashlar_people::BeardStyle::CleanShaven;
+                if let Some(species) = species {
+                    species.adopt(&mut state.spec);
+                }
                 apply_camera_preset(
                     state.camera_preset,
                     state.spec.phenotype.height_m,
@@ -986,8 +1100,12 @@ fn handle_creator_ui(
             UiAction::Randomize => {
                 state.seed = state.seed.wrapping_add(1);
                 let prev_lod = state.spec.lod;
+                let species = state.spec.species.take();
                 state.spec = CharacterSpec::random(state.seed);
                 state.spec.lod = prev_lod;
+                if let Some(species) = species {
+                    species.adopt(&mut state.spec);
+                }
                 state.status_line = format!(
                     "Randomized seed={} (h={:.2}m, age={:.0}, beard={})",
                     state.seed,
@@ -999,7 +1117,11 @@ fn handle_creator_ui(
                 debounced = false;
             }
             UiAction::ResetSpec => {
+                let species = state.spec.species.take();
                 state.spec = default_studio_spec();
+                if let Some(species) = species {
+                    species.adopt(&mut state.spec);
+                }
                 state.hair_style = HairStyle::ShortCrop;
                 state.wardrobe = WardrobeSpec::default();
                 state.status_line = "Reset to studio baseline".into();
@@ -1008,7 +1130,11 @@ fn handle_creator_ui(
             }
             UiAction::ApplyHeroPreset(preset) => {
                 let (spec, hair) = preset.build();
+                let species = state.spec.species.take();
                 state.spec = spec;
+                if let Some(species) = species {
+                    species.adopt(&mut state.spec);
+                }
                 state.hair_style = hair;
                 state.wardrobe = preset.outfit();
                 apply_camera_preset(
@@ -1022,7 +1148,11 @@ fn handle_creator_ui(
             }
             UiAction::ApplyCast(seed, role) => {
                 if let Some(person) = state.role_table.cast(seed, &role) {
+                    let species = state.spec.species.take();
                     state.spec = person.spec;
+                    if let Some(species) = species {
+                        species.adopt(&mut state.spec);
+                    }
                     state.hair_style = person.hair;
                     state.wardrobe = person.wardrobe;
                     apply_camera_preset(
@@ -1059,6 +1189,26 @@ fn handle_creator_ui(
             rebuild.debounce_secs = None;
             launch_background_rebuild(&state, &mut rebuild);
         }
+    }
+}
+
+/// A wardrobe with no garment in it.
+fn bare_wardrobe() -> WardrobeSpec {
+    use ashlar_people_wardrobe::{
+        ArmorStyle, BeltStyle, CloakStyle, FootwearStyle, HandStyle, LegStyle, TorsoStyle,
+    };
+    WardrobeSpec {
+        torso: TorsoStyle::None,
+        legs: LegStyle::None,
+        belt: BeltStyle::None,
+        footwear: FootwearStyle::None,
+        cloak: CloakStyle::None,
+        armor: ArmorStyle::None,
+        hands: HandStyle::None,
+        pouch: None,
+        hat: None,
+        custom_slots: std::collections::BTreeMap::new(),
+        ..WardrobeSpec::default()
     }
 }
 

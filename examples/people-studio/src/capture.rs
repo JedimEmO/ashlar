@@ -35,6 +35,24 @@ pub(crate) struct StudioCli {
     #[arg(long)]
     pub(crate) cast_table: Option<PathBuf>,
 
+    /// RON or JSON `SpeciesTable` path; defaults to the template game's
+    /// `examples/integration-content/species.ron`.
+    #[arg(long)]
+    pub(crate) species_table: Option<PathBuf>,
+
+    /// Make the person one of the species table's, by key (e.g. `elf` or `orc`).
+    #[arg(long)]
+    pub(crate) species: Option<String>,
+
+    /// Hold an expression, by its name ignoring case (e.g. `bigsmile`, `jawopensurprise`).
+    #[arg(long)]
+    pub(crate) expression: Option<String>,
+
+    /// Dress the person in an outfit preset by its panel label (e.g. `traveler`,
+    /// `paladin`), or `bare` for no clothes at all.
+    #[arg(long)]
+    pub(crate) outfit: Option<String>,
+
     /// Render an offscreen still to this PNG path and exit.
     #[arg(long)]
     pub(crate) capture: Option<PathBuf>,
@@ -132,9 +150,19 @@ impl StudioCli {
             let (seed, role) = cast.split_once(':')?;
             Some((seed.parse().ok()?, role.to_ascii_lowercase()))
         });
+        let outfit = self.outfit.as_deref().and_then(|name| {
+            if name.eq_ignore_ascii_case("bare") {
+                Some(UiAction::Undress)
+            } else {
+                crate::ui::outfit_by_label(name).map(UiAction::ApplyOutfitPreset)
+            }
+        });
         Some(CaptureRequest {
             path,
             size,
+            species: self.species.clone(),
+            outfit,
+            expression: self.expression.clone(),
             hero: self.hero.as_deref().and_then(HeroPreset::from_name),
             camera,
             tab,
@@ -157,6 +185,12 @@ pub(crate) struct CaptureRequest {
     path: String,
     size: UVec2,
     hero: Option<HeroPreset>,
+    /// `--species KEY`, applied after the look.
+    species: Option<String>,
+    /// `--outfit NAME`, applied after the look.
+    outfit: Option<UiAction>,
+    /// `--expression NAME`.
+    expression: Option<String>,
     camera: CameraPreset,
     tab: Option<CreatorTab>,
     hide_ui: bool,
@@ -211,6 +245,22 @@ pub(crate) fn drive_capture(
             }
             if let Some((seed, role)) = request.cast.clone() {
                 pending.0.push(UiAction::ApplyCast(seed, role));
+            }
+            if let Some(species) = request.species.clone() {
+                pending.0.push(UiAction::SetSpecies(species));
+            }
+            if let Some(outfit) = request.outfit.clone() {
+                pending.0.push(outfit);
+            }
+            if let Some(wanted) = request.expression.clone() {
+                let mut expression = state.expression;
+                for _ in 0..8 {
+                    if format!("{expression:?}").eq_ignore_ascii_case(&wanted) {
+                        break;
+                    }
+                    pending.0.push(UiAction::CycleExpression);
+                    expression = expression.next();
+                }
             }
             if let Some(tab) = request.tab {
                 pending.0.push(UiAction::SelectTab(tab));

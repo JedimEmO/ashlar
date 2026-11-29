@@ -51,6 +51,7 @@ pub mod palette;
 pub mod people;
 pub mod populated;
 pub mod settlement;
+pub mod species;
 pub mod station;
 pub mod streets;
 pub mod village;

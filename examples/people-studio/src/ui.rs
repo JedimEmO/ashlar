@@ -1,6 +1,6 @@
 //! Interactive Bevy 0.20 Character Creator Studio UI for `people-studio`.
 
-use ashlar_people::{AdultBase, BeardStyle, CharacterSpec, LodLevel};
+use ashlar_people::{AdultBase, BeardStyle, CharacterSpec, LodLevel, SliderDef};
 use ashlar_people_cast::{
     AncestryMix, AnkleBootsPolicy, HatRule, OutfitRule, RoleId, RoleProfile, RoleTable, SexPolicy,
 };
@@ -26,10 +26,13 @@ pub enum CreatorTab {
     Gear,
     /// Camera framing, animation, expression, wind and mesh detail.
     Scene,
+    /// The species, and the sliders the pack declares.
+    Species,
 }
 
 impl CreatorTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Species,
         Self::Body,
         Self::Figure,
         Self::Face,
@@ -46,6 +49,7 @@ impl CreatorTab {
             Self::Look => "Look",
             Self::Gear => "Gear",
             Self::Scene => "Scene",
+            Self::Species => "Kind",
         }
     }
 }
@@ -91,12 +95,17 @@ pub enum SliderId {
     Hemoglobin,
     Freckles,
     SkinRoughness,
+    /// The slider the pack declares at this index of `BodyPack::sliders`.
+    Pack(u16),
 }
 
 impl SliderId {
+    /// `(label, min, max, step)` of a library slider. A pack slider's come from its
+    /// [`SliderDef`].
     pub const fn meta(self) -> (&'static str, f32, f32, f32) {
         // (label, min, max, step)
         match self {
+            Self::Pack(_) => ("", -1.0, 1.0, 0.10),
             Self::Height => ("Height", 1.45, 2.08, 0.04),
             Self::Age => ("Age", 18.0, 80.0, 4.0),
             Self::Sex => ("Dimorphism", -1.0, 1.0, 0.15),
@@ -138,8 +147,96 @@ impl SliderId {
         }
     }
 
-    pub fn get(self, spec: &CharacterSpec) -> f32 {
+    /// The name [`CharacterSpec::control`] gives the control, if it has one.
+    pub fn control_name(self, sliders: &[SliderDef]) -> Option<&str> {
+        Some(match self {
+            Self::Pack(index) => return sliders.get(usize::from(index)).map(|s| s.name.as_str()),
+            Self::Height => "phenotype.height_m",
+            Self::Age => "phenotype.age",
+            Self::Sex => "phenotype.sex",
+            Self::Weight => "phenotype.weight",
+            Self::Muscle => "phenotype.muscle",
+            Self::Shoulders => "phenotype.shoulder_width",
+            Self::Hips => "phenotype.hip_width",
+            Self::BustVolume => "body.bust_volume",
+            Self::BustLift => "body.bust_lift",
+            Self::BustSpacing => "body.bust_spacing",
+            Self::BustFirmness => "body.bust_firmness",
+            Self::Waist => "body.waist",
+            Self::Seat => "body.seat",
+            Self::Thigh => "body.thigh",
+            Self::AncCaucasian | Self::AncAfrican | Self::AncAsian => return None,
+            Self::ChinWidth => "face.chin_width",
+            Self::CheekHeight => "face.cheek_height",
+            Self::CupidsBow => "face.cupids_bow",
+            Self::FaceWidth => "face.face_width",
+            Self::JawWidth => "face.jaw_width",
+            Self::ChinProm => "face.chin_prominence",
+            Self::ChinHeight => "face.chin_height",
+            Self::Cheekbones => "face.cheekbones",
+            Self::CheekFull => "face.cheek_fullness",
+            Self::NoseWidth => "face.nose_width",
+            Self::NoseLength => "face.nose_length",
+            Self::NoseBridge => "face.nose_bridge",
+            Self::EyeSize => "face.eye_size",
+            Self::EyeTilt => "face.eye_tilt",
+            Self::BrowRidge => "face.brow_ridge",
+            Self::LipFull => "face.lip_fullness",
+            Self::MouthWidth => "face.mouth_width",
+            Self::Melanin => "appearance.melanin",
+            Self::Hemoglobin => "appearance.hemoglobin",
+            Self::Freckles => "appearance.freckles",
+            Self::SkinRoughness => "appearance.skin_roughness",
+        })
+    }
+
+    /// The label the panel shows: a pack slider's name without its group, as `pointed`
+    /// for `ears.pointed`.
+    pub fn label(self, sliders: &[SliderDef]) -> String {
         match self {
+            Self::Pack(_) => {
+                let name = self.control_name(sliders).unwrap_or_default();
+                let (group, rest) = name.split_once('.').unwrap_or(("", name));
+                let mut text = format!("{group} {}", rest.replace('_', " "));
+                if let Some(first) = text.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                text
+            }
+            _ => self.meta().0.to_owned(),
+        }
+    }
+
+    /// The slider's range: the species' range where the person's species names the
+    /// control, else the pack's or the panel's own.
+    pub fn range(self, spec: &CharacterSpec, sliders: &[SliderDef]) -> (f32, f32) {
+        let own = if let Self::Pack(index) = self {
+            sliders
+                .get(usize::from(index))
+                .map_or((-1.0, 1.0), |s| (s.min, s.max))
+        } else {
+            let (_, lo, hi, _) = self.meta();
+            (lo, hi)
+        };
+        let species = self
+            .control_name(sliders)
+            .and_then(|name| spec.species.as_ref()?.range(name));
+        species.map_or(own, |range| (range.min, range.max))
+    }
+
+    pub fn get(self, spec: &CharacterSpec, sliders: &[SliderDef]) -> f32 {
+        match self {
+            Self::Pack(index) => {
+                let Some(def) = sliders.get(usize::from(index)) else {
+                    return 0.0;
+                };
+                spec.control(&def.name).unwrap_or_else(|| {
+                    spec.species
+                        .as_ref()
+                        .and_then(|species| species.range(&def.name))
+                        .map_or(def.default, |range| range.neutral)
+                })
+            }
             Self::Height => spec.phenotype.height_m,
             Self::Age => spec.phenotype.age,
             Self::Sex => spec.phenotype.sex,
@@ -182,22 +279,27 @@ impl SliderId {
     }
 
     /// Moves the value one step up or down.
-    pub fn step(self, spec: &mut CharacterSpec, dir: f32) {
+    pub fn step(self, spec: &mut CharacterSpec, sliders: &[SliderDef], dir: f32) {
         let (_, _, _, step) = self.meta();
-        self.set(spec, self.get(spec) + dir * step);
+        self.set(spec, sliders, self.get(spec, sliders) + dir * step);
     }
 
     /// Sets the value from a position along the slider, 0 at its low end and 1 at its high end.
-    pub fn set_fraction(self, spec: &mut CharacterSpec, fraction: f32) {
-        let (_, lo, hi, _) = self.meta();
-        self.set(spec, lo + (hi - lo) * fraction);
+    pub fn set_fraction(self, spec: &mut CharacterSpec, sliders: &[SliderDef], fraction: f32) {
+        let (lo, hi) = self.range(spec, sliders);
+        self.set(spec, sliders, lo + (hi - lo) * fraction);
     }
 
     /// Sets the value, clamped to the slider's range.
-    pub fn set(self, spec: &mut CharacterSpec, value: f32) {
-        let (_, lo, hi, _) = self.meta();
-        let next = value.clamp(lo, hi);
+    pub fn set(self, spec: &mut CharacterSpec, sliders: &[SliderDef], value: f32) {
+        let (lo, hi) = self.range(spec, sliders);
+        let next = value.clamp(lo.min(hi), hi.max(lo));
         match self {
+            Self::Pack(index) => {
+                if let Some(def) = sliders.get(usize::from(index)) {
+                    spec.set_control(&def.name, next);
+                }
+            }
             Self::Height => spec.phenotype.height_m = next,
             Self::Age => spec.phenotype.age = next,
             Self::Sex => spec.phenotype.sex = next,
@@ -291,6 +393,12 @@ pub enum UiAction {
     ApplyHeroPreset(HeroPreset),
     /// Stand a person made from a seed and a data-driven role key in the studio.
     ApplyCast(u64, String),
+    /// Make the person one of the species table's, by key.
+    SetSpecies(String),
+    /// Make the person the next species in the table.
+    CycleSpecies,
+    /// Take every garment off.
+    Undress,
     SavePreset,
     LoadPreset,
     ExportGlb,
@@ -716,6 +824,7 @@ impl Swatch {
 /// Marker on dynamic label text inside cycle/toggle buttons.
 #[derive(Component, Clone, Copy)]
 pub enum DynamicLabel {
+    Species,
     Hat,
     Hair,
     Beard,
@@ -791,6 +900,14 @@ const EYE_SWATCHES: &[([f32; 3], Color)] = &[
     ([0.36, 0.52, 0.62], Color::srgb(0.50, 0.70, 0.82)), // Ice Blue
 ];
 
+/// The outfit preset of a panel label, ignoring case.
+pub fn outfit_by_label(name: &str) -> Option<OutfitPreset> {
+    OUTFITS
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .map(|&(_, preset)| preset)
+}
+
 const OUTFITS: &[(&str, OutfitPreset)] = &[
     ("Traveler", OutfitPreset::Traveler),
     ("Gambeson", OutfitPreset::Gambeson),
@@ -825,9 +942,10 @@ fn row(gap: f32) -> Node {
     }
 }
 
-/// Spawn the collapsible right-hand creator panel.
+/// Spawn the collapsible right-hand creator panel, with a row for each slider in
+/// `sliders`, the pack's own.
 #[allow(clippy::too_many_lines)]
-pub fn spawn_creator_ui(commands: &mut Commands, initial_tab: CreatorTab) {
+pub fn spawn_creator_ui(commands: &mut Commands, initial_tab: CreatorTab, sliders: &[SliderDef]) {
     commands
         .spawn((
             CreatorPanelRoot,
@@ -899,6 +1017,50 @@ pub fn spawn_creator_ui(commands: &mut Commands, initial_tab: CreatorTab) {
                 ..default()
             })
             .with_children(|pages| {
+                spawn_tab_page(pages, CreatorTab::Species, initial_tab, |p| {
+                    spawn_cycle_row(p, "Species", DynamicLabel::Species, UiAction::CycleSpecies);
+                    // The pack's sliders in two columns: the head's, then the face's and
+                    // the body's.
+                    let is_head = |name: &str| {
+                        ["ears.", "head.", "forehead.", "brows.", "eyes.", "jaw."]
+                            .iter()
+                            .any(|group| name.starts_with(group))
+                    };
+                    let ids: Vec<(SliderId, bool)> = (0..sliders.len())
+                        .filter_map(|i| {
+                            let id = SliderId::Pack(u16::try_from(i).ok()?);
+                            Some((id, is_head(&sliders[i].name)))
+                        })
+                        .collect();
+                    if ids.is_empty() {
+                        section(p, "This pack declares no sliders");
+                        return;
+                    }
+                    p.spawn(Node {
+                        align_items: AlignItems::FlexStart,
+                        ..row(10.0)
+                    })
+                    .with_children(|columns| {
+                        for (title, head) in [("Head", true), ("Face and body", false)] {
+                            columns
+                                .spawn(Node {
+                                    flex_basis: Val::Px(0.0),
+                                    flex_grow: 1.0,
+                                    min_width: Val::Px(0.0),
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: Val::Px(2.0),
+                                    ..default()
+                                })
+                                .with_children(|column| {
+                                    section(column, title);
+                                    for &(id, _) in ids.iter().filter(|(_, h)| *h == head) {
+                                        spawn_compact_slider_row(column, id, &id.label(sliders));
+                                    }
+                                });
+                        }
+                    });
+                });
+
                 spawn_tab_page(pages, CreatorTab::Body, initial_tab, |p| {
                     section(p, "Start from");
                     p.spawn(row(6.0)).with_children(|r| {
@@ -1200,6 +1362,57 @@ fn button(parent: &mut ChildSpawnerCommands<'_>, text: &str, action: UiAction, p
         .with_child(label(text, 11.5, text_color));
 }
 
+/// A one-line slider: its name, the track and the value, with no step buttons.
+fn spawn_compact_slider_row(parent: &mut ChildSpawnerCommands<'_>, id: SliderId, name: &str) {
+    parent.spawn(row(4.0)).with_children(|line| {
+        line.spawn(Node {
+            width: Val::Px(74.0),
+            overflow: Overflow::clip(),
+            ..default()
+        })
+        .with_child((label(name, 9.0, theme::TEXT), TextLayout::no_wrap()));
+        line.spawn((
+            SliderTrack(id),
+            Node {
+                flex_grow: 1.0,
+                height: Val::Px(14.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .with_children(|track| {
+            track
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        height: Val::Px(4.0),
+                        border_radius: BorderRadius::all(Val::Px(2.0)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BackgroundColor(theme::TRACK),
+                    Pickable::IGNORE,
+                ))
+                .with_child((
+                    SliderFillBar(id),
+                    Node {
+                        width: Val::Percent(50.0),
+                        height: Val::Percent(100.0),
+                        ..default()
+                    },
+                    BackgroundColor(theme::ACCENT),
+                    Pickable::IGNORE,
+                ));
+        });
+        line.spawn(Node {
+            width: Val::Px(28.0),
+            justify_content: JustifyContent::FlexEnd,
+            ..default()
+        })
+        .with_child((SliderValueText(id), label("0.00", 9.5, theme::TEXT_MUTED)));
+    });
+}
+
 fn spawn_slider_row(parent: &mut ChildSpawnerCommands<'_>, id: SliderId) {
     let (name, _, _, _) = id.meta();
     parent
@@ -1460,8 +1673,9 @@ pub fn sync_creator_ui(
             }
         }
     }
+    let sliders = &state.pack_sliders;
     for (sv, mut text) in &mut val_texts {
-        let v = sv.0.get(&state.spec);
+        let v = sv.0.get(&state.spec, sliders);
         text.0 = match sv.0 {
             SliderId::Height => format!("{v:.2} m"),
             SliderId::Age => format!("{v:.0}"),
@@ -1469,8 +1683,9 @@ pub fn sync_creator_ui(
         };
     }
     for (bar, mut node) in &mut fill_bars {
-        let (_, lo, hi, _) = bar.0.meta();
-        let pct = ((bar.0.get(&state.spec) - lo) / (hi - lo)).clamp(0.0, 1.0) * 100.0;
+        let (lo, hi) = bar.0.range(&state.spec, sliders);
+        let span = (hi - lo).abs().max(1e-6);
+        let pct = ((bar.0.get(&state.spec, sliders) - lo) / span).clamp(0.0, 1.0) * 100.0;
         node.width = Val::Percent(pct);
     }
     for (swatch, mut border) in &mut swatches {
@@ -1482,6 +1697,12 @@ pub fn sync_creator_ui(
     }
     for (lbl, mut text) in &mut dyn_labels {
         text.0 = match *lbl {
+            DynamicLabel::Species => state
+                .spec
+                .species
+                .as_ref()
+                .map_or("Human (library)", |species| species.label.as_str())
+                .into(),
             DynamicLabel::Hat => on_off(state.wardrobe.hat.is_some()).into(),
             DynamicLabel::Hair => state.hair_style.label().into(),
             DynamicLabel::Beard => state.spec.appearance.beard.label().into(),
@@ -1570,8 +1791,8 @@ mod tests {
         ] {
             let (mut spec, _) = preset.build();
             let starting_volume = spec.body_sculpt.bust_volume;
-            SliderId::BustVolume.step(&mut spec, 1.);
-            assert!(SliderId::BustVolume.get(&spec) > starting_volume);
+            SliderId::BustVolume.step(&mut spec, &[], 1.);
+            assert!(SliderId::BustVolume.get(&spec, &[]) > starting_volume);
             let json = serde_json::to_string(&spec).expect("serialize character");
             assert_eq!(spec, serde_json::from_str(&json).expect("reload character"));
             let dressed = ashlar_people_wardrobe::assemble_wardrobe(

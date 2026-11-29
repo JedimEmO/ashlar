@@ -38,7 +38,8 @@ This record says only what a real path uses: the template's two places, the pack
 `.bodypack` version 3 holds what a pack is, where version 2 assumed it:
 regions and sliders the pack declares, UVs per face corner, bind rotations, a role for each bone, twist drivers,
 named sockets, its own materials and maps, and a height policy.
-A version 2 file is still read and upgraded, because the canonical pack on disk is one; that reader goes when the pack is made again.
+The canonical pack is made as version 3 by `pack-anny`, with 280 morphs and 46 sliders it declares.
+A version 2 file is still read and upgraded; that reader goes next.
 
 `ashlar-people-packer pack-gltf` packs a rigged glTF from Blender, with an optional `.bodypack.ron` manifest.
 
@@ -65,6 +66,16 @@ Every socket the pack declares is spawned by name, `socket_named`, and a tool ca
 Two generated characters hold this in `tools/ashlar-people-packer/tests/gltf_characters.rs`:
 a quadruped with a tail, two materials, six influences and a cubic-spline walk, and a Mixamo-named biped 1.1 m tall cooked at 1.75 m.
 Each goes through the pack, the cook, the file and a headless Bevy app, and its skin lands within a millimetre of where the source glTF's own skinning puts it.
+
+### Species
+
+A humanoid that is not human is made in the same editor as a person.
+`ashlar_people::Species` is data a game brings: the range each control may take, a skin pigment, eye and hair colours, whether beards grow, and parts such as tusks.
+A species stays on the canonical body's topology and skeleton, so sliders, the generated face, hair, garments and clips all work on it.
+The library ships only `Species::human()`, which changes nothing; a test holds a human to the digests taken before species existed.
+The template's elf and orc are in `examples/integration-content/species.ron`, and the studio's Kind tab picks one.
+
+They are a first cut. The orc reads as a green man with tusks: the shapes MakeHuman's targets reach are human ones.
 
 ### Clips from other tools
 
@@ -119,6 +130,13 @@ Routes are A\* over the ways. Walkers keep off each other and off the ways' wall
 - Feet stand on the ground a game supplies: `PeopleGround` and `PeopleGroundPlugin`. The template answers it from its collision world.
 - A change of pose is carried by `InertialBlend`.
 
+### The size of a body
+
+No human size is compiled in.
+
+- `ashlar_people_bevy::PersonBuild` holds a person's height, eyes, half width, middle, reach and foot ground, measured from their own skeleton at spawn. A game may insert its own. The head turn, the levels of detail, foot placement and crowd steering read it.
+- `ashlar_people_nav::Walker` is who a building's ways are derived for: half width, the heights a body must clear, and the step it climbs. The default is a person, and gives the ways it gave before.
+
 ### What was taken out
 
 The rewrite this record began as named more than anything called.
@@ -143,7 +161,8 @@ These are gone, each because no real path used it:
 
 - Under a motion-vector prepass a skinned and morphed person needs 9 vertex storage buffers, and the browser's floor is 8. The test for it is ignored. It was so before this change, and the browser build asks the adapter for its real limits.
 - Nobody has watched the new motion. Tool pickups, feet on slopes and two of the crew passing in a corridor want a film each.
-- The canonical pack is still the version 2 file. Made again with `pack-anny`, it takes the per-corner UVs, and its seams want a still.
+- A village routes all its residents on one navigator, so a dwarf and an ogre in one village cannot yet each walk ways derived for them.
+- Nobody is cast as a species yet, and a head of one species on a body of another takes the head's skin for the whole body.
 - In the baker's house the living room's door opens against the table, so the derived ways do not reach that room. It is the furnisher's to fix.
 - A real export from Blender has not been through `pack-gltf`; the two test characters are generated. A file whose default pose is not its bind pose is untested.
 - Not played: translation tracks on bones other than the one that moves the body, and `KHR_texture_transform`.
