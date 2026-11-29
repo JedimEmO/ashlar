@@ -424,7 +424,7 @@ fn cooked(section: &Section) -> Result<(CookedBuilding, BTreeMap<String, CookedB
 /// is given its node, and each place its first spot's.
 ///
 /// What the sections do not say is said here: which rooms the crew do not go into
-/// ([`OFF_LIMITS`]) and how far right of a way they keep ([`KEEP_RIGHT`]).
+/// (`OFF_LIMITS`) and how far right of a way they keep ([`KEEP_RIGHT`]).
 ///
 /// # Errors
 ///
