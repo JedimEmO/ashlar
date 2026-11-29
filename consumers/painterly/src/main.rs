@@ -301,8 +301,8 @@ fn piece_material(
 
 /// The people provider: every kind of material, hair included, and the far levels.
 ///
-/// A struct and not `AshlarPersonMaterials::from_fn`, because a closure
-/// cannot also give the far levels' material.
+/// A struct that implements the trait. `AshlarPersonMaterials::from_fn` with
+/// `with_distant` is the shorter way to say the same.
 struct PainterlyPeople;
 
 impl PersonMaterials for PainterlyPeople {
@@ -625,7 +625,7 @@ impl Maps for PainterlyMaterial {
 }
 
 /// Counts the person's parts in `M` whose material or maps have not arrived.
-/// The building has [`AshlarReady`]; people have no such marker yet.
+/// It predates `PersonReady`, which says the same of a whole person.
 fn count_unready<M: Material + Maps>(
     mut capture: ResMut<Capture>,
     parts: Query<&MeshMaterial3d<M>, With<PersonPart>>,

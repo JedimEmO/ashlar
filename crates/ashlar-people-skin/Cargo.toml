@@ -1,9 +1,16 @@
 [package]
 name = "ashlar-people-skin"
+description = "Skin, eyes, hair and beard for ashlar's people, synthesised, and cloth, leather and metal baked from ashlar-material graphs. No Bevy."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ashlar-people-skin"
+readme = "README.md"
+keywords = ["procedural", "characters", "gamedev"]
+categories = ["game-development", "graphics"]
 
 [dependencies]
 ashlar-material.workspace = true

@@ -67,7 +67,7 @@ pub const NIGHT_OPEN_EV: [f32; 2] = [1.6, 1.3];
 /// picture.
 #[derive(Clone)]
 pub struct Look {
-    /// `"plain"`, `"soft"` or `"heavy"`.
+    /// `"plain"`, `"soft"`, `"heavy"` or `"paint"`.
     pub name: &'static str,
     /// The camera's tonemapper.
     pub tonemapping: Tonemapping,

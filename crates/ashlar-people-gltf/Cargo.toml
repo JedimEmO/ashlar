@@ -1,9 +1,16 @@
 [package]
 name = "ashlar-people-gltf"
+description = "Writes one of ashlar's people as a glTF 2.0 binary file."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ashlar-people-gltf"
+readme = "README.md"
+keywords = ["procedural", "characters", "gamedev"]
+categories = ["game-development", "graphics"]
 
 [dependencies]
 glam.workspace = true

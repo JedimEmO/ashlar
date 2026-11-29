@@ -1,9 +1,16 @@
 [package]
 name = "ashlar-people-wardrobe"
+description = "Garments for ashlar's people, cut by pattern and fitted to a body: clothes, shoes, cloaks, armour and what hangs from a socket."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ashlar-people-wardrobe"
+readme = "README.md"
+keywords = ["procedural", "characters", "gamedev"]
+categories = ["game-development", "graphics"]
 
 [dependencies]
 glam.workspace = true

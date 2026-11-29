@@ -1,13 +1,14 @@
-//! Pure-Rust, zero-Bevy parametric humanoid core for ashlar's people.
+//! The domain of ashlar's people, with no Bevy.
 //!
-//! Responsibilities:
-//! - `.bodypack` binary parametric archive codec (pure-Rust `ruzstd` decoding,
-//!   BLAKE3 integrity verification, optional `zstd` encoding).
-//! - Declarative [`CharacterSpec`] (phenotype, appearance, rig & LOD profiles).
-//! - Fast CPU baking pipeline ([`generate_character`]) producing deformed rest
-//!   geometry, smooth normals, `MikkTSpace` tangents, landmark-fitted skeletons,
-//!   landmark-anchored equipment sockets, fitted capsule colliders, occluded-
-//!   body-region culling, and remapped `ARKit` runtime morph targets.
+//! - The `.bodypack` a character is packed into: its meshes, morphs, sliders,
+//!   regions, bone roles, sockets and materials, read with a pure-Rust decoder
+//!   and checked by hash.
+//! - [`CharacterSpec`], which says who one person is, and [`Species`], which
+//!   says what kind of humanoid.
+//! - [`generate_character`], which makes one person of a pack and a spec: the
+//!   shaped mesh with its normals and tangents, a skeleton fitted to it,
+//!   sockets, colliders and the morphs a face moves by.
+//! - The cooked `.body`, `.head`, `.garment` and `.person` files, in [`cooked`].
 
 #![allow(
     clippy::cast_precision_loss,

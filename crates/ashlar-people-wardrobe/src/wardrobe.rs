@@ -490,13 +490,13 @@ impl MetalKind {
 /// Curated full-body RPG outfit presets demonstrating customizable layering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OutfitPreset {
-    /// Weathered northern ranger (Kliff-inspired: dark quilted gambeson, ranger leather
+    /// Weathered northern ranger (dark quilted gambeson, ranger leather
     /// + dark-iron shoulder guard, leather belt, sweeping cloak, cuffed boots).
     Ranger,
-    /// Knight / Paladin (Shadowheart-inspired: dark gambeson, sculpted steel cuirass,
+    /// Knight / Paladin (dark gambeson, sculpted steel cuirass,
     /// 3-lame pauldrons, vambraces, flowing tabard & cloak, armoured greave boots).
     Paladin,
-    /// Arcane Noble Scholar (Gale-inspired: rich indigo velvet doublet with gold trim,
+    /// Arcane Noble Scholar (rich indigo velvet doublet with gold trim,
     /// sweeping royal mantle, riding breeches, tall leather boots).
     Scholar,
     /// Grounded medieval traveller (tailored linen tunic, wool trousers, leather belt & boots).

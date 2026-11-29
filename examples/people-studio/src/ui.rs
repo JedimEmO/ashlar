@@ -448,11 +448,11 @@ impl HeroPreset {
                         HairStyle::CenterPart,
                     ),
                     Self::Brawler => (
-                        include_str!("../../../assets/people/portraits/tifa.json"),
+                        include_str!("../../../assets/people/portraits/brawler.json"),
                         HairStyle::CenterPart,
                     ),
                     Self::Hoplite => (
-                        include_str!("../../../assets/people/portraits/kassandra.json"),
+                        include_str!("../../../assets/people/portraits/hoplite.json"),
                         HairStyle::HighPonytail,
                     ),
                     Self::June => (
@@ -601,11 +601,11 @@ impl HeroPreset {
             ))
             .expect("built-in wardrobe"),
             Self::Brawler => serde_json::from_str(include_str!(
-                "../../../assets/people/portraits/tifa-wardrobe.json"
+                "../../../assets/people/portraits/brawler-wardrobe.json"
             ))
             .expect("built-in wardrobe"),
             Self::Hoplite => serde_json::from_str(include_str!(
-                "../../../assets/people/portraits/kassandra-wardrobe.json"
+                "../../../assets/people/portraits/hoplite-wardrobe.json"
             ))
             .expect("built-in wardrobe"),
             Self::June => OutfitPreset::Sundress.build(),

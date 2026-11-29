@@ -1,9 +1,16 @@
 [package]
 name = "ashlar-people"
+description = "The domain of ashlar's people: body packs, species, the evaluation that makes one person, and the cooked files. No Bevy."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ashlar-people"
+readme = "README.md"
+keywords = ["procedural", "characters", "gamedev"]
+categories = ["game-development", "graphics"]
 
 [features]
 default = []

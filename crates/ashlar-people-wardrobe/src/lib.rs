@@ -1,18 +1,15 @@
-//! First-order equipment, tailored clothing, sculpted armour, position-based cloth
-//! simulation, and weapon attachment assembly for ashlar's people.
+//! What a person wears: garments cut by pattern and fitted to one body.
 //!
-//! Built around an Ashlar-style extensible wardrobe registry:
-//! - [`WardrobeSpec`] & [`EquipmentRegistry`] — declarative slot-based outfits
-//!   extended with custom [`EquipmentPartBuilder`] recipes.
-//! - [`BodyProfile`] & [`tailor`] — anatomical tailoring directly against each
-//!   character's deformed silhouette (tunics, gambesons, doublets, trousers,
-//!   boots, belts, sculpted multi-lame plate/brigandine/leather armour, and
-//!   draped cloaks/skirts/tabards).
-//! - [`ClothSimData`] & [`ClothSimState`] — pure-Rust position-based cloth solver with
-//!   bone-attached multi-capsule colliders ([`ClothBoneCollider`]).
-//! - [`ConformingGarment`], [`RigidPlateArmor`], and [`SocketAttachment`] —
-//!   barycentric garment wrapping, rigid landmark-box plate fitting, and
-//!   socket-mounted weapons/shields/accessories with [`BodyRegionMask`] culling.
+//! - [`WardrobeSpec`] and [`EquipmentRegistry`]: an outfit as slots, and the
+//!   recipes that fill them, which a game extends with its own
+//!   [`EquipmentPartBuilder`].
+//! - [`BodyProfile`] and [`tailor`]: clothes, boots, belts, armour and cloaks
+//!   cut against the person's own shape.
+//! - [`ClothSimData`] and [`ClothSimState`]: a position-based cloth solver with
+//!   capsules on the bones, [`ClothBoneCollider`].
+//! - [`ConformingGarment`], [`RigidPlateArmor`] and [`SocketAttachment`]: how a
+//!   garment follows the skin, how a plate sits, and what hangs from a socket,
+//!   with a [`BodyRegionMask`] for the skin it hides.
 
 #![allow(
     clippy::cast_precision_loss,

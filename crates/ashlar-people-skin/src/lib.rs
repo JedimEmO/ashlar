@@ -1,22 +1,15 @@
-//! Pure-Rust, zero-Bevy procedural skin, eye, hair/beard card, and
-//! `ashlar-material`-backed equipment PBR material synthesis.
+//! What a person is drawn in, synthesised, with no Bevy.
 //!
-//! Produces all visual textures (`ashlar_material::bake::Planes` and level-0
-//! [`RgbaImage`]s) and anatomical detail meshes for parametric characters:
-//! - [`generate_skin_planes_cached`] & [`CanonicalSkinCache`] — pack-landmark-aligned
-//!   biophysical melanin/hemoglobin albedo, resolution-independent micro-pore
-//!   normal map, 3D cavity AO, zonal T-zone ORM, bald scalp control, and
-//!   composable [`SkinDetailLayer`]s (makeup, scars, tattoos).
-//! - [`generate_eye_planes`] & [`build_eye_meshes_for_skeleton`] — seamless
-//!   periodic-polar radial-fiber iris/sclera texture, wet corneal meshes
-//!   (split onto `eye_l`/`eye_r` bones on `HeroRig`), blink-coupled eyelashes,
-//!   tear meniscus, and expression-morphed eyebrow cards.
-//! - [`generate_hair_card_planes`], [`build_hair_cards_mesh`], and
-//!   [`build_beard_cards_mesh_with_morphs`] — feathered strand-wisp hair & beard
-//!   cards with neck/spine shoulder-hair skinning and jaw/mouth morph transfer.
-//! - [`MaterialSynthCatalog`] & [`people_material_library`] — validated
-//!   `ashlar-material` [`MaterialGraph`](ashlar_material::MaterialGraph) library
-//!   for cloth weaves, cured/tooled leather, hammered metals, polymer, and wood.
+//! Every map is made in code, as `ashlar_material::bake::Planes` and
+//! [`RgbaImage`]s:
+//! - skin, from melanin and haemoglobin, with pores, cavities and layers such
+//!   as scars and tattoos: [`generate_skin_planes_cached`], [`SkinDetailLayer`];
+//! - eyes, lashes and brows: [`generate_eye_planes`],
+//!   [`build_eye_meshes_for_skeleton`];
+//! - hair and beard as cards: [`generate_hair_card_planes`],
+//!   [`build_hair_cards_mesh`], [`build_beard_cards_mesh_with_morphs`];
+//! - cloth, leather, metal and wood, baked from `ashlar-material` graphs:
+//!   [`MaterialSynthCatalog`], [`people_material_library`].
 
 #![allow(
     clippy::cast_precision_loss,

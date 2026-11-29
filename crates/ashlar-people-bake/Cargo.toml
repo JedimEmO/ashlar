@@ -5,6 +5,12 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ashlar-people-bake"
+readme = "README.md"
+keywords = ["procedural", "characters", "gamedev"]
+categories = ["game-development", "graphics"]
 
 # `bc` adds `block_compressed`, which makes the BC7 and BC5 copy of a cooked person's
 # maps. Off by default for the encoder's sake, as in `ashlar-material`.

@@ -65,9 +65,9 @@ pub enum HairStyle {
     /// Tapered short textured crop hugging the skull cleanly.
     #[default]
     ShortCrop,
-    /// Swept-back off-center parted layered medium waves (Kliff / Gale archetype).
+    /// Swept-back off-center parted layered medium waves.
     SweptMedium,
-    /// Sleek glossy pulled-back crown, soft curtain fringe & cascading shoulder waves (Shadowheart archetype).
+    /// Sleek glossy pulled-back crown, soft curtain fringe & cascading shoulder waves.
     LongWaves,
     /// No hair geometry.
     Bald,
@@ -1217,7 +1217,7 @@ struct HairGroomBuilder {
 }
 
 impl HairGroomBuilder {
-    /// Trace ONE unified coherent swept-back medium-wave strand (Kliff / Gale):
+    /// Trace ONE unified coherent swept-back medium-wave strand:
     /// ALL hairs on the scalp follow ONE continuous off-center parted swept-back flow field
     /// (ZERO crossing basket-weave angles!), sweeping smoothly over the temples & behind the
     /// ears before cascading into neck-hugging layered collar waves!
@@ -1346,7 +1346,7 @@ impl HairGroomBuilder {
         );
     }
 
-    /// Trace ONE coherent long shoulder-draping wave lock (`LongWaves` / Shadowheart):
+    /// Trace ONE coherent long shoulder-draping wave lock (`LongWaves`):
     /// hugs the rounded crown, curves smoothly INWARD around the neck (ZERO A-frame flaps!),
     /// and drapes organically over the clavicle/shoulder collision capsule with cohesive S-waves!
     #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
@@ -1525,7 +1525,7 @@ pub fn build_hair_cards_mesh(
 
     match style {
         HairStyle::SweptMedium => {
-            // ── KLIFF / GALE ARCHETYPE: UNIFIED OFF-CENTER PARTED SWEPT-BACK LAYERED WAVES ──
+            // ── UNIFIED OFF-CENTER PARTED SWEPT-BACK LAYERED WAVES ──
             let part_az = -0.34_f32;
 
             // Tier 1: Close-hugging under-volume root bed recessed cleanly `0.11 rad` INSIDE
@@ -1796,7 +1796,7 @@ pub fn build_hair_cards_mesh(
         HairStyle::LongWaves | HairStyle::CenterPart => {
             let parted = style == HairStyle::CenterPart;
             let extra_length = if parted { 0.120 } else { 0. };
-            // ── SHADOWHEART ARCHETYPE: SLEEK CROWN + LUSH CURTAIN BANGS + NECK/SHOULDER WAVES ──
+            // ── SLEEK CROWN + LUSH CURTAIN BANGS + NECK/SHOULDER WAVES ──
             let part_az = -0.04_f32;
             let brow_phi = gb.hull.brow_phi;
 

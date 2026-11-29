@@ -15,8 +15,7 @@
 //! a point the same way ([`Pose::reach_hand`]), and [`InertialBlend`] eases one pose into
 //! the next without sampling both.
 //!
-//! The crate knows nothing about a renderer. The Bevy adapter plays clips on live bones
-//! and the glTF exporter writes them as animations.
+//! The crate knows nothing about a renderer. The Bevy adapter plays clips on live bones.
 
 #![allow(
     clippy::cast_precision_loss,

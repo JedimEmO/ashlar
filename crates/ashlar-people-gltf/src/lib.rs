@@ -1,10 +1,9 @@
-//! Pure-Rust glTF 2.0 (`.glb`) exporter for ashlar's people.
+//! Writes a person as a glTF 2.0 binary file.
 //!
-//! Exports a complete [`EquippedCharacter`] — skinned body mesh, `ARKit` runtime
-//! morph targets, conforming garments, rigid plate armour, full skeleton node
-//! hierarchy, inverse bind matrices, bone-parented rigid socket attachments
-//! (weapons/shields), and PBR material bindings — into a single self-contained
-//! binary `.glb` file ready for Blender, Godot, Unity, Unreal, Three.js, or Bevy.
+//! One [`EquippedCharacter`] goes into one `.glb`: the skinned body with its
+//! morph targets, the garments and armour, the skeleton with its inverse bind
+//! matrices, what hangs from the sockets, and the materials with their maps.
+//! The file holds no animation.
 
 #![allow(
     clippy::cast_precision_loss,

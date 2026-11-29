@@ -333,174 +333,202 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     let body_pack = decode_body_pack(&bytes)?;
     let cache = ashlar_people_skin::CanonicalSkinCache::build(&body_pack.mesh, 2048);
 
-    // 1. Kliff-inspired rugged mercenary (Crimson Desert archetype)
-    let mut kliff = ashlar_people::CharacterSpec {
+    // 1. Rugged mercenary archetype
+    let mut mercenary = ashlar_people::CharacterSpec {
         seed: 42,
         ..Default::default()
     };
-    kliff.phenotype.height_m = 1.84;
-    kliff.phenotype.age = 44.0;
-    kliff.phenotype.sex = -0.85;
-    kliff.phenotype.muscle = 0.65;
-    kliff.phenotype.weight = 0.10;
-    kliff.phenotype.ancestry = [0.78, 0.08, 0.14];
-    kliff.phenotype.asymmetry = 0.30;
+    mercenary.phenotype.height_m = 1.84;
+    mercenary.phenotype.age = 44.0;
+    mercenary.phenotype.sex = -0.85;
+    mercenary.phenotype.muscle = 0.65;
+    mercenary.phenotype.weight = 0.10;
+    mercenary.phenotype.ancestry = [0.78, 0.08, 0.14];
+    mercenary.phenotype.asymmetry = 0.30;
     // Broad, weathered face: heavy jaw, a nose broken once, narrow pale eyes.
-    kliff.face.face_width = 0.25;
-    kliff.face.jaw_width = 0.60;
-    kliff.face.chin_width = 0.35;
-    kliff.face.chin_prominence = 0.40;
-    kliff.face.cheekbones = 0.35;
-    kliff.face.cheek_fullness = -0.20;
-    kliff.face.brow_ridge = 0.30;
-    kliff.face.nose_bridge = 0.55;
-    kliff.face.nose_width = 0.25;
-    kliff.face.nose_length = 0.15;
-    kliff.face.eye_size = -0.25;
-    kliff.face.eye_tilt = -0.15;
-    kliff.face.lip_fullness = -0.30;
-    kliff.face.mouth_width = 0.20;
-    kliff.appearance.melanin = 0.38;
-    kliff.appearance.hemoglobin = 0.50;
-    kliff.appearance.skin_roughness = 0.64;
-    kliff.appearance.freckles = 0.30;
-    kliff.appearance.beard = ashlar_people::BeardStyle::ShortBeard;
-    kliff.appearance.hair_color = [0.11, 0.08, 0.06];
-    kliff.appearance.eye_color = [0.26, 0.29, 0.3];
-    kliff.sculpt_overrides.insert("eyeBlinkLeft".into(), 0.036);
-    kliff.sculpt_overrides.insert("eyeBlinkRight".into(), 0.036);
-    kliff.sculpt_overrides.insert("eyeSquintLeft".into(), 0.13);
-    kliff.sculpt_overrides.insert("eyeSquintRight".into(), 0.13);
-    kliff.sculpt_overrides.insert("browDownLeft".into(), 0.07);
-    kliff.sculpt_overrides.insert("browDownRight".into(), 0.07);
+    mercenary.face.face_width = 0.25;
+    mercenary.face.jaw_width = 0.60;
+    mercenary.face.chin_width = 0.35;
+    mercenary.face.chin_prominence = 0.40;
+    mercenary.face.cheekbones = 0.35;
+    mercenary.face.cheek_fullness = -0.20;
+    mercenary.face.brow_ridge = 0.30;
+    mercenary.face.nose_bridge = 0.55;
+    mercenary.face.nose_width = 0.25;
+    mercenary.face.nose_length = 0.15;
+    mercenary.face.eye_size = -0.25;
+    mercenary.face.eye_tilt = -0.15;
+    mercenary.face.lip_fullness = -0.30;
+    mercenary.face.mouth_width = 0.20;
+    mercenary.appearance.melanin = 0.38;
+    mercenary.appearance.hemoglobin = 0.50;
+    mercenary.appearance.skin_roughness = 0.64;
+    mercenary.appearance.freckles = 0.30;
+    mercenary.appearance.beard = ashlar_people::BeardStyle::ShortBeard;
+    mercenary.appearance.hair_color = [0.11, 0.08, 0.06];
+    mercenary.appearance.eye_color = [0.26, 0.29, 0.3];
+    mercenary
+        .sculpt_overrides
+        .insert("eyeBlinkLeft".into(), 0.036);
+    mercenary
+        .sculpt_overrides
+        .insert("eyeBlinkRight".into(), 0.036);
+    mercenary
+        .sculpt_overrides
+        .insert("eyeSquintLeft".into(), 0.13);
+    mercenary
+        .sculpt_overrides
+        .insert("eyeSquintRight".into(), 0.13);
+    mercenary
+        .sculpt_overrides
+        .insert("browDownLeft".into(), 0.07);
+    mercenary
+        .sculpt_overrides
+        .insert("browDownRight".into(), 0.07);
 
     // 2. Refined scholar archetype
-    let mut gale = ashlar_people::CharacterSpec {
+    let mut scholar = ashlar_people::CharacterSpec {
         seed: 108,
         ..Default::default()
     };
-    gale.phenotype.height_m = 1.80;
-    gale.phenotype.age = 39.0;
-    gale.phenotype.sex = -0.75;
-    gale.phenotype.muscle = 0.20;
-    gale.phenotype.weight = -0.05;
-    gale.phenotype.ancestry = [0.85, 0.05, 0.10];
-    gale.phenotype.asymmetry = 0.12;
+    scholar.phenotype.height_m = 1.80;
+    scholar.phenotype.age = 39.0;
+    scholar.phenotype.sex = -0.75;
+    scholar.phenotype.muscle = 0.20;
+    scholar.phenotype.weight = -0.05;
+    scholar.phenotype.ancestry = [0.85, 0.05, 0.10];
+    scholar.phenotype.asymmetry = 0.12;
     // Long, narrow scholar's face: high forehead, long nose, hollow cheeks, an easy half-smile.
-    gale.face.face_width = -0.30;
-    gale.face.jaw_width = 0.05;
-    gale.face.chin_width = -0.15;
-    gale.face.chin_height = 0.30;
-    gale.face.chin_prominence = 0.15;
-    gale.face.cheekbones = 0.30;
-    gale.face.cheek_fullness = -0.30;
-    gale.face.brow_ridge = 0.05;
-    gale.face.nose_length = 0.50;
-    gale.face.nose_bridge = 0.25;
-    gale.face.nose_width = -0.20;
-    gale.face.eye_size = 0.15;
-    gale.face.eye_tilt = -0.05;
-    gale.face.mouth_width = 0.10;
-    gale.appearance.melanin = 0.20;
-    gale.appearance.hemoglobin = 0.40;
-    gale.appearance.skin_roughness = 0.44;
-    gale.appearance.freckles = 0.05;
-    gale.appearance.beard = ashlar_people::BeardStyle::HeavyStubble;
-    gale.appearance.hair_color = [0.24, 0.13, 0.06];
-    gale.appearance.eye_color = [0.32, 0.2, 0.09];
-    gale.sculpt_overrides.insert("eyeBlinkLeft".into(), 0.033);
-    gale.sculpt_overrides.insert("eyeBlinkRight".into(), 0.033);
-    gale.sculpt_overrides.insert("eyeSquintLeft".into(), 0.09);
-    gale.sculpt_overrides.insert("eyeSquintRight".into(), 0.09);
-    gale.sculpt_overrides.insert("mouthSmileLeft".into(), 0.14);
-    gale.sculpt_overrides.insert("mouthSmileRight".into(), 0.09);
+    scholar.face.face_width = -0.30;
+    scholar.face.jaw_width = 0.05;
+    scholar.face.chin_width = -0.15;
+    scholar.face.chin_height = 0.30;
+    scholar.face.chin_prominence = 0.15;
+    scholar.face.cheekbones = 0.30;
+    scholar.face.cheek_fullness = -0.30;
+    scholar.face.brow_ridge = 0.05;
+    scholar.face.nose_length = 0.50;
+    scholar.face.nose_bridge = 0.25;
+    scholar.face.nose_width = -0.20;
+    scholar.face.eye_size = 0.15;
+    scholar.face.eye_tilt = -0.05;
+    scholar.face.mouth_width = 0.10;
+    scholar.appearance.melanin = 0.20;
+    scholar.appearance.hemoglobin = 0.40;
+    scholar.appearance.skin_roughness = 0.44;
+    scholar.appearance.freckles = 0.05;
+    scholar.appearance.beard = ashlar_people::BeardStyle::HeavyStubble;
+    scholar.appearance.hair_color = [0.24, 0.13, 0.06];
+    scholar.appearance.eye_color = [0.32, 0.2, 0.09];
+    scholar
+        .sculpt_overrides
+        .insert("eyeBlinkLeft".into(), 0.033);
+    scholar
+        .sculpt_overrides
+        .insert("eyeBlinkRight".into(), 0.033);
+    scholar
+        .sculpt_overrides
+        .insert("eyeSquintLeft".into(), 0.09);
+    scholar
+        .sculpt_overrides
+        .insert("eyeSquintRight".into(), 0.09);
+    scholar
+        .sculpt_overrides
+        .insert("mouthSmileLeft".into(), 0.14);
+    scholar
+        .sculpt_overrides
+        .insert("mouthSmileRight".into(), 0.09);
 
     // 3. Sharp-featured cleric archetype
-    let mut shart = ashlar_people::CharacterSpec {
+    let mut cleric = ashlar_people::CharacterSpec {
         seed: 256,
         ..Default::default()
     };
-    shart.phenotype.height_m = 1.69;
-    shart.phenotype.age = 28.0;
-    shart.phenotype.sex = 0.90;
-    shart.phenotype.muscle = 0.18;
-    shart.phenotype.weight = -0.15;
-    shart.phenotype.ancestry = [0.82, 0.04, 0.14];
-    shart.phenotype.asymmetry = 0.10;
+    cleric.phenotype.height_m = 1.69;
+    cleric.phenotype.age = 28.0;
+    cleric.phenotype.sex = 0.90;
+    cleric.phenotype.muscle = 0.18;
+    cleric.phenotype.weight = -0.15;
+    cleric.phenotype.ancestry = [0.82, 0.04, 0.14];
+    cleric.phenotype.asymmetry = 0.10;
     // Sharp, pale face: high cheekbones over hollow cheeks, pointed chin, upturned eyes.
-    shart.face.face_width = -0.30;
-    shart.face.jaw_width = -0.35;
-    shart.face.chin_width = -0.50;
-    shart.face.chin_height = 0.15;
-    shart.face.chin_prominence = 0.25;
-    shart.face.cheekbones = 0.70;
-    shart.face.cheek_height = 0.40;
-    shart.face.cheek_fullness = -0.30;
-    shart.face.brow_ridge = -0.10;
-    shart.face.nose_width = -0.40;
-    shart.face.nose_bridge = 0.15;
-    shart.face.nose_length = 0.10;
-    shart.face.eye_size = 0.20;
-    shart.face.eye_tilt = 0.45;
-    shart.face.lip_fullness = 0.30;
-    shart.face.cupids_bow = 0.50;
-    shart.appearance.melanin = 0.12;
-    shart.appearance.hemoglobin = 0.30;
-    shart.appearance.skin_roughness = 0.40;
-    shart.appearance.freckles = 0.02;
-    shart.appearance.beard = ashlar_people::BeardStyle::CleanShaven;
-    shart.appearance.hair_color = [0.06, 0.055, 0.055];
-    shart.appearance.eye_color = [0.24, 0.34, 0.3];
-    shart.sculpt_overrides.insert("eyeBlinkLeft".into(), 0.036);
-    shart.sculpt_overrides.insert("eyeBlinkRight".into(), 0.036);
-    shart.sculpt_overrides.insert("eyeSquintLeft".into(), 0.06);
-    shart.sculpt_overrides.insert("eyeSquintRight".into(), 0.06);
+    cleric.face.face_width = -0.30;
+    cleric.face.jaw_width = -0.35;
+    cleric.face.chin_width = -0.50;
+    cleric.face.chin_height = 0.15;
+    cleric.face.chin_prominence = 0.25;
+    cleric.face.cheekbones = 0.70;
+    cleric.face.cheek_height = 0.40;
+    cleric.face.cheek_fullness = -0.30;
+    cleric.face.brow_ridge = -0.10;
+    cleric.face.nose_width = -0.40;
+    cleric.face.nose_bridge = 0.15;
+    cleric.face.nose_length = 0.10;
+    cleric.face.eye_size = 0.20;
+    cleric.face.eye_tilt = 0.45;
+    cleric.face.lip_fullness = 0.30;
+    cleric.face.cupids_bow = 0.50;
+    cleric.appearance.melanin = 0.12;
+    cleric.appearance.hemoglobin = 0.30;
+    cleric.appearance.skin_roughness = 0.40;
+    cleric.appearance.freckles = 0.02;
+    cleric.appearance.beard = ashlar_people::BeardStyle::CleanShaven;
+    cleric.appearance.hair_color = [0.06, 0.055, 0.055];
+    cleric.appearance.eye_color = [0.24, 0.34, 0.3];
+    cleric.sculpt_overrides.insert("eyeBlinkLeft".into(), 0.036);
+    cleric
+        .sculpt_overrides
+        .insert("eyeBlinkRight".into(), 0.036);
+    cleric.sculpt_overrides.insert("eyeSquintLeft".into(), 0.06);
+    cleric
+        .sculpt_overrides
+        .insert("eyeSquintRight".into(), 0.06);
 
     if !outfits_only {
         lookdev::render_lookdev_portrait(
             &body_pack,
             &cache,
-            &kliff,
+            &mercenary,
             ashlar_people_skin::HairStyle::ShortCrop,
             0.28,
-            &out_dir.join("lookdev_kliff.png"),
+            &out_dir.join("lookdev_mercenary.png"),
         )?;
         lookdev::render_lookdev_portrait(
             &body_pack,
             &cache,
-            &gale,
+            &scholar,
             ashlar_people_skin::HairStyle::CenterPart,
             -0.24,
-            &out_dir.join("lookdev_gale.png"),
+            &out_dir.join("lookdev_scholar.png"),
         )?;
         lookdev::render_lookdev_portrait(
             &body_pack,
             &cache,
-            &shart,
+            &cleric,
             ashlar_people_skin::HairStyle::LongWaves,
             0.22,
-            &out_dir.join("lookdev_shadowheart.png"),
+            &out_dir.join("lookdev_cleric.png"),
         )?;
         lookdev::render_lookdev_portrait(
             &body_pack,
             &cache,
-            &gale,
+            &scholar,
             ashlar_people_skin::HairStyle::CenterPart,
             -0.92,
-            &out_dir.join("lookdev_gale_profile.png"),
+            &out_dir.join("lookdev_scholar_profile.png"),
         )?;
         lookdev::render_lookdev_portrait(
             &body_pack,
             &cache,
-            &shart,
+            &cleric,
             ashlar_people_skin::HairStyle::LongWaves,
             0.82,
-            &out_dir.join("lookdev_shadowheart_profile.png"),
+            &out_dir.join("lookdev_cleric_profile.png"),
         )?;
         lookdev::render_lookdev_portrait(
             &body_pack,
             &cache,
-            &gale,
+            &scholar,
             ashlar_people_skin::HairStyle::CenterPart,
             0.34,
             &out_dir.join("lookdev_shortcrop.png"),
@@ -512,7 +540,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     lookdev::render_lookdev_wardrobe(
         &body_pack,
         &cache,
-        &kliff,
+        &mercenary,
         &ashlar_people_wardrobe::OutfitPreset::Ranger.build(),
         ashlar_people_skin::HairStyle::SweptMedium,
         lookdev::LookdevFraming::FullBody,
@@ -524,7 +552,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     lookdev::render_lookdev_wardrobe(
         &body_pack,
         &cache,
-        &kliff,
+        &mercenary,
         &ashlar_people_wardrobe::OutfitPreset::Ranger.build(),
         ashlar_people_skin::HairStyle::SweptMedium,
         lookdev::LookdevFraming::FullBody,
@@ -536,7 +564,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     lookdev::render_lookdev_wardrobe(
         &body_pack,
         &cache,
-        &shart,
+        &cleric,
         &ashlar_people_wardrobe::OutfitPreset::Paladin.build(),
         ashlar_people_skin::HairStyle::LongWaves,
         lookdev::LookdevFraming::FullBody,
@@ -548,7 +576,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     lookdev::render_lookdev_wardrobe(
         &body_pack,
         &cache,
-        &shart,
+        &cleric,
         &ashlar_people_wardrobe::OutfitPreset::Paladin.build(),
         ashlar_people_skin::HairStyle::LongWaves,
         lookdev::LookdevFraming::Bust,
@@ -560,7 +588,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     lookdev::render_lookdev_wardrobe(
         &body_pack,
         &cache,
-        &gale,
+        &scholar,
         &ashlar_people_wardrobe::OutfitPreset::Scholar.build(),
         ashlar_people_skin::HairStyle::SweptMedium,
         lookdev::LookdevFraming::FullBody,
