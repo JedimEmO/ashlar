@@ -33,11 +33,12 @@ Every stage keeps four rules.
   Authoring stays behind the tool features (`runtime-bake`, `gpu-bake`, `shader`, `strand-scatter`)
   or inside `tools/`.
 
-**One compact vertex layout for cooked meshes.**
-Every cooked building, prop, rock and tree mesh uploads as
+**One vertex layout for cooked meshes in an app.**
+By default every cooked building, prop, rock and tree mesh uploads as
 `POSITION` `Float32x3`, `UV_0` `Float32x2`, `ATTRIBUTE_ASHLAR_FRAME` `Snorm16x4`
 and `ATTRIBUTE_ASHLAR_SURFACE` `Unorm8x4`, 32 bytes a vertex.
 A terrain top adds `ATTRIBUTE_ASHLAR_SPLAT` `Unorm8x4`, so it is 36 bytes and a layout of its own.
+A game that draws pieces in its own material sets `AshlarPlugin::vertex` to `CookedVertex::Standard`, and every mesh then carries Bevy's own normal and tangent, 52 bytes a vertex (ADR 0035).
 One layout lets Bevy's mesh allocator share slabs between cooked meshes,
 but it does not make them one batch.
 Each material asset is its own bind group, so multi-draw joins different meshes only within one material instance.

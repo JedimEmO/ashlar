@@ -12,6 +12,15 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **A game's own material** (2026-11-29, ADR 0035). Breaking changes first.
+  - Changed: `ashlar_bevy::MaterialHandle` has a `Custom` variant and is non-exhaustive; `AshlarPiece` has a `binding` field; `AshlarPlugin` and `BakedBuildingLoader` have a `vertex` field; `ashlar_people::cooked::MaterialKind` is non-exhaustive.
+  - Added: `ashlar_bevy::AshlarPieceMaterials`, a provider asked once per library and binding for a Bevy `Material` of the game's own, with `PieceMaterialRequest` giving the definition's constants and maps and `needs_ashlar_shader()` saying which bindings to leave alone.
+  - Added: `CookedVertex::Standard`, a loader-wide layout with Bevy's own normals and tangents that any material draws. The compact layout is the default and is unchanged.
+  - Added: `AshlarReady` and `AshlarBounds` on a building's root, and `anti_tiling::is_shadow_view`.
+  - Added: `ashlar_people_bevy::AshlarPersonMaterials`, the same for a person's parts, skin variants and far levels, with the cooked types a provider names re-exported from `ashlar_people_bevy::materials`.
+  - Added: `ashlar_bevy::CustomMaterial`, the one handle both use, and `AshlarCustomSurface` on every entity drawn in a game's material.
+  - Added: `consumers/painterly`, a game outside the workspace that draws a cottage and a traveller in its own material through the public API, and `just consumer`.
+  - Fixed: on an unpacked mesh with a vertex colour, ashlar's own material no longer tints by it or reads it as terrain weights.
 - **Species, and bodies of any size** (2026-11-29, ADR 0034). Breaking changes first.
   - Removed: `ashlar_people_bevy::drive::EYES`, `FOOT_GROUND` and the levels' `MIDDLE` and `REACH`; `ashlar_people_nav::building::HALF_WIDTH` and `BODY`. A person's measures are `ashlar_people_bevy::PersonBuild`, taken from their skeleton at spawn, and a building's ways are derived for an `ashlar_people_nav::Walker` through `RoomNavBuilder::walker`. `head_turn` takes the eyes' height.
   - Changed: the template's people are measured, not assumed 1.75 m: eyes at 1.53 to 1.72 m against 1.55, level-of-detail ranges 3.5% nearer to 8% further, and scene close-ups aim about 5 cm lower.

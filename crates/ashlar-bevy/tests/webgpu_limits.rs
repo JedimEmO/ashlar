@@ -1067,12 +1067,30 @@ fn browser_surfaces(world: &mut World) {
         Mesh::ATTRIBUTE_TANGENT,
         Mesh::ATTRIBUTE_COLOR,
     ];
+    // A cooked mesh unpacked for a game's own material
+    // (`CookedVertex::Standard`), with the colour a game's shader reads and
+    // terrain's splat weights, which ashlar's own material draws too. Without
+    // the colour it draws as `standard` does, a stride apart.
+    let unpacked = [
+        Mesh::ATTRIBUTE_NORMAL,
+        Mesh::ATTRIBUTE_UV_0,
+        Mesh::ATTRIBUTE_TANGENT,
+        Mesh::ATTRIBUTE_COLOR,
+        ashlar_bevy::ATTRIBUTE_ASHLAR_SURFACE,
+        ashlar_bevy::ATTRIBUTE_ASHLAR_SPLAT,
+    ];
     let meshes: Vec<Handle<Mesh>> = {
         let mut assets = world.resource_mut::<Assets<Mesh>>();
-        [&compact[..], &splat[..], &standard[..], &coloured[..]]
-            .into_iter()
-            .map(|attributes| assets.add(triangle(attributes)))
-            .collect()
+        [
+            &compact[..],
+            &splat[..],
+            &standard[..],
+            &coloured[..],
+            &unpacked[..],
+        ]
+        .into_iter()
+        .map(|attributes| assets.add(triangle(attributes)))
+        .collect()
     };
     let bases = [
         StandardMaterial::default(),
@@ -1203,13 +1221,14 @@ struct Written {
 }
 
 /// The defs whose presence says which camera or pass a stage was drawn for.
-const MARKERS: [&str; 19] = [
+const MARKERS: [&str; 20] = [
     "ASHLAR_RESOLVED",
     "PARTICLE_LIT",
     "PARTICLE_ALPHA",
     "ASHLAR_TERRAIN_SPLAT",
     "ASHLAR_SPLAT_WEIGHTS",
     "ASHLAR_COMPACT_VERTEX",
+    "ASHLAR_SURFACE_COLOR",
     "ASHLAR_NO_LATTICE",
     "PREPASS_PIPELINE",
     "MULTISAMPLED",
@@ -1820,6 +1839,7 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
         "ashlar/anti_tiling.wesl fragment ASHLAR_TERRAIN_SPLAT",
         "ashlar/anti_tiling.wesl fragment ASHLAR_SPLAT_WEIGHTS",
         "ashlar/anti_tiling.wesl vertex ASHLAR_COMPACT_VERTEX",
+        "ashlar/anti_tiling.wesl fragment ASHLAR_SURFACE_COLOR",
         "ashlar/anti_tiling.wesl fragment PREPASS_PIPELINE",
         "ashlar/anti_tiling.wesl fragment MULTISAMPLED",
         "ashlar/anti_tiling.wesl fragment TONEMAP_IN_SHADER",

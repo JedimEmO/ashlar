@@ -34,9 +34,12 @@ use bevy::{
     render::render_resource::{Extent3d, Face, TextureDimension, TextureFormat},
 };
 
+use ashlar_bevy::CustomMaterial;
+
 use crate::{
     ClothExtension, ClothMaterial, EyeExtension, EyeMaterial, HairExtension, HairMaterial,
     SkinExtension, SkinMaterial,
+    materials::{Asked, Of, PersonMaps, PersonMaterialRequest, PersonMaterials, SkinVariant},
 };
 
 /// A person's recipe as a Bevy asset: their body, their head, and the garments they wear.
@@ -211,7 +214,7 @@ pub(crate) struct Drawable {
     pub(crate) shapes: Vec<String>,
 }
 
-/// A handle to one of the people's materials, whichever shader it is.
+/// A handle to one of the people's materials, whichever shader it is, or to a game's own.
 #[derive(Debug, Clone)]
 pub(crate) enum AnyMaterial {
     Standard(Handle<StandardMaterial>),
@@ -219,6 +222,36 @@ pub(crate) enum AnyMaterial {
     Hair(Handle<HairMaterial>),
     Eye(Handle<EyeMaterial>),
     Cloth(Handle<ClothMaterial>),
+    /// A game's own, and what its provider was asked for it; no request for the one the
+    /// distant levels are drawn in.
+    Custom {
+        material: CustomMaterial,
+        asked: Option<Arc<Asked>>,
+    },
+}
+
+impl AnyMaterial {
+    /// Puts the material on `entity`.
+    pub(crate) fn insert(&self, entity: &mut EntityCommands<'_>) {
+        match self {
+            Self::Standard(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Self::Skin(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Self::Hair(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Self::Eye(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Self::Cloth(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Self::Custom { material, .. } => material.insert(entity),
+        }
+    }
 }
 
 /// Why a cooked person's file did not load.
@@ -278,7 +311,10 @@ impl AssetLoader for PersonLoader {
 
 /// Reads `.body` files.
 #[derive(Default, TypePath)]
-pub struct BodyLoader;
+pub struct BodyLoader {
+    /// The game's provider, asked for each of the file's materials.
+    pub(crate) materials: Option<Arc<dyn PersonMaterials>>,
+}
 
 impl AssetLoader for BodyLoader {
     type Asset = BodyAsset;
@@ -318,7 +354,7 @@ impl AssetLoader for BodyLoader {
         let feet = BodyFeet::of(&body.bones, &clips).map(Arc::new);
         Ok(BodyAsset {
             feet,
-            parts: drawables(body.drawn, context),
+            parts: drawables(body.drawn, context, self.materials.as_ref(), &Of::Body),
             bones: body.bones,
             sockets: body.sockets,
             inverse_bindposes,
@@ -336,7 +372,10 @@ impl AssetLoader for BodyLoader {
 
 /// Reads `.head` files.
 #[derive(Default, TypePath)]
-pub struct HeadLoader;
+pub struct HeadLoader {
+    /// The game's provider, asked for each of the file's materials.
+    pub(crate) materials: Option<Arc<dyn PersonMaterials>>,
+}
 
 impl AssetLoader for HeadLoader {
     type Asset = HeadAsset;
@@ -388,7 +427,12 @@ impl AssetLoader for HeadLoader {
         Ok(HeadAsset {
             fits: head.fits,
             morph_names: head.morph_names,
-            parts: drawables(head.drawn.only(|part| !is_skin(part)), context),
+            parts: drawables(
+                head.drawn.only(|part| !is_skin(part)),
+                context,
+                self.materials.as_ref(),
+                &Of::Head,
+            ),
             skin: skin
                 .parts
                 .into_iter()
@@ -410,7 +454,10 @@ impl AssetLoader for HeadLoader {
 
 /// Reads `.garment` files.
 #[derive(Default, TypePath)]
-pub struct GarmentLoader;
+pub struct GarmentLoader {
+    /// The game's provider, asked for each of the file's materials.
+    pub(crate) materials: Option<Arc<dyn PersonMaterials>>,
+}
 
 impl AssetLoader for GarmentLoader {
     type Asset = GarmentAsset;
@@ -426,8 +473,9 @@ impl AssetLoader for GarmentLoader {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
         let garment = CookedGarment::from_bytes(&bytes)?;
+        let of = Of::Garment(garment.slot.clone());
         Ok(GarmentAsset {
-            parts: drawables(garment.drawn, context),
+            parts: drawables(garment.drawn, context, self.materials.as_ref(), &of),
             slot: garment.slot,
             fits: garment.fits,
             covers: garment.covers,
@@ -446,8 +494,14 @@ fn load_image(image: &CookedImage, label: &str, context: &mut LoadContext<'_>) -
 }
 
 /// The parts of `drawn`, each with its mesh and material added to the load as labelled
-/// assets (`image3`, `material1`, `mesh0`).
-fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable> {
+/// assets (`image3`, `material1`, `mesh0`). Each material is the game's when `provider`
+/// gives one for it.
+fn drawables(
+    drawn: CookedDrawn,
+    context: &mut LoadContext<'_>,
+    provider: Option<&Arc<dyn PersonMaterials>>,
+    of: &Of,
+) -> Vec<Drawable> {
     let mut images = Vec::with_capacity(drawn.images.len());
     for (index, image) in drawn.images.iter().enumerate() {
         images.push(load_image(image, &format!("image{index}"), context));
@@ -457,7 +511,33 @@ fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable>
         .iter()
         .enumerate()
         .map(|(index, material)| {
-            material_of(material, &images, &format!("material{index}"), context)
+            let label = format!("material{index}");
+            provider
+                .and_then(|provider| {
+                    let asked = Asked {
+                        provider: Arc::clone(provider),
+                        cooked: material.clone(),
+                        maps: PersonMaps::of(&material.base, &images),
+                        of: of.clone(),
+                        parts: drawn
+                            .parts
+                            .iter()
+                            .filter(|part| part.material as usize == index)
+                            .cloned()
+                            .collect(),
+                        variant: SkinVariant::Cooked,
+                    };
+                    let custom = provider.material(&mut PersonMaterialRequest::loading(
+                        &asked,
+                        context,
+                        label.clone(),
+                    ))?;
+                    Some(AnyMaterial::Custom {
+                        material: custom,
+                        asked: Some(Arc::new(asked)),
+                    })
+                })
+                .unwrap_or_else(|| material_of(material, &images, &label, context))
         })
         .collect();
     let meshes: Vec<(Handle<Mesh>, u32)> = drawn
@@ -654,21 +734,25 @@ fn linear(color: [f32; 4]) -> Color {
 /// A cooked standard material as Bevy's, with its maps looked up in `images`.
 #[must_use]
 pub fn standard_of(cooked: &CookedStandard, images: &[Handle<Image>]) -> StandardMaterial {
-    let image = |index: Option<u32>| index.and_then(|index| images.get(index as usize).cloned());
+    standard_with(cooked, &PersonMaps::of(cooked, images))
+}
+
+/// A cooked standard material as Bevy's, drawn with `maps` in place of the ones it names.
+pub(crate) fn standard_with(cooked: &CookedStandard, maps: &PersonMaps) -> StandardMaterial {
     let uv = cooked.uv_transform;
     StandardMaterial {
         base_color: linear(cooked.base_color),
-        base_color_texture: image(cooked.base_color_texture),
+        base_color_texture: maps.base_color.clone(),
         emissive: LinearRgba::new(
             cooked.emissive[0],
             cooked.emissive[1],
             cooked.emissive[2],
             cooked.emissive[3],
         ),
-        emissive_texture: image(cooked.emissive_texture),
+        emissive_texture: maps.emissive.clone(),
         perceptual_roughness: cooked.perceptual_roughness,
         metallic: cooked.metallic,
-        metallic_roughness_texture: image(cooked.metallic_roughness_texture),
+        metallic_roughness_texture: maps.metallic_roughness.clone(),
         reflectance: cooked.reflectance,
         specular_tint: linear(cooked.specular_tint),
         diffuse_transmission: cooked.diffuse_transmission,
@@ -677,9 +761,9 @@ pub fn standard_of(cooked: &CookedStandard, images: &[Handle<Image>]) -> Standar
         ior: cooked.ior,
         attenuation_distance: cooked.attenuation_distance,
         attenuation_color: linear(cooked.attenuation_color),
-        normal_map_texture: image(cooked.normal_map_texture),
+        normal_map_texture: maps.normal.clone(),
         flip_normal_map_y: cooked.flip_normal_map_y,
-        occlusion_texture: image(cooked.occlusion_texture),
+        occlusion_texture: maps.occlusion.clone(),
         clearcoat: cooked.clearcoat,
         clearcoat_perceptual_roughness: cooked.clearcoat_perceptual_roughness,
         anisotropy_strength: cooked.anisotropy_strength,
@@ -720,7 +804,6 @@ pub(crate) enum MaterialValue {
 pub(crate) fn material_value(cooked: &CookedMaterial, images: &[Handle<Image>]) -> MaterialValue {
     let base = standard_of(&cooked.base, images);
     match cooked.kind {
-        MaterialKind::Standard => MaterialValue::Standard(base),
         MaterialKind::Skin { params } => MaterialValue::Skin(ExtendedMaterial {
             base,
             extension: SkinExtension::new(Vec4::from_array(params)),
@@ -737,6 +820,9 @@ pub(crate) fn material_value(cooked: &CookedMaterial, images: &[Handle<Image>]) 
             base,
             extension: ClothExtension::new(Vec4::from_array(params)),
         }),
+        // `Standard`, and a kind newer than this reader, which is drawn in the standard
+        // material it extends.
+        _ => MaterialValue::Standard(base),
     }
 }
 

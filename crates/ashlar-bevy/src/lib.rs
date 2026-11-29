@@ -135,7 +135,8 @@
 //! as an [`anti_tiling::AntiTilingMaterial`] rather than a `StandardMaterial`:
 //! the same maps read through a random lattice so their repeat does not show.
 //! That is why a piece's material is a [`MaterialHandle`] of either kind; the
-//! [`anti_tiling`] module says what it does and where it lives.
+//! [`anti_tiling`] module says what it does and where it lives. A game may
+//! also draw cooked pieces in a material of its own; see [`custom`].
 //!
 //! A texture file is a PNG or a KTX2, and the difference matters: a KTX2 map
 //! carries its own mip chain, which is what a baked material needs to survive
@@ -194,6 +195,7 @@ pub mod browser;
 #[cfg(feature = "strands")]
 pub mod cards;
 pub mod clock;
+pub mod custom;
 pub mod environment;
 pub mod film;
 pub mod fracture;
@@ -215,13 +217,17 @@ pub mod prelude {
         AshlarSurfaceMaterial, AshlarSway, AshlarWetness, AshlarWind, SurfaceQuality,
     };
     pub use crate::baked::{
-        AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders, AshlarFailed,
-        AshlarGltfMount, AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarRootCollider,
-        AshlarShadowCaster, AshlarShadows, AshlarSpaces, AshlarSpawnBeyond, AshlarSpawned,
-        BakedBuildingAsset, Bands, MapCopy, MaterialLibraryAsset, level_range,
+        AshlarBounds, AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders,
+        AshlarFailed, AshlarGltfMount, AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarReady,
+        AshlarRootCollider, AshlarShadowCaster, AshlarShadows, AshlarSpaces, AshlarSpawnBeyond,
+        AshlarSpawned, BakedBuildingAsset, Bands, MapCopy, MaterialLibraryAsset, level_range,
     };
     pub use crate::browser::{BROWSER_LIMITS, FLOOR_FEATURES, HANDHELD_FEATURES, HANDHELD_LIMITS};
     pub use crate::clock::{AshlarClock, AshlarClockPlugin};
+    pub use crate::custom::{
+        AshlarCustomSurface, AshlarPieceMaterials, CookedVertex, CustomMaterial,
+        PieceMaterialRequest, PieceMaterials, VertexColor,
+    };
     pub use crate::environment::{
         AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AshlarSoftShadow, AtmosphereCamera,
         AtmosphereFillLight, AtmosphereKeyLight, AtmospherePlugin, DAY_ENVIRONMENT_INTENSITY,
@@ -266,6 +272,11 @@ pub mod prelude {
         ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SPLAT, ATTRIBUTE_ASHLAR_SURFACE, MaterialHandle,
     };
 }
+
+pub use custom::{
+    AshlarCustomSurface, AshlarPieceMaterials, CookedVertex, CustomMaterial, PieceMaterialRequest,
+    PieceMaterials, VertexColor,
+};
 
 /// The recipe crate, re-exported so a game names `ashlar_bevy::ashlar::…` and
 /// needs no second dependency pinned to the same version.
@@ -1437,36 +1448,8 @@ pub fn create_material(
     definition: &ashlar::MaterialDefinition,
     server: &AssetServer,
 ) -> StandardMaterial {
-    let texture = |key: &Option<String>, srgb: bool| {
-        key.as_ref().map(|key| {
-            server
-                .load_builder()
-                .with_settings(move |settings: &mut ImageLoaderSettings| {
-                    settings.is_srgb = srgb;
-                    // Nothing reads a material map's texels on the CPU, and a
-                    // main-world copy never shrinks in wasm memory.
-                    settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-                    settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                        address_mode_u: ImageAddressMode::Repeat,
-                        address_mode_v: ImageAddressMode::Repeat,
-                        min_filter: ImageFilterMode::Linear,
-                        mag_filter: ImageFilterMode::Linear,
-                        mipmap_filter: ImageFilterMode::Linear,
-                        // A wall is nearly always seen at an angle, and a
-                        // trilinear sampler picks its mip off the *longer* axis
-                        // of the footprint: at a grazing angle that is several
-                        // levels coarser than the short axis wants, so the
-                        // surface loses its detail in exactly the view that
-                        // shows most of it. Eight taps is the usual setting and
-                        // costs bandwidth on the pixels that are already
-                        // cheapest.
-                        anisotropy_clamp: ANISOTROPY,
-                        ..default()
-                    });
-                })
-                .load(key.clone())
-        })
-    };
+    let texture =
+        |key: &Option<String>, srgb: bool| key.as_ref().map(|key| load_map(server, key, srgb));
     let maps = match &definition.surface {
         // `height` and `baked_from` are read by nobody here. Bevy 0.19 does
         // have a relief slot, `StandardMaterial::depth_map`, but it wants
@@ -1506,6 +1489,38 @@ pub fn create_material(
     standard(definition, maps)
 }
 
+/// Load one map of a material with the sampler every surface map uses:
+/// repeating, trilinear and [`ANISOTROPY`] taps, and kept in the render world
+/// alone. `srgb` is true for a colour map and false for data.
+pub(crate) fn load_map(server: &AssetServer, key: &str, srgb: bool) -> Handle<Image> {
+    server
+        .load_builder()
+        .with_settings(move |settings: &mut ImageLoaderSettings| {
+            settings.is_srgb = srgb;
+            // Nothing reads a material map's texels on the CPU, and a
+            // main-world copy never shrinks in wasm memory.
+            settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+            settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                min_filter: ImageFilterMode::Linear,
+                mag_filter: ImageFilterMode::Linear,
+                mipmap_filter: ImageFilterMode::Linear,
+                // A wall is nearly always seen at an angle, and a
+                // trilinear sampler picks its mip off the *longer* axis
+                // of the footprint: at a grazing angle that is several
+                // levels coarser than the short axis wants, so the
+                // surface loses its detail in exactly the view that
+                // shows most of it. Eight taps is the usual setting and
+                // costs bandwidth on the pixels that are already
+                // cheapest.
+                anisotropy_clamp: ANISOTROPY,
+                ..default()
+            });
+        })
+        .load(key.to_owned())
+}
+
 /// Load a linear repeating height map for close-up parallax occlusion mapping
 /// when `definition.parallax_depth > 0.0` and its [`ashlar::Surface::Files`]
 /// names a `height` texture.
@@ -1523,23 +1538,28 @@ pub fn load_height_map(
     else {
         return None;
     };
-    Some(
-        server
-            .load_builder()
-            .with_settings(|settings: &mut ImageLoaderSettings| {
-                settings.is_srgb = false;
-                settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-                settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: ImageAddressMode::Repeat,
-                    address_mode_v: ImageAddressMode::Repeat,
-                    min_filter: ImageFilterMode::Linear,
-                    mag_filter: ImageFilterMode::Linear,
-                    mipmap_filter: ImageFilterMode::Linear,
-                    anisotropy_clamp: ANISOTROPY,
-                    ..default()
-                });
-            })
-            .load(key.clone()),
+    Some(load_map(server, key, false))
+}
+
+/// Whether a definition's normal map is read with its green channel flipped:
+/// a baked map is, an outside OpenGL map is not. See [`create_material`].
+pub(crate) fn flips_normal_y(definition: &ashlar::MaterialDefinition) -> bool {
+    matches!(
+        &definition.surface,
+        ashlar::Surface::Graph(_)
+            | ashlar::Surface::Files {
+                baked_from: Some(_),
+                ..
+            }
+    )
+}
+
+/// The transform from UVs in metres to a definition's map coordinates.
+pub(crate) fn uv_transform(definition: &ashlar::MaterialDefinition) -> bevy::math::Affine2 {
+    bevy::math::Affine2::from_scale_angle_translation(
+        Vec2::from_array(definition.tile_metres).recip(),
+        0.0,
+        Vec2::from_array(definition.uv_offset),
     )
 }
 
@@ -1551,101 +1571,130 @@ pub fn load_height_map(
 /// else: the same tiling, the same constants, the same empty `depth_map`.
 pub(crate) fn standard(definition: &ashlar::MaterialDefinition, maps: Maps) -> StandardMaterial {
     StandardMaterial {
-        base_color: Color::srgb_from_array(definition.base_color),
+        base_color: base_color(definition),
         perceptual_roughness: definition.roughness,
         metallic: definition.metallic,
-        emissive: LinearRgba::rgb(
-            definition.emissive[0],
-            definition.emissive[1],
-            definition.emissive[2],
-        ),
+        emissive: emissive(definition),
         base_color_texture: maps.base_color,
         normal_map_texture: maps.normal,
         // Ashlar derives normals in image/UV coordinates: both derivatives are
         // negated, so G decreases down a rising image row. Bevy's Mikk basis
         // expects OpenGL +Y. Keep historical baked bytes and convert here.
         // Unprovenanced external textures retain Bevy's OpenGL convention.
-        flip_normal_map_y: matches!(
-            &definition.surface,
-            ashlar::Surface::Graph(_)
-                | ashlar::Surface::Files {
-                    baked_from: Some(_),
-                    ..
-                }
-        ),
+        flip_normal_map_y: flips_normal_y(definition),
         metallic_roughness_texture: maps.metallic_roughness,
         occlusion_texture: maps.occlusion,
         emissive_texture: maps.emissive,
-        uv_transform: bevy::math::Affine2::from_scale_angle_translation(
-            Vec2::from_array(definition.tile_metres).recip(),
-            0.0,
-            Vec2::from_array(definition.uv_offset),
-        ),
+        uv_transform: uv_transform(definition),
         alpha_mode: alpha_mode(definition.alpha),
         // Bevy keeps the two apart: `double_sided` flips the normal of a back
         // face for lighting and `cull_mode` decides whether one is drawn at
         // all. A definition asks for a sheet seen from both sides, which is
         // both, and a one-sided definition keeps Bevy's own back-face cull.
         double_sided: definition.double_sided,
-        cull_mode: if definition.double_sided {
-            None
-        } else {
-            StandardMaterial::default().cull_mode
-        },
+        cull_mode: cull_mode(definition),
         diffuse_transmission: definition.diffuse_transmission,
         ..default()
     }
 }
 
-/// The material a piece wears: a plain [`StandardMaterial`], or one drawn with
-/// anti-tiling.
+/// A definition's base colour, which it writes in sRGB.
+pub(crate) fn base_color(definition: &ashlar::MaterialDefinition) -> Color {
+    Color::srgb_from_array(definition.base_color)
+}
+
+/// A definition's emissive colour, which it writes linear.
+pub(crate) fn emissive(definition: &ashlar::MaterialDefinition) -> LinearRgba {
+    let [r, g, b] = definition.emissive;
+    LinearRgba::rgb(r, g, b)
+}
+
+/// The faces a definition culls: none for a double-sided sheet, Bevy's
+/// default back-face cull otherwise.
+pub(crate) fn cull_mode(
+    definition: &ashlar::MaterialDefinition,
+) -> Option<bevy::render::render_resource::Face> {
+    if definition.double_sided {
+        None
+    } else {
+        StandardMaterial::default().cull_mode
+    }
+}
+
+/// The material a piece wears: a plain [`StandardMaterial`], one drawn with
+/// anti-tiling, or a game's own.
 ///
-/// Two asset types rather than one, because an anti-tiled material is an
-/// [`ExtendedMaterial`](bevy::pbr::ExtendedMaterial) and Bevy keeps each
-/// material type in its own `Assets` and draws it through its own
-/// [`MeshMaterial3d`]. [`insert`](Self::insert) puts the right component on an
-/// entity; a system that edits piece materials (their emissive at night, say)
-/// looks in both stores, and finds the standard half of an anti-tiled one in
-/// its `base`.
+/// More than one asset type, because an anti-tiled material is an
+/// [`ExtendedMaterial`](bevy::pbr::ExtendedMaterial), a game's material is a
+/// type of its own, and Bevy keeps each material type in its own `Assets` and
+/// draws it through its own [`MeshMaterial3d`]. [`insert`](Self::insert) puts
+/// the right component on an entity; a system that edits piece materials (their
+/// emissive at night, say) looks in each store, and finds the standard half of
+/// an anti-tiled one in its `base`.
+///
+/// Two values are equal when they name the same asset.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MaterialHandle {
     /// A definition without anti-tiling, as every definition drew before it.
     Standard(Handle<StandardMaterial>),
     /// A definition that sets `anti_tiling`.
     AntiTiled(Handle<anti_tiling::AntiTilingMaterial>),
+    /// A game's own material; see [`AshlarPieceMaterials`].
+    Custom(CustomMaterial),
 }
 
 impl MaterialHandle {
+    /// Wrap a handle to a game's own material.
+    pub fn custom<M: Material>(handle: Handle<M>) -> Self {
+        Self::Custom(CustomMaterial::new(handle))
+    }
+
     /// The asset's id, of whichever type: what two pieces compare to know they
     /// wear one material.
     pub fn id(&self) -> bevy::asset::UntypedAssetId {
         match self {
             Self::Standard(handle) => handle.id().untyped(),
             Self::AntiTiled(handle) => handle.id().untyped(),
+            Self::Custom(custom) => custom.id(),
         }
     }
 
-    /// Put the [`MeshMaterial3d`] that draws this on `entity`.
+    /// Put the [`MeshMaterial3d`] that draws this on `entity`, and
+    /// [`AshlarCustomSurface`] too for a game's own material.
     pub fn insert(&self, entity: &mut EntityCommands<'_>) {
         match self {
-            Self::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            Self::AntiTiled(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        };
+            Self::Standard(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Self::AntiTiled(handle) => {
+                entity.insert(MeshMaterial3d(handle.clone()));
+            }
+            Self::Custom(custom) => custom.insert(entity),
+        }
     }
 
     /// The standard material, where this is one.
     pub fn standard(&self) -> Option<&Handle<StandardMaterial>> {
         match self {
             Self::Standard(handle) => Some(handle),
-            Self::AntiTiled(_) => None,
+            Self::AntiTiled(_) | Self::Custom(_) => None,
         }
     }
 
     /// The anti-tiled material, where this is one.
     pub fn anti_tiled(&self) -> Option<&Handle<anti_tiling::AntiTilingMaterial>> {
         match self {
-            Self::Standard(_) => None,
             Self::AntiTiled(handle) => Some(handle),
+            Self::Standard(_) | Self::Custom(_) => None,
+        }
+    }
+
+    /// A game's own material, where this is one.
+    pub fn as_custom(&self) -> Option<&CustomMaterial> {
+        match self {
+            Self::Custom(custom) => Some(custom),
+            Self::Standard(_) | Self::AntiTiled(_) => None,
         }
     }
 }
@@ -1659,6 +1708,12 @@ impl From<Handle<StandardMaterial>> for MaterialHandle {
 impl From<Handle<anti_tiling::AntiTilingMaterial>> for MaterialHandle {
     fn from(handle: Handle<anti_tiling::AntiTilingMaterial>) -> Self {
         Self::AntiTiled(handle)
+    }
+}
+
+impl From<CustomMaterial> for MaterialHandle {
+    fn from(custom: CustomMaterial) -> Self {
+        Self::Custom(custom)
     }
 }
 
@@ -1703,7 +1758,7 @@ pub fn add_material_with_height(
 /// depth, casts its shadow and draws in the prepass. `Alpha` is
 /// non-exhaustive, so a variant this crate has not learned yet draws solid
 /// rather than failing to build.
-fn alpha_mode(alpha: ashlar::Alpha) -> AlphaMode {
+pub(crate) fn alpha_mode(alpha: ashlar::Alpha) -> AlphaMode {
     match alpha.cutoff() {
         Some(cutoff) => AlphaMode::Mask(cutoff),
         None => AlphaMode::Opaque,

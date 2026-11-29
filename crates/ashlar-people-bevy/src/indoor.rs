@@ -334,6 +334,63 @@ mod tests {
         );
     }
 
+    /// A game's own material.
+    #[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Clone, Debug)]
+    struct Painted {
+        #[uniform(0)]
+        color: LinearRgba,
+    }
+
+    impl Material for Painted {}
+
+    #[test]
+    fn a_part_in_a_game_s_material_is_left_alone_indoors() {
+        let mut app = app(Some(1.0));
+        app.init_asset::<Painted>();
+        let material = ashlar_bevy::CustomMaterial::new(
+            app.world_mut()
+                .resource_mut::<Assets<Painted>>()
+                .add(Painted {
+                    color: LinearRgba::RED,
+                }),
+        );
+        let mut parts = Vec::new();
+        {
+            let world = app.world_mut();
+            for name in ["coat_piece", "far:mid"] {
+                let mut commands = world.commands();
+                let mut entity = commands.spawn((
+                    Name::new(name),
+                    PersonPart {
+                        triangles: 12,
+                        levels: PartLevels::Mid,
+                    },
+                ));
+                material.insert(&mut entity);
+                parts.push(entity.id());
+            }
+            world.flush();
+        }
+        app.update();
+        app.insert_resource(PeopleInteriorLightShare(0.5));
+        app.update();
+        app.update();
+        for part in parts {
+            let world = app.world();
+            assert_eq!(
+                world.get::<MeshMaterial3d<Painted>>(part).map(|m| m.0.id()),
+                material.typed::<Painted>().map(|handle| handle.id()),
+                "the game's material stays"
+            );
+            assert!(
+                world
+                    .get::<ashlar_bevy::AshlarCustomSurface>(part)
+                    .is_some()
+            );
+            assert!(twin_of(&app, part).is_none(), "and is not twinned");
+        }
+    }
+
     #[test]
     fn the_share_scales_the_bounce_and_follows_the_game() {
         let mut app = app(Some(0.0));

@@ -714,7 +714,11 @@ impl MaterialExtension for TerrainSplatExtension {
 /// projection in its key, so it keeps the material's culling: a single-sided
 /// piece seen from behind must not write depth its main pass then leaves
 /// unpainted. Glazing and water cast no shadow, so they are not drawn here.
-fn is_shadow_view(key: bevy::pbr::MeshPipelineKey) -> bool {
+///
+/// Public so that a game's own material can make the same choice in its
+/// `specialize`.
+#[must_use]
+pub fn is_shadow_view(key: bevy::pbr::MeshPipelineKey) -> bool {
     use bevy::pbr::MeshPipelineKey;
     key.contains(MeshPipelineKey::DEPTH_PREPASS)
         && !key.intersects(
@@ -753,6 +757,15 @@ fn specialize_surface(
         }
     }
     if !layout.0.contains(crate::ATTRIBUTE_ASHLAR_FRAME) {
+        // An unpacked cooked mesh (`CookedVertex::Standard`) keeps its surface
+        // word; a `COLOR` beside it is that word or its occlusion for a game's
+        // shader, and not an albedo tint or splat weights for this one.
+        if layout.0.contains(crate::ATTRIBUTE_ASHLAR_SURFACE)
+            && layout.0.contains(Mesh::ATTRIBUTE_COLOR)
+            && let Some(fragment) = descriptor.fragment.as_mut()
+        {
+            push_shader_def(&mut fragment.shader_defs, "ASHLAR_SURFACE_COLOR");
+        }
         return Ok(());
     }
     let has_splat = terrain && layout.0.contains(crate::ATTRIBUTE_ASHLAR_SPLAT);
@@ -2075,8 +2088,10 @@ fn lowest_y(global: &GlobalTransform, aabb: &Aabb) -> f32 {
 
 /// Tags the pieces of each spawned building and prop with the world height of
 /// its base, for the shader's gradient, and only those that draw an
-/// [`AntiTilingMaterial`] or its terrain twin: a prop that moves every frame
-/// and has no use for the gradient (a held weapon) is left alone.
+/// [`AntiTilingMaterial`], its terrain twin or a game's own material
+/// ([`AshlarCustomSurface`](crate::AshlarCustomSurface)), whose shader may
+/// read the tag: a plain `StandardMaterial` prop that moves every frame has no
+/// use for the gradient (a held weapon) and is left alone.
 ///
 /// The base is the lowest point of any piece's bounds, not the root's own
 /// height: a baked building's frame is not always its ground (a terraced
@@ -2141,6 +2156,7 @@ fn tag_bases(
         Or<(
             With<MeshMaterial3d<AntiTilingMaterial>>,
             With<MeshMaterial3d<TerrainSplatMaterial>>,
+            With<crate::AshlarCustomSurface>,
         )>,
     >,
     nodes: Query<(&Children, Has<crate::fracture::AshlarShard>), With<crate::joints::AshlarNode>>,
@@ -4390,6 +4406,7 @@ mod tests {
                         storey: None,
                         side,
                         zone,
+                        binding: ashlar::Binding::new("test:piece"),
                     },
                     ChildOf(root),
                 ))

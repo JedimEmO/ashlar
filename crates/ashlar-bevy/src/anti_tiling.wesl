@@ -1638,6 +1638,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     @if(ASHLAR_COMPACT_VERTEX) pbr_input.diffuse_occlusion = min(pbr_input.diffuse_occlusion, vec3<f32>(ao_soft))
         * sky_through;
     @if(ASHLAR_COMPACT_VERTEX) pbr_input.specular_occlusion *= ao_soft * sky_gate * sky_gate;
+    // An unpacked cooked mesh's `COLOR` is its surface word for a game's
+    // shader, and Bevy has multiplied it into the base colour.
+    @if(ASHLAR_SURFACE_COLOR) pbr_input.material.base_color = pbr_bindings::material.base_color;
     @if(!ASHLAR_COMPACT_VERTEX) let local_ao = 1.0;
     @if(!ASHLAR_COMPACT_VERTEX) let sky_vis = 1.0;
     @if(!ASHLAR_COMPACT_VERTEX) let sky_gate = 1.0;
@@ -1671,9 +1674,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     );
     @if(!ASHLAR_COMPACT_VERTEX) if is_splat {
         pbr_input.material.base_color = pbr_bindings::material.base_color;
-        @if(VERTEX_COLORS) let sw_clamped = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
-        @if(VERTEX_COLORS) let sw_sum = sw_clamped.x + sw_clamped.y + sw_clamped.z + sw_clamped.w;
-        @if(VERTEX_COLORS) if sw_sum > 1e-5 {
+        @if(VERTEX_COLORS && !ASHLAR_SURFACE_COLOR) let sw_clamped = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
+        @if(VERTEX_COLORS && !ASHLAR_SURFACE_COLOR) let sw_sum = sw_clamped.x + sw_clamped.y + sw_clamped.z + sw_clamped.w;
+        @if(VERTEX_COLORS && !ASHLAR_SURFACE_COLOR) if sw_sum > 1e-5 {
             splat_weights = sw_clamped / sw_sum;
         }
     }

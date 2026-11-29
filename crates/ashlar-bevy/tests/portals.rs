@@ -118,6 +118,7 @@ fn piece(zone: ZoneId) -> impl Bundle {
             storey: Some(0),
             side: ashlar::Side::Interior,
             zone,
+            binding: ashlar::Binding::new("test:piece"),
         },
         Transform::IDENTITY,
         Visibility::Inherited,

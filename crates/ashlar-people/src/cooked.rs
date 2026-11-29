@@ -763,30 +763,56 @@ pub struct CookedMaterial {
 }
 
 /// Which shader a material is drawn with, and that shader's own values.
+///
+/// Every kind is drawn over the standard material in [`CookedMaterial::base`]: its base
+/// colour and maps are the surface's colour, and the values here only shade it. Each
+/// array is four numbers, mostly in `0..=1`; a slot not named below is unused.
+///
+/// More kinds may come, so a match on it outside this crate has a `_` arm.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum MaterialKind {
-    /// Bevy's standard material alone.
+    /// Bevy's standard material alone: a buckle, a boot, a character cooked whole.
     Standard,
     /// Skin.
     Skin {
-        /// Melanin, scatter, vellus sheen and pore relief.
+        /// `[melanin, scatter, vellus_sheen, pore_relief]`. Melanin and scatter say how
+        /// much red light spreads under the surface, sheen is the fine hair's glow at
+        /// grazing angles, and pore relief the close-up pores on the specular. The skin
+        /// under hair is baked with a roughness near 1 and is drawn matte.
         params: [f32; 4],
     },
-    /// Hair.
+    /// Hair: a scalp's hair, its cards, a beard.
+    ///
+    /// The strands run along the `V` coordinate, from the root at `v = 0` to the tip at
+    /// `v = 1`, and the tangent lies across them. [`CookedStandard::alpha`] says how the
+    /// base colour's alpha is used: cards are cut out by it, with [`CookedAlpha::Mask`],
+    /// and a beard is blended. Only a masked part is cut.
     Hair {
-        /// Anisotropy, strand jitter, root darkening and back light.
+        /// `[anisotropy, strand_jitter, root_darkening, back_light]`: the strength of the
+        /// highlight stretched across the strands, how much each strand's angle varies,
+        /// how much darker the roots are towards `v = 0`, and how much light from behind
+        /// passes through the outer strands.
         params: [f32; 4],
-        /// Linear pigment, and in `w` whether card edges are soft.
+        /// `rgb` is the hair's linear pigment, the colour light behind it comes through
+        /// in; the colour seen is the base colour. `w` above 0.5 asks for soft edges on a
+        /// masked part: the alpha is compared with a hashed threshold that changes each
+        /// frame, not with the mask's cutoff, and it falls by up to 0.9 over the last half of the card,
+        /// `1 - 0.9 * smoothstep(0.45, 1.0, v)`, so a lock ends in wisps. A prepass or
+        /// shadow pass has to cut the same texels. `w` at 0 is a hard cut at the cutoff.
         tint: [f32; 4],
     },
-    /// Eye.
+    /// An eye: the eyeball, its iris and its white, drawn with a wet coat.
     Eye {
-        /// Refraction depth and iris radius.
+        /// `[refraction_depth, iris_radius, _, _]`. The iris is a disc of `iris_radius`
+        /// round `uv = (0.5, 0.5)`, in the map's UV, and it is drawn recessed behind the
+        /// cornea by `refraction_depth`, also in UV.
         params: [f32; 4],
     },
     /// Cloth.
     Cloth {
-        /// Sheen strength.
+        /// `[sheen, _, _, _]`: how bright the fibres glow at grazing angles, scaled by the
+        /// light on the cloth.
         params: [f32; 4],
     },
 }

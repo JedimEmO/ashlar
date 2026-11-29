@@ -22,7 +22,9 @@
 //!   [`PeopleInteriorLightShare`] gives them.
 //!
 //! Every material is lit by Bevy's own PBR lighting, so a person answers to any light,
-//! shadow, environment map and exposure the scene uses.
+//! shadow, environment map and exposure the scene uses. A game that draws people in a
+//! look of its own gives them its own Bevy materials through [`AshlarPersonMaterials`];
+//! the [`materials`] module has how.
 //!
 //! [`PersonAnimation`] names the clip a person is in and the time into it. A body's clips
 //! are compressed into a [`MotionBank`](anim::MotionBank) that everybody on the body
@@ -61,6 +63,7 @@ pub mod dress;
 pub mod drive;
 mod indoor;
 pub mod levels;
+pub mod materials;
 mod person_build;
 pub mod presence;
 #[cfg(feature = "preview")]
@@ -72,8 +75,16 @@ use std::sync::Arc;
 
 /// The rooms' bounce light from `ashlar-bevy`; people take [`PeopleInteriorLightShare`] of it.
 pub use ashlar_bevy::prelude::AshlarInteriorLight;
+/// A game's own material, as a [`PersonMaterials`] provider returns it, and the marker on
+/// every entity drawn in one; the same types `ashlar-bevy` uses for buildings.
+pub use ashlar_bevy::{AshlarCustomSurface, CustomMaterial};
+/// The people's data crate, re-exported so a game names `ashlar_people_bevy::ashlar_people::…`
+/// and needs no second dependency pinned to the same version.
+pub use ashlar_people;
 /// Where on a person a thing is held or hung: a hand's grip, a hip, the back.
 pub use ashlar_people::SocketId;
+/// The cooked material a [`PersonMaterialRequest`] holds, and which shader it names.
+pub use ashlar_people::cooked::{CookedMaterial, CookedStandard, MaterialKind};
 /// Rigs, poses and clips, for a game that plays them on a spawned person.
 pub use ashlar_people_anim as anim;
 use bevy::{
@@ -102,6 +113,10 @@ pub use indoor::PeopleInteriorLightShare;
 pub use levels::{
     LevelDistances, LevelPeople, LevelsPlugin, PartLevels, PeopleLevels, PeopleView, PersonLevel,
     Posed,
+};
+pub use materials::{
+    AshlarPersonMaterials, MaterialOf, PersonMaps, PersonMaterialRequest, PersonMaterials,
+    SkinVariant,
 };
 pub use person_build::PersonBuild;
 pub use presence::{PersonNear, PresencePeople, PresencePlugin, PresenceSettings};

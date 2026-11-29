@@ -28,12 +28,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
+use ashlar_bevy::CustomMaterial;
 use ashlar_people::{
     BodyRegionMask, BoneRole, HairClipMode, SocketId,
     cooked::{CookedAttach, CookedBone, CookedPart, PartRole, Shown, motion_bone},
 };
 use bevy::{
-    asset::StrongHandle,
+    asset::{StrongHandle, UntypedAssetId, UntypedHandle},
     light::NotShadowCaster,
     mesh::{
         morph::MeshMorphWeights,
@@ -51,6 +52,10 @@ use crate::{
     distant::{DistantMaterial, Merged, MergedKey, MergedMeshes, merged, shows},
     known_bone_name,
     levels::{PartLevels, PersonLevel},
+    materials::{
+        AshlarPersonMaterials, MaterialsInUse, PersonMaterialRequest, SkinVariant,
+        warn_late_materials,
+    },
 };
 
 /// Registers the loaders of `.person`, `.body`, `.head` and `.garment` files and the
@@ -63,26 +68,48 @@ pub struct DressPlugin;
 
 impl Plugin for DressPlugin {
     fn build(&self, app: &mut App) {
+        // The loaders take the game's provider as it is now; one inserted later is warned of.
+        let materials = app
+            .world()
+            .get_resource::<AshlarPersonMaterials>()
+            .map(|given| Arc::clone(&given.0));
         app.init_asset::<PersonAsset>()
             .init_asset::<BodyAsset>()
             .init_asset::<HeadAsset>()
             .init_asset::<GarmentAsset>()
             .init_asset_loader::<PersonLoader>()
-            .init_asset_loader::<BodyLoader>()
-            .init_asset_loader::<HeadLoader>()
-            .init_asset_loader::<GarmentLoader>()
+            .register_asset_loader(BodyLoader {
+                materials: materials.clone(),
+            })
+            .register_asset_loader(HeadLoader {
+                materials: materials.clone(),
+            })
+            .register_asset_loader(GarmentLoader {
+                materials: materials.clone(),
+            })
+            .insert_resource(MaterialsInUse(materials))
             .init_resource::<SkinTones>()
             .init_resource::<HeadSkins>()
             .init_resource::<MergedMeshes>()
             .add_systems(
                 Update,
-                // After the drives are applied, so a person spawned is posed in the frame
-                // after by what their driver writes then, and never by a drive written
-                // before they had clips.
-                (read_recipes, spawn_bodies, dress_people, swap_heads)
-                    .chain()
-                    .after(crate::DrivePeople::Apply)
-                    .before(AnimatePeople),
+                (
+                    // After the drives are applied, so a person spawned is posed in the
+                    // frame after by what their driver writes then, and never by a drive
+                    // written before they had clips.
+                    (
+                        read_recipes,
+                        spawn_bodies,
+                        dress_people,
+                        swap_heads,
+                        let_go_of_skins,
+                    )
+                        .chain()
+                        .after(crate::DrivePeople::Apply)
+                        .before(AnimatePeople),
+                    warn_late_materials
+                        .run_if(resource_exists_and_changed::<AshlarPersonMaterials>),
+                ),
             );
     }
 }
@@ -123,14 +150,71 @@ pub struct PersonHead(pub Handle<HeadAsset>);
 pub struct CloseUp(pub Handle<HeadAsset>);
 
 /// Weak-handle cache of per-tone skin materials, automatically freeing VRAM once no
-/// spawned person uses that tone.
+/// spawned person uses that tone. Keyed by the skin the tone is of, the people's or a
+/// game's.
 #[derive(Resource, Default)]
-pub(crate) struct SkinTones(HashMap<(AssetId<SkinMaterial>, [u32; 8]), Weak<StrongHandle>>);
+pub(crate) struct SkinTones(HashMap<(UntypedAssetId, [u32; 8]), Held>);
 
 /// Weak-handle cache of per-head custom-map skin materials, automatically freeing VRAM
-/// once no spawned person wears that close-up head.
+/// once no spawned person wears that close-up head. Keyed by the skin under the head, the
+/// people's or a game's.
 #[derive(Resource, Default)]
-pub(crate) struct HeadSkins(HashMap<(AssetId<SkinMaterial>, AssetId<Image>), Weak<StrongHandle>>);
+pub(crate) struct HeadSkins(HashMap<(UntypedAssetId, AssetId<Image>), Held>);
+
+/// A skin material made for a variant, held no longer than somebody wears it.
+pub(crate) enum Held {
+    /// One of the people's, held weakly.
+    Own(Weak<StrongHandle>),
+    /// A game's, with what its provider was asked. A [`CustomMaterial`] cannot be held
+    /// weakly, so it is let go of once nothing else holds it, by [`let_go_of_skins`].
+    Custom(AnyMaterial),
+}
+
+impl Held {
+    /// The people's skin material held, while somebody wears it.
+    fn own(&self) -> Option<Handle<SkinMaterial>> {
+        match self {
+            Self::Own(weak) => weak.upgrade().map(Handle::Strong),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// The game's material held.
+    fn custom(&self) -> Option<AnyMaterial> {
+        match self {
+            Self::Own(_) => None,
+            Self::Custom(material) => Some(material.clone()),
+        }
+    }
+
+    /// Whether somebody still wears it. A game's material is held by this cache too.
+    fn worn(&self) -> bool {
+        match self {
+            Self::Own(weak) => weak.strong_count() > 0,
+            Self::Custom(AnyMaterial::Custom { material, .. }) => match material.untyped() {
+                UntypedHandle::Strong(strong) => Arc::strong_count(strong) > 1,
+                UntypedHandle::Uuid { .. } => true,
+            },
+            Self::Custom(_) => false,
+        }
+    }
+
+    fn is_own(&self) -> bool {
+        matches!(self, Self::Own(_))
+    }
+}
+
+/// Lets go of the game's skin variants that nobody wears any more, so they are freed as
+/// the people's own are.
+pub(crate) fn let_go_of_skins(mut tones: ResMut<SkinTones>, mut head_skins: ResMut<HeadSkins>) {
+    let unworn = |held: &Held| !held.is_own() && !held.worn();
+    if tones.0.values().any(unworn) {
+        tones.0.retain(|_, held| !unworn(held));
+    }
+    if head_skins.0.values().any(unworn) {
+        head_skins.0.retain(|_, held| !unworn(held));
+    }
+}
 
 /// The stores a person's merged meshes go to, and the material they are drawn in, made
 /// the first time anybody is spawned.
@@ -141,17 +225,41 @@ pub(crate) struct DistantStores<'w, 's> {
     standard: ResMut<'w, Assets<StandardMaterial>>,
     material: Option<ResMut<'w, DistantMaterial>>,
     made: Local<'s, Option<Handle<StandardMaterial>>>,
+    provider: Res<'w, MaterialsInUse>,
+    server: Res<'w, AssetServer>,
+    /// The game's, asked of its provider the first time anybody is spawned.
+    game: Local<'s, Option<GameDistant>>,
 }
 
+/// What a game's provider gave for the distant levels, once asked: `None` for nothing.
+pub(crate) struct GameDistant(Option<CustomMaterial>);
+
 impl DistantStores<'_, '_> {
-    /// The material everybody past street detail is drawn in.
-    fn material(&mut self) -> Handle<StandardMaterial> {
-        if let Some(material) = &self.material {
-            return material.0.clone();
+    /// The material everybody past street detail is drawn in: the game's when its provider
+    /// gives one, otherwise the people's.
+    fn material(&mut self) -> AnyMaterial {
+        let game = self.game.get_or_insert_with(|| {
+            GameDistant(
+                self.provider
+                    .0
+                    .as_ref()
+                    .and_then(|provider| provider.distant(&self.server)),
+            )
+        });
+        if let Some(material) = &game.0 {
+            return AnyMaterial::Custom {
+                material: material.clone(),
+                asked: None,
+            };
         }
-        self.made
-            .get_or_insert_with(|| self.standard.add(DistantMaterial::material()))
-            .clone()
+        if let Some(material) = &self.material {
+            return AnyMaterial::Standard(material.0.clone());
+        }
+        AnyMaterial::Standard(
+            self.made
+                .get_or_insert_with(|| self.standard.add(DistantMaterial::material()))
+                .clone(),
+        )
     }
 }
 
@@ -419,10 +527,11 @@ pub(crate) fn spawn_bodies(
                     fits
                 });
                 let tone = head.and_then(|head| head.tone);
-                let skin = tone.and_then(|tone| skin_in(asset, tone, &mut skins, &mut tones));
+                let skin =
+                    tone.and_then(|tone| skin_in(asset, tone, (&mut skins, &server), &mut tones));
                 let face_skin = head.and_then(|head| {
                     let under = skin.clone().or_else(|| body_skin(asset));
-                    head_skin_in(under.as_ref(), head, &mut skins, &mut head_skins)
+                    head_skin_in(under.as_ref(), head, (&mut skins, &server), &mut head_skins)
                 });
                 let material = distant.material();
                 let mut wearing = spawn_body(
@@ -470,58 +579,120 @@ pub(crate) fn spawn_bodies(
 
 /// The body's skin material in `tone`: the body's own when it is already that, or one
 /// made for it, shared by everybody on the body in that colouring. `None` when the body
-/// has no skin of the people's skin material.
+/// has no skin of the people's skin material or of a game's made for a skin.
 fn skin_in(
     body: &BodyAsset,
     tone: SkinTone,
-    skins: &mut Assets<SkinMaterial>,
+    (skins, server): (&mut Assets<SkinMaterial>, &AssetServer),
     tones: &mut SkinTones,
-) -> Option<Handle<SkinMaterial>> {
-    let own = body_skin(body)?;
+) -> Option<AnyMaterial> {
+    let key = |id: UntypedAssetId| {
+        (
+            id,
+            [
+                tone.base_color.red,
+                tone.base_color.green,
+                tone.base_color.blue,
+                tone.base_color.alpha,
+                tone.params.x,
+                tone.params.y,
+                tone.params.z,
+                tone.params.w,
+            ]
+            .map(f32::to_bits),
+        )
+    };
+    let own = match body_skin(body)? {
+        AnyMaterial::Skin(own) => own,
+        game => return game_skin_in(game, tone, server, tones, key),
+    };
     let material = skins.get(&own)?;
     if material.base.base_color.to_linear() == tone.base_color
         && material.extension.uniform.params == tone.params
     {
-        return Some(own);
+        return Some(AnyMaterial::Skin(own));
     }
-    let key = (
-        own.id(),
-        [
-            tone.base_color.red,
-            tone.base_color.green,
-            tone.base_color.blue,
-            tone.base_color.alpha,
-            tone.params.x,
-            tone.params.y,
-            tone.params.z,
-            tone.params.w,
-        ]
-        .map(f32::to_bits),
-    );
-    if let Some(handle) = tones
-        .0
-        .get(&key)
-        .and_then(Weak::upgrade)
-        .map(Handle::Strong)
-    {
-        return Some(handle);
+    let key = key(own.id().untyped());
+    if let Some(handle) = tones.0.get(&key).and_then(Held::own) {
+        return Some(AnyMaterial::Skin(handle));
     }
-    tones.0.retain(|_, weak| weak.strong_count() > 0);
+    tones.0.retain(|_, held| held.worn());
     let mut theirs = material.clone();
     theirs.base.base_color = Color::LinearRgba(tone.base_color);
     theirs.extension.uniform.params = tone.params;
     let handle = skins.add(theirs);
     if let Handle::Strong(strong) = &handle {
-        tones.0.insert(key, Arc::downgrade(strong));
+        tones.0.insert(key, Held::Own(Arc::downgrade(strong)));
     }
-    Some(handle)
+    Some(AnyMaterial::Skin(handle))
 }
 
-/// The body's own skin material, when its skin is drawn in the people's skin material.
-fn body_skin(body: &BodyAsset) -> Option<Handle<SkinMaterial>> {
+/// A game's skin material, `game`, in `tone`: its own when it is already that, or the one
+/// its provider gives for the tone, shared by everybody on the body in that colouring. The
+/// game's own when the provider gives none.
+fn game_skin_in(
+    game: AnyMaterial,
+    tone: SkinTone,
+    server: &AssetServer,
+    tones: &mut SkinTones,
+    key: impl Fn(UntypedAssetId) -> (UntypedAssetId, [u32; 8]),
+) -> Option<AnyMaterial> {
+    let AnyMaterial::Custom {
+        material,
+        asked: Some(asked),
+    } = &game
+    else {
+        return None;
+    };
+    let LinearRgba {
+        red,
+        green,
+        blue,
+        alpha,
+    } = tone.base_color;
+    let base_color = [red, green, blue, alpha];
+    let params = tone.params.to_array();
+    // As the people's own skin is compared: the tone is copied from a cooked file, so the
+    // same colouring is the same bits.
+    if Vec4::from_array(asked.cooked.base.base_color) == Vec4::from_array(base_color)
+        && asked.skin_params().map(Vec4::from_array) == Some(tone.params)
+    {
+        return Some(game);
+    }
+    let key = key(material.id());
+    if let Some(held) = tones.0.get(&key).and_then(Held::custom) {
+        return Some(held);
+    }
+    let theirs = asked.variant(SkinVariant::Toned, base_color, Some(params), None);
+    let Some(made) = asked
+        .provider
+        .material(&mut PersonMaterialRequest::spawning(&theirs, server))
+    else {
+        return Some(game);
+    };
+    let made = AnyMaterial::Custom {
+        material: made,
+        asked: Some(Arc::new(theirs)),
+    };
+    tones.0.retain(|_, held| held.worn());
+    tones.0.insert(key, Held::Custom(made.clone()));
+    Some(made)
+}
+
+/// The body's own skin material, when its skin is drawn in the people's skin material or
+/// in a game's made for a skin.
+fn body_skin(body: &BodyAsset) -> Option<AnyMaterial> {
     body.parts.iter().find_map(
         |drawable| match (&drawable.part.shown, &drawable.material) {
-            (Shown::Uncovered(_), AnyMaterial::Skin(handle)) => Some(handle.clone()),
+            (Shown::Uncovered(_), AnyMaterial::Skin(handle)) => {
+                Some(AnyMaterial::Skin(handle.clone()))
+            }
+            (
+                Shown::Uncovered(_),
+                game @ AnyMaterial::Custom {
+                    asked: Some(asked), ..
+                },
+            ) if asked.is_skin() => Some(game.clone()),
             _ => None,
         },
     )
@@ -530,25 +701,50 @@ fn body_skin(body: &BodyAsset) -> Option<Handle<SkinMaterial>> {
 /// The skin material a head with a colour map of its own is drawn in, when it is put on a
 /// person whose skin is drawn in `skin`: `skin` with the head's map in place of the body's,
 /// at the map's own colour, since the map is in the person's colouring already. `None` for
-/// a head with no map of its own, which is drawn in `skin`.
+/// a head with no map of its own, which is drawn in `skin`, and for a skin of a game's
+/// whose provider gives none for the map.
 fn head_skin_in(
-    skin: Option<&Handle<SkinMaterial>>,
+    skin: Option<&AnyMaterial>,
     head: &HeadAsset,
-    skins: &mut Assets<SkinMaterial>,
+    (skins, server): (&mut Assets<SkinMaterial>, &AssetServer),
     made: &mut HeadSkins,
 ) -> Option<AnyMaterial> {
     let (skin, map) = (skin?, head.skin_map.as_ref()?);
-    let key = (skin.id(), map.id());
-    if let Some(handle) = made.0.get(&key).and_then(Weak::upgrade).map(Handle::Strong) {
+    let skin = match skin {
+        AnyMaterial::Skin(skin) => skin,
+        AnyMaterial::Custom {
+            material,
+            asked: Some(asked),
+        } if asked.is_skin() => {
+            let key = (material.id(), map.id());
+            if let Some(held) = made.0.get(&key).and_then(Held::custom) {
+                return Some(held);
+            }
+            let theirs = asked.variant(SkinVariant::HeadMap, [1.0; 4], None, Some(map.clone()));
+            let game = asked
+                .provider
+                .material(&mut PersonMaterialRequest::spawning(&theirs, server))?;
+            let game = AnyMaterial::Custom {
+                material: game,
+                asked: Some(Arc::new(theirs)),
+            };
+            made.0.retain(|_, held| held.worn());
+            made.0.insert(key, Held::Custom(game.clone()));
+            return Some(game);
+        }
+        _ => return None,
+    };
+    let key = (skin.id().untyped(), map.id());
+    if let Some(handle) = made.0.get(&key).and_then(Held::own) {
         return Some(AnyMaterial::Skin(handle));
     }
-    made.0.retain(|_, weak| weak.strong_count() > 0);
+    made.0.retain(|_, held| held.worn());
     let mut theirs = skins.get(skin)?.clone();
     theirs.base.base_color_texture = Some(map.clone());
     theirs.base.base_color = Color::WHITE;
     let handle = skins.add(theirs);
     if let Handle::Strong(strong) = &handle {
-        made.0.insert(key, Arc::downgrade(strong));
+        made.0.insert(key, Held::Own(Arc::downgrade(strong)));
     }
     Some(AnyMaterial::Skin(handle))
 }
@@ -783,8 +979,8 @@ fn spawn_body(
     commands: &mut Commands,
     (body, body_id): (&BodyAsset, AssetId<BodyAsset>),
     head: Option<(&HeadAsset, AssetId<HeadAsset>)>,
-    (skin, face_skin): (Option<Handle<SkinMaterial>>, Option<AnyMaterial>),
-    distant: Handle<StandardMaterial>,
+    (skin, face_skin): (Option<AnyMaterial>, Option<AnyMaterial>),
+    distant: AnyMaterial,
     root: Entity,
 ) -> Wearing {
     let (joints, bone_entities) = spawn_bones(commands, body, root);
@@ -797,7 +993,6 @@ fn spawn_body(
         .filter(|(bone, _)| bone.parent.is_none())
         .map(|(_, joint)| *joint)
         .collect();
-    let skin = skin.map(AnyMaterial::Skin);
     let mut face = None;
     let mut eyelash_entity = None;
     let mut shown = Vec::new();
@@ -1013,6 +1208,10 @@ fn covered_by(
 
 /// Changes the head each spawned person is drawn with to the one their [`CloseUp`] asks
 /// for, once it has loaded, and back to their own once it is taken off.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a system: the stores a head swap reads and the ones it may add a skin to"
+)]
 pub(crate) fn swap_heads(
     mut commands: Commands,
     mut people: Query<
@@ -1024,6 +1223,7 @@ pub(crate) fn swap_heads(
     mut skins: ResMut<Assets<SkinMaterial>>,
     mut head_skins: ResMut<HeadSkins>,
     mut refused: Local<Vec<AssetId<HeadAsset>>>,
+    server: Res<AssetServer>,
 ) {
     for (root, mut wearing, mut person, close) in &mut people {
         let close = close.map(|close| close.0.id()).filter(|id| {
@@ -1053,11 +1253,12 @@ pub(crate) fn swap_heads(
             commands.entity(*entity).try_despawn();
         }
         wearing.shown.retain(|(entity, _)| !old.contains(entity));
-        let under = match &wearing.head_skin {
-            Some(AnyMaterial::Skin(handle)) => Some(handle.clone()),
-            _ => None,
-        };
-        let face_skin = head_skin_in(under.as_ref(), head, &mut skins, &mut head_skins);
+        let face_skin = head_skin_in(
+            wearing.head_skin.as_ref(),
+            head,
+            (&mut skins, &server),
+            &mut head_skins,
+        );
         let drawn = spawn_head(
             &mut commands,
             head,
@@ -1108,7 +1309,7 @@ fn spawn_levels(
     commands: &mut Commands,
     body: &BodyAsset,
     joints: &[Entity],
-    distant: &Handle<StandardMaterial>,
+    distant: &AnyMaterial,
     root: Entity,
 ) -> [Entity; 3] {
     ["far:mid", "far:far", "far:faint"].map(|name| {
@@ -1116,12 +1317,12 @@ fn spawn_levels(
             Name::new(name),
             Transform::IDENTITY,
             Visibility::default(),
-            MeshMaterial3d(distant.clone()),
             SkinnedMesh {
                 inverse_bindposes: body.inverse_bindposes.clone(),
                 joints: joints.to_vec(),
             },
         ));
+        distant.insert(&mut entity);
         if name == "far:faint" {
             entity.insert(NotShadowCaster);
         }
@@ -1304,13 +1505,7 @@ fn spawn_part(
             },
         },
     ));
-    match material {
-        AnyMaterial::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        AnyMaterial::Skin(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        AnyMaterial::Hair(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        AnyMaterial::Eye(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        AnyMaterial::Cloth(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-    };
+    material.insert(&mut entity);
     if !part.casts_shadows {
         entity.insert(NotShadowCaster);
     }

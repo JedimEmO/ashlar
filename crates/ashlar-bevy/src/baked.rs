@@ -175,7 +175,8 @@ pub struct BakedBuildingAsset {
 
 impl BakedBuildingAsset {
     /// Decode a cooked `.ashlar` byte slice into a [`BakedBuildingAsset`],
-    /// registering each mesh as a labelled sub-asset on `load_context`.
+    /// registering each mesh as a labelled sub-asset on `load_context` in the
+    /// compact vertex layout.
     ///
     /// # Errors
     ///
@@ -184,6 +185,20 @@ impl BakedBuildingAsset {
     pub fn from_cooked_bytes(
         bytes: &[u8],
         load_context: &mut LoadContext<'_>,
+    ) -> Result<Self, BevyError> {
+        Self::from_cooked_bytes_with(bytes, load_context, crate::CookedVertex::Compact)
+    }
+
+    /// [`from_cooked_bytes`](Self::from_cooked_bytes), uploading each mesh in
+    /// the vertex layout `vertex` names.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_cooked_bytes`](Self::from_cooked_bytes).
+    pub fn from_cooked_bytes_with(
+        bytes: &[u8],
+        load_context: &mut LoadContext<'_>,
+        vertex: crate::CookedVertex,
     ) -> Result<Self, BevyError> {
         let path = load_context.path().to_string();
         let source = load_context.path().source().clone_owned();
@@ -198,7 +213,7 @@ impl BakedBuildingAsset {
         for (index, mesh) in decoded.into_iter().enumerate() {
             let [low, high] = mesh.bounds();
             bounds.push(Aabb::from_min_max(Vec3::from(low), Vec3::from(high)));
-            let built = cooked_mesh(mesh)
+            let built = cooked_mesh(mesh, vertex)
                 .with_context(|| format!("uploading mesh {index} of {path}"))
                 .map_err(boxed)?;
             meshes.push(load_context.add_labeled_asset(mesh_label(index), built));
@@ -265,6 +280,13 @@ impl BakedBuildingAsset {
     pub fn thing_handles(&self) -> &[Handle<BakedBuildingAsset>] {
         &self.things
     }
+
+    /// The box around the asset in its own frame, as the cook recorded it.
+    /// See [`AshlarBounds`].
+    #[must_use]
+    pub fn bounds(&self) -> AshlarBounds {
+        AshlarBounds::of(&self.cooked)
+    }
 }
 
 /// A material library, as loaded from a `.materials.ron` file.
@@ -283,7 +305,12 @@ pub struct MaterialLibraryAsset(pub MaterialLibrary);
 /// Every mesh is decoded on the IO pool into a labelled sub-asset that only the
 /// render world keeps.
 #[derive(Default, TypePath)]
-pub struct BakedBuildingLoader;
+pub struct BakedBuildingLoader {
+    /// The vertex layout every mesh of every file is uploaded in. A field of
+    /// the loader rather than a per-load setting, because a building's things
+    /// and a world's structures are loaded by path alone.
+    pub vertex: crate::CookedVertex,
+}
 
 impl AssetLoader for BakedBuildingLoader {
     type Asset = BakedBuildingAsset;
@@ -298,7 +325,7 @@ impl AssetLoader for BakedBuildingLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        BakedBuildingAsset::from_cooked_bytes(&bytes, load_context)
+        BakedBuildingAsset::from_cooked_bytes_with(&bytes, load_context, self.vertex)
     }
 
     fn extensions(&self) -> &[&str] {
@@ -312,8 +339,10 @@ pub fn mesh_label(index: usize) -> String {
     format!("mesh{index}")
 }
 
-/// A cooked mesh as a Bevy [`Mesh`] that lives in the render world alone using
-/// Ashlar v2's invariant 32-byte GPU vertex layout:
+/// A cooked mesh as a Bevy [`Mesh`] that lives in the render world alone.
+///
+/// In [`CookedVertex::Compact`](crate::CookedVertex::Compact) it uses Ashlar
+/// v2's invariant 32-byte GPU vertex layout:
 /// `POSITION` (`Float32x3`, 12 B) + `UV_0` (`Float32x2`, 8 B) +
 /// [`ATTRIBUTE_ASHLAR_FRAME`](crate::ATTRIBUTE_ASHLAR_FRAME) (`Snorm16x4`, 8 B) +
 /// [`ATTRIBUTE_ASHLAR_SURFACE`](crate::ATTRIBUTE_ASHLAR_SURFACE) (`Unorm8x4`, 4 B).
@@ -321,37 +350,71 @@ pub fn mesh_label(index: usize) -> String {
 /// Because every cooked piece carries the exact same 32-byte vertex layout,
 /// 100% of cooked architecture, prop, rock, tree and terrain meshes allocate
 /// into one shared Bevy `MeshAllocator` slab for `multi_draw_indexed_indirect`.
+///
+/// In [`CookedVertex::Standard`](crate::CookedVertex::Standard) the frame is
+/// written out as Bevy's `NORMAL` and `TANGENT` instead, decoded on the IO
+/// pool, and `COLOR` is added if asked for.
 #[allow(
     clippy::unnecessary_wraps,
     reason = "keeps caller error context symmetric"
 )]
-fn cooked_mesh(mesh: ashlar::CookedMesh) -> Result<Mesh> {
+fn cooked_mesh(mesh: ashlar::CookedMesh, vertex: crate::CookedVertex) -> Result<Mesh> {
+    use bevy::mesh::VertexAttributeValues;
     let splat = crate::splat_unorm8x4(&mesh.attributes);
     let mut built = Mesh::new(
         bevy::mesh::PrimitiveTopology::TriangleList,
         bevy::asset::RenderAssetUsages::RENDER_WORLD,
     )
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, mesh.positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, mesh.uvs)
-    .with_inserted_attribute(
-        crate::ATTRIBUTE_ASHLAR_FRAME,
-        bevy::mesh::VertexAttributeValues::Snorm16x4(mesh.oct_frames),
-    )
-    .with_inserted_attribute(
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, mesh.uvs);
+    match vertex {
+        crate::CookedVertex::Standard { color } => {
+            if let Some(color) = color {
+                built.insert_attribute(
+                    Mesh::ATTRIBUTE_COLOR,
+                    vertex_colors(&mesh.surface_data, color),
+                );
+            }
+            built.insert_attribute(Mesh::ATTRIBUTE_NORMAL, mesh.normals);
+            built.insert_attribute(Mesh::ATTRIBUTE_TANGENT, mesh.tangents);
+        }
+        crate::CookedVertex::Compact => {
+            built.insert_attribute(
+                crate::ATTRIBUTE_ASHLAR_FRAME,
+                VertexAttributeValues::Snorm16x4(mesh.oct_frames),
+            );
+        }
+    }
+    built.insert_attribute(
         crate::ATTRIBUTE_ASHLAR_SURFACE,
-        bevy::mesh::VertexAttributeValues::Unorm8x4(mesh.surface_data),
-    )
-    .with_inserted_indices(match mesh.indices {
+        VertexAttributeValues::Unorm8x4(mesh.surface_data),
+    );
+    built.insert_indices(match mesh.indices {
         ashlar::CookedIndices::U16(indices) => Indices::U16(indices),
         ashlar::CookedIndices::U32(indices) => Indices::U32(indices),
     });
     if let Some(splat) = splat {
         built.insert_attribute(
             crate::ATTRIBUTE_ASHLAR_SPLAT,
-            bevy::mesh::VertexAttributeValues::Unorm8x4(splat),
+            VertexAttributeValues::Unorm8x4(splat),
         );
     }
     Ok(built)
+}
+
+/// `COLOR` for an unpacked mesh, from each vertex's surface word
+/// `[local_ao, sky_visibility, curvature, flags]`.
+fn vertex_colors(surface: &[[u8; 4]], color: crate::VertexColor) -> Vec<[f32; 4]> {
+    let unit = |byte: u8| f32::from(byte) / 255.0;
+    surface
+        .iter()
+        .map(|&[ao, sky, curvature, flags]| match color {
+            crate::VertexColor::Occlusion => [unit(ao), unit(ao), unit(ao), 1.0],
+            crate::VertexColor::Surface => {
+                [unit(ao), unit(sky), unit(curvature), f32::from(flags & 1)]
+            }
+        })
+        .collect()
 }
 
 /// Qualify impostor atlas paths on `cooked` when loaded from a named asset
@@ -527,6 +590,11 @@ pub struct AshlarPlugin {
     /// 0.6 brings a book's 20 m in to 12 m on a phone. See
     /// [`things`](crate::things).
     pub thing_reach: f32,
+    /// The vertex layout cooked meshes are uploaded in. The compact default
+    /// is read by ashlar's own material alone; a game drawing cooked pieces
+    /// in its own material sets [`CookedVertex::Standard`](crate::CookedVertex::Standard).
+    /// See [`custom`](crate::custom).
+    pub vertex: crate::CookedVertex,
 }
 
 impl Default for AshlarPlugin {
@@ -537,6 +605,7 @@ impl Default for AshlarPlugin {
             bands: Bands::Crossfade,
             stand_in_shadows: None,
             thing_reach: 1.0,
+            vertex: crate::CookedVertex::Compact,
         }
     }
 }
@@ -670,7 +739,9 @@ impl Plugin for AshlarPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<BakedBuildingAsset>()
             .init_asset::<MaterialLibraryAsset>()
-            .register_asset_loader(BakedBuildingLoader)
+            .register_asset_loader(BakedBuildingLoader {
+                vertex: self.vertex,
+            })
             .register_asset_loader(MaterialLibraryLoader {
                 preflight: self.preflight,
             })
@@ -694,6 +765,7 @@ impl Plugin for AshlarPlugin {
                     reload_buildings,
                     spawn_buildings.in_set(crate::things::AshlarSystems::Spawn),
                     crate::levels::hold_levels,
+                    mark_ready,
                 )
                     .chain(),
             )
@@ -773,8 +845,76 @@ impl AshlarSpawnBeyond {
 }
 
 /// On an [`AshlarBuilding`] entity once its children have been spawned.
+///
+/// Its pieces may not draw yet: a map can still be loading, and a material a
+/// game added through the asset server reaches its store a frame or more
+/// later. [`AshlarReady`] follows when they have.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct AshlarSpawned;
+
+/// On an [`AshlarBuilding`] entity once it is spawned and everything its
+/// pieces, shards and impostors are drawn with is in its store.
+///
+/// That is every material, ashlar's own or a game's
+/// ([`AshlarPieceMaterials`](crate::AshlarPieceMaterials)), and every map they
+/// read: what ashlar loads, what a provider loads through
+/// [`PieceMaterialRequest`](crate::PieceMaterialRequest), and the fields a
+/// game's material marks `#[dependency]` when it was added with
+/// [`PieceMaterialRequest::add`](crate::PieceMaterialRequest::add). A
+/// terrain's layers are stacked too. A map that failed to load counts as
+/// done, so a missing file does not hold a loading screen forever; Bevy logs
+/// the failure.
+///
+/// It says nothing of the render world: a pipeline still compiles on the
+/// first frames that draw a new material, so a still taken on the frame this
+/// appears may miss pieces. A loose thing is a root of its own and is ready
+/// on its own, and a glTF mount's scene is not waited for. A respawn takes it
+/// off again.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AshlarReady;
+
+/// The box around a spawned building or prop, in its root's frame: on the
+/// [`AshlarBuilding`] entity once it is spawned.
+///
+/// It is the box the cook fitted around every level's pieces, so it holds
+/// the asset however far it is drawn from. Loose things and glTF mounts are
+/// not in it. A file that records no bounds gives a box of zero size at the
+/// origin.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarBounds {
+    /// The lowest corner, metres.
+    pub min: Vec3,
+    /// The highest corner, metres.
+    pub max: Vec3,
+}
+
+impl AshlarBounds {
+    pub(crate) fn of(cooked: &CookedBuilding) -> Self {
+        let [min, max] = cooked.bounds;
+        Self {
+            min: min.as_vec3(),
+            max: max.as_vec3(),
+        }
+    }
+
+    /// The middle of the box.
+    #[must_use]
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// The size of the box along each axis.
+    #[must_use]
+    pub fn size(&self) -> Vec3 {
+        self.max - self.min
+    }
+
+    /// The box as Bevy's [`Aabb`].
+    #[must_use]
+    pub fn aabb(&self) -> Aabb {
+        Aabb::from_min_max(self.min, self.max)
+    }
+}
 
 /// On an [`AshlarBuilding`] entity whose assets failed to load or whose
 /// materials could not be drawn, with the reason. Removing it retries.
@@ -798,6 +938,8 @@ pub struct AshlarPiece {
     pub side: ashlar::Side,
     /// Spatial visibility zone (`Exterior` or `Room(id)`) for portal culling.
     pub zone: ashlar::ZoneId,
+    /// The material binding it is drawn in, as the cooked file names it.
+    pub binding: ashlar::Binding,
 }
 
 /// The camera-facing impostor quad spawned for a cooked level that carries an
@@ -912,16 +1054,33 @@ pub struct AshlarShadows {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct AshlarShadowCaster;
 
+/// What a material or an impostor waits for before it can be drawn: the maps
+/// it reads and, for a game's material added through the asset server, the
+/// material itself. See [`AshlarReady`].
+type Waits = Arc<[UntypedAssetId]>;
+
+/// One binding's material, and what it waits for.
+#[derive(Clone)]
+pub(crate) struct CachedMaterial {
+    handle: crate::MaterialHandle,
+    waits: Waits,
+    /// An anti-tiled terrain material whose layers are stacked into arrays
+    /// once their files load; it is not ready until they are.
+    splat: Option<AssetId<crate::anti_tiling::AntiTilingMaterial>>,
+}
+
 /// The materials, impostors and resolved spawn templates shared across spawned
 /// [`AshlarBuilding`] entities.
 #[derive(Resource, Default)]
 pub struct AshlarCache {
-    materials: BTreeMap<(AssetId<MaterialLibraryAsset>, ashlar::Binding), crate::MaterialHandle>,
+    materials: BTreeMap<(AssetId<MaterialLibraryAsset>, ashlar::Binding), CachedMaterial>,
     /// The quad and material an impostor level draws, once per cooked asset and
     /// level index: they depend on the asset's file alone and not on the
     /// library its mesh pieces wear, so every library shares them.
-    impostors:
-        HashMap<(AssetId<BakedBuildingAsset>, usize), (Handle<Mesh>, Handle<ImpostorMaterial>)>,
+    impostors: HashMap<
+        (AssetId<BakedBuildingAsset>, usize),
+        (Handle<Mesh>, Handle<ImpostorMaterial>, Waits),
+    >,
     /// Everything a cooked asset resolves to, once per asset and library pair,
     /// so the thousandth instance clones handles and nothing else.
     templates: HashMap<
@@ -1065,6 +1224,43 @@ pub(crate) struct Spawn {
     things: Vec<crate::things::ThingSpawn>,
     /// The sockets of a thing's file, which its root carries.
     sockets: Option<crate::things::AshlarThingSockets>,
+    /// What the root waits for before it is [`AshlarReady`].
+    waits: SpawnWaits,
+    /// The asset's bounds, which the root carries.
+    bounds: AshlarBounds,
+}
+
+/// Everything a spawned root waits for before it is [`AshlarReady`].
+#[derive(Clone, Default)]
+pub(crate) struct SpawnWaits {
+    /// Maps, impostor atlases and a game's server-added materials.
+    assets: Box<[UntypedAssetId]>,
+    /// Terrain materials whose layers are still to be stacked.
+    splats: Box<[AssetId<crate::anti_tiling::AntiTilingMaterial>]>,
+}
+
+/// [`SpawnWaits`] as a template is resolved, each material entered once.
+#[derive(Default)]
+struct Waiting {
+    seen: HashSet<UntypedAssetId>,
+    assets: HashSet<UntypedAssetId>,
+    splats: HashSet<AssetId<crate::anti_tiling::AntiTilingMaterial>>,
+}
+
+impl Waiting {
+    fn material(&mut self, cached: &CachedMaterial) {
+        if self.seen.insert(cached.handle.id()) {
+            self.assets.extend(cached.waits.iter().copied());
+            self.splats.extend(cached.splat);
+        }
+    }
+
+    fn done(self) -> SpawnWaits {
+        SpawnWaits {
+            assets: self.assets.into_iter().collect(),
+            splats: self.splats.into_iter().collect(),
+        }
+    }
 }
 
 #[expect(
@@ -1097,12 +1293,21 @@ pub(crate) fn spawn_buildings(
     lod: Res<AshlarCrossfade>,
     shadows: Res<AshlarShadows>,
     thing_reach: Res<crate::things::AshlarThingReach>,
+    provider: Option<Res<crate::AshlarPieceMaterials>>,
     (mut spawned, mut things_spawned): (
         MessageWriter<AshlarBuildingSpawned>,
         MessageWriter<crate::things::AshlarThingSpawned>,
     ),
 ) {
     let cut = lod.bands == Bands::Abrupt;
+    if provider.as_ref().is_some_and(DetectChanges::is_added) && cache.materials() > 0 {
+        tracing::warn!(
+            "AshlarPieceMaterials was inserted after {} materials were made; bindings already \
+             asked for keep the material they have",
+            cache.materials()
+        );
+    }
+    let provider = provider.as_deref();
     for (entity, request, beyond, is_thing) in &roots {
         // A loose thing's own pieces draw over its file's bands times the
         // reach; anything else as cooked.
@@ -1154,7 +1359,7 @@ pub(crate) fn spawn_buildings(
                 (request.materials.id(), &library.0),
                 (lod.crossfade, shadows.stand_in_layer.is_some()),
                 &mut cache,
-                &mut cx,
+                (&mut cx, provider),
                 &mut impostor_materials,
             )
             .map(|spawn| {
@@ -1272,6 +1477,7 @@ pub(crate) fn spawn_buildings(
                     broken: std::collections::BTreeSet::new(),
                 };
                 commands.entity(entity).insert((
+                    spawn.bounds,
                     spawn.spaces.clone(),
                     spawn.colliders.clone(),
                     crate::joints::AshlarJoints::new(joints),
@@ -1304,6 +1510,54 @@ pub(crate) fn spawn_buildings(
     }
 }
 
+/// Put [`AshlarReady`] on each spawned root whose template waits for nothing
+/// more.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn mark_ready(
+    mut commands: Commands,
+    roots: Query<(Entity, &AshlarBuilding), (With<AshlarSpawned>, Without<AshlarReady>)>,
+    cache: Res<AshlarCache>,
+    server: Res<AssetServer>,
+    anti_tiled: Option<Res<Assets<crate::anti_tiling::AntiTilingMaterial>>>,
+    mut settled: Local<HashMap<(AssetId<BakedBuildingAsset>, AssetId<MaterialLibraryAsset>), bool>>,
+) {
+    // A thousand roots of one asset ask once a frame.
+    settled.clear();
+    for (entity, request) in &roots {
+        let key = (request.building.id(), request.materials.id());
+        let Some(template) = cache.templates.get(&key) else {
+            continue;
+        };
+        let ready = *settled.entry(key).or_insert_with(|| {
+            let waits = &template.waits;
+            waits.assets.iter().all(|&id| loaded_or_failed(&server, id))
+                && waits.splats.iter().all(|&id| {
+                    anti_tiled
+                        .as_ref()
+                        .and_then(|store| store.get(id))
+                        .is_none_or(|material| material.extension.pending_splat.is_none())
+                })
+        });
+        if ready {
+            commands.entity(entity).insert(AshlarReady);
+        }
+    }
+}
+
+/// Whether the server is done with `id` and everything it depends on, either
+/// way. An asset the server does not know (one added to its store directly)
+/// is in its store already.
+fn loaded_or_failed(server: &AssetServer, id: UntypedAssetId) -> bool {
+    use bevy::asset::RecursiveDependencyLoadState;
+    !matches!(
+        server.get_load_states(id),
+        Some(
+            (LoadState::Loading, _, _)
+                | (LoadState::Loaded, _, RecursiveDependencyLoadState::Loading)
+        )
+    )
+}
+
 /// Spawn each stand-in's shadow-only copies on `layer`: see
 /// [`AshlarShadowCaster`].
 fn spawn_shadow_casters(
@@ -1327,43 +1581,87 @@ fn spawn_shadow_casters(
 }
 
 impl AshlarCache {
-    /// A binding's material, created once per library. Cooked `.ashlar` v2
-    /// surfaces always draw through [`AshlarSurfaceMaterial`](crate::anti_tiling::AshlarSurfaceMaterial)
-    /// when its asset store is present so 100% of cooked pieces share one
+    /// A binding's material, created once per library.
+    ///
+    /// A game's [`AshlarPieceMaterials`](crate::AshlarPieceMaterials) is asked
+    /// first, and its answer is cached under the same key. Otherwise cooked
+    /// `.ashlar` v2 surfaces draw through
+    /// [`AshlarSurfaceMaterial`](crate::anti_tiling::AshlarSurfaceMaterial)
+    /// when its asset store is present, so 100% of cooked pieces share one
     /// 32-byte vertex layout and one unified PBR pipeline.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "resolves and caches one material against the library and asset stores"
-    )]
     pub(crate) fn material(
         &mut self,
-        library_id: AssetId<MaterialLibraryAsset>,
-        library: &MaterialLibrary,
+        (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
         binding: &ashlar::Binding,
         definition: &ashlar::MaterialDefinition,
-        server: &AssetServer,
-        materials: &mut Assets<StandardMaterial>,
-        anti_tiled: Option<&mut Assets<crate::anti_tiling::AntiTilingMaterial>>,
-    ) -> Result<crate::MaterialHandle> {
+        provider: Option<&crate::AshlarPieceMaterials>,
+        cx: &mut crate::UploadContext<'_>,
+    ) -> Result<CachedMaterial> {
+        use bevy::asset::VisitAssetDependencies;
         let key = (library_id, binding.clone());
-        if let Some(handle) = self.materials.get(&key) {
-            return Ok(handle.clone());
+        if let Some(cached) = self.materials.get(&key) {
+            return Ok(cached.clone());
         }
-        let base = crate::create_material(definition, server);
-        let handle = if let Some(store) = anti_tiled {
-            let height = crate::load_height_map(definition, server);
+        let mut waits: Vec<UntypedAssetId> = Vec::new();
+        let custom = provider.and_then(|provider| {
+            let request = crate::PieceMaterialRequest::new(
+                (library_id, library),
+                binding,
+                definition,
+                cx.server,
+            );
+            let answer = provider.0.material(&request);
+            waits = request.into_loaded();
+            answer
+        });
+        let mut splat = None;
+        let handle = if let Some(handle) = custom {
+            // A material added through the server is in its store, with its
+            // own dependencies, once the server says so. One added to its
+            // store directly is there already, and the server does not know it.
+            waits.push(handle.id());
+            handle
+        } else if let Some(store) = cx.anti_tiled.as_deref_mut() {
+            let base = crate::create_material(definition, cx.server);
+            let height = crate::load_height_map(definition, cx.server);
             let mut surf = crate::anti_tiling::ashlar_surface_with_height(base, definition, height);
             if definition.terrain_splat.is_some() {
                 crate::anti_tiling::configure_terrain_splat_files(
-                    &mut surf, definition, library, server,
+                    &mut surf, definition, library, cx.server,
                 )?;
             }
-            crate::MaterialHandle::AntiTiled(store.add(surf))
+            surf.base.visit_dependencies(&mut |id| waits.push(id));
+            let extension = &surf.extension;
+            waits.extend(
+                [
+                    &extension.base_color,
+                    &extension.normal,
+                    &extension.orm,
+                    &extension.height,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|map| map.id().untyped()),
+            );
+            let handle = store.add(surf);
+            if definition.terrain_splat.is_some() {
+                splat = Some(handle.id());
+            }
+            crate::MaterialHandle::AntiTiled(handle)
         } else {
-            crate::MaterialHandle::Standard(materials.add(base))
+            let base = crate::create_material(definition, cx.server);
+            base.visit_dependencies(&mut |id| waits.push(id));
+            crate::MaterialHandle::Standard(cx.materials.add(base))
         };
-        self.materials.insert(key, handle.clone());
-        Ok(handle)
+        waits.sort_unstable();
+        waits.dedup();
+        let cached = CachedMaterial {
+            handle,
+            waits: waits.into(),
+            splat,
+        };
+        self.materials.insert(key, cached.clone());
+        Ok(cached)
     }
 
     /// An impostor level's quad and material, created once per cooked asset and
@@ -1376,19 +1674,20 @@ impl AshlarCache {
         server: &AssetServer,
         meshes: &mut Assets<Mesh>,
         impostor_materials: &mut Assets<ImpostorMaterial>,
-    ) -> (Handle<Mesh>, Handle<ImpostorMaterial>) {
+    ) -> (Handle<Mesh>, Handle<ImpostorMaterial>, Waits) {
         let key = (building, level);
-        if let Some(pair) = self.impostors.get(&key) {
-            return pair.clone();
+        if let Some(entry) = self.impostors.get(&key) {
+            return entry.clone();
         }
         let quad = meshes.add(impostor_quad(&impostor.layout));
         let (albedo, normal_depth) =
             load_impostor_images(server, &impostor.albedo, &impostor.normal_depth);
+        let waits: Waits = [albedo.id().untyped(), normal_depth.id().untyped()].into();
         let material =
             impostor_materials.add(impostor_material(&impostor.layout, albedo, normal_depth));
-        let pair = (quad, material);
-        self.impostors.insert(key, pair.clone());
-        pair
+        let entry = (quad, material, waits);
+        self.impostors.insert(key, entry.clone());
+        entry
     }
 
     /// Forget every material of a library that changed or that nothing holds.
@@ -1625,7 +1924,10 @@ fn resolve(
     (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
     (crossfade, stand_in_shadows): (f32, bool),
     cache: &mut AshlarCache,
-    cx: &mut crate::UploadContext<'_>,
+    (cx, provider): (
+        &mut crate::UploadContext<'_>,
+        Option<&crate::AshlarPieceMaterials>,
+    ),
     impostor_materials: &mut Assets<ImpostorMaterial>,
 ) -> Result<Spawn> {
     let cooked = &asset.cooked;
@@ -1680,6 +1982,7 @@ fn resolve(
     let mut quieted: Vec<(usize, &str)> = Vec::new();
     let mut pieces: Vec<PieceSpawn> = Vec::new();
     let mut impostors: Vec<ImpostorSpawn> = Vec::new();
+    let mut waiting = Waiting::default();
     let mut draws: Vec<Draws> = Vec::new();
     let mut previous = Drawn::new();
     let mut previous_operands = operands_by_group(cooked, 0);
@@ -1688,7 +1991,7 @@ fn resolve(
         let range = band(&untils, index, crossfade);
         let cast_shadows = level.cast_shadows;
         if let Some(impostor) = &level.impostor {
-            let (quad, material) = cache.impostor(
+            let (quad, material, impostor_waits) = cache.impostor(
                 building_id,
                 index,
                 impostor,
@@ -1696,6 +1999,7 @@ fn resolve(
                 cx.meshes,
                 impostor_materials,
             );
+            waiting.assets.extend(impostor_waits.iter().copied());
             impostors.push((
                 quad,
                 material,
@@ -1747,15 +2051,15 @@ fn resolve(
                 .get(at)
                 .copied()
                 .map(|aabb| if swings { swaying(aabb) } else { aabb });
-            let material = cache.material(
-                library_id,
-                library,
+            let cached = cache.material(
+                (library_id, library),
                 piece.binding,
                 &definition,
-                cx.server,
-                cx.materials,
-                cx.anti_tiled.as_deref_mut(),
+                provider,
+                cx,
             )?;
+            waiting.material(&cached);
+            let material = cached.handle;
             let rotation = piece.pose.rotation.as_quat();
             let transform = Transform {
                 translation: piece.pose.translation.as_vec3() + rotation * pivot,
@@ -1776,6 +2080,7 @@ fn resolve(
                         storey: piece.storey,
                         side: piece.side,
                         zone: piece.zone.clone(),
+                        binding: piece.binding.clone(),
                     },
                     aabb,
                 ));
@@ -1810,6 +2115,7 @@ fn resolve(
                     storey: piece.storey,
                     side: piece.side,
                     zone: piece.zone.clone(),
+                    binding: piece.binding.clone(),
                 },
                 range.clone(),
                 aabb,
@@ -1910,7 +2216,13 @@ fn resolve(
     let joints = (0..cooked.joints.len())
         .map(|at| joint_spawn(cooked, at))
         .collect();
-    let breakables = breakables(asset, (library_id, library), cache, cx)?;
+    let breakables = breakables(
+        asset,
+        (library_id, library),
+        cache,
+        (cx, provider),
+        &mut waiting,
+    )?;
     let things = cooked
         .things
         .iter()
@@ -1928,6 +2240,8 @@ fn resolve(
         breakables,
         things,
         sockets: crate::things::sockets(cooked),
+        waits: waiting.done(),
+        bounds: AshlarBounds::of(cooked),
     })
 }
 
@@ -1999,7 +2313,11 @@ fn breakables(
     asset: &BakedBuildingAsset,
     (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
     cache: &mut AshlarCache,
-    cx: &mut crate::UploadContext<'_>,
+    (cx, provider): (
+        &mut crate::UploadContext<'_>,
+        Option<&crate::AshlarPieceMaterials>,
+    ),
+    waiting: &mut Waiting,
 ) -> Result<crate::fracture::Breakables> {
     use crate::fracture::{AshlarShard, ShardSpawn};
     let cooked = &asset.cooked;
@@ -2057,15 +2375,15 @@ fn breakables(
                         .get(at)
                         .with_context(|| format!("{label} names mesh {at}"))?
                         .clone();
-                    let material = cache.material(
-                        library_id,
-                        library,
+                    let cached = cache.material(
+                        (library_id, library),
                         binding,
                         &definition,
-                        cx.server,
-                        cx.materials,
-                        cx.anti_tiled.as_deref_mut(),
+                        provider,
+                        cx,
                     )?;
+                    waiting.material(&cached);
+                    let material = cached.handle;
                     batches.push((
                         mesh,
                         material,
@@ -2075,6 +2393,7 @@ fn breakables(
                             storey: instance.storey,
                             side: batch.side,
                             zone: zone.clone(),
+                            binding: binding.clone(),
                         },
                         asset.bounds.get(at).copied(),
                     ));
@@ -2185,6 +2504,8 @@ fn reload_buildings(
             }
             commands.entity(entity).remove::<(
                 AshlarSpawned,
+                AshlarReady,
+                AshlarBounds,
                 AshlarSpaces,
                 AshlarColliders,
                 AshlarFailed,
@@ -2341,5 +2662,164 @@ mod tests {
         // The same allocation, not an equal copy: a thousand trees of one
         // asset hold one trimesh between them, the one the template holds.
         assert!(std::ptr::eq(one.root.as_ptr(), two.root.as_ptr()));
+    }
+
+    /// A cooked quad with a surface word on every vertex, through the real
+    /// encoder and decoder.
+    fn cooked_quad() -> ashlar::CookedMesh {
+        let mut mesh = ashlar::TriangleMesh::default();
+        let corners = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(1.0, 1.0, 0.2),
+            DVec3::new(0.0, 1.0, 0.2),
+        ];
+        let normal = DVec3::new(0.0, -0.2, 1.0).normalize();
+        for face in [[0, 1, 2], [0, 2, 3]] {
+            let points = face.map(|k| corners[k]);
+            mesh.push_triangle(
+                points,
+                [normal; 3],
+                points.map(|p| [p.x, p.y]),
+                ashlar::FaceSource::BODY,
+            );
+        }
+        mesh.weld(ashlar::WELD_TOLERANCE);
+        let tangents =
+            |input: &ashlar::TangentInput<'_>| Ok(vec![[1.0, 0.0, 0.0, -1.0]; input.normals.len()]);
+        let surface: Vec<[u8; 4]> = (0..mesh.positions.len())
+            .map(|at| {
+                let at = u8::try_from(at).unwrap_or(0);
+                [40 + at, 200 - at, 128 + at, if at % 2 == 0 { 1 } else { 2 }]
+            })
+            .collect();
+        let bytes = ashlar::encode_mesh_with_surface(&mesh, [0.0; 3], &tangents, Some(&surface))
+            .expect("the quad cooks");
+        ashlar::decode_mesh(&bytes).expect("the quad decodes")
+    }
+
+    /// The compact upload as it was before the vertex option existed.
+    fn compact_before(mesh: ashlar::CookedMesh) -> Mesh {
+        Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, mesh.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, mesh.uvs)
+        .with_inserted_attribute(
+            crate::ATTRIBUTE_ASHLAR_FRAME,
+            bevy::mesh::VertexAttributeValues::Snorm16x4(mesh.oct_frames),
+        )
+        .with_inserted_attribute(
+            crate::ATTRIBUTE_ASHLAR_SURFACE,
+            bevy::mesh::VertexAttributeValues::Unorm8x4(mesh.surface_data),
+        )
+        .with_inserted_indices(match mesh.indices {
+            ashlar::CookedIndices::U16(indices) => Indices::U16(indices),
+            ashlar::CookedIndices::U32(indices) => Indices::U32(indices),
+        })
+    }
+
+    fn layout_of(mesh: &Mesh) -> Vec<String> {
+        mesh.attributes()
+            .map(|(attribute, values)| {
+                format!(
+                    "{}:{:?}",
+                    attribute.name,
+                    bevy::render::render_resource::VertexFormat::from(values)
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_compact_layout_is_byte_for_byte_what_it_was() {
+        let now = cooked_mesh(cooked_quad(), crate::CookedVertex::Compact)
+            .expect("a cooked mesh uploads");
+        let before = compact_before(cooked_quad());
+        assert_eq!(layout_of(&now), layout_of(&before));
+        assert_eq!(now.get_vertex_buffer_size(), 32 * now.count_vertices());
+        assert_eq!(
+            now.create_packed_vertex_buffer_data(),
+            before.create_packed_vertex_buffer_data()
+        );
+        assert_eq!(
+            now.indices()
+                .map(|indices| indices.iter().collect::<Vec<_>>()),
+            before
+                .indices()
+                .map(|indices| indices.iter().collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
+    fn the_standard_layout_unpacks_the_frame_into_bevys_attributes() {
+        let cooked = cooked_quad();
+        let mesh = cooked_mesh(
+            cooked.clone(),
+            crate::CookedVertex::Standard { color: None },
+        )
+        .expect("a cooked mesh uploads");
+        assert!(!mesh.contains_attribute(crate::ATTRIBUTE_ASHLAR_FRAME));
+        assert!(!mesh.contains_attribute(Mesh::ATTRIBUTE_COLOR));
+        assert!(mesh.contains_attribute(crate::ATTRIBUTE_ASHLAR_SURFACE));
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("no NORMAL");
+        };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x4(tangents)) =
+            mesh.attribute(Mesh::ATTRIBUTE_TANGENT)
+        else {
+            panic!("no TANGENT");
+        };
+        assert_eq!(normals.len(), cooked.oct_frames.len());
+        for (normal, frame) in normals.iter().zip(&cooked.oct_frames) {
+            assert_eq!(*normal, ashlar::oct_decode([frame[0], frame[1]]));
+        }
+        assert_eq!(*tangents, cooked.tangents);
+        // The handedness the surface word carried survives the unpacking.
+        assert!(tangents.iter().all(|tangent| tangent[3] < 0.0));
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("no POSITION");
+        };
+        assert_eq!(*positions, cooked.positions);
+    }
+
+    #[test]
+    fn the_standard_layout_writes_the_colour_it_is_asked_for() {
+        let cooked = cooked_quad();
+        let colors = |color| {
+            let mesh = cooked_mesh(
+                cooked.clone(),
+                crate::CookedVertex::Standard { color: Some(color) },
+            )
+            .expect("a cooked mesh uploads");
+            match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+                Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) => colors.clone(),
+                other => panic!("COLOR is {other:?}"),
+            }
+        };
+        let unit = |byte: u8| f32::from(byte) / 255.0;
+        let occlusion = colors(crate::VertexColor::Occlusion);
+        let surface = colors(crate::VertexColor::Surface);
+        for ((word, occlusion), surface) in cooked.surface_data.iter().zip(&occlusion).zip(&surface)
+        {
+            assert_eq!(
+                *occlusion,
+                [unit(word[0]), unit(word[0]), unit(word[0]), 1.0]
+            );
+            assert_eq!(
+                *surface,
+                [
+                    unit(word[0]),
+                    unit(word[1]),
+                    unit(word[2]),
+                    f32::from(word[3] & 1)
+                ]
+            );
+        }
     }
 }

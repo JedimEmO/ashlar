@@ -420,13 +420,7 @@ pub fn spawn_preview_person(
                     .find(|piece| piece.name == part.name),
             );
         let mut entity = commands.spawn((Name::new(part.name.clone()), Transform::IDENTITY));
-        match &materials[part.material as usize] {
-            AnyMaterial::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Skin(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Hair(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Eye(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Cloth(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        };
+        materials[part.material as usize].insert(&mut entity);
         if !part.casts_shadows {
             entity.insert(NotShadowCaster);
         }
