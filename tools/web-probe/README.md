@@ -44,6 +44,7 @@ One JSON file and one PNG per run go to `target/web-probe/results/`.
 node tools/web-probe/probe.mjs --build fixed --scene metropolis --uncapped
 node tools/web-probe/probe.mjs --build fixed --scene keep-yard --uncapped --profile
 node tools/web-probe/probe.mjs --build fixed --scene city-alley --phone --uncapped
+node tools/web-probe/probe.mjs --app slice --query "place=station&look=paint" --uncapped --capture
 ```
 
 A page counts as loaded when the app has started, has drawn,
@@ -68,6 +69,9 @@ Without `--uncapped` the interval sits on the display's refresh and says little.
 | `--phone` | 412 by 915 CSS pixels at a pixel ratio of 2.625, touch, a mobile user agent |
 | `--dpr`, `--size` | the pixel ratio and the viewport, alone or with `--phone` |
 | `--profile` | a V8 CPU profile over the window, summarised as self and inclusive time per function |
+| `--app slice`, `--dist` | measures the template game from `target/slice/dist`, or the directory `--dist` names; it takes no scene, and `--query` takes the game's own keys (`place`, `look`, `shot`, `hour`, `storm`, `tier`, `panel`) |
+| `--capture` | reads the canvas's own texture back from the GPU after the window and writes it as `<label>.canvas.png` |
+| `--click X,Y;X,Y` | clicks those points of the page, in CSS pixels and a second apart, after loading and before the window |
 | `--draws` | counts draw calls per frame; it wraps `GPURenderPassEncoder`'s draw entry points, which costs little but is not nothing |
 
 ## What headless Chrome gets wrong
@@ -80,6 +84,9 @@ Some artefacts look like demo bugs and are not.
   A canvas drawn into a 2D canvas with `drawImage` reads back empty too, inside the frame's task or after.
   So a screenshot cannot tell a drawn frame from a blank one, and `smoke.mjs` counts queue submits instead;
   its one-colour check is off unless `--flat-check on`.
+  `probe.mjs --capture` gets the frame another way: it asks for `COPY_SRC` on the canvas's configuration,
+  and copies the frame's texture into a buffer inside the frame's own task.
+  That is the picture the browser drew, at the canvas's size, with nothing of the page over it.
 - **The first adapter request answers `null`.**
   In a fresh headless profile the first `requestAdapter` on Vulkan finds nothing and the second finds the GPU.
   The page check asks twice, which also warms Chrome up for Bevy's own request.
@@ -92,6 +99,12 @@ Some artefacts look like demo bugs and are not.
   and neither can its GPU, its thermal limit or its slower thread.
   What phone emulation does measure is the handheld tier's work on this machine's CPU and GPU:
   `(pointer: coarse)` matches, so the demo picks the handheld tier itself.
+- **A SwiftShader canvas needs SwiftShader's Vulkan under the compositor.**
+  With `--use-webgpu-adapter=swiftshader` alone, Chrome 158 gives the page a device and then has nothing to present its canvas into.
+  The GPU process logs "Could not find SharedImageBackingFactory" for a `WebgpuSwapChainTexture`,
+  the first frame loses the device with "A valid external Instance reference no longer exists", and Bevy quits on the loss.
+  `--angle swiftshader` therefore also passes `--use-vulkan=swiftshader --enable-features=Vulkan`.
+  The adapter is the same one, with the same 16 and 4 textures.
 - **No WebGPU adapter without the flag.**
   Without `--enable-unsafe-webgpu`, Chrome on this X11 desktop offers only a compatibility-mode adapter,
   which wgpu does not take, and Bevy panics with "Unable to find a GPU".

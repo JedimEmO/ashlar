@@ -62,7 +62,15 @@ const usage = `node smoke.mjs [options]
 export function chromeFlags(angle) {
   const flags = {
     vulkan: ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-angle=vulkan", "--enable-gpu", "--ignore-gpu-blocklist"],
-    swiftshader: ["--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--use-webgpu-adapter=swiftshader"],
+    // The last two put Chrome's own compositor on SwiftShader's Vulkan too.
+    // Without them Chrome 158 has no shared image a WebGPU canvas can
+    // present into ("Could not find SharedImageBackingFactory ...
+    // WebgpuSwapChainTexture" in the GPU process's log), the first frame
+    // loses the device, and Bevy quits on the loss.
+    swiftshader: [
+      "--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--use-webgpu-adapter=swiftshader",
+      "--use-vulkan=swiftshader", "--enable-features=Vulkan",
+    ],
   }[angle];
   if (!flags) throw new Error(`--angle wants vulkan or swiftshader, not ${angle}`);
   return flags;
@@ -357,6 +365,9 @@ export function instrument() {
         const at = lines.slice(Math.max(0, message.lineNum - 3), message.lineNum + 1).join(" | ");
         console.warn(`[shadererror] ${message.lineNum}:${message.linePos} ${message.message} :: ${at}`);
       }
+    }).catch(() => {
+      // A device lost before the answer comes rejects this promise. The loss
+      // is reported on its own; this is the probe's question, not the page's.
     });
     return module;
   };

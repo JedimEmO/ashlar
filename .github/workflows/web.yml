@@ -102,12 +102,17 @@ jobs:
       - name: Cook the world scenes
         run: target/release/scene-stats target/budgets/showcase $(just --evaluate budget_world) > /dev/null
 
-      # The template's settlement through its own content step, and what its
-      # worst near and far chunk spawn, counted headless: the chunk-spawn
-      # figures the budget check below holds. Counts, not milliseconds; the
-      # frame times are `just spikes`, on a workstation.
-      - name: Count what a chunk of the settlement spawns
-        run: target/release/slice-stats target/budgets/slice
+      # The template's settlement and its station through their own content
+      # step, and what the worst near and far chunk of each spawn, counted
+      # headless: the chunk-spawn figures the budget check below holds, the
+      # two `just budgets` measures. budgets.ron holds a row for each place,
+      # and a place that is not measured here fails the check as missing.
+      # Counts, not milliseconds; the frame times are `just spikes`, on a
+      # workstation.
+      - name: Count what a chunk of the settlement and of the station spawns
+        run: |
+          target/release/slice-stats target/budgets/slice
+          target/release/slice-stats --place station target/budgets/station
 
       # Runs the content step cold into target/web/assets and times it, then
       # holds the scenes, their maps, the gallery, the asset root and the
@@ -126,6 +131,7 @@ jobs:
           --content target/release/examples/content --threads 4 --time-advisory
           --showcase target/budgets/showcase/buildings
           --chunks target/budgets/slice/chunks.ron
+          --chunks target/budgets/station/chunks.ron
           --wasm target/web/dist
 
       # The template game's walker over the settlement slice-stats cooked: the

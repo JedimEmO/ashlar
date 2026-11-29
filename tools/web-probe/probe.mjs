@@ -4,6 +4,7 @@
 // a headless browser adds.
 import { createServer } from "node:http";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { deflateSync } from "node:zlib";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -16,6 +17,9 @@ const repo = resolve(here, "../..");
 const usage = `node probe.mjs [options]
 
   --build NAME        target/web-probe/www/NAME (default names)
+  --app NAME          demo (default) or slice: the template game, served from
+                      --dist, which takes no scene and reads --query
+  --dist DIR          with --app slice, trunk's output (default target/slice/dist)
   --scene NAME        a scene from examples/web/src/catalog.rs (default metropolis)
   --material NAME     open the material stage on this library material instead
   --query STRING      more query parameters, e.g. "night=0&walk=1&lod=bands"
@@ -36,16 +40,21 @@ const usage = `node probe.mjs [options]
                       draw entry points, so frame times from this run are not
                       the baseline)
   --headful           show the browser
+  --click X,Y[;X,Y]   click these points, in CSS pixels, a second apart, after
+                      loading and before the window: a button of the game's panel
+  --capture           read the canvas's own texture back from the GPU after the
+                      window and write it as LABEL.canvas.png: the frame the
+                      browser drew, which a headless screenshot does not show
 `;
 
 function parse(argv) {
   const o = {
-    build: "names", scene: "metropolis", material: null, query: "", label: null,
+    build: "names", app: "demo", dist: join(repo, "target/slice/dist"), scene: "metropolis", material: null, query: "", label: null,
     out: join(repo, "target/web-probe/results"), angle: "vulkan", uncapped: false,
     window: 5, settle: 1, quiet: 2000, timeout: 120, size: "1600x900", phone: false,
-    dpr: null, profile: false, draws: false, headful: false,
+    dpr: null, profile: false, draws: false, headful: false, capture: false, click: "",
   };
-  const flags = { uncapped: 1, phone: 1, profile: 1, draws: 1, headful: 1 };
+  const flags = { uncapped: 1, phone: 1, profile: 1, draws: 1, headful: 1, capture: 1 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") { console.log(usage); process.exit(0); }
@@ -105,6 +114,7 @@ function instrument(opts) {
     probe.draws = 0;
     try {
       callback(stamp);
+      if (probe.afterFrame) probe.afterFrame();
     } finally {
       const end = performance.now();
       if (probe.recording) {
@@ -131,6 +141,38 @@ function instrument(opts) {
     if (probe.firstDraw === null) probe.firstDraw = performance.now();
     return submit.apply(this, args);
   };
+  if (opts.capture) {
+    // The canvas's texture can be copied out only if it was configured for
+    // it, so every configure asks for COPY_SRC as well. `__probe.capture()`
+    // then copies the texture of the frame just drawn into a buffer, inside
+    // the frame's own task, where the texture is still the one presented.
+    const configure = GPUCanvasContext.prototype.configure;
+    GPUCanvasContext.prototype.configure = function (descriptor) {
+      probe.surface = { context: this, device: descriptor.device, format: descriptor.format };
+      return configure.call(this, { ...descriptor, usage: (descriptor.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC });
+    };
+    probe.capture = () => new Promise((done, failed) => {
+      probe.afterFrame = () => {
+        probe.afterFrame = null;
+        try {
+          const { context, device, format } = probe.surface;
+          const texture = context.getCurrentTexture();
+          const [width, height] = [texture.width, texture.height];
+          const stride = Math.ceil((width * 4) / 256) * 256;
+          const buffer = device.createBuffer({ size: stride * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const encoder = device.createCommandEncoder();
+          encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow: stride }, [width, height]);
+          submit.call(device.queue, [encoder.finish()]);
+          buffer.mapAsync(GPUMapMode.READ).then(() => {
+            const bytes = new Uint8Array(buffer.getMappedRange());
+            let text = "";
+            for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+            done({ width, height, stride, format, data: btoa(text) });
+          }, failed);
+        } catch (error) { failed(error); }
+      };
+    });
+  }
   if (opts.draws) {
     const proto = GPURenderPassEncoder.prototype;
     for (const name of ["draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect"]) {
@@ -141,6 +183,46 @@ function instrument(opts) {
       };
     }
   }
+}
+
+// An RGBA picture as a PNG, with no filter on any row.
+function png(width, height, rgba) {
+  const table = new Int32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c; });
+  const crc = (bytes) => { let c = -1; for (const b of bytes) c = table[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ -1) >>> 0; };
+  const chunk = (type, body) => {
+    const out = Buffer.alloc(12 + body.length);
+    out.writeUInt32BE(body.length, 0);
+    out.write(type, 4, "latin1");
+    body.copy(out, 8);
+    out.writeUInt32BE(crc(out.subarray(4, 8 + body.length)), 8 + body.length);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 6, 0, 0, 0], 8);
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) rgba.copy(raw, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+// The canvas's texture, read back by `__probe.capture()`, as a PNG.
+async function captureCanvas(page, path) {
+  const shot = await page.evaluate(() => window.__probe.capture());
+  const bytes = Buffer.from(shot.data, "base64");
+  const rgba = Buffer.alloc(shot.width * shot.height * 4);
+  const bgra = shot.format.startsWith("bgra");
+  for (let y = 0; y < shot.height; y++) {
+    for (let x = 0; x < shot.width; x++) {
+      const from = y * shot.stride + x * 4, to = (y * shot.width + x) * 4;
+      rgba[to] = bytes[from + (bgra ? 2 : 0)];
+      rgba[to + 1] = bytes[from + 1];
+      rgba[to + 2] = bytes[from + (bgra ? 0 : 2)];
+      rgba[to + 3] = 255;
+    }
+  }
+  writeFileSync(path, png(shot.width, shot.height, rgba));
+  return { path, width: shot.width, height: shot.height, format: shot.format };
 }
 
 function stats(values) {
@@ -186,17 +268,21 @@ function summarise(profile, top = 40) {
 
 async function main() {
   const o = parse(process.argv.slice(2));
-  const www = join(repo, "target/web-probe/www", o.build);
-  if (!existsSync(join(www, "index.html"))) throw new Error(`no build at ${www}; run build.sh ${o.build}`);
+  if (o.app !== "demo" && o.app !== "slice") throw new Error(`--app wants demo or slice, not ${o.app}`);
+  const slice = o.app === "slice";
+  const www = slice ? resolve(o.dist) : join(repo, "target/web-probe/www", o.build);
+  if (!existsSync(join(www, "index.html"))) {
+    throw new Error(slice ? `no build at ${www}; run just slice-web` : `no build at ${www}; run build.sh ${o.build}`);
+  }
   mkdirSync(o.out, { recursive: true });
   const params = new URLSearchParams(o.query);
-  if (o.material) params.set("material", o.material); else params.set("scene", o.scene);
+  if (slice) { /* the template game takes no scene */ } else if (o.material) params.set("material", o.material); else params.set("scene", o.scene);
   const [w, h] = o.size.split("x").map(Number);
   const viewport = o.phone
     ? { width: 412, height: 915, deviceScaleFactor: o.dpr ?? 2.625, isMobile: true, hasTouch: true }
     : { width: w, height: h, deviceScaleFactor: o.dpr ?? 1 };
   const label = o.label ?? [
-    o.material ? `material-${o.material}` : o.scene, o.query.replace(/[&=]/g, "-") || null,
+    slice ? "slice" : o.material ? `material-${o.material}` : o.scene, o.query.replace(/[&=]/g, "-") || null,
     o.phone ? "phone" : null, o.angle, o.uncapped ? "uncapped" : "vsync",
   ].filter(Boolean).join("_");
 
@@ -243,7 +329,7 @@ async function main() {
       if (response && response.status() >= 400) console_.push(`[http ${response.status()}] ${r.url()}`);
     });
     page.on("requestfailed", (r) => { inflight.delete(r); lastNet = Date.now(); console_.push(`[requestfailed] ${r.url()}`); });
-    await page.evaluateOnNewDocument(instrument, { draws: o.draws });
+    await page.evaluateOnNewDocument(instrument, { draws: o.draws, capture: o.capture });
     const cdp = await page.createCDPSession();
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: o.timeout * 1000 });
     const navStart = await page.evaluate(() => performance.timeOrigin);
@@ -281,6 +367,12 @@ async function main() {
     for (const k of Object.keys(load)) if (typeof load[k] === "number") load[k] = round(load[k]);
     result.load = load;
 
+    for (const point of o.click.split(";").filter(Boolean)) {
+      const [x, y] = point.split(",").map(Number);
+      await page.mouse.click(x, y);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    result.urlAfterClicks = page.url();
     if (o.profile) {
       await cdp.send("Profiler.enable");
       await cdp.send("Profiler.setSamplingInterval", { interval: 200 });
@@ -308,7 +400,7 @@ async function main() {
     // drawing without losing its device.
     result.appQuit = console_.some((line) => line.includes("Quitting the application")) || undefined;
     result.page = await page.evaluate(async () => {
-      const c = document.getElementById("ashlar");
+      const c = document.querySelector("canvas");
       const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
       return {
         devicePixelRatio: devicePixelRatio,
@@ -320,6 +412,7 @@ async function main() {
     const shot = join(o.out, `${label}.png`);
     await page.screenshot({ path: shot });
     result.screenshot = shot;
+    if (o.capture) result.canvasShot = await captureCanvas(page, join(o.out, `${label}.canvas.png`));
     if (profile) {
       writeFileSync(join(o.out, `${label}.cpuprofile`), JSON.stringify(profile));
       result.profile = summarise(profile);
