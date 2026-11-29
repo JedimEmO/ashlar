@@ -64,6 +64,9 @@ A material is half of a look. The other half is what the camera does to the fram
 - The passes run after the tonemapper and before FXAA, SMAA, sharpening and `AshlarFilm`.
 - `AshlarOilPaint::with_near` narrows the strokes toward the camera, down to a share of their radius and no further.
   It is off by default.
+- A surface marks itself for the paint in the alpha of the normal prepass: 1 is ordinary, `FACE_MARK` is a face, and the rest is a game's.
+  People's skin and eyes write the mark through a prepass of their own, and `AshlarOilPaint::with_face` gives marked pixels a share of the radius.
+  The template's `paint` look uses that and no narrowing by distance, so a wall is painted the same at one metre as at sixteen.
 - The template's `paint` look is the lit hamlet with these passes on: `integration-game --look paint`.
   The world and its materials are the same as in the other looks.
 
@@ -110,9 +113,9 @@ What it found awkward was fixed in the library, and it was then written again wi
 - Strands, cards and the hand upload path (`drawables`) are not asked.
 - An impostor is not asked either. A provider for it needs a public shader contract for the atlas, its frames and its depth, which is not small.
   `FarLevels::LastMeshLevel` is the way round it until then, and it costs the triangles of the last mesh level on every far building.
-- The oil paint has no mask. Up close a face is painted as broadly as a wall, and the eyes lose their pupils.
-  The fix is for skin and head materials to mark themselves in the prepass, so the filter narrows on them alone.
-  A star is one bright pixel and is filtered away at night.
+- The face mark covers all skin, hands included, and not brows, lashes, teeth or hair.
+  Pupils are a pixel or two at talking distance and are still lost.
+- A star is one bright pixel and is filtered away at night.
 - A radius of 8 at 1280 by 800 is about 360 texture reads a pixel. It is a desktop look.
 - A game cannot yet order a pass of its own against the film and the paint by a public system set.
 - The studio's preview does not ask the provider.

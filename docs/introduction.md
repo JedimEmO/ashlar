@@ -1,8 +1,10 @@
 # Introduction
 
-ashlar is a toolkit for procedural buildings and materials in Rust games.
-We describe a building as ordinary Rust data, and its materials as graphs of tiled fields,
-and a content step turns both into files a Bevy game loads.
+ashlar is a toolkit for buildings, worlds, materials and people in Rust games, all made in code.
+We describe a building as ordinary Rust data, a material as a graph of tiled fields and a person as a set of sliders,
+and a content step turns them into files a Bevy game loads.
+
+![A hamlet in the painted look](images/hamlet-paint.jpg)
 
 An *ashlar* is a squared, dressed block of stone.
 That is roughly what these crates hand you: blocks you assemble into whatever your game needs.
@@ -18,6 +20,21 @@ ashlar takes the other road.
 A building is a `Building` value: parts made of solids, placed as instances, with material slots and sockets.
 Because it is data, a loop places a hundred storeys and a seed lays out a city,
 and the same recipe is validated, meshed, baked and shipped by code we can read and test.
+
+The same holds for who lives there.
+A person is cast from a seed and a role, dressed in garments cut by pattern, and given a day to live,
+and an elf or an orc is data on the same body.
+
+## What a game gets
+
+- Buildings with levels of detail, collision proxies, rooms and portals, from one recipe.
+- Streamed worlds: terrain with rivers and roads, trees and rocks, weather and a sky.
+- A default library of fifty-three materials, and graphs to write more.
+- Furnished insides: families of things placed by rule.
+- People: an editor, a cook, a runtime, ways through buildings, planned days and staged scenes.
+- A look of its own: looks to step through, a frame painted in the camera, or every surface in the game's own material.
+
+The kits and the template's hamlet are examples to copy, not a style we are stuck with.
 
 ## Two halves
 
@@ -39,6 +56,8 @@ It does still need a C++ compiler, because `ashlar` uses `meshopt`, which compil
 - [Getting started](guide/getting-started.md) takes you from a clone to a building of your own on screen.
 - [Building recipes](guide/recipes.md) and [Materials](guide/materials.md) are the two authoring guides.
 - [Shipping to a game](guide/integration.md) is the production path: the content step and the plugin.
+- [People](guide/people.md) is the path for characters, from the editor to a population.
+- [A look of your own](guide/looks.md) is how a game changes the style everything is drawn in.
 - [A tour of the kits](guide/kits.md) walks the showcase's buildings, which are examples to copy, not a style you are stuck with.
 - The [live demo](https://jedimemo.github.io/ashlar/demo/) runs the showcase in the browser,
   with a material gallery whose parameters you can move and watch re-bake.

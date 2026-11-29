@@ -10,6 +10,8 @@
 - [Shipping to a game](guide/integration.md)
 - [Props](guide/props.md)
 - [Impostors](guide/impostors.md)
+- [People](guide/people.md)
+- [A look of your own](guide/looks.md)
 - [Terrain, worlds and culling](guide/worlds.md)
 - [The preview](guide/preview.md)
 
@@ -51,6 +53,13 @@
   - [0026 A head of one's own](adr/0026-a-head-of-ones-own.md)
   - [0027 A crowd](adr/0027-a-crowd.md)
   - [0028 Staged scenes](adr/0028-staged-scenes.md)
+  - [0029 Feet on the ground](adr/0029-feet-on-the-ground.md)
+  - [0030 Gestures and the ends of a stay](adr/0030-gestures-and-the-ends-of-a-stay.md)
+  - [0031 The ends of a walk](adr/0031-the-ends-of-a-walk.md)
+  - [0032 A crew](adr/0032-a-crew.md)
+  - [0033 An outside](adr/0033-an-outside.md)
+  - [0034 People on the rest of ashlar](adr/0034-unified-metahuman-foundation.md)
+  - [0035 A game's own material](adr/0035-a-games-own-material.md)
 
 ---
 

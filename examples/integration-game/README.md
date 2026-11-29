@@ -85,7 +85,7 @@ The handheld tier runs the station and was not tuned for it.
 | `P` | Turn portal culling off and on |
 | `F` | Fly the camera free of the walker; `Space` and `C` go up and down |
 | `F3` | Show the debug line |
-| `F4` | Step the look: `plain`, `soft`, `heavy` |
+| `F4` | Step the look: `plain`, `soft`, `heavy`, `paint` |
 | `G` | Play the watch changing at the bridge; it also plays by itself as the clock passes 17:36 |
 | `Enter` | Skip the scene that plays |
 
@@ -169,7 +169,7 @@ Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integ
 | `src/view.rs` | Camera feel: step smoothing, the landing dip, the bob and the strike's kick |
 | `src/doors.rs` | `E` on the nearest door, when the play layer is not there |
 | `src/sky.rs` | The day and the storm |
-| `src/look.rs` | The three looks, `F4`, and the systems that dress the camera, the sun, the sky's light and the indoor bounce |
+| `src/look.rs` | The four looks, `F4`, and the systems that dress the camera, the sun, the sky's light and the indoor bounce |
 | `src/lights.rs` | The room lights near the camera, kept in their rooms, and the exposure that opens indoors |
 | `src/fixtures.rs` | Where each light goes, read from a building's cooked furniture ids and its rooms |
 | `src/air.rs` | The haze by look, hour and weather, and the fires, smoke and dust, read from the same ids and rooms |

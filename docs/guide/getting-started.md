@@ -6,7 +6,7 @@ then write a small building, give it a material, and look at it.
 
 ## What you need
 
-Rust 1.96 or newer and [`just`](https://github.com/casey/just).
+Rust 1.97 or newer and [`just`](https://github.com/casey/just).
 Anything that meshes, which is the content step and this workspace, also needs `cmake`, a C++ compiler and Git,
 because the first build of `ashlar-manifold` clones and compiles the Manifold kernel.
 On Linux, Bevy needs its usual system packages:

@@ -1,6 +1,6 @@
 [book]
 title = "ashlar"
-description = "Procedural buildings and materials for Rust games: recipes, graphs, a content step and a Bevy plugin."
+description = "Buildings, worlds, materials and people for Rust games, made in code: recipes, graphs, a content step and Bevy plugins."
 authors = ["Mathias Myrland"]
 language = "en"
 # The manual is the docs folder itself, so every chapter reads the same on
