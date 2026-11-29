@@ -47,8 +47,8 @@ const PROUD: f64 = 0.01;
 /// city tower against level 1, area-weighted; a test in `tests/city.rs` holds
 /// the two levels together.
 const FACE_SHADE: Occlusion = Occlusion {
-    ambient: 0.65,
-    sky: 0.4,
+    ambient: 0.53,
+    sky: 0.30,
 };
 
 /// The same for the shopfront, which stands deep under the lobby's canopy.

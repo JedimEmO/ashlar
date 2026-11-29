@@ -1946,6 +1946,49 @@ pub fn dark_city_materials() -> MaterialLibrary {
         definition
     };
     let mut materials = BTreeMap::new();
+    // Vehicle enamel, smoked safety glass and the optical faces inside the
+    // lamp bowls. Road grit belongs to the separate wheel lips and rockers.
+    for (key, base_color, roughness, metallic) in [
+        ("showcase:car-graphite", [0.25, 0.25, 0.28], 0.29, 0.39),
+        ("showcase:car-oxblood", [0.49, 0.16, 0.15], 0.28, 0.32),
+        ("showcase:car-blue", [0.18, 0.31, 0.40], 0.27, 0.42),
+        ("showcase:car-pewter", [0.60, 0.60, 0.61], 0.31, 0.52),
+        ("showcase:car-glass", [0.081, 0.089, 0.084], 0.18, 0.12),
+    ] {
+        materials.insert(
+            key.into(),
+            MaterialDefinition {
+                base_color,
+                roughness,
+                metallic,
+                ..MaterialDefinition::default()
+            },
+        );
+    }
+    for (key, base_color, emissive) in [
+        ("showcase:headlamp", [0.53, 0.58, 0.58], [0.63, 0.70, 0.72]),
+        (
+            "showcase:hire-lamp",
+            [0.81, 0.53, 0.13],
+            [1.45, 0.70, 0.085],
+        ),
+        (
+            "showcase:tail-lamp",
+            [0.44, 0.045, 0.029],
+            [0.82, 0.015, 0.007],
+        ),
+    ] {
+        materials.insert(
+            key.into(),
+            MaterialDefinition {
+                base_color,
+                emissive,
+                roughness: 0.23,
+                metallic: 0.12,
+                ..MaterialDefinition::default()
+            },
+        );
+    }
     let concrete = |color: [f32; 3]| {
         let mut definition = bound(
             "library:formed-concrete",
@@ -2037,6 +2080,40 @@ pub fn dark_city_materials() -> MaterialLibrary {
     // A tower's far facade, one bake per family of storeys, lit window by
     // window in the pattern its storeys light.
     materials.extend(crate::city::far_materials(&defaults));
+    for (key, base_color, emissive) in [
+        ("showcase:booth-jade", [0.042, 0.24, 0.19], [0.0; 3]),
+        ("showcase:opal-lens", [0.86, 0.73, 0.51], [5.25, 3.9, 2.65]),
+        (
+            "showcase:backlit-tile",
+            [0.19, 0.46, 0.38],
+            [0.11, 0.29, 0.21],
+        ),
+        (
+            "showcase:print-stock",
+            [0.84, 0.76, 0.58],
+            [0.42, 0.32, 0.18],
+        ),
+        (
+            "showcase:printed-ochre",
+            [0.75, 0.28, 0.075],
+            [0.22, 0.055, 0.012],
+        ),
+        (
+            "showcase:printed-teal",
+            [0.025, 0.16, 0.15],
+            [0.006, 0.045, 0.038],
+        ),
+    ] {
+        materials.insert(
+            key.into(),
+            MaterialDefinition {
+                base_color,
+                emissive,
+                roughness: 0.56,
+                ..MaterialDefinition::default()
+            },
+        );
+    }
     // A lobby's shop, lit warm; the colours are in the bake.
     let mut shop = defaults.materials["library:shopfront"].clone();
     shop.emissive = [1.0, 0.9, 0.78];

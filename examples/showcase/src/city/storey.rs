@@ -31,8 +31,8 @@
 //! interior with it: liners, a floor, a lift core and an office's desks, added
 //! and never carved (ADR 0005).
 //!
-//! The windows are sealed, so they are not portals: a tower storey's room has
-//! none, and a lobby's has its entrance. The glass is split over three slots,
+//! Office windows are sealed. At street level the glazed displays publish
+//! sight portals beside the sliding entrance. Office glass uses three slots,
 //! `pane-a` to `pane-c`, bay by bay, so a tower can light each storey's
 //! offices a third at a time with an instance override and a thousand storeys
 //! of one part do not all glow alike.
@@ -627,20 +627,15 @@ fn fin(line: f64, out: f64, height: f64) -> Geometry {
 }
 
 /// A flat-faced trim bar with its back tapered into the reveal. The exposed
-/// rectangle is unchanged; the hidden return needs only a triangular section.
+/// rectangle is unchanged. Its four edges meet one point on the hidden return.
 fn reveal_bar(width: f64, height: f64, depth: f64) -> Geometry {
-    if height > width {
-        Geometry::extrude([[0.0, 0.0], [width, 0.0], [width / 2.0, depth]], height)
-    } else {
-        Geometry::hull([
-            [0.0, 0.0, 0.0],
-            [width, 0.0, 0.0],
-            [0.0, height, 0.0],
-            [width, height, 0.0],
-            [0.0, height / 2.0, depth],
-            [width, height / 2.0, depth],
-        ])
-    }
+    Geometry::hull([
+        [0.0, 0.0, 0.0],
+        [width, 0.0, 0.0],
+        [0.0, height, 0.0],
+        [width, height, 0.0],
+        [width * 0.5, height * 0.5, depth],
+    ])
 }
 
 /// Jambs, rails and mullions retain their full front faces. A millimetre
@@ -653,6 +648,7 @@ fn frame_bars(
     top: f64,
     mullions: &[f64],
     transom: f64,
+    perimeter: bool,
 ) -> Vec<Geometry> {
     const GAP: f64 = 0.001;
     let (rail, mullion) = (0.06, 0.08);
@@ -660,12 +656,15 @@ fn frame_bars(
         reveal_bar(right - left, high - low, 0.1).placed(Pose::at([left, low, 0.0]))
     };
     let inner = [x0 + rail + GAP, x1 - rail - GAP];
-    let mut bars = vec![
-        bar([x0, x0 + rail], [bottom, top]),
-        bar([x1 - rail, x1], [bottom, top]),
-        bar(inner, [top - rail, top]),
-        bar(inner, [bottom, bottom + rail]),
-    ];
+    let mut bars = Vec::new();
+    if perimeter {
+        bars.extend([
+            bar([x0, x0 + rail], [bottom, top]),
+            bar([x1 - rail, x1], [bottom, top]),
+            bar(inner, [top - rail, top]),
+            bar(inner, [bottom, bottom + rail]),
+        ]);
+    }
     let between = [bottom + rail + GAP, top - rail - GAP];
     let mut edges = vec![x0 + rail];
     for x in mullions {
@@ -686,6 +685,92 @@ fn frame_bars(
 
 /// Clear width and height of a lobby's entrance.
 const DOOR: [f64; 2] = [3.2, 3.0];
+
+/// The id of the part that is a lobby's two door leaves.
+pub(super) const LOBBY_DOORS: &str = "city:lobby-doors";
+
+/// A lobby's doors: two glazed leaves on sliders, about the middle of the
+/// entrance on X, in the lobby's frame on Y and Z. A part of its own, placed
+/// with every lobby, because a far stand-in may not replace a part that
+/// moves.
+pub(super) fn lobby_doors() -> Result<Part, ValidationError> {
+    let [door_w, door_h] = DOOR;
+    let (left, right) = (-door_w / 2.0, door_w / 2.0);
+    let floor_top = SLAB + LINER;
+    let mut part = Part::builder(LOBBY_DOORS);
+    // A pair of glazed sliding leaves shuts the entrance under the canopy.
+    // Each rides a slider of its own that closes the entrance's portal, and
+    // slides away from the middle behind the shop glass beside it. The pane
+    // is the leaf's proxy, so a shut door stops a walker and an open one
+    // leaves the portal clear.
+    for (side, from, to) in [
+        ("left", left + 0.03, 0.0 - 0.02),
+        ("right", 0.0 + 0.02, right - 0.03),
+    ] {
+        let bottom = floor_top + 0.02;
+        let top = door_h - 0.03;
+        let slide = to - from - 0.1;
+        part = part.joint(
+            ashlar::Joint::slider(
+                format!("door-{side}"),
+                Pose::at([0.0, 0.0, 0.28]),
+                Axis::X,
+                if side == "left" {
+                    [-slide, 0.0]
+                } else {
+                    [0.0, slide]
+                },
+            )
+            .closing("entrance"),
+        );
+        part = part
+            .element(
+                Element::new(
+                    format!("door-glass-{side}"),
+                    Geometry::cuboid([to - from - 0.08, top - bottom - 0.08, 0.06])
+                        .placed(Pose::at([from + 0.04, bottom + 0.04, 0.28])),
+                    "glass",
+                )
+                .collision(Collision::Bounds)
+                .on_joint(format!("door-{side}")),
+            )
+            .element(
+                Element::new(
+                    format!("door-frame-{side}"),
+                    at(
+                        Geometry::union_all(frame_bars(from, to, bottom, top, &[], 0.0, true)),
+                        Pose::at([0.0, 0.0, 0.22]),
+                    ),
+                    "trim",
+                )
+                .on_joint(format!("door-{side}")),
+            );
+        let handle_x = if side == "left" {
+            to - 0.16
+        } else {
+            from + 0.12
+        };
+        let hardware = [
+            Geometry::cuboid([to - from - 0.12, 0.18, 0.04]).placed(Pose::at([
+                from + 0.06,
+                bottom + 0.06,
+                0.25,
+            ])),
+            Geometry::cuboid([0.04, 0.65, 0.04]).placed(Pose::at([handle_x, bottom + 0.9, 0.15])),
+            Geometry::cuboid([0.04, 0.05, 0.12]).placed(Pose::at([handle_x, bottom + 0.9, 0.16])),
+            Geometry::cuboid([0.04, 0.05, 0.12]).placed(Pose::at([handle_x, bottom + 1.5, 0.16])),
+        ];
+        part = part.element(
+            Element::new(
+                format!("door-hardware-{side}"),
+                Geometry::union_all(hardware),
+                "trim",
+            )
+            .on_joint(format!("door-{side}")),
+        );
+    }
+    part.build()
+}
 
 /// The portal ids a storey publishes, in the order its room lists them.
 pub(super) fn portals(lobby: bool) -> Vec<String> {
@@ -721,9 +806,8 @@ fn storey_look(plan: &Plan, height: f64, lobby: bool) -> Facade {
 /// One storey of a tower: its style's facade for its tier, liners, slab,
 /// finishes and core.
 ///
-/// `lobby` replaces the front run with a shopfront and an entrance, stands the
-/// storey on a plinth under a podium cornice, and furnishes the room with a
-/// desk and planters; any other storey is an office.
+/// A lobby stands on a plinth under a podium cornice. Its front run carries
+/// the shop windows and entrance. The ground-floor layout places the furniture.
 #[allow(
     clippy::too_many_lines,
     reason = "a storey is one builder chain, read top to bottom"
@@ -743,6 +827,8 @@ pub(super) fn rect_storey(
     let tall = top - bottom;
     let mut part = Part::builder(id);
     let mut panes: [Vec<Geometry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut coarse_panes: [Vec<Geometry>; 3] = std::array::from_fn(|_| Vec::new());
+    let mut window_backings = Vec::new();
     // Steel: sills, mullions and transoms.
     let mut metal = Vec::new();
     let mut strips = Vec::new();
@@ -750,7 +836,10 @@ pub(super) fn rect_storey(
     // ledges.
     let mut fins = Vec::new();
     let mut bands = Vec::new();
-    let walls = plan.runs(0.0, t, 0.0, height);
+    // The inward face of an office wall carries its plaster. Sharing the solid
+    // removes a second perforated mesh behind every row of windows.
+    let wall_depth = if lobby { t } else { t + LINER };
+    let walls = plan.runs(0.0, wall_depth, 0.0, height);
     let liners = plan.runs(t, t + LINER, floor_top, height - LINER - floor_top);
     let edges = (look.band[0] > 0.0).then(|| plan.runs(-look.band[1], 0.0, 0.0, look.band[0]));
     for (side, (wall, liner)) in walls.into_iter().zip(liners).enumerate() {
@@ -792,21 +881,48 @@ pub(super) fn rect_storey(
             }
         }
         for (x0, x1, bays) in openings {
+            // The first bay on the yard face backs the tenement's news cabinet.
+            if lobby && plan.name == TENEMENT.name && side == 2 && bays.start == 0 {
+                continue;
+            }
             let width = x1 - x0;
             wall = wall.subtract(local(look.cutter(x0, x1)));
-            liner = liner.subtract(local(
-                Geometry::cuboid([width, tall, t + LINER + 2.0 * MARGIN])
-                    .placed(Pose::at([x0, bottom, -MARGIN])),
-            ));
+            if lobby {
+                liner = liner.subtract(local(
+                    Geometry::cuboid([width, tall, t + LINER + 2.0 * MARGIN])
+                        .placed(Pose::at([x0, bottom, -MARGIN])),
+                ));
+            }
             let mut mullions = Vec::new();
+            // An opaque office pane sits on a single steel backing. Its
+            // exposed border forms all four rails around the opening.
+            if !lobby {
+                window_backings.push(local(reveal_bar(width, tall, 0.032).placed(Pose::at([
+                    x0,
+                    bottom,
+                    look.glass + 0.043,
+                ]))));
+            }
             for bay in bays.clone() {
                 let from = (centres[bay] - pitch / 2.0).max(x0);
                 let to = (centres[bay] + pitch / 2.0).min(x1);
                 // Deep in the reveal, so the wall's thickness reads round it.
-                panes[(side * 2 + bay) % 3].push(local(
+                // The opaque office pane has one exposed rectangular face. Its
+                // shallow back closes at one point inside the reveal.
+                let slot = (side * 2 + bay) % 3;
+                let position = Pose::at([from, bottom, look.glass]);
+                let pane = if lobby {
                     Geometry::cuboid([to - from, tall, 0.04])
-                        .placed(Pose::at([from, bottom, look.glass])),
-                ));
+                } else {
+                    // From 60 m the unbroken pane spans the six-centimetre
+                    // frame as well. The steel backing drops with the lip.
+                    coarse_panes[slot].push(local(at(reveal_bar(to - from, tall, 0.04), position)));
+                    let left = if bay == bays.start { 0.06 } else { 0.0 };
+                    let right = if bay + 1 == bays.end { 0.06 } else { 0.0 };
+                    reveal_bar(to - from - left - right, tall - 0.12, 0.04)
+                        .placed(Pose::at([left, 0.06, 0.0]))
+                };
+                panes[slot].push(local(at(pane, position)));
                 // Mullions between a bay's lights and at the bay lines inside
                 // a grouped opening.
                 mullions.extend(
@@ -831,16 +947,19 @@ pub(super) fn rect_storey(
             let face = look.splay;
             match look.under {
                 Under::Steel => metal.push(local(
-                    Geometry::cuboid([width + 2.0 * face + 0.2, 0.08, 0.2]).placed(Pose::at([
-                        x0 - face - 0.1,
-                        bottom - 0.09,
-                        -0.2,
-                    ])),
+                    Geometry::extrude(
+                        [[0.0, 0.0], [0.08, 0.2], [0.0, 0.2]],
+                        width + 2.0 * face + 0.2,
+                    )
+                    .placed(
+                        Pose::at([x0 - face - 0.1, bottom - 0.01, -0.2])
+                            .rotated(DQuat::from_rotation_z(-FRAC_PI_2)),
+                    ),
                 )),
                 Under::Nothing => {}
             }
             metal.extend(
-                frame_bars(x0, x1, bottom, top, &mullions, look.transom)
+                frame_bars(x0, x1, bottom, top, &mullions, look.transom, lobby)
                     .into_iter()
                     .map(|bar| at(bar, Pose::at([0.0, 0.0, look.glass - 0.1])))
                     .map(local),
@@ -852,14 +971,24 @@ pub(super) fn rect_storey(
                 0.02,
             ]))));
         }
-        part = part
-            .element(
-                Element::new(format!("wall-{side}"), wall, "clad")
-                    .cut_material("dark")
-                    .uv(UvMode::Box)
-                    .collision(Collision::Bounds),
-            )
-            .element(Element::new(format!("liner-{side}"), liner, "liner").interior());
+        let mut finished = Element::new(format!("wall-{side}"), wall, "clad")
+            .cut_material("dark")
+            .uv(UvMode::Box)
+            .collision(Collision::Bounds);
+        if lobby {
+            part = part.element(Element::new(format!("liner-{side}"), liner, "liner").interior());
+        } else {
+            use ashlar::{CardinalFace, FaceSlots};
+            let slots = FaceSlots::new();
+            let (slots, face) = match side {
+                0 => (slots.front("liner"), CardinalFace::Front),
+                1 => (slots.left("liner"), CardinalFace::Left),
+                2 => (slots.back("liner"), CardinalFace::Back),
+                _ => (slots.right("liner"), CardinalFace::Right),
+            };
+            finished = finished.face_slots(slots.mark_interior(face));
+        }
+        part = part.element(finished);
     }
     let corner_liners = plan.corners(t, t + LINER, floor_top, height - LINER - floor_top);
     let channels = plan.on_corners(CORNER_CHANNEL, -MARGIN, height + 2.0 * MARGIN);
@@ -888,31 +1017,45 @@ pub(super) fn rect_storey(
         .standalone()
         .far(),
     );
-    let inner = plan.outline(t);
-    part = part
-        .element(
-            Element::new("slab", Geometry::extrude(inner.clone(), SLAB), "concrete")
-                .uv(UvMode::Box)
-                .collision(Collision::Bounds),
-        )
-        .element(
-            Element::new(
-                "floor",
-                Geometry::extrude(inner, LINER).placed(Pose::at([0.0, SLAB, 0.0])),
-                "floor",
-            )
+    let slab = Geometry::extrude(plan.outline(t), floor_top);
+    let slab = if lobby {
+        slab.subtract(super::ground::mat_pocket(w * 0.5))
+    } else {
+        slab
+    };
+    part = part.element(
+        Element::new("slab", slab, "concrete")
             .uv(UvMode::Box)
-            .interior(),
-        );
+            .collision(Collision::Bounds)
+            .face_slots(
+                ashlar::FaceSlots::new()
+                    .top("floor")
+                    .mark_interior(ashlar::CardinalFace::Top),
+            ),
+    );
     if let Some(fins) = fuse(fins) {
         part = part.element(Element::new("fins", fins, "concrete").uv(UvMode::Box));
     }
     if let Some(bands) = fuse(bands) {
         part = part.element(Element::new("bands", bands, "concrete").uv(UvMode::Box));
     }
-    for (slot, glass) in PANES.into_iter().zip(panes) {
+    if let Some(backings) = fuse(window_backings) {
+        part = part.element(Element::new("window-backings", backings, "metal").lod_size(0.0));
+    }
+    for ((slot, glass), coarse) in PANES.into_iter().zip(panes).zip(coarse_panes) {
         if let Some(glass) = fuse(glass) {
-            part = part.element(Element::new(format!("glass-{slot}"), glass, slot).standalone());
+            let id = format!("glass-{slot}");
+            let distant = fuse(coarse).unwrap_or_else(|| glass.clone());
+            part = part
+                .element(
+                    Element::new(&id, glass, if lobby { "clear" } else { slot })
+                        .standalone()
+                        .lod_size(0.0),
+                )
+                .element(
+                    Element::new(format!("far-{id}"), distant, slot)
+                        .stand_in(ashlar::StandIn::from_size(0.0)),
+                );
         }
     }
     if let Some(metal) = fuse(metal) {
@@ -997,7 +1140,7 @@ pub(super) fn rect_storey(
     }
     part = lift_lobby(part, plan);
     if lobby {
-        part = lobby_furniture(lobby_front(part, plan, height), plan);
+        part = super::ground::walls(lobby_front(part, plan, height), plan, height);
     } else {
         part = office(part, plan);
     }
@@ -1095,9 +1238,12 @@ fn office(mut part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
     for row in 0..rows {
         let z = front + f64::from(row) * 2.3;
         tops.push(bar([work_w, 0.07, 0.85], [work_x, y + 0.73, z]));
-        for x in [work_x + 0.1, work_x + work_w - 0.2] {
-            bases.push(bar([0.1, 0.73, 0.65], [x, y, z + 0.1]));
-        }
+        // A shared pedestal under each workstation and screens clipped
+        // directly to the divider leave knee space on both sides.
+        bases.push(bar(
+            [work_w * 0.56, 0.73, 0.35],
+            [work_x + work_w * 0.22, y, z + 0.18],
+        ));
         dividers.push(bar(
             [work_w - 0.04, 0.43, 0.06],
             [work_x + 0.02, y + 0.8, z + 0.03],
@@ -1108,8 +1254,10 @@ fn office(mut part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
             let [seat, base] = chair([x, y, z + 1.05]);
             seats.push(seat);
             bases.push(base);
-            screens.push(bar([0.5, 0.32, 0.025], [x, y + 0.84, z + 0.2]));
-            bases.push(bar([0.07, 0.2, 0.07], [x + 0.215, y + 0.76, z + 0.19]));
+            screens.push(at(
+                reveal_bar(0.5, 0.32, 0.025),
+                Pose::at([x + 0.5, y + 0.84, z + 0.11]).rotated(yaw(PI)),
+            ));
         }
     }
     // A service alcove behind the work zone, partitioned from the desks.
@@ -1201,64 +1349,6 @@ fn lift_lobby(part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
     )
 }
 
-/// The entrance remains open to reception; paired security lanes stand
-/// beyond it, with seating beside the glazing and a holo directory at the core.
-fn lobby_furniture(part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
-    let x = plan.width / 2.0;
-    let y = SLAB + LINER;
-    let front = plan.depth - plan.thickness() - LINER - plan.core[1];
-    let bar = |size, at| Geometry::cuboid(size).placed(Pose::at(at));
-    let gates = [-2.2, 0.0, 2.2].map(|dx| bar([0.26, 0.95, 1.0], [x + dx - 0.13, y, front - 1.8]));
-    let seats = [2.0, plan.width - 4.4].map(|sx| {
-        Geometry::union_all([
-            bar([2.4, 0.3, 0.75], [sx, y + 0.15, 3.1]),
-            bar([2.4, 0.6, 0.12], [sx, y + 0.45, 3.73]),
-        ])
-    });
-    part.element(Element::new("lobby-seating", Geometry::union_all(seats), "dark").interior())
-        .element(
-            Element::new(
-                "lobby-seat-feet",
-                Geometry::union_all(
-                    [2.0, plan.width - 4.4].map(|sx| bar([2.1, 0.2, 0.5], [sx + 0.15, y, 3.22])),
-                ),
-                "metal",
-            )
-            .interior(),
-        )
-        .element(Element::new("security-gates", Geometry::union_all(gates), "metal").interior())
-        .element(
-            Element::new(
-                "security-readers",
-                Geometry::union_all(
-                    [-2.2, 0.0, 2.2].map(|dx| {
-                        bar([0.16, 0.025, 0.25], [x + dx - 0.08, y + 0.95, front - 1.75])
-                    }),
-                ),
-                "light",
-            )
-            .interior()
-            .standalone(),
-        )
-        .element(
-            Element::new(
-                "holo-wall-frame",
-                bar([1.0, 1.35, 0.09], [x + 1.4, y + 1.0, front - 0.09]),
-                "metal",
-            )
-            .interior(),
-        )
-        .element(
-            Element::new(
-                "holo-wall",
-                bar([0.8, 1.15, 0.035], [x + 1.5, y + 1.1, front - 0.125]),
-                "holo",
-            )
-            .interior()
-            .standalone(),
-        )
-}
-
 /// Where a lobby's shopfront puts things along its front run and up it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Shopfront {
@@ -1314,8 +1404,8 @@ impl Shopfront {
 /// A lobby's front, its podium and its furniture.
 ///
 /// Either side of the entrance a shopfront is recessed between concrete piers:
-/// lit shop glass over the plinth up to a steel fascia with a neon line under
-/// it, dark glass over that, and a beam across the top. The entrance is a deep
+/// clear glass over the plinth up to a steel fascia with a neon line under
+/// it, clerestory glass over that, and a beam across the top. The entrance is a deep
 /// steel portal under a canopy with a fascia, a lit soffit and tie rods, and a
 /// sign standing on it. Glazed sliding leaves sit behind the surround. A plinth runs round the storey's foot and a cornice
 /// round its top: the podium the tower stands on.
@@ -1325,7 +1415,7 @@ impl Shopfront {
     reason = "one builder chain, read top to bottom; w, d, s, t are the plan's own measures"
 )]
 fn lobby_front(part: super::PartBuilder, plan: &Plan, height: f64) -> super::PartBuilder {
-    let (w, d) = (plan.width, plan.depth);
+    let w = plan.width;
     let s = plan.run_start(0.0);
     let Shopfront {
         left,
@@ -1343,26 +1433,14 @@ fn lobby_front(part: super::PartBuilder, plan: &Plan, height: f64) -> super::Par
     } = Shopfront::of(plan, height);
     let door_w = right - left;
     let t = plan.thickness();
-    let floor_top = SLAB + LINER;
-    let surround = Geometry::cuboid([door_w + 2.0 * jamb, beam, deep])
-        .placed(Pose::at([left - jamb, 0.0, -proud]))
+    let bead = 0.025;
+    let surround = Geometry::cuboid([door_w + 2.0 * bead, beam, deep])
+        .placed(Pose::at([left - bead, 0.0, -proud]))
         .subtract(
             Geometry::cuboid([door_w, door_h + MARGIN, deep + 2.0 * MARGIN])
                 .placed(Pose::at([left, -MARGIN, -proud - MARGIN]))
                 .portal("entrance"),
         );
-    let desk = Geometry::chamfered_cuboid([4.0, 1.1, 1.0], 0.12).placed(Pose::at([
-        w / 2.0 - 2.0,
-        floor_top,
-        d * 0.42,
-    ]));
-    let planter = |x: f64| {
-        at(
-            Geometry::revolve([[0.0, 0.0], [0.55, 0.0], [0.62, 0.7], [0.0, 0.7]], SMALL),
-            Pose::at([x, floor_top, 1.6]),
-        )
-    };
-    let shrub = |x: f64| Geometry::ball(0.7, 6).placed(Pose::at([x, floor_top + 1.2, 1.6]));
     let pane = |from: f64, to: f64, bottom: f64, top: f64| {
         Geometry::cuboid([to - from, top - bottom, 0.08]).placed(Pose::at([from, bottom, glass]))
     };
@@ -1448,80 +1526,65 @@ fn lobby_front(part: super::PartBuilder, plan: &Plan, height: f64) -> super::Par
             )
             .uv(UvMode::Box),
         );
-    // The shop glass below the fascia, lit; dark glass above it. A proxy
-    // each side, never one across the door.
-    for (side, (from, to)) in ["left", "right"].into_iter().zip(spans) {
+    for (side, from) in [("left", left - jamb), ("right", right + bead)] {
         part = part.element(
             Element::new(
-                format!("shop-glass-{side}"),
-                pane(from, to, 0.0, transom),
-                "shop",
+                format!("portal-jamb-{side}"),
+                Geometry::cuboid([jamb - bead, beam, deep]).placed(Pose::at([from, 0.0, -proud])),
+                "metal",
             )
-            .standalone()
             .collision(Collision::Bounds),
         );
     }
-    // A pair of glazed sliding leaves closes the visual hole under the
-    // canopy. Leaves and their hardware are standalone, ready to animate;
-    // none contributes a static proxy across the walkable portal.
-    for (side, from, to) in [
-        ("left", left + 0.03, w / 2.0 - 0.02),
-        ("right", w / 2.0 + 0.02, right - 0.03),
-    ] {
-        let bottom = floor_top + 0.02;
-        let top = door_h - 0.03;
+    // At the middle level a lit shop panel takes the place of each clear
+    // display. Both fixed panes have proxies beside the entrance.
+    for (side, (from, to)) in ["left", "right"].into_iter().zip(spans) {
         part = part
             .element(
                 Element::new(
-                    format!("door-glass-{side}"),
-                    Geometry::cuboid([to - from - 0.08, top - bottom - 0.08, 0.06])
-                        .placed(Pose::at([from + 0.04, bottom + 0.04, 0.28])),
-                    "glass",
+                    format!("shop-glass-{side}"),
+                    pane(from, to, 0.0, transom),
+                    "clear",
                 )
-                .standalone(),
+                .standalone()
+                .lod_size(0.0)
+                .collision(Collision::Bounds),
             )
             .element(
                 Element::new(
-                    format!("door-frame-{side}"),
-                    at(
-                        Geometry::union_all(frame_bars(from, to, bottom, top, &[], 0.0)),
-                        Pose::at([0.0, 0.0, 0.22]),
-                    ),
-                    "trim",
+                    format!("shop-panel-{side}"),
+                    pane(from, to, 0.0, transom),
+                    "shop",
                 )
-                .standalone(),
+                .stand_in(ashlar::StandIn::from_size(0.0)),
             );
-        let handle_x = if side == "left" {
-            to - 0.16
-        } else {
-            from + 0.12
-        };
-        let hardware = [
-            Geometry::cuboid([to - from - 0.12, 0.18, 0.04]).placed(Pose::at([
-                from + 0.06,
-                bottom + 0.06,
-                0.25,
-            ])),
-            Geometry::cuboid([0.04, 0.65, 0.04]).placed(Pose::at([handle_x, bottom + 0.9, 0.15])),
-            Geometry::cuboid([0.04, 0.05, 0.12]).placed(Pose::at([handle_x, bottom + 0.9, 0.16])),
-            Geometry::cuboid([0.04, 0.05, 0.12]).placed(Pose::at([handle_x, bottom + 1.5, 0.16])),
-        ];
-        part = part.element(
-            Element::new(
-                format!("door-hardware-{side}"),
-                Geometry::union_all(hardware),
-                "trim",
-            )
-            .standalone(),
-        );
+        // A punched glazing bead publishes the view through the fixed pane.
+        let rim = Geometry::cuboid([to - from, transom - PLINTH, 0.045])
+            .placed(Pose::at([from, PLINTH, glass - 0.046]))
+            .subtract(
+                Geometry::cuboid([to - from - 0.09, transom - PLINTH - 0.09, 0.15])
+                    .placed(Pose::at([from + 0.045, PLINTH + 0.045, glass - 0.1]))
+                    .portal(format!("display-{side}")),
+            );
+        part =
+            part.element(Element::new(format!("glazing-bead-{side}"), rim, "trim").lod_size(0.0));
     }
     part.element(
         Element::new(
             "upper-glass",
             Geometry::union_all(spans.map(|(from, to)| pane(from, to, fascia, beam))),
+            "clear",
+        )
+        .standalone()
+        .lod_size(0.0),
+    )
+    .element(
+        Element::new(
+            "upper-glass-far",
+            Geometry::union_all(spans.map(|(from, to)| pane(from, to, fascia, beam))),
             "glass",
         )
-        .standalone(),
+        .stand_in(ashlar::StandIn::from_size(0.0)),
     )
     .element(Element::new("portal", surround, "metal").cut_material("trim"))
     .element(
@@ -1553,11 +1616,13 @@ fn lobby_front(part: super::PartBuilder, plan: &Plan, height: f64) -> super::Par
     .element(
         Element::new(
             "canopy-light",
-            Geometry::cuboid([door_w + 2.4, 0.02, reach - 0.3]).placed(Pose::at([
-                left - 1.2,
-                door_h + 0.58,
-                -proud - reach,
-            ])),
+            Geometry::cuboid([0.12, 0.023, reach - 0.36])
+                .placed(Pose::at([
+                    left - 0.72,
+                    door_h + 0.576,
+                    -proud - reach + 0.08,
+                ]))
+                .arrayed(3, Pose::at([f64::midpoint(door_w, 1.32), 0.0, 0.0])),
             "light",
         )
         .standalone(),
@@ -1573,40 +1638,6 @@ fn lobby_front(part: super::PartBuilder, plan: &Plan, height: f64) -> super::Par
             "holo",
         )
         .standalone(),
-    )
-    .element(
-        Element::new("desk", desk, "trim")
-            .interior()
-            .collision(Collision::Bounds),
-    )
-    .element(
-        Element::new(
-            "desk-light",
-            Geometry::cuboid([3.6, 0.04, 0.02]).placed(Pose::at([
-                w / 2.0 - 1.8,
-                floor_top + 0.9,
-                d * 0.42 - 0.02,
-            ])),
-            "light",
-        )
-        .interior()
-        .standalone(),
-    )
-    .element(
-        Element::new(
-            "planters",
-            Geometry::union_all([planter(2.2), planter(w - 2.2)]),
-            "concrete",
-        )
-        .interior(),
-    )
-    .element(
-        Element::new(
-            "shrubs",
-            Geometry::union_all([shrub(2.2), shrub(w - 2.2)]),
-            "foliage",
-        )
-        .interior(),
     )
 }
 
@@ -3001,7 +3032,7 @@ pub(super) fn part_id(plan: &Plan, what: &str) -> String {
 /// Every storey, ceiling and roof of every plan, the lobbies, every crown of
 /// every tower plan, and the toppers.
 pub(super) fn parts() -> Result<Vec<Part>, ValidationError> {
-    let mut parts = Vec::new();
+    let mut parts = vec![lobby_doors()?];
     let towers: Vec<&Plan> = Style::ALL.iter().flat_map(|style| style.plans()).collect();
     for plan in towers.iter().copied().chain(&SPIRE).chain([&TENEMENT]) {
         parts.push(rect_storey(&part_id(plan, "floor"), plan, STOREY, false)?);

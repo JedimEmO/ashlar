@@ -10,7 +10,7 @@ use super::{
         Crown, LANDMARK_CROWN, LANDMARK_LOBBY, PANES, Plan, ROOF_THICKNESS, SKY_HEIGHT, SPIRE,
         Style, TENEMENT, part_id, portals,
     },
-    street::{SEGMENT, facing},
+    street::{SEGMENT, Vehicle, facing},
 };
 
 /// What kind of building a tower is.
@@ -236,7 +236,7 @@ const HOLO: [&str; 3] = [
     clippy::cast_precision_loss,
     reason = "a roll in 0..1 scaled to a short list's index"
 )]
-fn one_of(keys: &[&'static str], roll: f64) -> &'static str {
+fn one_of<T: Copy>(keys: &[T], roll: f64) -> T {
     keys[((roll * keys.len() as f64) as usize).min(keys.len() - 1)]
 }
 
@@ -324,9 +324,10 @@ pub(crate) fn tower(
         .group(&group);
         let floor = i64::from(storey);
         if level.storey {
-            instance = instance.material("floor", "showcase:dark-paving");
             if !level.lobby {
-                instance = instance.material("glass", "library:glass");
+                instance = instance
+                    .material("floor", "showcase:dark-paving")
+                    .material("glass", "library:glass");
             }
             for (slot, pane) in PANES.into_iter().zip(lit.panes(storey)) {
                 if pane != far::GLAZINGS[0] {
@@ -345,12 +346,20 @@ pub(crate) fn tower(
             if level.lobby {
                 instance = instance.material("crown", crown);
             }
-            let (min, size) = level.plan.room(level.height);
+            let (min, mut size) = level.plan.room(level.height);
+            if level.lobby {
+                size[0] = super::ground::division(level.plan) - min[0];
+            }
             let mut room = Room::new(format!("{prefix}/room-{index:03}"), size)
                 .placed(local.compose(Pose::at(min)))
                 .group(&group);
             for portal in portals(level.lobby) {
                 room = room.portal(portal);
+            }
+            if level.lobby {
+                room = room.portal("display-left").portal("arcade");
+                builder =
+                    super::ground::furnish(builder, prefix, local, level.plan, level.height, seed);
             }
             builder = builder.room(room);
         } else {
@@ -380,6 +389,16 @@ pub(crate) fn tower(
         }
         builder = builder.instance(instance);
         replaced.push(id.clone());
+        if level.lobby {
+            // The leaves are a part of their own, which the stand-in leaves
+            // alone: the coarse levels drop them as thin.
+            builder = builder.instance(
+                Instance::new(format!("{id}/doors"), super::storey::LOBBY_DOORS)
+                    .material("glass", "library:window-glass")
+                    .placed(local.compose(Pose::at([level.plan.width / 2.0, 0.0, 0.0])))
+                    .group(&group),
+            );
+        }
         far.push(standin::Level {
             plan: level.plan,
             y,
@@ -533,13 +552,12 @@ fn hash(seed: u64, a: i64, b: i64, salt: u64) -> f64 {
     (x >> 11) as f64 / (1_u64 << 53) as f64
 }
 
-/// Hull colours a parked or flying car may wear: few and dark, so a city is a
-/// few bakes rather than one per car.
-const CAR_COLOURS: [[f32; 3]; 4] = [
-    [0.06, 0.06, 0.07],
-    [0.24, 0.03, 0.03],
-    [0.03, 0.08, 0.14],
-    [0.30, 0.30, 0.31],
+/// Muted enamel colours shared by the parked vehicles.
+const CAR_COLOURS: [&str; 4] = [
+    "showcase:car-graphite",
+    "showcase:car-oxblood",
+    "showcase:car-blue",
+    "showcase:car-pewter",
 ];
 
 /// Awning colours a market stall may have.
@@ -732,14 +750,29 @@ impl City {
         let [nx, nz] = self.blocks;
         for i in 0..=nx {
             for j in 0..=nz {
+                self.node(i, j, j < nz, i < nx);
+            }
+        }
+    }
+
+    /// The node at the origin alone, with its carriageway east and north.
+    fn streets_from(&mut self, east: bool, north: bool) {
+        self.node(0, 0, north, east);
+    }
+
+    /// Node `(i, j)`: its intersection, and the carriageway and crossings
+    /// from it along `+Z` and along `+X`.
+    fn node(&mut self, i: u32, j: u32, north: bool, east: bool) {
+        {
+            {
                 let (x, z) = (f64::from(i) * PITCH, f64::from(j) * PITCH);
                 self.add(
                     Instance::new(format!("node-{i}-{j}"), "city:intersection")
                         .placed(Pose::at([x, 0.0, z])),
                 );
                 // Along +Z from this node, and along +X.
-                for (axis, count, limit) in [(0, j, nz), (1, i, nx)] {
-                    if count >= limit {
+                for (axis, wanted) in [(0, north), (1, east)] {
+                    if !wanted {
                         continue;
                     }
                     let turn = if axis == 0 { 0.0 } else { FRAC_PI_2 };
@@ -781,14 +814,11 @@ impl City {
         }
     }
 
-    /// A block's slab, its sodium lamps, bollards, vending machines, benches,
-    /// stop and billboard, and the cars parked along its kerb and flying over
-    /// its streets.
+    /// A block's slab, its kerbside lamps, bollards, trees, benches,
+    /// stop and billboard, and the cars parked along its kerb.
     #[allow(
         clippy::too_many_lines,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "one block's furniture, side by side; a roll in 0..1 picks a colour"
+        reason = "one block's street furniture in kerb order"
     )]
     fn block_furniture(&mut self, i: u32, j: u32) {
         let (ii, jj) = (i64::from(i), i64::from(j));
@@ -816,54 +846,50 @@ impl City {
             };
             let face = facing(out);
             for (index, distance) in [6.0, 18.0, 30.0, 42.0].into_iter().enumerate() {
-                let [x, z] = point(distance, 1.2);
+                if side == 0 && tram && index == 1 {
+                    continue;
+                }
+                let [x, z] = point(distance, 0.52);
                 self.add(
                     Instance::new(format!("lamp-{i}-{j}-{side}-{index}"), "city:lamp")
                         .placed(Pose::at([x, KERB, z]).rotated(face)),
                 );
             }
             let salt = u64::try_from(side).unwrap_or(0);
-            // Bollards at the corners, and a vending machine against a wall
-            // now and then.
+            // Keep the lowered crossing approaches and the central alley clear.
             for (index, distance) in [5.2, 42.8].into_iter().enumerate() {
-                let [x, z] = point(distance, 0.8);
+                let [x, z] = point(distance, 0.52);
                 self.add(
                     Instance::new(format!("bollard-{i}-{j}-{side}-{index}"), "city:bollard")
                         .placed(Pose::at([x, KERB, z])),
                 );
             }
-            if self.roll(ii, jj, 20 + salt) < 0.4 {
-                let [x, z] = point(10.0 + 4.0 * self.roll(ii, jj, 24 + salt), 2.6);
-                self.add(
-                    Instance::new(
-                        format!("vending-{i}-{j}-{side}"),
-                        if self.roll(ii, jj, 32 + salt) < 0.5 {
-                            "city:newsstand"
-                        } else {
-                            "city:vending"
-                        },
-                    )
-                    .placed(Pose::at([x, KERB, z]).rotated(face))
-                    .material("holo", one_of(&HOLO, self.roll(ii, jj, 28 + salt))),
-                );
-            }
+            // Between the quarter-block door and the central alley. This
+            // bay also clears the centred tenement and landmark entrances.
             if side == 0 && tram {
-                let [x, z] = point(24.0, 1.6);
+                let [x, z] = point(17.7, 0.59);
                 self.add(
                     Instance::new(format!("stop-{i}-{j}"), "city:tram-stop")
                         .placed(Pose::at([x, KERB, z]).rotated(face)),
                 );
             } else if self.roll(ii, jj, 40 + salt) < 0.4 {
-                let [x, z] = point(24.0, 1.0);
+                let [x, z] = point(16.4, 0.52);
                 self.add(
                     Instance::new(format!("bench-{i}-{j}-{side}"), "city:bench")
                         .placed(Pose::at([x, KERB, z]).rotated(face)),
                 );
             }
             if self.roll(ii, jj, 48 + salt) < 0.65 {
-                let [x, z] = point(36.0, 1.35);
+                let [x, z] = point(39.9, 0.46);
                 self.add(
                     Instance::new(format!("rack-{i}-{j}-{side}"), "city:cycle-rack")
+                        .placed(Pose::at([x, KERB, z]).rotated(face)),
+                );
+            }
+            if self.roll(ii, jj, 540 + salt) < 0.42 {
+                let [x, z] = point(8.4, 0.52);
+                self.add(
+                    Instance::new(format!("tree-{i}-{j}-{side}"), "city:street-tree")
                         .placed(Pose::at([x, KERB, z]).rotated(face)),
                 );
             }
@@ -871,60 +897,52 @@ impl City {
             let [x, z] = point(15.0, -0.55);
             self.add(
                 Instance::new(format!("drain-{i}-{j}-{side}"), "city:steam-grate")
-                    .placed(Pose::at([x, 0.0, z]).rotated(face)),
+                    .placed(Pose::at([x, -0.059, z]).rotated(face)),
             );
-            // Cars parked in the kerb lane of the carriageway beyond.
-            for (index, distance) in [8.0, 20.0, 32.0, 44.0].into_iter().enumerate() {
-                let roll = self.roll(ii, jj, 60 + salt * 8 + u64::try_from(index).unwrap_or(0));
-                if roll < 0.35 {
-                    let [x, z] = point(distance, -1.6);
-                    let colour = CAR_COLOURS[(roll * 11.0) as usize % CAR_COLOURS.len()];
-                    self.add(
-                        Instance::new(format!("car-{i}-{j}-{side}-{index}"), "city:hover-car")
-                            .placed(Pose::at([x, 0.0, z]).rotated(facing(along)))
-                            .binding(
-                                "hull",
-                                Binding::new("library:hull-plating")
-                                    .param("color", ParamValue::Color(colour)),
-                            ),
-                    );
+            // The gaps at the quarter points serve entrances, and the centre
+            // stays open for the alley or tram stop. Each kerb owns one lane.
+            for (index, distance) in [7.6, 16.4, 31.7, 40.5].into_iter().enumerate() {
+                let bay = salt * 8 + u64::try_from(index).unwrap_or(0);
+                if self.roll(ii, jj, 60 + bay) >= 0.15 {
+                    continue;
                 }
+                let [x, z] = point(distance, -1.25);
+                // The local nose is -Z. In right-hand traffic the kerb is
+                // on the driver's right, opposite the block's outward normal.
+                let heading = facing([-out[1], out[0]]);
+                let fleet = [
+                    Vehicle::Saloon,
+                    Vehicle::Saloon,
+                    Vehicle::Van,
+                    Vehicle::Taxi,
+                ];
+                let model = one_of(&fleet, self.roll(ii, jj, 400 + bay));
+                let first_colour = one_of(&[0, 1, 2, 3], self.roll(ii, jj, 450 + salt));
+                let colour = CAR_COLOURS[(first_colour + index) % CAR_COLOURS.len()];
+                let wear = if self.roll(ii, jj, 500 + bay) < 0.30 {
+                    0.32
+                } else {
+                    0.12
+                };
+                self.add(
+                    Instance::new(format!("car-{i}-{j}-{side}-{index}"), model.id())
+                        .placed(Pose::at([x, 0.0, z]).rotated(heading))
+                        .binding(
+                            "rocker",
+                            Binding::new("library:painted-metal")
+                                .param("color", ParamValue::Color([0.105, 0.091, 0.077]))
+                                .param("wear", ParamValue::Float(wear)),
+                        )
+                        .material("enamel", colour),
+                );
             }
         }
         if self.roll(ii, jj, 80) < 0.5 {
             self.add(
                 Instance::new(format!("billboard-{i}-{j}"), "city:billboard")
-                    .placed(Pose::at([bx + 3.5, KERB, bz + 3.5]).rotated(facing([-1.0, -1.0])))
+                    .placed(Pose::at([bx + 0.52, KERB, bz + 34.3]).rotated(facing([-1.0, 0.0])))
                     .material("holo", one_of(&HOLO, self.roll(ii, jj, 81))),
             );
-        }
-        // Traffic in the air over the streets beside the block.
-        for lane in 0..2 {
-            let roll = self.roll(ii, jj, 90 + lane);
-            if roll < 0.7 {
-                let height = 18.0 + roll * 90.0;
-                let (at, direction) = if lane == 0 {
-                    (
-                        [bx + 8.0 + roll * 30.0, height, bz - ROAD / 2.0 - 2.0],
-                        [1.0, 0.0],
-                    )
-                } else {
-                    (
-                        [bx - ROAD / 2.0 + 2.0, height, bz + 8.0 + roll * 30.0],
-                        [0.0, -1.0],
-                    )
-                };
-                let colour = CAR_COLOURS[(roll * 7.0) as usize % CAR_COLOURS.len()];
-                self.add(
-                    Instance::new(format!("flyer-{i}-{j}-{lane}"), "city:hover-car")
-                        .placed(Pose::at(at).rotated(facing([-direction[1], direction[0]])))
-                        .binding(
-                            "hull",
-                            Binding::new("library:hull-plating")
-                                .param("color", ParamValue::Color(colour)),
-                        ),
-                );
-            }
         }
     }
 
@@ -1326,8 +1344,8 @@ impl City {
                     format!("{prefix}/yard-news"),
                     "city:newsstand",
                     corner,
-                    [4.0, half - 2.0],
-                    -FRAC_PI_2,
+                    [4.0, LOT - depth - 0.49],
+                    0.0,
                 );
             }
             Lot::Market => {
@@ -1339,6 +1357,13 @@ impl City {
                     }
                 }
                 self.plaza(&prefix, corner, &tiles);
+                let builder = std::mem::replace(&mut self.builder, Building::builder(""));
+                self.builder = super::ground::market_shop(
+                    builder,
+                    &prefix,
+                    spot(corner[0] + 24.0, KERB + 0.06, corner[1] + 40.0, FRAC_PI_2),
+                    self.seed ^ name_hash(&prefix),
+                );
                 self.prop(
                     format!("{prefix}/pillar"),
                     "city:holo-pillar",
@@ -1405,10 +1430,8 @@ impl City {
                         0.0,
                     );
                 }
-                for (index, [x, z]) in [[4.0, 4.0], [LOT - 4.0, 4.0], [4.0, LOT - 4.0]]
-                    .into_iter()
-                    .enumerate()
-                {
+                // The shop's blank side faces south across the market.
+                for (index, x) in [28.0, 32.0].into_iter().enumerate() {
                     self.prop(
                         format!("{prefix}/vending-{index}"),
                         if index == 1 {
@@ -1417,7 +1440,7 @@ impl City {
                             "city:vending"
                         },
                         corner,
-                        [x, z],
+                        [x, 40.0 - super::ground::MARKET_WIDTH - 0.47],
                         0.0,
                     );
                 }
@@ -1432,7 +1455,7 @@ impl City {
         clippy::cast_sign_loss,
         reason = "a seeded roll in 0..1 chooses a storey within both lower tiers"
     )]
-    fn skybridges(&mut self, lots: &[Lot]) {
+    fn skybridges(&mut self, lots: &[Lot], only: Option<[u32; 2]>) {
         let [nx, nz] = self.blocks;
         let base = |lot: &Lot, index: usize| match lot {
             Lot::Quad(towers) => towers[index].and_then(|spec| {
@@ -1444,6 +1467,9 @@ impl City {
         let at = |i: u32, j: u32| &lots[(j * nx + i) as usize];
         for j in 0..nz {
             for i in 0..nx {
+                if only.is_some_and(|only| only != [i, j]) {
+                    continue;
+                }
                 let lot_x = f64::from(i) * PITCH + ROAD / 2.0 + SIDEWALK;
                 let lot_z = f64::from(j) * PITCH + ROAD / 2.0 + SIDEWALK;
                 // East across the street: this block's east quadrants to the
@@ -1514,8 +1540,75 @@ impl City {
                 self.lot(i, j, &lots[(j * nx + i) as usize]);
             }
         }
-        self.skybridges(lots);
+        self.skybridges(lots, None);
     }
+}
+
+/// Four towers for a quad lot, their heights about `target` storeys, each
+/// with a style, a crown and a topper from `roll`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a storey count is a small positive whole number"
+)]
+fn quad_lot(roll: &dyn Fn(u64) -> f64, target: f64) -> Lot {
+    let mut towers = [None; 4];
+    let mut styles = [None; 4];
+    for (index, slot) in towers.iter_mut().enumerate() {
+        let salt = 10 + 10 * index as u64;
+        if roll(salt) < 0.08 {
+            continue;
+        }
+        let storeys = (target * (0.55 + 0.9 * roll(salt + 1)))
+            .round()
+            .clamp(4.0, 90.0) as u32;
+        let top = roll(salt + 3);
+        // Weight the first choice towards frame towers, then
+        // avoid repeating either neighbour across an alley.
+        let look = roll(salt + 5);
+        let mut style = if look < 0.4 {
+            Style::Frame
+        } else if look < 0.7 {
+            Style::Band
+        } else {
+            Style::Cage
+        };
+        // Repeated neighbours obscure the silhouette differences in a
+        // dense lot. Keep the seed's first choice, then rotate a
+        // repeated style; the parts remain shared city-wide.
+        let west = (index % 2 == 1).then(|| styles[index - 1]).flatten();
+        let south = (index >= 2).then(|| styles[index - 2]).flatten();
+        while west == Some(style) || south == Some(style) {
+            style = match style {
+                Style::Frame => Style::Band,
+                Style::Band => Style::Cage,
+                Style::Cage => Style::Frame,
+            };
+        }
+        styles[index] = Some(style);
+        let crown = style.crowns()[usize::from(roll(salt + 6) < 0.5)];
+        let topper = if storeys > 40 {
+            if top < 0.35 {
+                Topper::Antennas
+            } else if top < 0.6 {
+                Topper::Mast
+            } else if top < 0.8 {
+                Topper::Helipad
+            } else {
+                Topper::Billboard
+            }
+        } else if top < 0.3 {
+            Topper::Plant
+        } else if top < 0.55 {
+            Topper::Billboard
+        } else if top < 0.75 {
+            Topper::Antennas
+        } else {
+            Topper::Dish
+        };
+        *slot = Some(Spec::new(storeys, topper, style, crown));
+    }
+    Lot::Quad(towers)
 }
 
 /// How tall the city stands at a block: tall in the middle, falling off to
@@ -1568,63 +1661,7 @@ fn plan_lots(seed: u64, blocks: [u32; 2]) -> Vec<Lot> {
                     (5.0 + roll(6) * 7.0).round() as u32,
                 ])
             } else {
-                let mut towers = [None; 4];
-                let mut styles = [None; 4];
-                for (index, slot) in towers.iter_mut().enumerate() {
-                    let salt = 10 + 10 * index as u64;
-                    if roll(salt) < 0.08 {
-                        continue;
-                    }
-                    let storeys = (target * (0.55 + 0.9 * roll(salt + 1)))
-                        .round()
-                        .clamp(4.0, 90.0) as u32;
-                    let top = roll(salt + 3);
-                    // Weight the first choice towards frame towers, then
-                    // avoid repeating either neighbour across an alley.
-                    let look = roll(salt + 5);
-                    let mut style = if look < 0.4 {
-                        Style::Frame
-                    } else if look < 0.7 {
-                        Style::Band
-                    } else {
-                        Style::Cage
-                    };
-                    // Repeated neighbours obscure the silhouette differences in a
-                    // dense lot. Keep the seed's first choice, then rotate a
-                    // repeated style; the parts remain shared city-wide.
-                    let west = (index % 2 == 1).then(|| styles[index - 1]).flatten();
-                    let south = (index >= 2).then(|| styles[index - 2]).flatten();
-                    while west == Some(style) || south == Some(style) {
-                        style = match style {
-                            Style::Frame => Style::Band,
-                            Style::Band => Style::Cage,
-                            Style::Cage => Style::Frame,
-                        };
-                    }
-                    styles[index] = Some(style);
-                    let crown = style.crowns()[usize::from(roll(salt + 6) < 0.5)];
-                    let topper = if storeys > 40 {
-                        if top < 0.35 {
-                            Topper::Antennas
-                        } else if top < 0.6 {
-                            Topper::Mast
-                        } else if top < 0.8 {
-                            Topper::Helipad
-                        } else {
-                            Topper::Billboard
-                        }
-                    } else if top < 0.3 {
-                        Topper::Plant
-                    } else if top < 0.55 {
-                        Topper::Billboard
-                    } else if top < 0.75 {
-                        Topper::Antennas
-                    } else {
-                        Topper::Dish
-                    };
-                    *slot = Some(Spec::new(storeys, topper, style, crown));
-                }
-                Lot::Quad(towers)
+                quad_lot(&roll, target)
             };
             lots.push(lot);
         }
@@ -1649,6 +1686,271 @@ fn plan_lots(seed: u64, blocks: [u32; 2]) -> Vec<Lot> {
 pub fn metropolis(seed: u64, blocks: [u32; 2]) -> Result<Building, ValidationError> {
     let lots = plan_lots(seed, blocks);
     City::new(&format!("city:metropolis-{seed}"), seed, blocks)?.lay(&lots)
+}
+
+/// What one lot of a [`district`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LotKind {
+    /// Four towers of about this many storeys with back alleys between them.
+    Towers(u32),
+    /// A landmark of this many storeys on a forecourt.
+    Landmark(u32),
+    /// Two tenement blocks of these storeys with a yard between them.
+    Tenements([u32; 2]),
+    /// A night market.
+    Market,
+}
+
+/// One block of a [`district`]: its slab, its furniture and what stands on
+/// its lot, in the district's frame.
+#[derive(Clone, Debug)]
+pub struct DistrictBlock {
+    /// The block's column and row.
+    pub coords: [u32; 2],
+    /// What its lot holds.
+    pub kind: LotKind,
+    /// Where its buildings stand, as [`footprints`] says, without the
+    /// corners of a lot of towers the seed left as a plaza.
+    pub footprints: Vec<([f64; 2], [f64; 2], f64)>,
+    /// The block.
+    pub building: Building,
+}
+
+/// A few blocks of the dark city, each a building of its own, for a game
+/// that streams them: `lots[j][i]` is what block `(i, j)` holds. Block
+/// `(i, j)`'s slab starts at `(i * PITCH + ROAD / 2, j * PITCH + ROAD / 2)`,
+/// as in [`metropolis`]. The streets are not in the blocks; [`street_cell`]
+/// lays them. A skybridge belongs to the block to its west or south.
+///
+/// # Errors
+///
+/// If a block's recipe does not validate, or the rows of `lots` differ in
+/// length.
+pub fn district(seed: u64, lots: &[Vec<LotKind>]) -> Result<Vec<DistrictBlock>, ValidationError> {
+    let nz = u32::try_from(lots.len()).unwrap_or(0);
+    let nx = u32::try_from(lots.first().map_or(0, Vec::len)).unwrap_or(0);
+    if lots.iter().any(|row| row.len() != nx as usize) {
+        return Err(ValidationError {
+            path: "district.lots".into(),
+            reason: "every row holds the same number of lots".into(),
+        });
+    }
+    let mut planned = Vec::new();
+    for (j, row) in (0..nz).zip(lots) {
+        for (i, kind) in (0..nx).zip(row) {
+            let (ii, jj) = (i64::from(i), i64::from(j));
+            let roll = |salt: u64| hash(seed, ii, jj, salt);
+            planned.push(match *kind {
+                LotKind::Towers(storeys) => quad_lot(&roll, f64::from(storeys)),
+                LotKind::Landmark(storeys) => Lot::Landmark(
+                    storeys.clamp(20, MAX_STOREYS),
+                    if roll(2) < 0.7 {
+                        Topper::Spire
+                    } else {
+                        Topper::Mast
+                    },
+                ),
+                LotKind::Tenements(storeys) => Lot::Tenements(storeys),
+                LotKind::Market => Lot::Market,
+            });
+        }
+    }
+    let mut blocks = Vec::new();
+    let mut rows = 0;
+    for j in 0..nz {
+        for i in 0..nx {
+            let mut city = City::new(&format!("city:district-{seed}-{i}-{j}"), seed, [nx, nz])?;
+            city.rows = rows;
+            city.block_furniture(i, j);
+            city.lot(i, j, &planned[(j * nx + i) as usize]);
+            city.skybridges(&planned, Some([i, j]));
+            rows = city.rows;
+            let kind = lots[j as usize][i as usize];
+            let standing: Vec<bool> = match &planned[(j * nx + i) as usize] {
+                Lot::Quad(towers) => towers.iter().map(Option::is_some).collect(),
+                _ => Vec::new(),
+            };
+            blocks.push(DistrictBlock {
+                coords: [i, j],
+                kind,
+                footprints: footprints(kind)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| standing.get(*index).copied().unwrap_or(true))
+                    .map(|(_, footprint)| footprint)
+                    .collect(),
+                building: city.builder.build()?,
+            });
+        }
+    }
+    Ok(blocks)
+}
+
+/// The city past a [`district`] of `blocks`: a ring `depth` blocks deep
+/// round it of towers and landmarks on dark ground, with no streets, no
+/// furniture, no alleys and no collision, for a game to draw from its far
+/// levels. The towers are tallest two blocks out, so the district stands in
+/// a bowl.
+///
+/// # Errors
+///
+/// If the recipe does not validate.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "a storey count is a small positive whole number, and a block's column a small whole one"
+)]
+pub fn skyline(seed: u64, blocks: [u32; 2], depth: u32) -> Result<Building, ValidationError> {
+    let [nx, nz] = blocks.map(i64::from);
+    let depth = i64::from(depth);
+    // Nobody walks among these towers, so their parts carry no proxies: a
+    // tower's are a storey's wall runs, and a ring of them is megabytes.
+    let mut builder = storey_groups(palette(&format!("city:skyline-{seed}")));
+    for mut part in super::parts()? {
+        for element in &mut part.elements {
+            element.collision = super::Collision::None;
+        }
+        builder = builder.part(part);
+    }
+    let mut city = City {
+        builder,
+        seed,
+        blocks,
+        stacks: std::collections::BTreeSet::new(),
+        // Rows well past any a district takes.
+        rows: 8192,
+        #[cfg(test)]
+        taken: Vec::new(),
+    };
+    // Dark ground under the ring, a hand under the carriageways' level so
+    // the district's own streets lie over its inner edge.
+    let low = [
+        -(depth as f64) * PITCH - ROAD / 2.0,
+        -(depth as f64) * PITCH - ROAD / 2.0,
+    ];
+    let high = [
+        (nx + depth) as f64 * PITCH + ROAD / 2.0,
+        (nz + depth) as f64 * PITCH + ROAD / 2.0,
+    ];
+    let inner = [
+        [-ROAD / 2.0, -ROAD / 2.0],
+        [
+            nx as f64 * PITCH + ROAD / 2.0,
+            nz as f64 * PITCH + ROAD / 2.0,
+        ],
+    ];
+    let mut ground = super::Part::builder("city:skyline-ground");
+    for (index, (from, to)) in [
+        ([low[0], low[1]], [high[0], inner[0][1]]),
+        ([low[0], inner[1][1]], [high[0], high[1]]),
+        ([low[0], inner[0][1]], [inner[0][0], inner[1][1]]),
+        ([inner[1][0], inner[0][1]], [high[0], inner[1][1]]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ground = ground.element(
+            super::Element::new(
+                format!("ground-{index}"),
+                super::Geometry::cuboid([to[0] - from[0], 0.2, to[1] - from[1]])
+                    .placed(Pose::at([from[0], -0.2, from[1]])),
+                "asphalt",
+            )
+            .far(),
+        );
+    }
+    let builder = std::mem::replace(&mut city.builder, Building::builder(""));
+    city.builder = builder.part(ground.build()?);
+    city.add(Instance::new("ground", "city:skyline-ground"));
+    for j in -depth..nz + depth {
+        for i in -depth..nx + depth {
+            if (0..nx).contains(&i) && (0..nz).contains(&j) {
+                continue;
+            }
+            let roll = |salt: u64| hash(seed, i, j, salt);
+            let corner = [
+                i as f64 * PITCH + ROAD / 2.0 + SIDEWALK,
+                j as f64 * PITCH + ROAD / 2.0 + SIDEWALK,
+            ];
+            let prefix = format!("s{}-{}", i + depth, j + depth);
+            // How far out the block stands, in blocks.
+            let out = (-i).max(i - nx + 1).max(-j).max(j - nz + 1).max(1);
+            let target = if out == 1 { 34.0 } else { 58.0 } + 20.0 * roll(7);
+            if roll(1) < 0.14 {
+                let half = LOT / 2.0;
+                let base = spot(corner[0] + half, KERB, corner[1] + half, 0.0);
+                let storeys = ((target * 1.7).round() as u32).clamp(60, MAX_STOREYS);
+                let topper = if roll(2) < 0.7 {
+                    Topper::Spire
+                } else {
+                    Topper::Mast
+                };
+                city.raise(
+                    &format!("{prefix}/tower"),
+                    Kind::Landmark,
+                    base,
+                    Spec::new(storeys, topper, Style::Frame, LANDMARK_CROWN),
+                );
+                continue;
+            }
+            let Lot::Quad(towers) = quad_lot(&roll, target) else {
+                continue;
+            };
+            for (index, spec) in towers.iter().enumerate() {
+                let ([x, z], turn) = quadrant(index);
+                if let Some(spec) = spec {
+                    let base = spot(corner[0] + x, KERB, corner[1] + z, turn);
+                    city.raise(&format!("{prefix}/q{index}"), Kind::Tower, base, *spec);
+                }
+            }
+        }
+    }
+    city.builder.build()
+}
+
+/// The streets one cell of a [`district`] lays, about its own node at the
+/// origin: the intersection, and with `east` the carriageway and its two
+/// crossings to the next node along `+X`, with `north` the same along `+Z`.
+/// A game places one at every node of its grid.
+///
+/// # Errors
+///
+/// If the recipe does not validate.
+pub fn street_cell(east: bool, north: bool) -> Result<Building, ValidationError> {
+    let id = format!(
+        "city:streets{}{}",
+        if east { "-east" } else { "" },
+        if north { "-north" } else { "" }
+    );
+    let mut city = City::new(&id, 0, [u32::from(east), u32::from(north)])?;
+    city.streets_from(east, north);
+    city.builder.build()
+}
+
+/// Where the towers of a lot of `kind` stand, from the lot's minimum corner:
+/// each one's centre on X/Z, its footprint's width and depth, and the turn
+/// about Y that points its front, authored facing `-Z`, at its street.
+#[must_use]
+pub fn footprints(kind: LotKind) -> Vec<([f64; 2], [f64; 2], f64)> {
+    let half = LOT / 2.0;
+    match kind {
+        LotKind::Towers(_) => (0..4)
+            .map(|index| {
+                let (centre, turn) = quadrant(index);
+                (centre, FOOT, turn)
+            })
+            .collect(),
+        LotKind::Landmark(_) => vec![([half, half], [SPIRE[0].width, SPIRE[0].depth], 0.0)],
+        LotKind::Tenements(_) => [
+            (TENEMENT.depth / 2.0, 0.0),
+            (LOT - TENEMENT.depth / 2.0, PI),
+        ]
+        .into_iter()
+        .map(|(z, turn)| ([half, z], [TENEMENT.width, TENEMENT.depth], turn))
+        .collect(),
+        LotKind::Market => Vec::new(),
+    }
 }
 
 /// Every kind of lot, every tower style at one, two and three tiers, every

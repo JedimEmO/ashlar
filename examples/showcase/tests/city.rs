@@ -213,42 +213,65 @@ fn every_piece_scene_builds_and_binds() {
     }
 }
 
+/// A lobby's leaves are a part of their own, each on a slider that shuts the
+/// entrance, and nothing of the lobby itself stands in the doorway: a leaf
+/// slid open leaves it clear.
 #[test]
-fn glazed_lobby_leaves_leave_the_portal_clear_of_static_collision() {
+fn glazed_lobby_leaves_slide_and_leave_the_portal_clear_of_static_collision() {
+    let parts = city::parts().unwrap();
+    let doors = parts
+        .iter()
+        .find(|part| part.id == "city:lobby-doors")
+        .expect("the lobby's doors are a part");
+    let leaves: Vec<_> = doors
+        .elements
+        .iter()
+        .filter(|element| element.id.starts_with("door-glass-"))
+        .collect();
+    assert_eq!(leaves.len(), 2, "a pair of glazed leaves");
+    assert_eq!(doors.joints.len(), 2, "a slider each");
+    for joint in &doors.joints {
+        assert_eq!(joint.closes, ["entrance"], "{}", joint.id);
+        assert!(joint.kind.limits().is_some(), "{} slides", joint.id);
+    }
+    for element in &doors.elements {
+        assert!(
+            element.joint.is_some(),
+            "{} must move with its leaf",
+            element.id
+        );
+    }
+    for leaf in &leaves {
+        assert_eq!(leaf.material_slot, "glass");
+        assert_eq!(leaf.collision, ashlar::Collision::Bounds, "{}", leaf.id);
+    }
     let mut checked = 0;
-    for part in city::parts()
-        .unwrap()
-        .into_iter()
+    for part in parts
+        .iter()
         .filter(|part| part.elements.iter().any(|element| element.id == "portal"))
     {
         checked += 1;
-        let leaves: Vec<_> = part
+        assert!(
+            part.elements
+                .iter()
+                .all(|element| !element.id.starts_with("door-")),
+            "{} keeps no leaf of its own",
+            part.id
+        );
+        let width = part
             .elements
             .iter()
-            .filter(|element| element.id.starts_with("door-glass-"))
-            .collect();
-        assert_eq!(leaves.len(), 2, "{} needs a pair of glazed leaves", part.id);
-        for element in part
-            .elements
-            .iter()
-            .filter(|element| element.id.starts_with("door-"))
-        {
-            assert!(
-                element.standalone,
-                "{}/{} must move with its leaf",
-                part.id, element.id
-            );
-            assert_eq!(element.collision, ashlar::Collision::None);
-        }
+            .filter_map(|element| element.geometry.bounds())
+            .fold(0.0_f64, |width, [_, high]| width.max(high.x));
         let building = city::piece(part.id.strip_prefix("city:").unwrap()).unwrap();
         let meshed = mesh_building(&building, &ManifoldMesher::default()).unwrap();
         // Sample both leaves' walking lanes, through the full surround depth.
         // Testing the published proxies catches a future surround or threshold
-        // proxy that would fill the opening even if the leaves stay nonblocking.
-        for leaf in leaves {
-            assert_eq!(leaf.material_slot, "glass");
+        // proxy that would fill the opening.
+        for leaf in &leaves {
             let [low, high] = leaf.geometry.bounds().unwrap();
-            let x = f64::midpoint(low.x, high.x);
+            // The doors stand about the middle of the lobby's front.
+            let x = (width / 2.0).round() + f64::midpoint(low.x, high.x);
             for z in [-0.4, 0.0, 0.3, 0.6, 0.9] {
                 let point = DVec3::new(x, 1.5, z);
                 for proxy in &meshed.part_colliders[&part.id] {

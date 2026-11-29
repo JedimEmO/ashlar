@@ -52,6 +52,7 @@ use glam::DQuat;
 
 mod alley;
 mod far;
+mod ground;
 mod metropolis;
 pub(crate) use far::materials as far_materials;
 mod standin;
@@ -59,15 +60,16 @@ mod storey;
 mod street;
 
 pub use metropolis::{
-    Kind, alley_scene, block_scene, kit_scene, metropolis, piece, piece_names, tower_scene,
+    DistrictBlock, Kind, LotKind, alley_scene, block_scene, district, footprints, kit_scene,
+    metropolis, piece, piece_names, skyline, street_cell, tower_scene,
 };
 
 /// One structural bay.
 pub const BAY: f64 = 4.0;
 /// Floor to floor, as the corporate kit's.
 pub const STOREY: f64 = 3.8;
-/// Floor to floor of a lobby: a storey and a half.
-pub const LOBBY: f64 = 5.7;
+/// Floor to floor of a lobby: two office storeys.
+pub const LOBBY: f64 = STOREY * 2.0;
 /// Structural floor slab.
 const SLAB: f64 = 0.3;
 /// Interior finish over a wall, a floor or a ceiling.
@@ -93,7 +95,7 @@ const ROUND: u32 = 48;
 const SMALL: u32 = 20;
 
 /// Slot to material key for every piece of the city kit.
-pub const PALETTE: [(&str, &str); 40] = [
+pub const PALETTE: [(&str, &str); 60] = [
     // Structure.
     ("clad", "showcase:stained-concrete"),
     ("concrete", "showcase:dark-concrete"),
@@ -105,9 +107,30 @@ pub const PALETTE: [(&str, &str); 40] = [
     ("hull", "library:hull-plating"),
     ("bin", "library:painted-metal"),
     ("bags", "library:dark-recess"),
+    // Parked vehicles, including the single-part catalogue views.
+    ("enamel", "showcase:car-graphite"),
+    ("windscreen", "showcase:car-glass"),
+    ("tyre", "showcase:case-rubber"),
+    ("rocker", "showcase:dark-metal"),
+    ("headlamp", "showcase:headlamp"),
+    ("hire-lamp", "showcase:hire-lamp"),
+    ("tail-lamp", "showcase:tail-lamp"),
     // Interiors.
     ("liner", "showcase:interior-plaster"),
     ("floor", "library:ceramic-tile"),
+    ("shop-tile", "library:ceramic-tile"),
+    ("clear", "library:window-glass"),
+    ("walnut", "showcase:furniture-oak"),
+    ("copper", "showcase:copper"),
+    ("end_grain", "showcase:oak-end-grain"),
+    ("bottle_glass", "showcase:bottle-glass"),
+    ("ceramic", "showcase:earthenware"),
+    ("lit-tile", "showcase:backlit-tile"),
+    ("jade", "showcase:booth-jade"),
+    ("opal", "showcase:opal-lens"),
+    ("paper", "showcase:print-stock"),
+    ("amber", "showcase:printed-ochre"),
+    ("ink", "showcase:printed-teal"),
     ("foliage", "showcase:hedge"),
     // Glazing: every pane dark until a storey lights it.
     ("glass", "showcase:window-dark"),
@@ -149,7 +172,12 @@ fn palette(id: &str) -> BuildingBuilder {
     for (slot, key) in PALETTE {
         builder = builder.material(slot, key);
     }
-    builder
+    builder.binding(
+        "shop-tile",
+        ashlar::Binding::new("library:ceramic-tile")
+            .param("color", ashlar::ParamValue::Color([0.34, 0.38, 0.31]))
+            .param("glaze", ashlar::ParamValue::Float(0.32)),
+    )
 }
 
 // ------------------------------------------------------------------ helpers
@@ -241,6 +269,7 @@ fn stacking(centre: [f64; 2], height: f64) -> [Socket; 2] {
 /// If a part does not validate.
 pub fn parts() -> Result<Vec<Part>, ValidationError> {
     let mut parts = storey::parts()?;
+    parts.extend(ground::parts()?);
     parts.extend(street::parts()?);
     parts.extend(alley::parts()?);
     for part in &mut parts {
