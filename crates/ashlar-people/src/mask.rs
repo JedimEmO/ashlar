@@ -264,20 +264,6 @@ impl BodyRegionMask {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
-
-    /// Convert to a [`RegionSet`] against a pack's region table.
-    #[must_use]
-    pub fn to_region_set(self, regions: &[RegionDef]) -> RegionSet {
-        let mut set = RegionSet::NONE;
-        for (idx, def) in regions.iter().enumerate() {
-            if let Some(legacy) = def.legacy
-                && self.contains(legacy)
-            {
-                set = set.with(idx as u16);
-            }
-        }
-        set
-    }
 }
 
 /// How headgear / helmets interact with hair geometry.

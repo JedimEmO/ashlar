@@ -20,7 +20,7 @@ pub const BODY_MAGIC: [u8; 12] = [
 ///
 /// Version 5 moves to the unified Ashlar RON-manifest + `meshopt` binary-table container
 /// with strengthened envelope-aware `fit()` hashing and compressed clips.
-pub const BODY_VERSION: u32 = 6;
+pub const BODY_VERSION: u32 = 7;
 /// The extension a cooked body is written under.
 pub const BODY_EXTENSION: &str = "body";
 
@@ -30,8 +30,8 @@ pub const BODY_EXTENSION: &str = "body";
 /// Its skin below the neck is cut into pieces by region, each a part whose
 /// [`super::Shown`] names the regions in it, so the pieces under a garment are not drawn.
 /// The head and the neck are a [`super::CookedHead`] of their own, one for each person on
-/// the body. Its clips are retargeted onto its skeleton (or stored in a shared
-/// [`super::CookedMotionBank`]), so everybody on one body walks alike.
+/// the body. Its clips are retargeted onto its skeleton, so everybody on one body walks
+/// alike.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedBody {
     /// The skeleton, parents before children.
@@ -47,8 +47,7 @@ pub struct CookedBody {
     pub envelope_hash: u64,
     /// The skin below the neck, its maps and its material.
     pub drawn: CookedDrawn,
-    /// The clips the body can play, retargeted onto this skeleton (may be empty when
-    /// clips are supplied via a shared `.motion` bank).
+    /// The clips the body can play, retargeted onto this skeleton.
     pub clips: Vec<CookedClip>,
     /// The skin below the neck as drawn further off, a piece a region. Empty for a body
     /// cooked to be drawn only near.

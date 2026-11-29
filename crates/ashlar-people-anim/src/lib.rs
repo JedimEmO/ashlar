@@ -3,8 +3,8 @@
 //! A [`Rig`] measures one person's skeleton, finding its bones by the role their names
 //! give. A [`Motion`] is a take from a motion model, read from the `.npz` archive the model
 //! writes, and [`retarget`] plays it on the rig and returns a [`Clip`]: poses at even
-//! intervals, for that body. A [`MotionBank`] holds a person's clips compressed, in the
-//! codes a cooked `.motion` file stores, for a crowd to share.
+//! intervals, for that body. A [`MotionBank`] holds a body's clips compressed, in the
+//! codes a cooked `.body` file stores, for everybody on the body to share.
 //!
 //! Animation is generated, not written by hand. The model moves the body's large joints;
 //! [`stand`] holds what it leaves alone, a resting stance and the curl of the fingers.
@@ -44,7 +44,10 @@ pub use bank::{CompressedClip, MotionBank};
 pub use clip::{Clip, ClipSet, FRAMES_PER_SECOND, travelled};
 pub use feet::{Contacts, FootLock};
 pub use gait::Gait;
-pub use importers::{GenericMotionClip, ImportError, from_bvh, from_gltf, retarget_generic};
+pub use importers::{
+    GenericMotionClip, ImportError, from_bvh, from_bvh_in, from_gltf, onto_skeleton,
+    retarget_generic,
+};
 pub use layers::InertialBlend;
 pub use loops::{LoopWindow, find_loop};
 pub use motion::{Frame, JOINTS, Joint, Motion, MotionError};

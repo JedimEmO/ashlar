@@ -39,7 +39,7 @@ pub use eval::{
     BakedMesh, BodyCollider, EvalError, EyeAnchor, FittedBone, FittedSkeleton, GeneratedCharacter,
     RuntimeMorphTarget, SocketTable, SolvedSocket, compute_mikktspace_tangents,
     compute_smooth_normals, crosses_uv_seam, generate_character, generate_character_with_head,
-    generate_character_with_region_set, normalize_weights, seam_density_bound,
+    normalize_weights, seam_density_bound,
 };
 pub use hero_rig::{ensure_hero_rig, infer_bone_role};
 pub use mask::{BodyRegion, BodyRegionMask, HairClipMode, MAX_REGIONS, RegionDef, RegionSet};
@@ -48,9 +48,9 @@ pub use pack::{
     AuxMorphPolicy, AuxSubmeshTemplate, BODY_PACK_MAGIC, BODY_PACK_V2_VERSION, BODY_PACK_V3_MAGIC,
     BODY_PACK_VERSION, BodyPack, BoneRole, BoneTemplate, CanonicalMesh, ColliderTemplate,
     EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, MAX_BODYPACK_BYTES,
-    MorphCategory, MorphTargetDef, PackError, SliderDef, SliderRule, SocketId, SocketTemplate,
-    SparseDelta, TwistDriver, decode_body_pack, encode_body_pack, populate_standard_landmarks,
-    upgrade_v2_to_v3,
+    MorphCategory, MorphTargetDef, PackAlpha, PackError, PackImage, PackMaterial, SliderDef,
+    SliderRule, SocketId, SocketTemplate, SparseDelta, TwistDriver, decode_body_pack,
+    encode_body_pack, populate_standard_landmarks, upgrade_v2_to_v3,
 };
 pub use spec::{
     AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec, LodLevel,

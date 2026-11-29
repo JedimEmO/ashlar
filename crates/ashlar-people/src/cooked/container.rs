@@ -1,4 +1,4 @@
-//! Unified Ashlar container for cooked people files (`.body`, `.head`, `.garment`, `.motion`):
+//! Unified Ashlar container for cooked people files (`.body`, `.head`, `.garment`):
 //! 12-byte magic identifier, `u32` little-endian version, length-prefixed UTF-8 RON manifest,
 //! and length-prefixed binary table of `meshopt`-coded meshes, sparse quantized morphs,
 //! smallest-three 48-bit compressed animation clips, and bounded zstd inline image payloads.

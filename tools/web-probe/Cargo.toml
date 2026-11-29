@@ -53,6 +53,8 @@ path = "src/bin/slice-stats.rs"
 integration-game = { path = "../../examples/integration-game" }
 # The landmark test holds the game's clips against the village's routines.
 ashlar-people-life.workspace = true
+# `building_nav` holds the ways derived from a cooked house against the walker's world.
+ashlar-people-nav.workspace = true
 
 [lints]
 workspace = true

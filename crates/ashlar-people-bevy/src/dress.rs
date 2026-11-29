@@ -29,8 +29,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use ashlar_people::{
-    BodyRegionMask, HairClipMode, SocketId,
-    cooked::{CookedAttach, CookedPart, PartRole, Shown},
+    BodyRegionMask, BoneRole, HairClipMode, SocketId,
+    cooked::{CookedAttach, CookedBone, CookedPart, PartRole, Shown, motion_bone},
 };
 use bevy::{
     asset::StrongHandle,
@@ -46,7 +46,7 @@ use crate::{
     AnimatePeople, AshlarPerson, BoneRestPose, PersonAnimation, PersonClips, SkinMaterial,
     cooked::{
         AnyMaterial, BodyAsset, BodyLoader, Drawable, GarmentAsset, GarmentLoader, HeadAsset,
-        HeadLoader, MotionBankAsset, MotionBankLoader, PersonAsset, PersonLoader, SkinTone,
+        HeadLoader, PersonAsset, PersonLoader, SkinTone,
     },
     distant::{DistantMaterial, Merged, MergedKey, MergedMeshes, merged, shows},
     known_bone_name,
@@ -65,8 +65,6 @@ impl Plugin for DressPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<PersonAsset>()
             .init_asset::<BodyAsset>()
-            .init_asset::<MotionBankAsset>()
-            .init_asset_loader::<MotionBankLoader>()
             .init_asset::<HeadAsset>()
             .init_asset::<GarmentAsset>()
             .init_asset_loader::<PersonLoader>()
@@ -123,10 +121,6 @@ pub struct PersonHead(pub Handle<HeadAsset>);
 /// person is drawn from their own head's pieces.
 #[derive(Component, Clone, Debug)]
 pub struct CloseUp(pub Handle<HeadAsset>);
-
-/// Optional shared `.motion` bank for a person, populated from [`PersonAsset::motion_bank`].
-#[derive(Component, Clone, Debug)]
-pub struct PersonMotionBank(pub Handle<MotionBankAsset>);
 
 /// Weak-handle cache of per-tone skin materials, automatically freeing VRAM once no
 /// spawned person uses that tone.
@@ -293,15 +287,14 @@ pub(crate) fn read_recipes(
                 || recipe.garments.clone(),
                 |paths| paths.into_iter().map(|path| server.load(path)).collect(),
             );
-            let mut entity_cmd = commands.entity(entity);
-            entity_cmd.insert((
+            let mut person = commands.entity(entity);
+            person.insert((
                 PersonBody(recipe.body.clone()),
-                PersonHead(recipe.head.clone()),
                 Outfit(outfit),
                 FromRecipe(file.0.id()),
             ));
-            if let Some(bank) = &recipe.motion_bank {
-                entity_cmd.insert(PersonMotionBank(bank.clone()));
+            if let Some(head) = &recipe.head {
+                person.insert(PersonHead(head.clone()));
             }
         } else if server.load_state(&file.0).is_failed() {
             warn!("a person's recipe did not load: {:?}", file.0.path());
@@ -368,7 +361,6 @@ pub(crate) fn spawn_bodies(
             Entity,
             &PersonBody,
             Option<&PersonHead>,
-            Option<&PersonMotionBank>,
             Option<&Outfit>,
             Has<crate::presence::PersonNear>,
             Has<crate::PersonDrive>,
@@ -377,7 +369,6 @@ pub(crate) fn spawn_bodies(
     >,
     bodies: Res<Assets<BodyAsset>>,
     heads: Res<Assets<HeadAsset>>,
-    motion_banks: Res<Assets<MotionBankAsset>>,
     garments: Res<Assets<GarmentAsset>>,
     mut skins: ResMut<Assets<SkinMaterial>>,
     mut tones: ResMut<SkinTones>,
@@ -387,7 +378,7 @@ pub(crate) fn spawn_bodies(
     presence: Option<Res<crate::presence::PresenceSettings>>,
 ) {
     let mut budget = crate::presence::SpawnBudget::of(presence.as_deref());
-    for (entity, body, head, motion_bank, outfit, near, driven) in &people {
+    for (entity, body, head, outfit, near, driven) in &people {
         let outfit = outfit.map_or(&[][..], |outfit| &outfit.0[..]);
         let head_id = head.map(|head| head.0.id());
         let Ok(Some(asset)) = resolve_optional(
@@ -396,16 +387,6 @@ pub(crate) fn spawn_bodies(
             &server,
             entity,
             "body",
-            &mut commands,
-        ) else {
-            continue;
-        };
-        let Ok(shared_bank) = resolve_optional(
-            motion_bank.map(|b| &b.0),
-            &motion_banks,
-            &server,
-            entity,
-            "motion bank",
             &mut commands,
         ) else {
             continue;
@@ -448,7 +429,6 @@ pub(crate) fn spawn_bodies(
                     &mut commands,
                     (asset, body.0.id()),
                     head.zip(head_id),
-                    shared_bank,
                     (skin, face_skin),
                     material,
                     entity,
@@ -803,7 +783,6 @@ fn spawn_body(
     commands: &mut Commands,
     (body, body_id): (&BodyAsset, AssetId<BodyAsset>),
     head: Option<(&HeadAsset, AssetId<HeadAsset>)>,
-    shared_bank: Option<&MotionBankAsset>,
     (skin, face_skin): (Option<Handle<SkinMaterial>>, Option<AnyMaterial>),
     distant: Handle<StandardMaterial>,
     root: Entity,
@@ -822,6 +801,9 @@ fn spawn_body(
     let mut face = None;
     let mut eyelash_entity = None;
     let mut shown = Vec::new();
+    // A body cooked whole has other parts with shapes of their own, which take the
+    // weights the skin's shapes of the same names have.
+    let mut body_shaped = Vec::new();
     let mut spawn = |commands: &mut Commands, part: &CookedPart, mesh, triangles, material| {
         let entity = spawn_part(
             commands,
@@ -843,19 +825,26 @@ fn spawn_body(
         if part.attach == CookedAttach::Skin {
             spawned.push(entity);
         }
+        entity
     };
     for drawable in &body.parts {
         let material = match (&drawable.part.shown, &skin) {
             (Shown::Uncovered(_), Some(skin)) => skin,
             _ => &drawable.material,
         };
-        spawn(
+        let entity = spawn(
             commands,
             &drawable.part,
             &drawable.mesh,
             drawable.triangles,
             material,
         );
+        if drawable.part.role == PartRole::Other
+            && drawable.part.morph_weights > 0
+            && !drawable.shapes.is_empty()
+        {
+            body_shaped.push((entity, drawable.shapes.clone()));
+        }
     }
     let head_skin = skin.clone().or_else(|| {
         body.parts
@@ -873,11 +862,11 @@ fn spawn_body(
             leveled,
         )
     });
-    let mut shaped_parts = Vec::new();
+    let mut shaped_parts = body_shaped;
     if let Some(drawn) = &drawn {
         face = drawn.face.or(face);
         eyelash_entity = drawn.lashes.or(eyelash_entity);
-        shaped_parts.clone_from(&drawn.shaped);
+        shaped_parts.extend(drawn.shaped.iter().cloned());
         shown.extend(drawn.shown.iter().copied());
     }
     let levels = leveled.then(|| {
@@ -885,23 +874,15 @@ fn spawn_body(
         spawned.extend(levels);
         levels
     });
-    let bank = shared_bank
-        .filter(|bank| bank.fits == 0 || bank.fits == body.fit())
-        .map_or_else(|| Arc::clone(&body.clips), |bank| Arc::clone(&bank.clips));
     let mut person = commands.entity(root);
     if let Some(feet) = &body.feet {
-        let person_feet = if shared_bank.is_some() {
-            crate::cooked::BodyFeet::of(&body.bones, &bank).map_or_else(
-                || crate::PersonFeet::of(feet),
-                |f| crate::PersonFeet::of(&f),
-            )
-        } else {
-            crate::PersonFeet::of(feet)
-        };
-        person.insert((crate::PersonRig(feet.rig.clone()), person_feet));
+        person.insert((
+            crate::PersonRig(feet.rig.clone()),
+            crate::PersonFeet::of(feet),
+        ));
     }
     person.insert((
-        PersonClips(bank),
+        PersonClips(Arc::clone(&body.clips)),
         PersonAnimation::default(),
         PersonLevel::default(),
         AshlarPerson {
@@ -909,9 +890,18 @@ fn spawn_body(
             socket_entities,
             body_entity: face.unwrap_or(root),
             eyelash_entity,
-            morph_names: head
-                .map(|(head, _)| head.morph_names.clone())
-                .unwrap_or_default(),
+            // With no head, the body's own skin carries the shapes: a character cooked
+            // whole has its shape keys there.
+            morph_names: head.map_or_else(
+                || {
+                    body.parts
+                        .iter()
+                        .find(|drawable| drawable.part.role == PartRole::Body)
+                        .map(|drawable| drawable.shapes.clone())
+                        .unwrap_or_default()
+                },
+                |(head, _)| head.morph_names.clone(),
+            ),
             shaped_parts,
         },
     ));
@@ -1149,6 +1139,7 @@ fn spawn_bones(
 ) -> (Vec<Entity>, BTreeMap<String, Entity>) {
     let mut joints = Vec::with_capacity(body.bones.len());
     let mut bone_entities = BTreeMap::new();
+    let moves = motion_bone(&body.bones);
     for (index, bone) in body.bones.iter().enumerate() {
         let translation = Vec3::from_array(bone.translation);
         let rotation = Quat::from_array(bone.rotation);
@@ -1162,7 +1153,7 @@ fn spawn_bones(
                 },
                 Visibility::default(),
                 BoneRestPose {
-                    name: known_bone_name(&bone.name),
+                    name: known_name(bone, moves == Some(index)),
                     translation,
                     rotation,
                     index,
@@ -1182,6 +1173,8 @@ fn spawn_bones(
     (joints, bone_entities)
 }
 
+/// The body's sockets, each hung from its bone with a [`PersonSocket`]: the standard ones
+/// by their [`SocketId`], for [`AshlarPerson::socket_entities`].
 fn spawn_sockets(
     commands: &mut Commands,
     body: &BodyAsset,
@@ -1191,7 +1184,8 @@ fn spawn_sockets(
     for socket in &body.sockets {
         let entity = commands
             .spawn((
-                Name::new(socket.id.node_name()),
+                Name::new(socket.name.clone()),
+                PersonSocket(socket.name.clone()),
                 Transform {
                     translation: Vec3::from_array(socket.translation),
                     rotation: Quat::from_array(socket.rotation),
@@ -1203,9 +1197,76 @@ fn spawn_sockets(
         commands
             .entity(joints[usize::from(socket.bone)])
             .add_child(entity);
-        socket_entities.insert(socket.id, entity);
+        if let Some(id) = socket.id {
+            socket_entities.insert(id, entity);
+        }
     }
     socket_entities
+}
+
+/// On each socket of a spawned person, standard or the pack's own: its name, such as
+/// `socket_hand_grip_r` or `socket_tail_tip`. A socket hangs from its bone, so what is
+/// put under it rides it.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct PersonSocket(pub String);
+
+impl PersonSocket {
+    /// Whether this is the socket a village or a game calls `name`, with or without the
+    /// `socket_` its name starts with.
+    #[must_use]
+    pub fn is(&self, name: &str) -> bool {
+        self.0 == name || self.0.strip_prefix("socket_") == Some(name)
+    }
+}
+
+/// The socket of `person` called `name`, standard or the pack's own, by [`PersonSocket::is`].
+pub fn socket_named(
+    person: Entity,
+    name: &str,
+    children: &Query<&Children>,
+    sockets: &Query<&PersonSocket>,
+) -> Option<Entity> {
+    children
+        .iter_descendants(person)
+        .find(|&entity| sockets.get(entity).is_ok_and(|socket| socket.is(name)))
+}
+
+/// The name the animation knows a bone by: the one its pack's role for it gives, or the
+/// one its own name does. The bone a clip's pelvis offset moves is the pelvis.
+fn known_name(bone: &CookedBone, moves: bool) -> &'static str {
+    if moves {
+        return "pelvis";
+    }
+    match &bone.role {
+        Some(BoneRole::Pelvis) => "pelvis",
+        Some(BoneRole::Spine(0)) => "spine_01",
+        Some(BoneRole::Spine(1)) => "spine_02",
+        Some(BoneRole::Spine(2)) => "spine_03",
+        Some(BoneRole::Neck(0)) => "neck_01",
+        Some(BoneRole::Head) => "head",
+        Some(BoneRole::Jaw) => "jaw",
+        Some(BoneRole::EyeLeft) => "eye_l",
+        Some(BoneRole::EyeRight) => "eye_r",
+        Some(BoneRole::ClavicleLeft) => "clavicle_l",
+        Some(BoneRole::ClavicleRight) => "clavicle_r",
+        Some(BoneRole::UpperArmLeft) => "upperarm_l",
+        Some(BoneRole::UpperArmRight) => "upperarm_r",
+        Some(BoneRole::LowerArmLeft) => "lowerarm_l",
+        Some(BoneRole::LowerArmRight) => "lowerarm_r",
+        Some(BoneRole::HandLeft) => "hand_l",
+        Some(BoneRole::HandRight) => "hand_r",
+        Some(BoneRole::ThighLeft) => "thigh_l",
+        Some(BoneRole::ThighRight) => "thigh_r",
+        Some(BoneRole::CalfLeft) => "calf_l",
+        Some(BoneRole::CalfRight) => "calf_r",
+        Some(BoneRole::FootLeft) => "foot_l",
+        Some(BoneRole::FootRight) => "foot_r",
+        _ => match known_bone_name(&bone.name) {
+            // Only the bone the offset moves is the pelvis.
+            "pelvis" => "other",
+            known => known,
+        },
+    }
 }
 
 /// Spawns one part of a body, a head or a garment, drawn in `material`: skinned under

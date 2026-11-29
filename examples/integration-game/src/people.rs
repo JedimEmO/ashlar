@@ -21,9 +21,9 @@
 
 use ashlar_bevy::prelude::{AshlarBuilding, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleGroundPlugin,
+    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleGround, PeopleGroundPlugin,
     PeopleInteriorLightShare, PeopleLevels, PersonAsset, PersonDrive, PersonFailed, PersonFile,
-    PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings, nav,
+    PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
 };
 use ashlar_people_life_bevy::{
     CarryToolsPlugin, Footing, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin, Presence,
@@ -218,12 +218,10 @@ impl Footing for Collisions {
 /// stand at, a step, a doorstep, the deck, or the terrain with its slope. A bench is not a
 /// floor here either, and a table over a foot is not met: the floor is looked for from a
 /// little over a step above where the person stands.
-impl nav::WorldStage for Collisions {
-    fn ground_3d(&self, at: Vec3) -> nav::GroundQuery {
+impl PeopleGround for Collisions {
+    fn ground(&self, at: Vec3) -> Option<(f32, Vec3)> {
         let bench = |(instance, _): &(String, String)| instance.contains("bench");
-        let Some(floor) = self.0.floor_near_but(at.x, at.z, at.y - 0.85, &bench) else {
-            return nav::GroundQuery::Level;
-        };
+        let floor = self.0.floor_near_but(at.x, at.z, at.y - 0.85, &bench)?;
         let earth = |x: f32, z: f32| self.0.ground_at(x, z);
         let normal = match earth(at.x, at.z) {
             Some(ground) if (ground - floor).abs() < 0.01 => {
@@ -236,7 +234,7 @@ impl nav::WorldStage for Collisions {
             }
             _ => Vec3::Y,
         };
-        nav::GroundQuery::Sample(nav::GroundSample::sloped(floor, normal))
+        Some((floor, normal))
     }
 }
 

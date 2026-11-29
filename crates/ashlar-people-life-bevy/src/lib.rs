@@ -72,20 +72,6 @@ impl Footing for FlatGround {
     }
 }
 
-/// Adapter letting any [`nav::WorldStage`] Bevy resource serve as a [`Footing`].
-#[derive(Resource, Clone, Debug)]
-pub struct WorldFooting<W: nav::WorldStage + Resource>(pub W);
-
-impl<W: nav::WorldStage + Resource> Footing for WorldFooting<W> {
-    fn height(&self, at: Vec2, _: &ActivityId) -> Option<f32> {
-        self.0.ground_3d(Vec3::new(at.x, 0.0, at.y)).height(0.0)
-    }
-
-    fn height_3d(&self, at: Vec3, _: Option<i32>, _: &ActivityId) -> Option<f32> {
-        self.0.ground_3d(at).height(at.y)
-    }
-}
-
 /// Optional game-provided clip resolver override (takes the settlement's [`ActivityTable`],
 /// the current [`ActivityId`], and [`Voice`]).
 pub type ClipsFn = fn(&ActivityTable, &ActivityId, Voice) -> Vec<String>;
@@ -113,8 +99,10 @@ pub struct LifeSettings {
     /// Personal radius used for local ORCA crowd steering, metres (`0.0` disables steering).
     pub avoid_radius: f32,
     /// The furthest crowd steering takes a walker to the side of their planned line,
-    /// metres. The plan's ways say nothing of how wide a lane is, so this is kept well
-    /// inside the room the station's corridors give either side of a walker's line.
+    /// metres, where the village's ways know no walls and so nothing of how wide a lane
+    /// is: kept well inside the room a corridor gives either side of a walker's line.
+    /// Where the ways know their walls, steering goes as far as 2.5 of
+    /// [`avoid_radius`](Self::avoid_radius) and keeps the walker clear of every wall.
     pub avoid_most: f32,
     /// ORCA crowd avoidance parameters.
     pub avoidance: nav::AvoidanceConfig,

@@ -79,6 +79,9 @@ impl std::error::Error for FabricError {}
 pub struct MaterialSynthCatalog {
     library: MaterialGraphLibrary,
     sheens: HashMap<String, f32>,
+    /// Each built-in graph's normal strength at each of [`SLOPE_SIZES`], as a multiple
+    /// of the strength it is authored with.
+    slopes: HashMap<String, [f32; 4]>,
     overrides: HashMap<String, MaterialGeneratorFn>,
 }
 
@@ -98,9 +101,14 @@ impl MaterialSynthCatalog {
             .iter()
             .map(|&(key, sheen)| (key.to_owned(), sheen))
             .collect();
+        let slopes = BUILTIN_SLOPES
+            .iter()
+            .map(|&(key, slope)| (key.to_owned(), slope))
+            .collect();
         Self {
             library,
             sheens,
+            slopes,
             overrides: HashMap::new(),
         }
     }
@@ -112,9 +120,11 @@ impl MaterialSynthCatalog {
     }
 
     /// Register or replace a graph under its `id`, drawn with cloth sheen `sheen` in
-    /// `[0, 1]` (zero for anything that is not cloth).
+    /// `[0, 1]` (zero for anything that is not cloth). It bakes with the normal strength
+    /// it declares at every size.
     pub fn register_graph(&mut self, graph: MaterialGraph, sheen: f32) {
         self.sheens.insert(graph.id.clone(), sheen.clamp(0.0, 1.0));
+        self.slopes.remove(&graph.id);
         self.library.insert(graph);
     }
 
@@ -186,6 +196,14 @@ impl MaterialSynthCatalog {
             key: graph_key.to_owned(),
             message: "no graph under this key".to_owned(),
         })?;
+        let sized;
+        let graph = match self.slopes.get(graph_key) {
+            Some(slope) => {
+                sized = sized_builtin(graph, bake_res, slope);
+                &sized
+            }
+            None => graph,
+        };
         let req = BakeRequest {
             graph,
             library: &self.library,
@@ -232,15 +250,90 @@ impl MaterialSynthCatalog {
     }
 }
 
+/// The map sizes a built-in graph's normal strength is given at.
+const SLOPE_SIZES: [u32; 4] = [256, 512, 1024, 2048];
+
+/// Each built-in graph's normal strength at 256, 512, 1024 and 2048 texels, as a
+/// multiple of the strength the graph is authored with.
+///
+/// The graphs replaced hand-written synthesisers that took the normal from a two-texel
+/// difference, so on a smaller map the same relief came out steeper and on a larger one
+/// shallower, and the looks were tuned with that. These are the ratios of the old maps'
+/// RMS slope to the graphs' at each size, so a garment's relief reads as it did at every
+/// size the cook bakes. Where a graph's finest detail is too fine for a small map the
+/// ratio is above the map's texel ratio, and the coarser relief carries the slope the fine
+/// one had. The doublet keeps its ratio at 1024 at every size, because its old placket
+/// edges were one texel hard and no height in `0..=1` reaches them. Satin's normal is
+/// under one step of an eight-bit map at every size, so it is left as authored; linen at
+/// 256 and coated cloth at 256 and 512 are within one step of the old maps whatever the
+/// multiple.
+const BUILTIN_SLOPES: [(&str, [f32; 4]); 28] = [
+    ("cloth:linen", [1.74, 1.61, 0.997, 0.506]),
+    ("cloth:linen_tunic", [1.74, 1.61, 0.997, 0.506]),
+    ("cloth:calico", [1.74, 1.61, 0.997, 0.506]),
+    ("cloth:satin", [1.0, 1.0, 1.0, 1.0]),
+    ("cloth:silk", [1.0, 1.0, 1.0, 1.0]),
+    ("cloth:wool", [4.33, 1.66, 1.02, 0.446]),
+    ("cloth:wool_trousers", [4.33, 1.66, 1.02, 0.446]),
+    ("cloth:gambeson", [3.63, 1.91, 1.01, 0.527]),
+    ("cloth:velvet", [7.04, 2.23, 1.0, 0.466]),
+    ("cloth:cloak", [6.24, 2.35, 1.1, 0.561]),
+    ("cloth:tabard", [6.02, 2.43, 1.19, 0.638]),
+    ("cloth:doublet", [4.97, 1.94, 1.0, 0.599]),
+    ("cloth:ripstop", [2.65, 1.53, 0.997, 0.596]),
+    ("cloth:webbing", [5.51, 2.22, 1.0, 0.48]),
+    ("cloth:coated", [1.73, 1.35, 1.02, 0.449]),
+    ("polymer:rubber", [2.35, 1.33, 0.981, 0.576]),
+    ("polymer:boots", [4.13, 2.16, 1.0, 0.497]),
+    ("polymer:gloves", [2.35, 1.33, 0.981, 0.576]),
+    ("leather:cured", [2.94, 1.52, 0.997, 0.598]),
+    ("leather:belt", [3.51, 1.59, 1.0, 0.612]),
+    ("leather:boots", [2.94, 1.52, 0.997, 0.598]),
+    ("leather:brigandine", [2.87, 1.62, 0.995, 0.589]),
+    ("metal:forged_steel", [2.49, 1.7, 0.98, 0.525]),
+    ("metal:dark_iron", [2.49, 1.7, 0.98, 0.525]),
+    ("metal:gilded_bronze", [2.49, 1.7, 0.98, 0.525]),
+    ("metal:blade_steel", [2.49, 1.7, 0.98, 0.525]),
+    ("wood:oak", [5.41, 2.26, 0.987, 0.449]),
+    ("wood:oak_painted_shield", [5.41, 2.26, 0.987, 0.449]),
+];
+
+/// Linen's threads across a repeat: about 4 mm each over a metre-wide panel.
+const LINEN_THREADS: u32 = 256;
+
+/// The normal-strength multiple for a bake of `size` texels: read off `slope` in steps of
+/// log2 of the size, and carried on by the last step's ratio past 2048.
+fn slope_at(slope: &[f32; 4], size: u32) -> f32 {
+    let step = (size.max(1) as f32).log2() - (SLOPE_SIZES[0] as f32).log2();
+    let lower = (step.floor().max(0.0) as usize).min(2);
+    let t = step - lower as f32;
+    let (a, b) = (slope[lower].ln(), slope[lower + 1].ln());
+    (a + (b - a) * t).exp()
+}
+
+/// A built-in graph as it bakes at `size`: its normal strength scaled by `slope`, and
+/// linen's weave halved on a 512 map, where 256 threads land two texels to a thread and
+/// sample to a flat field.
+fn sized_builtin(graph: &MaterialGraph, size: u32, slope: &[f32; 4]) -> MaterialGraph {
+    let mut sized = match graph.id.as_str() {
+        "cloth:linen" | "cloth:linen_tunic" | "cloth:calico" if size == 512 => {
+            cloth_linen(&graph.id, graph.id == "cloth:calico", LINEN_THREADS / 2)
+        }
+        _ => graph.clone(),
+    };
+    sized.output.normal_strength *= slope_at(slope, size);
+    sized
+}
+
 /// Build the complete [`MaterialGraphLibrary`] containing `ashlar-material`'s
 /// stdlib graphs plus all people equipment material graphs.
 #[must_use]
 pub fn people_material_library() -> MaterialGraphLibrary {
     let mut lib = stdlib::graphs();
     for graph in [
-        cloth_linen("cloth:linen", false),
-        cloth_linen("cloth:linen_tunic", false),
-        cloth_linen("cloth:calico", true),
+        cloth_linen("cloth:linen", false, LINEN_THREADS),
+        cloth_linen("cloth:linen_tunic", false, LINEN_THREADS),
+        cloth_linen("cloth:calico", true, LINEN_THREADS),
         cloth_satin("cloth:satin"),
         cloth_satin("cloth:silk"),
         cloth_wool("cloth:wool"),
@@ -535,13 +628,13 @@ fn finish_graph_with_cavity(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-fn cloth_linen(id: &str, printed: bool) -> MaterialGraph {
+fn cloth_linen(id: &str, printed: bool, threads: u32) -> MaterialGraph {
     use MathOp::{Add, Max, Mul};
     // A garment panel spans about a metre, so 256 threads is roughly a 4 mm thread: coarse
     // homespun, but cloth and not a waffle.
     let cloth = Weave::new()
-        .x(256)
-        .y(256)
+        .x(threads)
+        .y(threads)
         .pattern(WeavePattern::Plain)
         .width(0.86)
         .seed(211);
@@ -1954,6 +2047,72 @@ mod tests {
         planes.metallic[texel(planes, u, v)]
     }
 
+    /// RMS of `|n.xy| / n.z` over an eight-bit normal map.
+    fn rms_slope(planes: &Planes) -> f32 {
+        let (_, normal, _) = planes_to_rgba(planes, false);
+        let mut sum = 0.0_f64;
+        for px in normal.data.chunks(4) {
+            let x = f32::from(px[0]) / 255.0 * 2.0 - 1.0;
+            let y = f32::from(px[1]) / 255.0 * 2.0 - 1.0;
+            let z = (f32::from(px[2]) / 255.0 * 2.0 - 1.0).max(0.05);
+            sum += f64::from((x * x + y * y) / (z * z));
+        }
+        (sum / (normal.data.len() / 4) as f64).sqrt() as f32
+    }
+
+    /// The RMS slope of the normal maps 8da77b5's synthesisers wrote at 256, 512 and 1024
+    /// texels, measured by `rms_slope` on `MaterialSynthCatalog::synthesize` from
+    /// `git show 8da77b5:crates/ashlar-people-skin/src/materials.rs`, the tabard with a
+    /// trim of `GOLD`.
+    const OLD_SLOPES: [(&str, bool, [f32; 3]); 4] = [
+        ("cloth:gambeson", false, [0.4999, 0.3322, 0.1928]),
+        ("cloth:linen", false, [0.0096, 0.1490, 0.1848]),
+        ("leather:brigandine", false, [0.0786, 0.0622, 0.0463]),
+        ("cloth:tabard", true, [0.0932, 0.0833, 0.0548]),
+    ];
+
+    #[test]
+    fn garment_relief_is_as_steep_as_it_was_at_every_size() {
+        for (key, trimmed, old) in OLD_SLOPES {
+            let mut binding = binding(key);
+            if trimmed {
+                binding = binding.with_param("trim", GOLD);
+            }
+            for (size, old) in [256, 512, 1024].into_iter().zip(old) {
+                let new = rms_slope(&bake(&binding, size));
+                // One step of an eight-bit map is the finest difference either can show.
+                let within = (old * 0.05).max(2.0 / 255.0);
+                assert!(
+                    (new - old).abs() <= within,
+                    "{key} at {size}: slope {new}, was {old}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_slope_multiple_follows_the_size_in_octaves() {
+        let slope = [4.0, 2.0, 1.0, 0.5];
+        for (size, want) in [
+            (256, 4.0),
+            (512, 2.0),
+            (1024, 1.0),
+            (2048, 0.5),
+            (4096, 0.25),
+        ] {
+            assert!((slope_at(&slope, size) - want).abs() < 1e-5, "{size}");
+        }
+        // A graph a game registers bakes as it declares.
+        let mut cat = MaterialSynthCatalog::with_builtins();
+        let authored = cloth_linen("cloth:linen", false, LINEN_THREADS);
+        let strength = authored.output.normal_strength;
+        cat.register_graph(authored, 0.42);
+        let (planes, _) = cat
+            .synthesize_planes(&binding("cloth:linen"), 256, FOUR)
+            .expect("bakes");
+        assert_eq!(planes.normal_strength, strength);
+    }
+
     #[test]
     fn every_people_material_graph_validates_and_tiles() {
         let lib = people_material_library();
@@ -2214,7 +2373,7 @@ mod tests {
     #[test]
     fn a_graph_under_a_new_key_states_its_sheen() {
         let mut cat = MaterialSynthCatalog::with_builtins();
-        cat.register_graph(cloth_linen("cloth:banner", false), 0.6);
+        cat.register_graph(cloth_linen("cloth:banner", false, LINEN_THREADS), 0.6);
         let banner = binding("cloth:banner");
         let (key, _, sheen) = cat.resolve_graph(&banner);
         assert_eq!((key, sheen), ("cloth:banner", 0.6));

@@ -286,6 +286,7 @@ fn hamlet() -> Village {
         activities: test_activities(),
         indoor_activity: Some(ActivityId::from("housework")),
         keep_right: None,
+        walls: Vec::new(),
     }
 }
 

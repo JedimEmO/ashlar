@@ -15,12 +15,14 @@ use ashlar_people::{
     AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, HairClipMode,
     cooked::{
         CookedAttach, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedGarment, CookedHead,
-        CookedMaterial, CookedMesh, CookedMorph, CookedMotionBank, CookedPart, CookedSocket,
-        PartRole, Shown,
+        CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedSocket, PartRole, Shown,
     },
     generate_character_with_head,
 };
-use ashlar_people_anim::{self as anim, Clip, Motion, Retarget, Rig, retarget};
+use ashlar_people_anim::{
+    self as anim, Clip, GenericMotionClip, Motion, Retarget, Rig, onto_skeleton, retarget,
+    retarget_generic,
+};
 use ashlar_people_skin::{
     HairStyle, PortraitMeshes, build_hair_cards_mesh, build_procedural_hair_mesh,
 };
@@ -37,6 +39,17 @@ use crate::{
 /// Every region of the skin.
 const ALL_REGIONS: u32 = (1 << 24) - 1;
 
+/// A clip read from a `.bvh` or glTF file, to cook onto a body with
+/// [`PeopleWorkshop::cook_body_with_clips`].
+#[derive(Clone, Debug)]
+pub struct ImportedClip {
+    /// The clip, as [`anim::from_bvh`] or [`anim::from_gltf`] read it.
+    pub clip: GenericMotionClip,
+    /// Whether it loops: its travel along the ground is then taken out and given as its
+    /// speed.
+    pub looped: bool,
+}
+
 /// The revision of what the cook writes into files whose layout has not changed. A cache
 /// of cooked people keys on it beside the files' versions, so a cook that writes other
 /// shapes or materials into the same layout is cooked again.
@@ -51,7 +64,7 @@ const ALL_REGIONS: u32 = (1 << 24) - 1;
 /// layered parts in their authored triangle order, colours a bald head's far pieces from
 /// the bake its near head is drawn with, and puts back the far skin's normals and the
 /// garments' stand-off of half a level's error.
-pub const COOK_REVISION: u32 = 7;
+pub const COOK_REVISION: u32 = 8;
 
 /// Parts whose shadows are dropped when `PeopleDetail::small_shadows` is false.
 const SHADOWLESS: [&str; 13] = [
@@ -241,28 +254,63 @@ impl PeopleWorkshop {
         spec: &CharacterSpec,
         takes: &[(Retarget, &Motion)],
     ) -> Result<CookedBody, CookError> {
+        self.cook_body_with_clips(spec, takes, &[])
+    }
+
+    /// [`Self::cook_body`], with `clips` from `.bvh` or glTF files played on the body as
+    /// well as the motion model's `takes`.
+    ///
+    /// A clip that names every one of its bones on the body's skeleton was made for it, a
+    /// glTF character's own animation, and plays bone for bone ([`onto_skeleton`]). Any
+    /// other is retargeted onto the body's [`Rig`] ([`retarget_generic`]).
+    ///
+    /// A body whose pack is not one of the library's people ([`BodyPack::is_human`] is
+    /// false) is cooked whole: its skin a part a material, in the pack's own materials and
+    /// maps, with its other parts, and no piece cut for a head or for garments to hide.
+    ///
+    /// # Errors
+    ///
+    /// A [`CookError`] when the recipe does not evaluate, the skin does not cut, or a clip
+    /// neither fits the skeleton nor has a rig to be retargeted onto.
+    ///
+    /// [`BodyPack::is_human`]: ashlar_people::BodyPack::is_human
+    pub fn cook_body_with_clips(
+        &self,
+        spec: &CharacterSpec,
+        takes: &[(Retarget, &Motion)],
+        clips_in: &[ImportedClip],
+    ) -> Result<CookedBody, CookError> {
         let equipped = self.dress(spec, &bare())?;
         let (bones, inverse_bindposes, sockets, rig) = build_cooked_skeleton(&equipped);
         let envelope_hash = envelope_of(&equipped);
 
         let mut drawn = CookedDrawn::default();
-        self.push_body_skin(&mut drawn, &equipped, true, false);
-
-        let distant = if self.detail.distant {
-            skin_pieces(
-                &drawn,
-                &inverse_bindposes,
-                &equipped.character.body_regions,
-                BodyRegionMask(ALL_REGIONS & !BodyRegionMask::HEAD_AND_NECK.0),
-            )
+        let distant = if self.pack.is_human() {
+            self.push_body_skin(&mut drawn, &equipped, true, false);
+            let distant = if self.detail.distant {
+                skin_pieces(
+                    &drawn,
+                    &inverse_bindposes,
+                    &equipped.character.body_regions,
+                    BodyRegionMask(ALL_REGIONS & !BodyRegionMask::HEAD_AND_NECK.0),
+                )
+            } else {
+                Vec::new()
+            };
+            cut_skin(&mut drawn, &equipped.character.body_regions)?;
+            drawn = drawn
+                .only(|part| matches!(part.shown, Shown::Uncovered(_)) && part.name != HEAD_PIECE);
+            self.apply_near_parts(&mut drawn);
+            distant
         } else {
-            Vec::new()
+            self.push_own_body(&mut drawn, &equipped);
+            self.apply_near_parts(&mut drawn);
+            if self.detail.distant {
+                part_pieces(&drawn, &inverse_bindposes, |_| true, false)
+            } else {
+                Vec::new()
+            }
         };
-
-        cut_skin(&mut drawn, &equipped.character.body_regions)?;
-        drawn =
-            drawn.only(|part| matches!(part.shown, Shown::Uncovered(_)) && part.name != HEAD_PIECE);
-        self.apply_near_parts(&mut drawn);
 
         let mut clips = Vec::new();
         if let Some(rig) = &rig {
@@ -271,6 +319,28 @@ impl PeopleWorkshop {
                     clips.push(cooked_clip(&clip));
                 }
             }
+        }
+        for imported in clips_in {
+            let source = &imported.clip;
+            let own = source
+                .bone_names
+                .iter()
+                .all(|name| bones.iter().any(|bone| bone.name == *name));
+            let clip = if own {
+                onto_skeleton(source, &bones, imported.looped)
+                    .map_err(|e| refuse(&source.name, e.to_string()))?
+            } else {
+                let rig = rig.as_ref().ok_or_else(|| {
+                    refuse(
+                        &source.name,
+                        "it names bones the skeleton lacks, and the skeleton has no pelvis, \
+                         arms and legs to retarget it onto",
+                    )
+                })?;
+                retarget_generic(source, rig, imported.looped)
+                    .ok_or_else(|| refuse(&source.name, "no bone of it maps onto the rig"))?
+            };
+            clips.push(cooked_clip(&clip));
         }
 
         Ok(CookedBody {
@@ -281,43 +351,6 @@ impl PeopleWorkshop {
             drawn,
             clips,
             distant,
-        })
-    }
-
-    /// Cooks a shared [`CookedMotionBank`] (`.motion`) for a body's skeleton.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CookError`] if character evaluation fails.
-    pub fn cook_motion_bank(
-        &self,
-        spec: &CharacterSpec,
-        takes: &[(Retarget, &Motion)],
-    ) -> Result<CookedMotionBank, CookError> {
-        let equipped = self.dress(spec, &bare())?;
-        let (bones, inverse_bindposes, sockets, rig) = build_cooked_skeleton(&equipped);
-        let envelope_hash = envelope_of(&equipped);
-        let dummy_body = CookedBody {
-            bones: bones.clone(),
-            inverse_bindposes,
-            sockets,
-            envelope_hash,
-            drawn: CookedDrawn::default(),
-            clips: Vec::new(),
-            distant: Vec::new(),
-        };
-        let mut clips = Vec::new();
-        if let Some(rig) = &rig {
-            for (how, motion) in takes {
-                if let Some(clip) = retarget(motion, rig, how) {
-                    clips.push(cooked_clip(&clip));
-                }
-            }
-        }
-        Ok(CookedMotionBank {
-            fits: dummy_body.fit(),
-            bones: bones.into_iter().map(|b| b.name).collect(),
-            clips,
         })
     }
 
@@ -347,6 +380,13 @@ impl PeopleWorkshop {
         hair: HairStyle,
         clips: &[HairClipMode],
     ) -> Result<CookedHead, CookError> {
+        if !self.pack.is_human() {
+            return Err(refuse(
+                &self.pack.name,
+                "it is not one of the library's people: its head is part of its body, which \
+                 `cook_body` cooks whole",
+            ));
+        }
         let mut equipped = self.dress(body, &bare())?;
         let envelope_hash = envelope_of(&equipped);
         if head != body {
@@ -499,6 +539,13 @@ impl PeopleWorkshop {
         spec: &CharacterSpec,
         wardrobe: &WardrobeSpec,
     ) -> Result<Vec<CookedGarment>, CookError> {
+        if !self.pack.is_human() {
+            return Err(refuse(
+                &self.pack.name,
+                "garments are fitted to the library's people; this pack is cooked whole, with \
+                 no pieces of skin for a garment to hide",
+            ));
+        }
         let equipped = self.dress(spec, wardrobe)?;
         if self.detail.cloth
             && let Some(sim) = equipped.simulated_cloth.first()
@@ -606,6 +653,8 @@ fn build_cooked_skeleton(
                 (Some(rig), Some(pose)) if rig.pelvis == index => pose.pelvis_offset.to_array(),
                 _ => [0.0; 3],
             },
+            role: bone.role.clone(),
+            twist: bone.twist,
         })
         .collect();
     let inverse_bindposes = skel
@@ -613,13 +662,14 @@ fn build_cooked_skeleton(
         .iter()
         .map(glam::Mat4::to_cols_array)
         .collect();
+    // Every socket the pack declares, the standard ones and its own.
     let sockets = equipped
         .character
         .sockets
-        .sockets
-        .iter()
-        .map(|(&id, solved)| CookedSocket {
-            id,
+        .all()
+        .map(|solved| CookedSocket {
+            name: solved.name.clone(),
+            id: solved.id,
             bone: solved.parent_bone,
             translation: solved.local_translation.to_array(),
             rotation: solved.local_rotation.to_array(),

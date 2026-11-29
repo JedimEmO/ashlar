@@ -107,7 +107,7 @@ fn main() {
                 .into_iter()
                 .enumerate()
             {
-                let Some(socket) = body.sockets.iter().find(|socket| socket.id == id) else {
+                let Some(socket) = body.sockets.iter().find(|socket| socket.id == Some(id)) else {
                     continue;
                 };
                 let bone = usize::from(socket.bone);
@@ -136,7 +136,7 @@ fn main() {
             let grip = |pose: &Pose, id: SocketId| {
                 body.sockets
                     .iter()
-                    .find(|socket| socket.id == id)
+                    .find(|socket| socket.id == Some(id))
                     .map(|socket| {
                         let bone = usize::from(socket.bone);
                         pose.position(&rig, bone)

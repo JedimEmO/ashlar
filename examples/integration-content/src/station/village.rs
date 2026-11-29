@@ -3,24 +3,28 @@
 //!
 //! The content step writes this as `station/people/station.village.ron`, and the game plans
 //! the crew's days from it as it plans the hamlet's. Nothing here is a loose number where
-//! the built station already knows it. A way's ends are the doorways the plans cut and the
-//! spine the walk runs down; a spot is in front of a console, a counter, a rack or the
-//! reactor's rail, read from where the section placed it and how deep the kit made it; a
-//! sleeper's spot is beside a cabin's bunk.
+//! the built station already knows it. A spot is in front of a console, a counter, a rack
+//! or the reactor's rail, read from where the section placed it and how deep the kit made
+//! it; a sleeper's spot is beside a cabin's bunk. The ways between them are
+//! `ashlar-people-nav`'s, derived from the cooked sections: their rooms, doorways and
+//! collision proxies, and the loose things standing in them.
 //!
 //! The station's clock is the game's. There is no sunrise to keep: two officers stand the
 //! bridge a watch each, a reactor technician keeps the night, and the rest work the day.
 //! The watches overlap, so the bridge is never empty and the mess fills at meals.
 
-use std::f64::consts::PI;
+use std::{collections::BTreeMap, f64::consts::PI};
 
 use anyhow::{Context, Result, bail, ensure};
-use ashlar::furnish::{FurnishRoom, RoomKind};
-use ashlar::glam::{DVec2, DVec3};
+use ashlar::CookedBuilding;
+use ashlar::furnish::FurnishRoom;
+use ashlar::glam::{DVec2, DVec3, Vec3};
+use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_people_life::{
-    ActivityId, Place, Resident, Routine, Spot, Task, Tool, Village,
+    ActivityId, Place, Resident, Routine, Spot, Task, Tool, Village, Wall,
     Where::{Anywhere, Work},
 };
+use ashlar_people_nav::{RoomNavBuilder, Ways};
 use ashlar_showcase::scifi::station::{bridge, engineering, galley};
 
 use super::Section;
@@ -40,16 +44,9 @@ pub const STAND_OFF: f64 = 0.36;
 /// them.
 pub const TOOL_STAND_OFF: f64 = 0.7;
 
-/// How far into a room from its doorway a walker is before they turn off to a spot.
-pub const INSIDE: f64 = 0.9;
-
 /// How far to the right of a way the crew keep, metres: a corridor is 2.25 m across, so
 /// two people passing keep 0.7 m apart and a body clear of the wall.
 pub const KEEP_RIGHT: f32 = 0.35;
-
-/// How near two doorways' middles are for the two rooms that see them to be one doorway:
-/// a partition's two faces, or a bulkhead's collar of 0.6 m between two sections.
-const SAME_DOOR: f64 = 0.7;
 
 /// The rooms nobody of the crew goes into: the collar and the airlock, whose doors are
 /// cycled from a panel, and the head.
@@ -148,65 +145,8 @@ fn fittings(place: &str) -> Vec<Fitting> {
     }
 }
 
-/// A doorway between two rooms the crew go into: its middle, and each room's key and the
-/// way into it.
-#[derive(Clone, Debug)]
-struct Doorway {
-    at: DVec2,
-    rooms: Vec<(String, DVec2)>,
-}
-
-/// The ways as they are laid: nodes, ways and narrows.
-#[derive(Default)]
-struct Graph {
-    nodes: Vec<[f32; 2]>,
-    links: Vec<[u16; 2]>,
-    narrows: Vec<u16>,
-}
-
-impl Graph {
-    /// The node at `at`, or a new one there.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "the station is a few tens of metres across"
-    )]
-    fn node(&mut self, at: DVec2) -> u16 {
-        let flat = [at.x as f32, at.y as f32];
-        if let Some(known) = self
-            .nodes
-            .iter()
-            .position(|n| (n[0] - flat[0]).hypot(n[1] - flat[1]) < 0.05)
-        {
-            return u16::try_from(known).expect("a few dozen nodes");
-        }
-        self.nodes.push(flat);
-        u16::try_from(self.nodes.len() - 1).expect("a few dozen nodes")
-    }
-
-    fn way(&mut self, a: u16, b: u16) {
-        if a != b && !self.links.iter().any(|w| *w == [a, b] || *w == [b, a]) {
-            self.links.push([a, b]);
-        }
-    }
-
-    fn at(&self, node: u16) -> DVec2 {
-        let [x, z] = self.nodes[usize::from(node)];
-        DVec2::new(f64::from(x), f64::from(z))
-    }
-
-    /// The node nearest `at` among `of`.
-    fn nearest(&self, at: DVec2, of: &[u16]) -> u16 {
-        *of.iter()
-            .min_by(|a, b| {
-                self.at(**a)
-                    .distance(at)
-                    .total_cmp(&self.at(**b).distance(at))
-            })
-            .expect("a room has a node")
-    }
-}
-
-/// Every room the crew go into, keyed `<section>/<room>`.
+/// Every room of the sections, keyed `<section>/<room>`, the ones the crew do not go into
+/// among them.
 fn rooms(sections: &[Section]) -> Vec<(String, &FurnishRoom)> {
     sections
         .iter()
@@ -214,33 +154,9 @@ fn rooms(sections: &[Section]) -> Vec<(String, &FurnishRoom)> {
             section
                 .rooms
                 .iter()
-                .filter(|room| !OFF_LIMITS.contains(&room.id.as_str()))
                 .map(move |room| (format!("{}/{}", section.id, room.id), room))
         })
         .collect()
-}
-
-/// The doorways between rooms the crew go into, each seen from both its rooms.
-fn doorways(rooms: &[(String, &FurnishRoom)]) -> Vec<Doorway> {
-    let mut out: Vec<Doorway> = Vec::new();
-    for (key, room) in rooms {
-        for opening in room.openings.iter().filter(|opening| opening.door) {
-            let at = DVec2::from_array(opening.at);
-            let inward = DVec2::from_array(opening.inward);
-            if let Some(known) = out.iter_mut().find(|d| d.at.distance(at) < SAME_DOOR) {
-                known.at = known.at.midpoint(at);
-                known.rooms.push((key.clone(), inward));
-            } else {
-                out.push(Doorway {
-                    at,
-                    rooms: vec![(key.clone(), inward)],
-                });
-            }
-        }
-    }
-    // A doorway into a room nobody goes into is no way at all.
-    out.retain(|door| door.rooms.len() == 2);
-    out
 }
 
 /// Where a placed thing or kit instance of `sections` called `id` stands: its point and
@@ -298,108 +214,31 @@ fn room<'a>(rooms: &'a [(String, &'a FurnishRoom)], key: &str) -> Result<&'a Fur
         .with_context(|| format!("the station has no room {key}"))
 }
 
-/// The station's ways and places, from its sections as the content step builds them.
+/// The station's places and the spots where the crew stand at each, from its sections as
+/// the content step builds them. The ways to them are [`ways`]'s, so a spot names no
+/// node yet.
 ///
 /// # Errors
 ///
-/// A room, doorway or fitting the station does not have.
+/// A room or fitting the station does not have.
 #[allow(
     clippy::too_many_lines,
     reason = "one pass over the station, section by section"
 )]
-pub fn places(
-    sections: &[Section],
-) -> Result<(Vec<[f32; 2]>, Vec<[u16; 2]>, Vec<u16>, Vec<Place>)> {
+pub fn places(sections: &[Section]) -> Result<Vec<Place>> {
     let rooms = rooms(sections);
-    let doors = doorways(&rooms);
-    let mut ways = Graph::default();
-    // The nodes of each room: a doorway's node is its middle, a narrow; inside a room one
-    // is a step in from it, and in a corridor on the spine, where the walk runs.
-    let spine = super::WALK[0][1];
-    let mut inside: Vec<(String, Vec<u16>)> =
-        rooms.iter().map(|(k, _)| (k.clone(), vec![])).collect();
-    for door in &doors {
-        let middle = ways.node(door.at);
-        ways.narrows.push(middle);
-        for (key, inward) in &door.rooms {
-            let kind = room(&rooms, key)?.kind;
-            let on_spine = (door.at.y - spine).abs() < 1e-3;
-            let step = if kind == RoomKind::Hall && !on_spine {
-                DVec2::new(door.at.x, spine)
-            } else {
-                door.at + *inward * INSIDE
-            };
-            let node = ways.node(step);
-            ways.way(middle, node);
-            if let Some((_, nodes)) = inside.iter_mut().find(|(k, _)| k == key) {
-                nodes.push(node);
-            }
-        }
-    }
-    // Where a corridor is narrowed by something standing in it, a case or a crate against
-    // its wall, the walk goes straight down its middle: nobody keeps right past it.
-    for section in sections {
-        for room in section
-            .rooms
-            .iter()
-            .filter(|room| room.kind == RoomKind::Hall)
-        {
-            let key = format!("{}/{}", section.id, room.id);
-            let mut beside = Vec::new();
-            for placement in section.placements.iter().filter(|p| {
-                p.host.is_none()
-                    && p.room.as_deref() == Some(room.id.as_str())
-                    && ["scifi:cargo-case", "scifi:crate"].contains(&p.family.as_str())
-            }) {
-                let at = placement.pose.translation;
-                let node = ways.node(DVec2::new(at[0], spine));
-                ways.narrows.push(node);
-                beside.push(node);
-            }
-            if let Some((_, nodes)) = inside.iter_mut().find(|(k, _)| *k == key) {
-                nodes.extend(beside);
-            }
-        }
-    }
-    // Along a corridor, the dock and the bridge's spine, its nodes in a line.
-    for (_, nodes) in &mut inside {
-        let mut line: Vec<u16> = nodes
-            .iter()
-            .copied()
-            .filter(|n| (ways.at(*n).y - spine).abs() < 1e-3)
-            .collect();
-        line.sort_by(|a, b| ways.at(*a).x.total_cmp(&ways.at(*b).x));
-        line.dedup();
-        for pair in line.windows(2) {
-            ways.way(pair[0], pair[1]);
-        }
-        nodes.sort_unstable();
-        nodes.dedup();
-    }
-    let nodes_of = |key: &str| -> Vec<u16> {
-        inside
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, n)| n.clone())
-            .unwrap_or_default()
-    };
-
     let mut places = Vec::new();
-    // A place of fittings: a spot before each, come to by the room's node nearest it.
-    let fitted = |ways: &mut Graph, name: &str, key: &str, extra: &[u16]| -> Result<Place> {
-        let mut nodes = nodes_of(key);
-        nodes.extend_from_slice(extra);
+    // A place of fittings: a spot before each.
+    let fitted = |name: &str| -> Result<Place> {
         let mut spots = Vec::new();
         for f in fittings(name) {
             let (at, face) = placed(sections, f.id)?;
-            let spot = before(at, face, f.depth, f.stand, f.doing);
-            let by = ways.nearest(DVec2::from(spot.at.map(f64::from)), &nodes);
-            spots.push(spot.by(by));
+            spots.push(before(at, face, f.depth, f.stand, f.doing));
         }
         ensure!(!spots.is_empty(), "{name} has nowhere to work");
         Ok(Place {
             name: name.to_owned(),
-            node: nodes[0],
+            node: 0,
             spots,
             tools: Vec::new(),
         })
@@ -409,14 +248,18 @@ pub fn places(
     // shared by watches.
     for (number, key) in [(1, "station-hab/cabin-1"), (2, "station-hab/cabin-2")] {
         let (bunk, face) = placed(sections, &format!("cabin-{number}/bunk"))?;
-        let node = nodes_of(key)[0];
+        let doorway = room(&rooms, key)?
+            .openings
+            .iter()
+            .find(|opening| opening.door)
+            .with_context(|| format!("{key} has no door"))?;
         // The bunk is 0.9 m deep from the wall: one turning in stands beside it, at its end
         // nearer the door, and is behind its curtain, out of sight, until they come out.
-        let door = DVec2::new(0.0, (ways.at(node).y - bunk.y).signum());
+        let door = DVec2::new(0.0, (doorway.at[1] - bunk.y).signum());
         let stand = bunk + face * (0.9 + 0.5) + door * 0.5;
         places.push(Place {
             name: format!("cabin {}", ["one", "two"][number - 1]),
-            node,
+            node: 0,
             spots: vec![
                 Spot::new(flat(stand), flat(-face), &["sleep", "housework", "rest"])
                     .at_height(0.0)
@@ -426,60 +269,24 @@ pub fn places(
         });
     }
 
-    // The bridge: round the chart table, which stands on the spine before the helm, to
-    // the consoles about the helm and the one on the south wall.
-    let bridge_key = "station-bridge/bridge";
+    // The bridge: the consoles about the helm and the one on the south wall, the chart
+    // table that stands on the spine before the helm, and the north viewport.
     let (chart, _) = placed(sections, "chart-bridge")?;
-    // Round the table by its corners, far enough out that a body clears it, and straight
-    // over each: nobody keeps right of a way this short.
-    let clear = 0.6;
-    let [across, deep] = [
-        bridge::CHART[0] * 0.5 + clear,
-        bridge::CHART[2] * 0.5 + clear,
-    ];
-    let west = ways.node(chart - DVec2::new(across, 0.0));
-    let entry = nodes_of(bridge_key)[0];
-    ways.way(entry, west);
-    let mut round = vec![west];
-    for side in [-1.0, 1.0] {
-        let back = ways.node(chart + DVec2::new(-across, side * deep));
-        let fore = ways.node(chart + DVec2::new(across, side * deep));
-        ways.way(west, back);
-        ways.way(back, fore);
-        round.extend([back, fore]);
-    }
-    ways.narrows.extend(round.iter().copied());
-    let mut the_bridge = fitted(&mut ways, "the bridge", bridge_key, &round)?;
-    // The console on the south wall is come to from a stride in front of it, so a walk to it
-    // from a console by the helm does not cut across that one's corner.
-    if let Some(spot) = the_bridge.spots.get_mut(2) {
-        let before = DVec2::new(f64::from(spot.at[0]), f64::from(spot.at[1]))
-            + DVec2::new(f64::from(spot.facing[0]), f64::from(spot.facing[1])) * -0.8;
-        let near = ways.nearest(before, &round);
-        let own = ways.node(before);
-        ways.way(near, own);
-        ways.narrows.push(own);
-        spot.node = Some(own);
-    }
+    let mut the_bridge = fitted("the bridge")?;
     // The officer of the watch stands at the chart table, at its west end; and somebody
-    // off watch looks out of the north viewport.
+    // off watch looks out of the north viewport, from a stride in.
     the_bridge.spots.push(
         Spot::new(
             flat(chart - DVec2::new(bridge::CHART[0] * 0.5 + STAND_OFF - 0.05, 0.0)),
             [1.0, 0.0],
             &["guard"],
         )
-        .by(west)
         .at_height(0.0)
         .on_storey(0),
     );
-    // The north viewport is in the north wall; one looks out of it from a stride in.
     let (north, _) = placed(sections, "viewport-bridge-view-north")?;
-    let look = north - DVec2::new(0.0, 0.75);
-    let near = ways.nearest(look, &round);
     the_bridge.spots.push(
-        Spot::new(flat(look), [0.0, 1.0], &["watch"])
-            .by(near)
+        Spot::new(flat(north - DVec2::new(0.0, 0.75)), [0.0, 1.0], &["watch"])
             .at_height(0.0)
             .on_storey(0),
     );
@@ -487,8 +294,6 @@ pub fn places(
 
     // The mess: the crew stand at the north ends of its two tables at a meal, and talk by
     // the counter.
-    let mess_key = "station-hab/mess";
-    let mess_node = nodes_of(mess_key)[0];
     let mut mess = Vec::new();
     for table in ["table-mess-1", "table-mess-2"] {
         let (at, _) = placed(sections, table)?;
@@ -520,33 +325,18 @@ pub fn places(
     }
     places.push(Place {
         name: "the mess".to_owned(),
-        node: mess_node,
+        node: 0,
         spots: mess,
         tools: Vec::new(),
     });
 
-    places.push(fitted(&mut ways, "the galley", "station-hab/galley", &[])?);
-    places.push(fitted(&mut ways, "the stores", "station-hab/stores", &[])?);
-    places.push(fitted(
-        &mut ways,
-        "the corridor",
-        "station-hab/corridor",
-        &[],
-    )?);
+    places.push(fitted("the galley")?);
+    places.push(fitted("the stores")?);
+    places.push(fitted("the corridor")?);
 
-    // Hydroponics: aisles between the rack rows, off the middle aisle from the door, with a
-    // spot at each bay of a rack on either side.
-    let hydro_key = "station-works/hydro";
-    let hydro_entry = nodes_of(hydro_key)[0];
-    // The middle aisle runs north from the door to the seed benches.
-    let (bench, bench_face) = placed(sections, "bench-hydro-2")?;
-    let north = ways.node(DVec2::new(
-        ways.at(hydro_entry).x,
-        bench.y + bench_face.y * (SEED_BENCH + TOOL_STAND_OFF),
-    ));
-    ways.way(hydro_entry, north);
-    ways.narrows.push(north);
-    let mut hydro = fitted(&mut ways, "hydroponics", hydro_key, &[north])?.spots;
+    // Hydroponics: the seed benches, and a spot at a bay of a rack either side of each
+    // aisle between the rack rows.
+    let mut hydro = fitted("hydroponics")?;
     let depth = ashlar_showcase::scifi::station::hydro::RACK_DEPTH;
     for (south, north) in [("rack-sw", "rack-mw"), ("rack-se", "rack-me")] {
         // Each rack stands with its back to where it is placed and its face `depth` out.
@@ -559,51 +349,27 @@ pub fn places(
             (north_row - south_row).abs() * 0.5 >= STAND_OFF - 0.05,
             "the aisle between {south} and {north} is too narrow to stand in"
         );
-        let middle = ways.node(DVec2::new(ways.at(hydro_entry).x, aisle));
-        ways.way(hydro_entry, middle);
-        let end = ways.node(DVec2::new(s_at.x, aisle));
-        ways.way(middle, end);
-        // The aisle is a metre across: it is walked down its middle.
-        ways.narrows.extend([middle, end]);
         // One works the south rack west of the aisle's end, the other the north rack east
         // of it, facing each.
         for (bay, face) in [(-0.6, s_face), (0.65, n_face)] {
             let feet = DVec2::new(s_at.x + bay, aisle);
-            hydro.push(
+            hydro.spots.push(
                 Spot::new(
                     flat(feet),
                     flat(DVec2::new(0.0, -face.y.signum())),
                     &["tend"],
                 )
-                .by(end)
                 .at_height(0.0)
                 .on_storey(0),
             );
         }
     }
-    places.push(Place {
-        name: "hydroponics".to_owned(),
-        node: hydro_entry,
-        spots: hydro,
-        tools: Vec::new(),
-    });
+    places.push(hydro);
 
-    // Engineering: a walk round the reactor's rail, and the machines along the walls.
-    let eng_key = "station-works/engineering";
+    // Engineering: the machines along the walls; and the reactor, looked over from its
+    // rail at four points round it.
+    places.push(fitted("engineering")?);
     let (reactor, _) = placed(sections, "reactor")?;
-    let walk_round = engineering::RING + 0.95;
-    let mut ring = Vec::new();
-    for k in 0..8 {
-        let a = f64::from(k) * PI / 4.0;
-        ring.push(ways.node(reactor + DVec2::new(a.cos(), a.sin()) * walk_round));
-    }
-    for k in 0..ring.len() {
-        ways.way(ring[k], ring[(k + 1) % ring.len()]);
-    }
-    let eng_entry = nodes_of(eng_key)[0];
-    let to_ring = ways.nearest(ways.at(eng_entry), &ring);
-    ways.way(eng_entry, to_ring);
-    places.push(fitted(&mut ways, "engineering", eng_key, &ring)?);
     let mut gallery = Vec::new();
     for k in [1_u8, 3, 5, 7] {
         let a = f64::from(k) * PI / 4.0;
@@ -613,41 +379,90 @@ pub fn places(
         let feet = reactor + out * (engineering::RING + stand);
         gallery.push(
             Spot::new(flat(feet), flat(-out), &["inspect"])
-                .by(ring[usize::from(k)])
                 .at_height(0.0)
                 .on_storey(0),
         );
     }
     places.push(Place {
         name: "the reactor".to_owned(),
-        node: ring[0],
+        node: 0,
         spots: gallery,
         tools: Vec::new(),
     });
 
-    // The dock is crossed on the spine; its middle is a node of its own, by the pallet bay.
-    let dock_key = "station-dock/dock";
-    let ends = nodes_of(dock_key);
-    let (pallet, _) = placed(sections, "pallet-dock-1")?;
-    let middle = ways.node(DVec2::new(pallet.x, spine));
-    for end in &ends {
-        if (ways.at(*end).y - spine).abs() < 1e-3 {
-            ways.way(*end, middle);
-        }
-    }
-    let mut dock = fitted(&mut ways, "the dock", dock_key, &[middle])?;
-    // The viewport is in the north wall; one looks out of it from a stride in.
+    // The dock: the pallet bay, the east rack and the console; and the viewport in the
+    // north wall, looked out of from a stride in.
+    let mut dock = fitted("the dock")?;
     let (view, _) = placed(sections, "viewport-dock-view")?;
-    let look = view - DVec2::new(0.0, 0.8);
     dock.spots.push(
-        Spot::new(flat(look), [0.0, 1.0], &["watch"])
-            .by(middle)
+        Spot::new(flat(view - DVec2::new(0.0, 0.8)), [0.0, 1.0], &["watch"])
             .at_height(0.0)
             .on_storey(0),
     );
     places.push(dock);
+    Ok(places)
+}
 
-    Ok((ways.nodes, ways.links, ways.narrows, places))
+/// A section's building cooked as the game loads it, and its loose things' files by path.
+fn cooked(section: &Section) -> Result<(CookedBuilding, BTreeMap<String, CookedBuilding>)> {
+    let cook = |building: &ashlar::Building| -> Result<CookedBuilding> {
+        let meshed = mesh_building(building, &ManifoldMesher::default())?;
+        let bytes = ashlar::BakedBuilding::from_meshed(meshed)
+            .write_cooked(&ashlar_content::mikktspace_tangents)?;
+        Ok(CookedBuilding::read(&bytes)?)
+    };
+    let things = section
+        .things
+        .iter()
+        .map(|file| Ok((file.path.clone(), cook(&file.building)?)))
+        .collect::<Result<_>>()?;
+    Ok((cook(&section.building)?, things))
+}
+
+/// The station's ways, as `ashlar-people-nav` derives them from its cooked sections and
+/// their loose things, with the spots of `places` among the points they reach; each spot
+/// is given its node, and each place its first spot's.
+///
+/// What the sections do not say is said here: which rooms the crew do not go into
+/// ([`OFF_LIMITS`]) and how far right of a way they keep ([`KEEP_RIGHT`]).
+///
+/// # Errors
+///
+/// A section that does not cook, or a spot no way reaches.
+pub fn ways(sections: &[Section], places: &mut [Place]) -> Result<Ways> {
+    let mut builder = RoomNavBuilder::new(&[], &[]).lane(KEEP_RIGHT);
+    for section in sections {
+        let (building, things) = cooked(section)?;
+        builder = builder.building(
+            &building,
+            ashlar::Pose::default(),
+            &format!("{}/", section.id),
+        );
+        for thing in &building.things {
+            let file = things
+                .get(&thing.asset)
+                .with_context(|| format!("{} has no file {}", section.id, thing.asset))?;
+            builder = builder.thing(thing.pose, file);
+        }
+        for room in OFF_LIMITS {
+            builder = builder.without_room(format!("{}/{room}", section.id));
+        }
+    }
+    for spot in places.iter().flat_map(|place| &place.spots) {
+        builder = builder.point(Vec3::new(spot.at[0], spot.y.unwrap_or(0.0), spot.at[1]));
+    }
+    let nav = builder.build()?;
+    let mut points = nav.points.iter();
+    for place in places.iter_mut() {
+        for (k, spot) in place.spots.iter_mut().enumerate() {
+            let node = points.next().copied().flatten().with_context(|| {
+                format!("no way reaches {} spot {k} at {:?}", place.name, spot.at)
+            })?;
+            spot.node = Some(node);
+        }
+        place.node = place.spots[0].node.unwrap_or(0);
+    }
+    Ok(nav.ways)
 }
 
 /// One of the crew, as the village has them: their name among the cast, their calling,
@@ -788,7 +603,8 @@ fn engineer() -> Routine {
 }
 
 /// The reactor technician keeps the night: the reactor and the machines, and the bridge
-/// while the officer of the night is at the midnight meal.
+/// while the officer of the night is at the midnight meal. The officer is back from it a
+/// little after two, so the technician does not leave for their own meal before then.
 fn reactor_night() -> Routine {
     Routine {
         wake: 16.75,
@@ -799,7 +615,7 @@ fn reactor_night() -> Routine {
             Task::new("adjust", Work, [17.75, 7.5], [40.0, 80.0]).weight(4.0),
             Task::new("mend", Work, [17.75, 7.5], [40.0, 80.0]).weight(2.0),
             Task::new("operate", Work, [0.0, 0.25], [80.0, 95.0]).must(),
-            Task::new("dine", Anywhere, [1.75, 2.0], MEAL).must(),
+            Task::new("dine", Anywhere, [2.0, 2.25], MEAL).must(),
             Task::new("dine", Anywhere, [7.5, 7.75], [25.0, 35.0]).must(),
         ],
     }
@@ -889,8 +705,9 @@ pub fn village(
     pace_of: impl Fn(&str) -> [f32; 2],
     seed_of: impl Fn(&str) -> u64,
 ) -> Result<Village> {
-    let (nodes, ways, narrows, mut places) = places(sections)?;
+    let mut places = places(sections)?;
     tool_spots(&mut places)?;
+    let ways = ways(sections, &mut places)?;
     let place = |name: &str| -> Result<u16> {
         let at = places
             .iter()
@@ -918,17 +735,30 @@ pub fn village(
             stopping: None,
         });
     }
-    let node_count = nodes.len();
+    let nodes = ways.nodes_3d();
+    let narrows = (0..nodes.len())
+        .filter_map(|node| u16::try_from(node).ok())
+        .filter(|node| ways.is_narrow(*node))
+        .collect();
     Ok(Village {
         seconds_per_hour: SECONDS_PER_HOUR,
-        nodes,
-        node_heights: vec![0.0; node_count],
-        node_storeys: vec![Some(0); node_count],
-        ways,
+        nodes: nodes.iter().map(|p| [p.x, p.z]).collect(),
+        node_heights: nodes.iter().map(|p| p.y).collect(),
+        node_storeys: ways.storeys().to_vec(),
+        ways: ways.ways(),
         narrows,
         places,
         residents,
         keep_right: Some(KEEP_RIGHT),
+        walls: ways
+            .walls()
+            .iter()
+            .map(|&(from, to, storey)| Wall {
+                from: from.into(),
+                to: to.into(),
+                storey,
+            })
+            .collect(),
         activities: station_activities(),
         indoor_activity: Some(ActivityId::from("housework")),
     })

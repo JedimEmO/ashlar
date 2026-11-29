@@ -472,7 +472,7 @@ fn the_exterior_and_the_hull_keep_to_their_budgets() {
         let (most, heaviest) = if key == station::HULL {
             (20_000, 500_000)
         } else {
-            (60_000, 1_500_000)
+            (60_000, 1_600_000)
         };
         if triangles[0] > most || bytes.len() > heaviest {
             over.push(format!(

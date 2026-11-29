@@ -28,7 +28,6 @@ bevy = { workspace = true, features = [
 ashlar-bevy.workspace = true
 ashlar-people.workspace = true
 ashlar-people-anim.workspace = true
-ashlar-people-nav.workspace = true
 ashlar-people-bake = { workspace = true, optional = true }
 ashlar-people-wardrobe = { workspace = true, optional = true }
 thiserror.workspace = true

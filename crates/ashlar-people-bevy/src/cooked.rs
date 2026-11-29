@@ -13,9 +13,8 @@ use ashlar_people::{
     cooked::{
         BODY_EXTENSION, CookedAlpha, CookedBody, CookedBone, CookedClip, CookedDistant,
         CookedDrawn, CookedError, CookedGarment, CookedHead, CookedImage, CookedMaterial,
-        CookedMesh, CookedMotionBank, CookedPart, CookedSocket, CookedStandard, GARMENT_EXTENSION,
-        HEAD_EXTENSION, MOTION_EXTENSION, MapEncoding, MaterialKind, PERSON_EXTENSION,
-        PersonRecipe, Shown,
+        CookedMesh, CookedPart, CookedSocket, CookedStandard, GARMENT_EXTENSION, HEAD_EXTENSION,
+        MapEncoding, MaterialKind, PERSON_EXTENSION, PersonRecipe, Shown,
     },
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -49,26 +48,12 @@ pub struct PersonAsset {
     /// The body.
     #[dependency]
     pub body: Handle<BodyAsset>,
-    /// The head, cut for that body.
+    /// The head, cut for that body; `None` for a character cooked whole.
     #[dependency]
-    pub head: Handle<HeadAsset>,
-    /// Optional shared `.motion` bank referenced by the recipe.
-    #[dependency]
-    pub motion_bank: Option<Handle<MotionBankAsset>>,
+    pub head: Option<Handle<HeadAsset>>,
     /// The garments, in the order they are put on.
     #[dependency]
     pub garments: Vec<Handle<GarmentAsset>>,
-}
-
-/// A shared `.motion` animation bank loaded as a Bevy asset.
-#[derive(Asset, TypePath, Debug, Clone)]
-pub struct MotionBankAsset {
-    /// Skeleton fit hash (0 when skeleton-independent).
-    pub fits: u64,
-    /// Bone names matching track indices.
-    pub bones: Vec<String>,
-    /// Shared compressed motion bank.
-    pub clips: Arc<MotionBank>,
 }
 
 /// A cooked body as a Bevy asset, its meshes, maps and materials loaded as labelled assets.
@@ -269,13 +254,11 @@ impl AssetLoader for PersonLoader {
         reader.read_to_end(&mut bytes).await?;
         let recipe = PersonRecipe::from_bytes(&bytes)?;
         let body = context.path().resolve_embed_str(&recipe.body)?;
-        let head = context.path().resolve_embed_str(&recipe.head)?;
-        let motion_bank = if let Some(bank) = &recipe.motion_bank {
-            let path = context.path().resolve_embed_str(bank)?;
-            Some(context.load(path))
-        } else {
-            None
-        };
+        let head = recipe
+            .head
+            .as_deref()
+            .map(|head| context.path().resolve_embed_str(head))
+            .transpose()?;
         let mut garments = Vec::with_capacity(recipe.garments.len());
         for garment in &recipe.garments {
             let path = context.path().resolve_embed_str(garment)?;
@@ -283,45 +266,13 @@ impl AssetLoader for PersonLoader {
         }
         Ok(PersonAsset {
             body: context.load(body),
-            head: context.load(head),
-            motion_bank,
+            head: head.map(|head| context.load(head)),
             garments,
         })
     }
 
     fn extensions(&self) -> &[&str] {
         &[PERSON_EXTENSION]
-    }
-}
-
-/// Reads shared `.motion` animation bank files.
-#[derive(Default, TypePath)]
-pub struct MotionBankLoader;
-
-impl AssetLoader for MotionBankLoader {
-    type Asset = MotionBankAsset;
-    type Settings = ();
-    type Error = PersonLoadError;
-
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _settings: &(),
-        _context: &mut LoadContext<'_>,
-    ) -> Result<MotionBankAsset, PersonLoadError> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await?;
-        let bank = CookedMotionBank::from_bytes(&bytes)?;
-        let clips = Arc::new(MotionBank::from_cooked(&bank));
-        Ok(MotionBankAsset {
-            fits: bank.fits,
-            bones: bank.bones,
-            clips,
-        })
-    }
-
-    fn extensions(&self) -> &[&str] {
-        &[MOTION_EXTENSION]
     }
 }
 

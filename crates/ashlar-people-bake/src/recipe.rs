@@ -6,7 +6,7 @@
 //! loads.
 
 use ashlar_people::{
-    BakedMesh, MaterialBinding,
+    BakedMesh, MaterialBinding, PackAlpha,
     cooked::{
         CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
         CookedMorph, CookedPart, CookedStandard, MaterialKind, PartRole, Shown,
@@ -835,4 +835,228 @@ pub fn mouth_shade(part: &BakedMesh, front: f32) -> Vec<[f32; 4]> {
             [r, g, b, 1.0]
         })
         .collect()
+}
+
+impl PeopleWorkshop {
+    /// The body of a pack that is not one of the library's people ([`BodyPack::is_human`]
+    /// is false), drawn whole in its own materials: its skin a part a material, the
+    /// largest the one that carries the shapes, and its other parts after, each in its
+    /// material. Nothing is generated for it: no skin maps, no mouth, eyes or hair.
+    ///
+    /// [`BodyPack::is_human`]: ashlar_people::BodyPack::is_human
+    pub(crate) fn push_own_body(&self, drawn: &mut CookedDrawn, equipped: &EquippedCharacter) {
+        let character = &equipped.character;
+        let body = &character.body_mesh;
+        let triangles = body.indices.len() / 3;
+        let mut by_material: Vec<(u16, Vec<usize>)> = Vec::new();
+        for triangle in 0..triangles {
+            let material = character
+                .body_material_ids
+                .get(triangle)
+                .copied()
+                .unwrap_or(0);
+            match by_material.iter_mut().find(|(m, _)| *m == material) {
+                Some((_, list)) => list.push(triangle),
+                None => by_material.push((material, vec![triangle])),
+            }
+        }
+        let largest = by_material
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (_, list))| list.len())
+            .map_or(0, |(at, _)| at);
+        let mut maps = vec![None; self.pack.images.len()];
+        for (at, (material, list)) in by_material.iter().enumerate() {
+            let mut piece = baked_piece(body, list);
+            let role = if at == largest {
+                PartRole::Body
+            } else {
+                PartRole::Other
+            };
+            // Each piece keeps the shapes that move it.
+            piece.morph_targets.retain(|morph| {
+                morph
+                    .position_deltas
+                    .iter()
+                    .any(|delta| delta.length_squared() > 1e-12)
+            });
+            let name = self
+                .pack
+                .materials
+                .get(usize::from(*material))
+                .map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
+            let mesh_i = push_mesh(drawn, &piece, None, Order::Cache);
+            let mat_i = self.push_pack_material(drawn, usize::from(*material), &mut maps, equipped);
+            drawn.parts.push(CookedPart {
+                casts_shadows: self.part_casts_shadows(&name, true),
+                name,
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                visible_to: None,
+                morph_weights: count16(piece.morph_targets.len()),
+                role,
+                shown: Shown::Always,
+            });
+        }
+        for aux in &character.aux_meshes {
+            if aux.positions.is_empty() || aux.indices.is_empty() {
+                continue;
+            }
+            let mesh_i = push_mesh(drawn, aux, None, Order::Cache);
+            let mat_i = match pack_material_index(&aux.material) {
+                Some(index) => self.push_pack_material(drawn, index, &mut maps, equipped),
+                None => push_material(
+                    drawn,
+                    CookedMaterial {
+                        kind: MaterialKind::Standard,
+                        base: fallback_standard(&aux.material),
+                    },
+                ),
+            };
+            drawn.parts.push(CookedPart {
+                name: aux.name.clone(),
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                casts_shadows: self.part_casts_shadows(&aux.name, true),
+                visible_to: None,
+                morph_weights: count16(aux.morph_targets.len()),
+                role: PartRole::Other,
+                shown: Shown::Always,
+            });
+        }
+    }
+
+    /// The pack's material `index` in `drawn`, its maps put in once each: `maps` holds the
+    /// image each of the pack's images became.
+    fn push_pack_material(
+        &self,
+        drawn: &mut CookedDrawn,
+        index: usize,
+        maps: &mut [Option<u32>],
+        equipped: &EquippedCharacter,
+    ) -> u32 {
+        let Some(material) = self.pack.materials.get(index) else {
+            return push_material(
+                drawn,
+                CookedMaterial {
+                    kind: MaterialKind::Standard,
+                    base: standard_default(),
+                },
+            );
+        };
+        let mut map = |slot: Option<u32>, role: TextureRole| -> Option<u32> {
+            let image = self.pack.images.get(slot? as usize)?;
+            let at = maps.get_mut(slot? as usize)?;
+            if at.is_none() {
+                let rgba = ashlar_people_skin::RgbaImage {
+                    width: image.width,
+                    height: image.height,
+                    is_srgb: image.srgb,
+                    data: image.rgba.clone(),
+                };
+                let wrap = crate::maps::TextureWrap {
+                    repeat_u: image.repeat_u,
+                    repeat_v: image.repeat_v,
+                };
+                *at = Some(push_image(drawn, rgba_to_cooked(&rgba, role, wrap)));
+            }
+            *at
+        };
+        let color_role = match material.alpha {
+            PackAlpha::Mask(_) => TextureRole::Cutout,
+            _ => TextureRole::Color,
+        };
+        let base = CookedStandard {
+            base_color: material.base_color,
+            base_color_texture: map(material.base_color_map, color_role),
+            normal_map_texture: map(material.normal_map, TextureRole::Normal),
+            metallic_roughness_texture: map(material.metallic_roughness_map, TextureRole::Data),
+            occlusion_texture: map(material.occlusion_map, TextureRole::Data),
+            emissive: [
+                material.emissive[0],
+                material.emissive[1],
+                material.emissive[2],
+                1.0,
+            ],
+            emissive_texture: map(material.emissive_map, TextureRole::Color),
+            metallic: material.metallic,
+            perceptual_roughness: material.roughness,
+            alpha: match material.alpha {
+                PackAlpha::Opaque => CookedAlpha::Opaque,
+                PackAlpha::Mask(cutoff) => CookedAlpha::Mask(cutoff),
+                PackAlpha::Blend => CookedAlpha::Blend,
+            },
+            double_sided: material.double_sided,
+            cull: if material.double_sided { 0 } else { 2 },
+            ..standard_default()
+        };
+        let kind = if material.skin {
+            // The skin shader over the pack's own maps; its pores are the maps' own.
+            MaterialKind::Skin {
+                params: [equipped.character.spec.appearance.melanin, 0.8, 0.6, 0.0],
+            }
+        } else {
+            MaterialKind::Standard
+        };
+        push_material(drawn, CookedMaterial { kind, base })
+    }
+}
+
+/// The index of the pack material a part's binding names, as
+/// [`ashlar_people::eval::PACK_MATERIAL_KEY`] writes it.
+fn pack_material_index(binding: &MaterialBinding) -> Option<usize> {
+    binding
+        .material
+        .strip_prefix(ashlar_people::eval::PACK_MATERIAL_KEY)?
+        .parse()
+        .ok()
+}
+
+/// `values` at the vertices `old`, or none for a mesh without them.
+fn pick<T: Copy>(values: &[T], old: &[usize]) -> Vec<T> {
+    if values.is_empty() {
+        Vec::new()
+    } else {
+        old.iter().map(|&i| values[i]).collect()
+    }
+}
+
+/// The triangles `triangles` of `mesh` as a mesh of their own, with the vertices they use
+/// and those vertices' shapes.
+fn baked_piece(mesh: &BakedMesh, triangles: &[usize]) -> BakedMesh {
+    let mut new_of = vec![u32::MAX; mesh.positions.len()];
+    let mut old = Vec::new();
+    let mut indices = Vec::with_capacity(triangles.len() * 3);
+    for &triangle in triangles {
+        for &vertex in &mesh.indices[triangle * 3..triangle * 3 + 3] {
+            let slot = &mut new_of[vertex as usize];
+            if *slot == u32::MAX {
+                *slot = u32::try_from(old.len()).unwrap_or(u32::MAX);
+                old.push(vertex as usize);
+            }
+            indices.push(*slot);
+        }
+    }
+    BakedMesh {
+        name: mesh.name.clone(),
+        positions: pick(&mesh.positions, &old),
+        normals: pick(&mesh.normals, &old),
+        tangents: pick(&mesh.tangents, &old),
+        uvs: pick(&mesh.uvs, &old),
+        indices,
+        joint_indices: pick(&mesh.joint_indices, &old),
+        joint_weights: pick(&mesh.joint_weights, &old),
+        morph_targets: mesh
+            .morph_targets
+            .iter()
+            .map(|morph| ashlar_people::RuntimeMorphTarget {
+                name: morph.name.clone(),
+                position_deltas: pick(&morph.position_deltas, &old),
+                normal_deltas: pick(&morph.normal_deltas, &old),
+            })
+            .collect(),
+        material: mesh.material.clone(),
+    }
 }

@@ -101,6 +101,7 @@ fn village() -> Village {
             resident("three", 0, 21),
         ],
         keep_right: None,
+        walls: Vec::new(),
         activities: activities(),
         indoor_activity: Some(ActivityId::from("housework")),
     }

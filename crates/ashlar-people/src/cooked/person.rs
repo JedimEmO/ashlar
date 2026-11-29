@@ -1,5 +1,5 @@
-//! A person's recipe (`.person`): UTF-8 RON naming which body, head, optional shared
-//! motion bank, and garments assemble one character.
+//! A person's recipe (`.person`): UTF-8 RON naming which body, head and garments
+//! assemble one character.
 
 use serde::{Deserialize, Serialize};
 
@@ -9,10 +9,9 @@ use super::{CookedError, container::validate_relative_path};
 pub const PERSON_EXTENSION: &str = "person";
 /// The version of the recipe's layout, written into every `.person` as `version`. A file
 /// of another version is refused.
-pub const PERSON_VERSION: u32 = 7;
+pub const PERSON_VERSION: u32 = 8;
 
-/// A person: a body, their head on it, an optional shared motion bank, and the garments
-/// they wear over it.
+/// A person: a body, their head on it, and the garments they wear over it.
 ///
 /// Written as UTF-8 RON that can be read and diffed, like `.materials.ron` and
 /// `.world.ron`, with [`PERSON_VERSION`] first. Each path is relative to the directory
@@ -21,11 +20,9 @@ pub const PERSON_VERSION: u32 = 7;
 pub struct PersonRecipe {
     /// The body's file, such as `road-guard.body`.
     pub body: String,
-    /// The head's file, such as `night-guard.head`, cut for that body.
-    pub head: String,
-    /// Optional shared `.motion` bank beside the recipe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub motion_bank: Option<String>,
+    /// The head's file, such as `night-guard.head`, cut for that body. `None` for a
+    /// character cooked whole, whose head is part of its body.
+    pub head: Option<String>,
     /// The garments' files, in the order they are put on.
     #[serde(default)]
     pub garments: Vec<String>,
@@ -39,9 +36,8 @@ impl PersonRecipe {
     ///
     /// [`CookedError::Name`] naming the first invalid path.
     pub fn check(&self) -> Result<(), CookedError> {
-        for name in [&self.body, &self.head]
-            .into_iter()
-            .chain(self.motion_bank.iter())
+        for name in std::iter::once(&self.body)
+            .chain(&self.head)
             .chain(&self.garments)
         {
             validate_relative_path(name)?;
@@ -76,7 +72,6 @@ impl PersonRecipe {
         let recipe = Self {
             body: file.body,
             head: file.head,
-            motion_bank: file.motion_bank,
             garments: file.garments,
         };
         recipe.check()?;
@@ -96,7 +91,6 @@ impl PersonRecipe {
             version: PERSON_VERSION,
             body: self.body.clone(),
             head: self.head.clone(),
-            motion_bank: self.motion_bank.clone(),
             garments: self.garments.clone(),
         };
         let text = ron::ser::to_string_pretty(&file, pretty)
@@ -110,9 +104,8 @@ impl PersonRecipe {
 struct PersonFile {
     version: u32,
     body: String,
-    head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    motion_bank: Option<String>,
+    head: Option<String>,
     #[serde(default)]
     garments: Vec<String>,
 }
@@ -130,8 +123,7 @@ mod tests {
     fn recipe() -> PersonRecipe {
         PersonRecipe {
             body: "watch.body".into(),
-            head: "night-watch.head".into(),
-            motion_bank: None,
+            head: Some("night-watch.head".into()),
             garments: vec!["watch.legs.garment".into()],
         }
     }
@@ -148,6 +140,14 @@ mod tests {
             PersonRecipe::from_bytes(&bytes).expect("it decodes"),
             recipe()
         );
+        // A character cooked whole names no head.
+        let whole = PersonRecipe {
+            head: None,
+            ..recipe()
+        };
+        let bytes = whole.to_bytes().expect("it encodes");
+        assert!(!std::str::from_utf8(&bytes).expect("UTF-8").contains("head"));
+        assert_eq!(PersonRecipe::from_bytes(&bytes).expect("it decodes"), whole);
     }
 
     #[test]

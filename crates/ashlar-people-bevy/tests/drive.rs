@@ -7,10 +7,10 @@
 
 use ashlar_people_bevy::{
     AnimatePlugin, AshlarPerson, BoneRestPose, Claims, DrivePeople, DrivePlugin, Leaving, LookAt,
-    Motion, PeopleGroundPlugin, PersonAnimation, PersonClips, PersonDrive, PersonFeet, PersonReach,
-    PersonRig, Reach, SocketId,
+    Motion, PeopleGround, PeopleGroundPlugin, PersonAnimation, PersonClips, PersonDrive,
+    PersonFeet, PersonReach, PersonRig, Reach, SocketId,
     anim::{self, Clip, ClipSet, Contacts, Gait, Pose, Rig, stand},
-    known_bone_name, nav,
+    known_bone_name,
 };
 use bevy::{prelude::*, time::TimeUpdateStrategy};
 
@@ -229,6 +229,8 @@ fn cooked_bones() -> Vec<ashlar_people::cooked::CookedBone> {
             } else {
                 [0.0; 3]
             },
+            role: None,
+            twist: None,
         })
         .collect()
 }
@@ -445,10 +447,10 @@ struct Step {
     rise: f32,
 }
 
-impl nav::WorldStage for Step {
-    fn ground_3d(&self, at: Vec3) -> nav::GroundQuery {
+impl PeopleGround for Step {
+    fn ground(&self, at: Vec3) -> Option<(f32, Vec3)> {
         let height = if at.x > self.edge { self.rise } else { 0.0 };
-        nav::GroundQuery::Sample(nav::GroundSample::flat(height))
+        Some((height, Vec3::Y))
     }
 }
 

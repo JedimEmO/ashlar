@@ -70,9 +70,6 @@ pub use ashlar_bevy::prelude::AshlarInteriorLight;
 pub use ashlar_people::SocketId;
 /// Rigs, poses and clips, for a game that plays them on a spawned person.
 pub use ashlar_people_anim as anim;
-/// The ground and the ways of a world, for a game that holds people's feet on its ground
-/// with [`PeopleGroundPlugin`].
-pub use ashlar_people_nav as nav;
 use bevy::{
     asset::embedded_asset,
     light::NotShadowCaster,
@@ -84,13 +81,12 @@ use bevy::{
 };
 pub use cooked::{
     BodyAsset, BodyFeet, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader,
-    MotionBankAsset, MotionBankLoader, PeopleStores, PersonAsset, PersonLoadError, PersonLoader,
-    clip_of, standard_of,
+    PeopleStores, PersonAsset, PersonLoadError, PersonLoader, clip_of, standard_of,
 };
 pub use distant::DistantMaterial;
 pub use dress::{
     CloseUp, DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead,
-    PersonMotionBank, PersonPart, PersonSpawned,
+    PersonPart, PersonSocket, PersonSpawned, socket_named,
 };
 pub use drive::{
     Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, PersonReach, Reach,
@@ -350,10 +346,20 @@ impl Plugin for AnimatePlugin {
     }
 }
 
+/// The ground people's feet stand on, as a game knows it: its terrain and its floors.
+///
+/// [`PeopleGroundPlugin`] asks it about the ground under each foot a clip has down.
+pub trait PeopleGround: Send + Sync + 'static {
+    /// The height of the ground under `at` and its upward normal, where `at.y` says which
+    /// of several stacked floors is meant. `None` where the ground there is not known, or
+    /// the game has no heights: a foot then stands level with the person's root.
+    fn ground(&self, at: Vec3) -> Option<(f32, Vec3)>;
+}
+
 /// Holds the feet of people at street detail on the ground of the game's resource `G`.
 ///
 /// Each frame the feet a clip has down are asked of `G`'s
-/// [`ground_3d`](nav::WorldStage::ground_3d), at the height of the person's root, and
+/// [`ground`](PeopleGround::ground), at the height of the person's root, and
 /// stood on what it answers: a foot over a step is lifted onto it, and over lower ground
 /// the pelvis is let down so the foot reaches it. The root stays where the driver put it.
 /// Ground more than [`FOOT_GROUND`] above or below the root is taken to be something
@@ -370,7 +376,7 @@ impl<G> Default for PeopleGroundPlugin<G> {
     }
 }
 
-impl<G: nav::WorldStage + Resource> Plugin for PeopleGroundPlugin<G> {
+impl<G: PeopleGround + Resource> Plugin for PeopleGroundPlugin<G> {
     fn build(&self, app: &mut App) {
         assert!(
             !app.world().contains_resource::<GroundOfPeople>(),
@@ -397,7 +403,11 @@ struct GroundOfPeople;
 #[derive(Resource)]
 struct LevelGround;
 
-impl nav::WorldStage for LevelGround {}
+impl PeopleGround for LevelGround {
+    fn ground(&self, _: Vec3) -> Option<(f32, Vec3)> {
+        None
+    }
+}
 
 /// Curated full-face `ARKit` expression presets for testing facial morph targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -812,10 +822,10 @@ fn turn(pose: &mut anim::Pose, index: Option<usize>, over: Quat) {
 
 /// Where the ground under a foot at `at` is, for a person whose root is at height `y`:
 /// what `ground` answers, unless that is further from `y` than [`FOOT_GROUND`].
-fn foot_ground(ground: &dyn nav::WorldStage, at: Vec3, y: f32) -> (f32, Vec3) {
-    match ground.ground_3d(Vec3::new(at.x, y, at.z)) {
-        nav::GroundQuery::Sample(sample) if (sample.height - y).abs() <= FOOT_GROUND => {
-            (sample.height, sample.normal)
+fn foot_ground(ground: &dyn PeopleGround, at: Vec3, y: f32) -> (f32, Vec3) {
+    match ground.ground(Vec3::new(at.x, y, at.z)) {
+        Some((height, normal)) if (height - y).abs() <= FOOT_GROUND => {
+            (height, normal.normalize_or(Vec3::Y))
         }
         _ => (y, Vec3::Y),
     }
@@ -879,7 +889,7 @@ fn reach(
     reason = "a Bevy system's query is what it reads of a person; one pass over a person's \
               bones and shapes"
 )]
-pub(crate) fn animate_people<G: nav::WorldStage + Resource>(
+pub(crate) fn animate_people<G: PeopleGround + Resource>(
     time: Res<Time>,
     ground: Option<Res<G>>,
     mut commands: Commands,
@@ -907,9 +917,7 @@ pub(crate) fn animate_people<G: nav::WorldStage + Resource>(
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
-    let ground = ground
-        .as_deref()
-        .map(|ground| ground as &dyn nav::WorldStage);
+    let ground = ground.as_deref().map(|ground| ground as &dyn PeopleGround);
     scratch.blink_clock += dt;
     let look_alpha = if dt > 0.0 {
         1.0 - (-dt / HEAD_LOOK_SMOOTH).exp()

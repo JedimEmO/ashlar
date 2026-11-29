@@ -185,13 +185,16 @@ fn the_pure_crates_link_no_bevy_and_no_solid_kernel() {
 #[test]
 fn people_game_adapter_links_no_content_crates_and_building_only_games_pay_no_people_tax() {
     // Default-feature `ashlar-people-bevy` is strictly a runtime loader/player: no skin,
-    // wardrobe, baker, material graph engine, or solid kernel.
+    // wardrobe, baker, material graph engine, or solid kernel, and no navigation or daily
+    // life, which are their own optional crates.
     let people_game = tree("ashlar-people-bevy", "normal", &[]);
     for absent in [
         "ashlar-people-bake",
         "ashlar-people-skin",
         "ashlar-people-wardrobe",
         "ashlar-people-cast",
+        "ashlar-people-nav",
+        "ashlar-people-life",
         "ashlar-material",
         "ashlar-manifold",
     ] {

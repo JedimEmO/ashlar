@@ -159,6 +159,12 @@ pub enum BoneRole {
 }
 
 /// Rule driving a twist/roll helper bone from another bone's axial twist.
+///
+/// The twist bone turns about the length of the bone it hangs from by `weight` of the roll
+/// its source has. A source below it (the hand under a forearm twist bone) rolls on its
+/// own, and the twist bone takes `weight` of that. A source that is the bone it hangs from
+/// (an upper arm under its own twist bone) carries the twist bone round with it, so the
+/// twist bone turns back by the rest, and is left with `weight` of the roll.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TwistDriver {
     /// Skeleton bone index whose axial twist drives this twist bone.
@@ -257,6 +263,96 @@ pub enum AuxMorphPolicy {
     None,
 }
 
+/// How a [`PackMaterial`] uses the alpha of its base colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum PackAlpha {
+    /// Alpha is ignored.
+    #[default]
+    Opaque,
+    /// Texels under the cutoff are not drawn.
+    Mask(f32),
+    /// Blended over what is behind.
+    Blend,
+}
+
+/// A material a pack's own source gave part of its body or an auxiliary part, in glTF's
+/// metallic-roughness model. A pack with none is drawn in the library's human skin, its
+/// maps baked for the canonical UV layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PackMaterial {
+    /// The material's name in the source.
+    pub name: String,
+    /// Drawn with the people's skin shader, with this material's own maps and factors.
+    /// Otherwise it is drawn with the standard material.
+    #[serde(default)]
+    pub skin: bool,
+    /// Linear base colour factor, multiplied with the base colour map.
+    pub base_color: [f32; 4],
+    /// Metallic factor, multiplied with the blue channel of the metallic-roughness map.
+    pub metallic: f32,
+    /// Perceptual roughness factor, multiplied with the green channel of that map.
+    pub roughness: f32,
+    /// Linear emissive factor.
+    #[serde(default)]
+    pub emissive: [f32; 3],
+    /// How the base colour's alpha is used.
+    #[serde(default)]
+    pub alpha: PackAlpha,
+    /// Whether back faces are drawn.
+    #[serde(default)]
+    pub double_sided: bool,
+    /// The base colour map, an index into [`BodyPack::images`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_color_map: Option<u32>,
+    /// The tangent-space normal map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_map: Option<u32>,
+    /// The metallic-roughness map: roughness in green, metallic in blue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_map: Option<u32>,
+    /// The occlusion map, read from its red channel. Often the same image as the
+    /// metallic-roughness map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion_map: Option<u32>,
+    /// The emissive map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_map: Option<u32>,
+}
+
+impl PackMaterial {
+    /// The maps the material reads, in the order base colour, normal, metallic-roughness,
+    /// occlusion, emissive.
+    #[must_use]
+    pub fn maps(&self) -> [Option<u32>; 5] {
+        [
+            self.base_color_map,
+            self.normal_map,
+            self.metallic_roughness_map,
+            self.occlusion_map,
+            self.emissive_map,
+        ]
+    }
+}
+
+/// A map a pack's materials read: RGBA8, as decoded from the source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackImage {
+    /// The image's name in the source.
+    pub name: String,
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Whether the colour channels are sRGB-encoded (base colour and emissive maps).
+    pub srgb: bool,
+    /// Whether it repeats along `u`.
+    pub repeat_u: bool,
+    /// Whether it repeats along `v`.
+    pub repeat_v: bool,
+    /// Row-major RGBA8 texels, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
 /// Complete canonical parametric character pack loaded from a `.bodypack`.
 #[derive(Clone, Debug)]
 pub struct BodyPack {
@@ -288,9 +384,54 @@ pub struct BodyPack {
     pub head_swap: Option<HeadSwapSpec>,
     /// Height normalization & grounding policy.
     pub height_policy: HeightPolicy,
+    /// The materials the pack's own source gave its body and auxiliary parts. Empty for a
+    /// pack drawn in the library's human skin.
+    pub materials: Vec<PackMaterial>,
+    /// The maps [`Self::materials`] read.
+    pub images: Vec<PackImage>,
 }
 
 impl BodyPack {
+    /// Whether the pack is a person the library's face, hair, garments and figure controls
+    /// are made for: it declares how its head and neck are swapped ([`Self::head_swap`]).
+    /// The canonical and synthetic packs do. A pack compiled from a glTF character does
+    /// not unless its manifest says so, and is cooked whole, with its own materials and
+    /// parts and no generated face, hair or clothes.
+    #[must_use]
+    pub const fn is_human(&self) -> bool {
+        self.head_swap.is_some()
+    }
+
+    /// Whether every face of the body is in a region that is one of the 24 humanoid
+    /// [`BodyRegion`]s.
+    #[must_use]
+    pub fn has_humanoid_regions(&self) -> bool {
+        let ids = &self.mesh.face_region_ids;
+        if ids.is_empty() {
+            return true;
+        }
+        ids.iter().all(|&id| {
+            self.regions
+                .get(usize::from(id))
+                .is_some_and(|region| region.legacy.is_some())
+        })
+    }
+
+    /// The size of the pack's figure in its own units: the height of the body's vertices.
+    #[must_use]
+    pub fn figure_height(&self) -> f32 {
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        for quad in &self.mesh.quads {
+            for &v in quad {
+                if let Some(p) = self.mesh.positions.get(v as usize) {
+                    low = low.min(p.y);
+                    high = high.max(p.y);
+                }
+            }
+        }
+        if high > low { high - low } else { 0.0 }
+    }
+
     /// Look up a pack region index by name.
     #[must_use]
     pub fn region_index(&self, name: &str) -> Option<u16> {
@@ -347,6 +488,58 @@ impl BodyPack {
             return Err(PackError::Malformed(
                 "quad count does not match face_uvs count".into(),
             ));
+        }
+        if !m.face_materials.is_empty() && m.face_materials.len() != q_count {
+            return Err(PackError::Malformed(
+                "quad count does not match face_materials count".into(),
+            ));
+        }
+        if let Some(&material) = m
+            .face_materials
+            .iter()
+            .find(|&&material| usize::from(material) >= self.materials.len())
+        {
+            return Err(PackError::Malformed(format!(
+                "face_materials names material {material} of {}",
+                self.materials.len()
+            )));
+        }
+        for material in &self.materials {
+            if let Some(map) = material
+                .maps()
+                .into_iter()
+                .flatten()
+                .find(|&map| map as usize >= self.images.len())
+            {
+                return Err(PackError::Malformed(format!(
+                    "material {} reads image {map} of {}",
+                    material.name,
+                    self.images.len()
+                )));
+            }
+            let factors = material
+                .base_color
+                .iter()
+                .chain(&material.emissive)
+                .chain([&material.metallic, &material.roughness]);
+            if factors.into_iter().any(|value| !value.is_finite()) {
+                return Err(PackError::Malformed(format!(
+                    "material {} has a non-finite factor",
+                    material.name
+                )));
+            }
+        }
+        for image in &self.images {
+            let texels = u64::from(image.width) * u64::from(image.height) * 4;
+            if image.width == 0 || image.height == 0 || texels != image.rgba.len() as u64 {
+                return Err(PackError::Malformed(format!(
+                    "image {} is {}x{} with {} bytes",
+                    image.name,
+                    image.width,
+                    image.height,
+                    image.rgba.len()
+                )));
+            }
         }
         if self.regions.len() > MAX_REGIONS {
             return Err(PackError::Malformed(format!(
@@ -537,6 +730,15 @@ impl BodyPack {
                     aux.name
                 )));
             }
+            if let Some(material) = aux.material
+                && usize::from(material) >= self.materials.len()
+            {
+                return Err(PackError::Malformed(format!(
+                    "aux {} names material {material} of {}",
+                    aux.name,
+                    self.materials.len()
+                )));
+            }
             if !aux.face_uvs.is_empty() && aux.face_uvs.len() != aux.quads.len() {
                 return Err(PackError::Malformed(format!(
                     "aux {} face_uvs length mismatch",
@@ -620,6 +822,9 @@ pub struct AuxSubmeshTemplate {
     pub fallback: PbrFallback,
     /// Whether runtime expression morph targets transfer onto this submesh.
     pub morph_policy: AuxMorphPolicy,
+    /// The pack material it is drawn with, an index into [`BodyPack::materials`]. `None`
+    /// draws it from `material_key` and `fallback`, as the canonical pack's teeth are.
+    pub material: Option<u16>,
 }
 
 impl AuxSubmeshTemplate {
@@ -659,6 +864,7 @@ impl AuxSubmeshTemplate {
                 }
             },
             morph_policy: AuxMorphPolicy::PackMatched,
+            material: None,
         }
     }
 }
@@ -686,6 +892,9 @@ pub struct CanonicalMesh {
     pub joint_indices: Vec<[u16; 4]>,
     /// Per-vertex skinning joint weights (normalized to sum to 1.0).
     pub joint_weights: Vec<[f32; 4]>,
+    /// The [`BodyPack::materials`] index of each quad face. Empty for a pack drawn in the
+    /// library's human skin.
+    pub face_materials: Vec<u16>,
 }
 
 /// Semantic category of a morph target.
@@ -800,8 +1009,16 @@ pub struct LandmarkRule {
 impl LandmarkRule {
     /// Mean position of the referenced vertices plus `offset`.
     pub fn evaluate(&self, positions: &[Vec3]) -> Vec3 {
+        self.evaluate_scaled(positions, 1.0)
+    }
+
+    /// Mean position of the referenced vertices plus `offset` taken `scale` times: the
+    /// landmark on a mesh `scale` times the pack's own size, as the height policy makes
+    /// it, where the offset was authored at the pack's size.
+    pub fn evaluate_scaled(&self, positions: &[Vec3], scale: f32) -> Vec3 {
+        let offset = self.offset * scale;
         if self.vertices.is_empty() {
-            return self.offset;
+            return offset;
         }
         let mut sum = Vec3::ZERO;
         let mut count = 0u32;
@@ -812,9 +1029,9 @@ impl LandmarkRule {
             }
         }
         if count == 0 {
-            self.offset
+            offset
         } else {
-            sum / (count as f32) + self.offset
+            sum / (count as f32) + offset
         }
     }
 }
@@ -1051,6 +1268,20 @@ struct PackManifestV3 {
     morphs: Vec<MorphMetaV3>,
     #[serde(default)]
     aux_submeshes: Vec<AuxMetaV3>,
+    #[serde(default)]
+    materials: Vec<PackMaterial>,
+    #[serde(default)]
+    images: Vec<ImageMetaV3>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ImageMetaV3 {
+    name: String,
+    width: u32,
+    height: u32,
+    srgb: bool,
+    repeat_u: bool,
+    repeat_v: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1075,6 +1306,8 @@ struct AuxMetaV3 {
     fallback: PbrFallback,
     #[serde(default)]
     morph_policy: AuxMorphPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    material: Option<u16>,
 }
 
 /// Encode a [`BodyPack`] into deterministic `.bodypack` v3 binary bytes.
@@ -1254,6 +1487,20 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
                 recess_z: a.recess_z,
                 fallback: a.fallback,
                 morph_policy: a.morph_policy,
+                material: a.material,
+            })
+            .collect(),
+        materials: pack.materials.clone(),
+        images: pack
+            .images
+            .iter()
+            .map(|image| ImageMetaV3 {
+                name: image.name.clone(),
+                width: image.width,
+                height: image.height,
+                srgb: image.srgb,
+                repeat_u: image.repeat_u,
+                repeat_v: image.repeat_v,
             })
             .collect(),
     };
@@ -1304,6 +1551,10 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
     for &rid in &m.face_region_ids {
         bin.extend_from_slice(&rid.to_le_bytes());
     }
+    bin.push(u8::from(!m.face_materials.is_empty()));
+    for &material in &m.face_materials {
+        bin.extend_from_slice(&material.to_le_bytes());
+    }
 
     // Morph sparse deltas
     for morph in &pack.morphs {
@@ -1327,6 +1578,10 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
                 bin.extend_from_slice(&idx.to_le_bytes());
             }
         }
+    }
+
+    for image in &pack.images {
+        bin.extend_from_slice(&image.rgba);
     }
 
     let mut payload = Vec::with_capacity(8 + manifest_text.len() + bin.len());
@@ -1420,6 +1675,17 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
             .map(|&reg| u16::from(reg as u8))
             .collect()
     };
+    let has_face_materials = r.u8()? != 0;
+    let face_materials = if has_face_materials {
+        r.require_bytes(q_count, 2)?;
+        let mut out = Vec::with_capacity(q_count);
+        for _ in 0..q_count {
+            out.push(r.u16()?);
+        }
+        out
+    } else {
+        Vec::new()
+    };
 
     let mut morphs = Vec::with_capacity(manifest.morphs.len());
     for meta in manifest.morphs {
@@ -1467,6 +1733,30 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
             recess_z: meta.recess_z,
             fallback: meta.fallback,
             morph_policy: meta.morph_policy,
+            material: meta.material,
+        });
+    }
+
+    let mut images = Vec::with_capacity(manifest.images.len());
+    for meta in manifest.images {
+        let texels = u64::from(meta.width) * u64::from(meta.height) * 4;
+        let len = usize::try_from(texels)
+            .ok()
+            .filter(|&len| len <= r.remaining())
+            .ok_or_else(|| {
+                PackError::Malformed(format!(
+                    "image {} of {}x{} does not fit the table",
+                    meta.name, meta.width, meta.height
+                ))
+            })?;
+        images.push(PackImage {
+            name: meta.name,
+            width: meta.width,
+            height: meta.height,
+            srgb: meta.srgb,
+            repeat_u: meta.repeat_u,
+            repeat_v: meta.repeat_v,
+            rgba: r.take(len)?.to_vec(),
         });
     }
 
@@ -1489,6 +1779,7 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
             face_region_ids,
             joint_indices,
             joint_weights,
+            face_materials,
         },
         regions: manifest.regions,
         morphs,
@@ -1501,12 +1792,15 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         sliders: manifest.sliders,
         head_swap: manifest.head_swap,
         height_policy: manifest.height_policy,
+        materials: manifest.materials,
+        images,
     })
 }
 
 /// Upgrade an in-memory legacy `.bodypack` v2 structure with v3 open-schema
-/// metadata (regions, semantic bone roles, named sockets, anatomical landmarks,
-/// head-swap seam rules, and declarative humanoid sliders).
+/// metadata: the humanoid regions, bone roles from the bones' names, the head-swap seam
+/// rules the canonical pack has always had, and the standard landmarks. It adds no
+/// sliders; the library's controls reach a v2 pack's targets by their names.
 pub fn upgrade_v2_to_v3(pack: &mut BodyPack) {
     if pack.regions.is_empty() {
         pack.regions = RegionDef::standard_humanoid();
@@ -1898,6 +2192,7 @@ fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
             face_region_ids,
             joint_indices,
             joint_weights,
+            face_materials: Vec::new(),
         },
         regions: RegionDef::standard_humanoid(),
         morphs,
@@ -1910,5 +2205,81 @@ fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         sliders: Vec::new(),
         head_swap: None,
         height_policy: HeightPolicy::default(),
+        materials: Vec::new(),
+        images: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_synthetic_pack;
+
+    /// The synthetic pack drawn in a material of its own, with a map.
+    fn with_a_material() -> BodyPack {
+        let mut pack = build_synthetic_pack();
+        pack.images.push(PackImage {
+            name: "fur".into(),
+            width: 2,
+            height: 1,
+            srgb: true,
+            repeat_u: true,
+            repeat_v: false,
+            rgba: vec![10, 20, 30, 255, 40, 50, 60, 255],
+        });
+        pack.materials.push(PackMaterial {
+            name: "fur".into(),
+            skin: true,
+            base_color: [0.8, 0.7, 0.6, 1.0],
+            metallic: 0.0,
+            roughness: 0.7,
+            emissive: [0.0; 3],
+            alpha: PackAlpha::Mask(0.4),
+            double_sided: true,
+            base_color_map: Some(0),
+            normal_map: None,
+            metallic_roughness_map: None,
+            occlusion_map: Some(0),
+            emissive_map: None,
+        });
+        pack.mesh.face_materials = vec![0; pack.mesh.quads.len()];
+        pack
+    }
+
+    #[test]
+    fn a_packs_own_materials_and_maps_read_back_as_written() {
+        let pack = with_a_material();
+        let back =
+            decode_body_pack(&encode_body_pack(&pack, false).expect("encodes")).expect("decodes");
+        assert_eq!(back.materials, pack.materials);
+        assert_eq!(back.images, pack.images);
+        assert_eq!(back.mesh.face_materials, pack.mesh.face_materials);
+    }
+
+    #[test]
+    fn a_material_that_reads_a_map_the_pack_lacks_or_a_short_map_is_refused() {
+        let mut pack = with_a_material();
+        pack.materials[0].normal_map = Some(3);
+        assert!(matches!(pack.validate(), Err(PackError::Malformed(_))));
+        let mut pack = with_a_material();
+        pack.images[0].rgba.pop();
+        assert!(matches!(pack.validate(), Err(PackError::Malformed(_))));
+        let mut pack = with_a_material();
+        pack.mesh.face_materials[0] = 1;
+        assert!(matches!(pack.validate(), Err(PackError::Malformed(_))));
+    }
+
+    #[test]
+    fn a_landmarks_offset_grows_with_the_mesh() {
+        let rule = LandmarkRule {
+            vertices: vec![0, 1],
+            offset: Vec3::new(0.0, 0.1, 0.0),
+        };
+        let positions = [Vec3::ZERO, Vec3::X * 2.0];
+        assert_eq!(rule.evaluate(&positions), Vec3::new(1.0, 0.1, 0.0));
+        assert_eq!(
+            rule.evaluate_scaled(&positions, 1.5),
+            Vec3::new(1.0, 0.15, 0.0)
+        );
+    }
 }

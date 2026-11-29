@@ -25,8 +25,8 @@ use ashlar_people::{
 use ashlar_people_bevy::{
     AnimatePlugin, AshlarPerson, CloseUp, ClothMaterial, DressPlugin, Dressing, DrivePlugin,
     EyeMaterial, GarmentAsset, HairMaterial, HeadAsset, Outfit, PeopleView, PersonAnimation,
-    PersonAsset, PersonDrive, PersonFile, PersonNear, PersonPart, PersonSpawned, PresencePlugin,
-    PresenceSettings, SkinMaterial, Unposed,
+    PersonAsset, PersonClips, PersonDrive, PersonFile, PersonNear, PersonPart, PersonSpawned,
+    PresencePlugin, PresenceSettings, SkinMaterial, Unposed,
 };
 use bevy::{
     ecs::relationship::RelationshipTarget, mesh::skinning::SkinnedMeshInverseBindposes, prelude::*,
@@ -133,6 +133,8 @@ fn body() -> CookedBody {
         rotation: [0.0, 0.0, 0.0, 1.0],
         relaxed: [0.0, 0.0, 0.0, 1.0],
         relaxed_offset: [0.0; 3],
+        role: None,
+        twist: None,
     };
     let legs = BodyRegionMask::UPPER_LEGS;
     let rest = BodyRegionMask(((1 << 24) - 1) & !legs.0 & !BodyRegionMask::HEAD_AND_NECK.0);
@@ -348,8 +350,7 @@ fn write_people(test: &str) -> PathBuf {
     }
     let recipe = |head: &str, garments: &[&str]| PersonRecipe {
         body: "watch.body".into(),
-        head: format!("{head}.head"),
-        motion_bank: None,
+        head: Some(format!("{head}.head")),
         garments: garments
             .iter()
             .map(|slot| format!("watch.{slot}.garment"))
@@ -582,6 +583,17 @@ fn people_on_one_body_hold_it_once_a_head_each_and_a_garment_they_both_wear_once
         Some("human_head"),
         "the face's shapes are the head's"
     );
+
+    // Everybody on the body plays its clips from one bank, held once.
+    let clips = |person| world.get::<PersonClips>(person).expect("clips").0.clone();
+    let shared = clips(day);
+    assert!(shared.get("idle").is_some(), "the body's clip is there");
+    for person in [night, relief] {
+        assert!(
+            std::sync::Arc::ptr_eq(&clips(person), &shared),
+            "one bank for all on the body"
+        );
+    }
     let _ = std::fs::remove_dir_all(assets);
 }
 

@@ -15,7 +15,7 @@ pub const HEAD_MAGIC: [u8; 12] = [
 ///
 /// Version 4 moves to the unified Ashlar RON-manifest + `meshopt` binary-table container
 /// with sparse quantized morph targets.
-pub const HEAD_VERSION: u32 = 4;
+pub const HEAD_VERSION: u32 = 5;
 /// The extension a cooked head is written under.
 pub const HEAD_EXTENSION: &str = "head";
 

@@ -28,11 +28,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use ashlar_people::{
-    AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BoneTemplate, CanonicalMesh,
-    ColliderTemplate, EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule,
-    MorphCategory, MorphTargetDef, PbrFallback, RegionDef, SocketId, SocketTemplate,
-    build_synthetic_pack, decode_body_pack, encode_body_pack, ensure_hero_rig, infer_bone_role,
-    normalize_weights, populate_standard_landmarks,
+    AuxSubmeshTemplate, BodyPack, BodyRegion, BoneTemplate, CanonicalMesh, ColliderTemplate,
+    EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, MorphCategory,
+    MorphTargetDef, RegionDef, SocketId, SocketTemplate, build_synthetic_pack, decode_body_pack,
+    encode_body_pack, ensure_hero_rig, infer_bone_role, normalize_weights,
+    populate_standard_landmarks,
 };
 use clap::{Parser, Subcommand};
 use flate2::read::GzDecoder;
@@ -86,6 +86,27 @@ enum Command {
         #[arg(long)]
         hero_rig: bool,
     },
+    /// Cook a `.bodypack` into a `.body` with clips read from `.glb`, `.gltf` or `.bvh`
+    /// files: a character compiled by `pack-gltf` cooked whole with its own animations,
+    /// which a game spawns with `PersonBody`.
+    CookCharacter {
+        /// The `.bodypack` to cook.
+        #[arg(long)]
+        pack: PathBuf,
+        /// A file of clips: every animation of a glTF, or a `.bvh` named after its file.
+        /// Given more than once for more files.
+        #[arg(long = "clip")]
+        clips: Vec<PathBuf>,
+        /// The name of a clip that loops. Given more than once for more clips.
+        #[arg(long = "loop")]
+        looped: Vec<String>,
+        /// Height in metres, for a pack that normalises its height to the person's.
+        #[arg(long)]
+        height: Option<f32>,
+        /// Output `.body` path.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
     /// Upgrade a legacy `.bodypack` v2 archive to `.bodypack` v3 (optionally adding `HeroRig` bones).
     UpgradePack {
         /// Existing `.bodypack` file.
@@ -129,6 +150,60 @@ enum Command {
         #[arg(long)]
         outfits_only: bool,
     },
+}
+
+/// Cooks the pack at `pack` with the clips in `clips` into a `.body` at `out`.
+fn cook_character(
+    pack: &Path,
+    clips: &[PathBuf],
+    looped: &[String],
+    height: Option<f32>,
+    out: &Path,
+) -> Result<()> {
+    use ashlar_people_bake::{ImportedClip, PeopleDetail, PeopleWorkshop};
+    let bytes = fs::read(pack).with_context(|| format!("reading {}", pack.display()))?;
+    let body_pack = decode_body_pack(&bytes)?;
+    let mut imported = Vec::new();
+    for path in clips {
+        let read = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let found = match path.extension().and_then(|e| e.to_str()) {
+            Some("glb" | "gltf") => ashlar_people_anim::from_gltf(&read, 30.0)
+                .with_context(|| format!("the clips of {}", path.display()))?,
+            Some("bvh") => {
+                let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+                let text = std::str::from_utf8(&read)
+                    .with_context(|| format!("{} is not text", path.display()))?;
+                vec![
+                    ashlar_people_anim::from_bvh(name, text)
+                        .with_context(|| format!("the clip of {}", path.display()))?,
+                ]
+            }
+            _ => bail!("{} is not a .glb, .gltf or .bvh file", path.display()),
+        };
+        imported.extend(found.into_iter().map(|clip| ImportedClip {
+            looped: looped.contains(&clip.name),
+            clip,
+        }));
+    }
+    let mut spec = ashlar_people::CharacterSpec::default();
+    if let Some(height) = height {
+        spec.phenotype.height_m = height;
+    }
+    let workshop = PeopleWorkshop::new(body_pack, PeopleDetail::STREET);
+    let body = workshop.cook_body_with_clips(&spec, &[], &imported)?;
+    fs::write(out, body.to_bytes()?).with_context(|| format!("writing {}", out.display()))?;
+    println!(
+        "Cooked {} with {} bones, {} parts and the clips {:?} into {}",
+        workshop.pack().name,
+        body.bones.len(),
+        body.drawn.parts.len(),
+        body.clips
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        out.display()
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -180,6 +255,13 @@ fn main() -> Result<()> {
             let pack = gltf_pack::compile_gltf_pack(&glb, manifest.as_deref(), hero_rig)?;
             write_pack(&pack, &out)?;
         }
+        Command::CookCharacter {
+            pack,
+            clips,
+            looped,
+            height,
+            out,
+        } => cook_character(&pack, &clips, &looped, height, &out)?,
         Command::UpgradePack {
             input,
             out,
@@ -676,8 +758,6 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
     // 4. Auto-classify all 13,378 body quads into accurate 24-zone BodyRegions.
     let head_center = group_centroid(&group_verts, "joint-head", &positions);
     let eye_center = group_centroid(&group_verts, "helper-l-eye", &positions);
-    let wrist_l = group_centroid(&group_verts, "joint-l-hand-2", &positions);
-    let wrist_r = group_centroid(&group_verts, "joint-r-hand-2", &positions);
     let face_regions: Vec<BodyRegion> = body_quads
         .iter()
         .map(|q| {
@@ -688,8 +768,6 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
                 &ordered_names,
                 head_center,
                 eye_center.y,
-                wrist_l,
-                wrist_r,
             )
         })
         .collect();
@@ -729,22 +807,12 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         }
     }
     if !teeth_quads.is_empty() {
+        // The teeth's recess behind closed lips and their colour are the ones the
+        // canonical pack has always had (`AuxSubmeshTemplate::simple`).
         aux_submeshes.push(AuxSubmeshTemplate {
-            name: "teeth".into(),
-            material_key: "anatomy:teeth".into(),
-            quads: teeth_quads,
             face_uvs: teeth_face_uvs,
             default_bone: Some(head_bone),
-            morph_policy: AuxMorphPolicy::PackMatched,
-            recess_z: 0.0,
-            fallback: PbrFallback {
-                base_color: [0.92, 0.89, 0.81, 1.0],
-                roughness: 0.28,
-                metallic: 0.0,
-                ior: 1.54,
-                clearcoat: 0.35,
-                clearcoat_roughness: 0.12,
-            },
+            ..AuxSubmeshTemplate::simple("teeth", "anatomy:teeth", teeth_quads)
         });
     }
     if let Some(tongue_quads) = group_quads.get("helper-tongue") {
@@ -753,21 +821,9 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
             .cloned()
             .unwrap_or_default();
         aux_submeshes.push(AuxSubmeshTemplate {
-            name: "tongue".into(),
-            material_key: "anatomy:tongue".into(),
-            quads: tongue_quads.clone(),
             face_uvs: tongue_fuvs,
             default_bone: Some(head_bone),
-            morph_policy: AuxMorphPolicy::PackMatched,
-            recess_z: 0.0,
-            fallback: PbrFallback {
-                base_color: [0.58, 0.24, 0.24, 1.0],
-                roughness: 0.38,
-                metallic: 0.0,
-                ior: 1.38,
-                clearcoat: 0.4,
-                clearcoat_roughness: 0.15,
-            },
+            ..AuxSubmeshTemplate::simple("tongue", "anatomy:tongue", tongue_quads.clone())
         });
     }
 
@@ -784,7 +840,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
     // 7. Compile MakeHuman/ANNY macrodetails + sculpt targets + 54 CC0 ARKit expressions.
     let mut morphs = Vec::new();
     let macro_dir = mpfb.join("targets/macrodetails");
-    load_targets_recursive(
+    load_targets(
         &macro_dir,
         "macro.",
         MorphCategory::Identity,
@@ -1087,7 +1143,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
 
     // All 54 CC0 faceunits01 ARKit facial expressions!
     let faceunits_dir = data_dir.join("faceunits01/targets/faceunits");
-    load_targets_recursive(
+    load_targets(
         &faceunits_dir,
         "",
         MorphCategory::Expression,
@@ -1110,6 +1166,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
             face_region_ids,
             joint_indices,
             joint_weights,
+            face_materials: Vec::new(),
         },
         morphs,
         sliders: Vec::new(),
@@ -1131,6 +1188,8 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         height_policy: HeightPolicy::default(),
         eyes,
         aux_submeshes,
+        materials: Vec::new(),
+        images: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack.validate()?;
@@ -1206,8 +1265,6 @@ fn classify_body_quad(
     bone_names: &[String],
     head_center: Vec3,
     eye_y: f32,
-    wrist_l: Vec3,
-    wrist_r: Vec3,
 ) -> BodyRegion {
     let p0 = positions[quad[0] as usize];
     let p1 = positions[quad[1] as usize];
@@ -1215,32 +1272,10 @@ fn classify_body_quad(
     let p3 = positions[quad[3] as usize];
     let center = (p0 + p1 + p2 + p3) * 0.25;
     let normal = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Z);
-    // Majority vote across the quad's four vertices instead of reading only quad[0].
-    let mut counts: [(u16, u8); 4] = [(0, 0); 4];
-    let mut best_bone = joint_indices[quad[0] as usize][0];
-    let mut best_votes = 0u8;
-    for &vi in &quad {
-        let b = joint_indices[vi as usize][0];
-        for slot in &mut counts {
-            if slot.1 == 0 {
-                *slot = (b, 1);
-                if 1 > best_votes {
-                    best_votes = 1;
-                    best_bone = b;
-                }
-                break;
-            } else if slot.0 == b {
-                slot.1 += 1;
-                if slot.1 > best_votes {
-                    best_votes = slot.1;
-                    best_bone = b;
-                }
-                break;
-            }
-        }
-    }
+    // The region is the first corner's first bone's, as the canonical pack's has always
+    // been: the garments' cuts are drawn to these borders.
     let primary_bone = bone_names
-        .get(best_bone as usize)
+        .get(joint_indices[quad[0] as usize][0] as usize)
         .map_or("pelvis", String::as_str);
 
     match primary_bone {
@@ -1292,20 +1327,8 @@ fn classify_body_quad(
                 BodyRegion::UpperArmR
             }
         }
-        "lowerarm_l" => {
-            if center.distance(wrist_l) < 0.085 {
-                BodyRegion::WristL
-            } else {
-                BodyRegion::ForearmL
-            }
-        }
-        "lowerarm_r" => {
-            if center.distance(wrist_r) < 0.085 {
-                BodyRegion::WristR
-            } else {
-                BodyRegion::ForearmR
-            }
-        }
+        "lowerarm_l" => BodyRegion::ForearmL,
+        "lowerarm_r" => BodyRegion::ForearmR,
         "thigh_l" => BodyRegion::ThighL,
         "thigh_r" => BodyRegion::ThighR,
         "calf_l" => BodyRegion::ShinL,
@@ -1383,24 +1406,16 @@ fn build_hm08_sockets(
         Vec3::new(0.0, 0.1, -1.0),
         Vec3::new(0.0, 0.0, -0.02),
     );
-    let back_secondary = LandmarkRule {
-        vertices: back_primary.vertices.clone(),
-        offset: back_primary.offset + Vec3::new(-0.045, -0.02, -0.01),
-    };
-    let back_pack = LandmarkRule {
-        vertices: back_primary.vertices.clone(),
-        offset: back_primary.offset + Vec3::new(0.0, -0.045, -0.02),
-    };
+    // The three back sockets share one place and the pendant is the chest's, as the
+    // canonical pack has always had them.
+    let back_secondary = back_primary.clone();
+    let back_pack = back_primary.clone();
     let chest_front = extreme_in_region(
         BodyRegion::Chest,
         Vec3::new(0.0, 0.1, 1.0),
         Vec3::new(0.0, 0.0, 0.015),
     );
-    let neck_pendant = extreme_in_region(
-        BodyRegion::Chest,
-        Vec3::new(0.0, 0.6, 0.8),
-        Vec3::new(0.0, 0.02, 0.015),
-    );
+    let neck_pendant = chest_front.clone();
     let hip_l = extreme_in_region(
         BodyRegion::Pelvis,
         Vec3::new(1.0, 0.0, 0.0),
@@ -1591,7 +1606,7 @@ fn parse_obj_face_corner(token: &str) -> Result<(u32, Option<u32>)> {
     Ok((vi, ti))
 }
 
-fn load_targets_recursive(
+fn load_targets(
     dir: &Path,
     prefix: &str,
     category: MorphCategory,
@@ -1606,11 +1621,8 @@ fn load_targets_recursive(
         .collect();
     entries.sort();
 
+    // The targets directly in `dir`; those in directories under it are not the pack's.
     for path in entries {
-        if path.is_dir() {
-            load_targets_recursive(&path, prefix, category, v_count, out)?;
-            continue;
-        }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };

@@ -260,6 +260,8 @@ mod tests {
                     rotation: [0.0, 0.0, 0.0, 1.0],
                     relaxed: [0.0, 0.0, 0.0, 1.0],
                     relaxed_offset: [0.0; 3],
+                    role: None,
+                    twist: None,
                 }
             })
             .collect();
@@ -289,6 +291,8 @@ mod tests {
                         rotation: [0.0, 0.0, 0.0, 1.0],
                         relaxed: [0.0, 0.0, 0.0, 1.0],
                         relaxed_offset: [0.0; 3],
+                        role: None,
+                        twist: None,
                     });
                     parent = bones.len() - 1;
                 }

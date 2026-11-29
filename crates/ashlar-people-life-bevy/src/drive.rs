@@ -1,6 +1,8 @@
 //! A villager's plan, read each frame and written as their drive, with data-driven clip
 //! tables and smooth local ORCA crowd steering.
 
+use std::collections::HashMap;
+
 use ashlar_bevy::prelude::AshlarClock;
 use ashlar_people_bevy::{
     Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonRig, PersonSpawned,
@@ -524,14 +526,32 @@ impl Steer {
         velocity: Vec2::ZERO,
     };
 
-    /// One frame of `dt` seconds. A walker given `neighbours` steers round them and is
-    /// kept within [`LifeSettings::avoid_most`] of their line; anybody else keeps what
-    /// steering gave them and loses it by degrees, so nobody jumps back onto their plan
-    /// when a walk ends or the day stops.
+    /// [`step_among`](Self::step_among) where the ways know no walls.
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         moment: &Moment,
         neighbours: Option<&[CrowdAgent]>,
+        facing_now: Vec2,
+        dt: f32,
+        settings: &LifeSettings,
+    ) -> Steered {
+        self.step_among(moment, neighbours, None, facing_now, dt, settings)
+    }
+
+    /// One frame of `dt` seconds. A walker given `neighbours` steers round them; anybody
+    /// else keeps what steering gave them and loses it by degrees, so nobody jumps back
+    /// onto their plan when a walk ends or the day stops.
+    ///
+    /// `walls` are the walls near the walker where the ways know where theirs are. Steering
+    /// keeps the walker off them, and takes them up to 2.5 of their radii off their line
+    /// as long as it keeps them clear of every wall. Where the ways know no walls, `None`,
+    /// a walker is kept within [`LifeSettings::avoid_most`] of their line.
+    pub(crate) fn step_among(
+        &mut self,
+        moment: &Moment,
+        neighbours: Option<&[CrowdAgent]>,
+        walls: Option<&[(Vec2, Vec2)]>,
         facing_now: Vec2,
         dt: f32,
         settings: &LifeSettings,
@@ -554,11 +574,25 @@ impl Steer {
             settings.avoid_radius,
         );
         let wanted = planned * moment.pace - self.offset * 1.5;
-        let safe = avoid_velocity(me, wanted, neighbours, &settings.avoidance);
+        let safe = avoid_velocity(
+            me,
+            wanted,
+            neighbours,
+            walls.unwrap_or_default(),
+            &settings.avoidance,
+        );
         self.velocity = safe;
         let forward = safe.dot(planned);
         let lateral = safe - planned * forward;
-        self.offset = (self.offset + lateral * dt).clamp_length_max(settings.avoid_most);
+        self.offset = match walls {
+            None => (self.offset + lateral * dt).clamp_length_max(settings.avoid_most),
+            Some(walls) => kept_off(
+                moment.at,
+                (self.offset + lateral * dt).clamp_length_max(2.5 * settings.avoid_radius),
+                walls,
+                settings.avoid_radius,
+            ),
+        };
         let facing = if safe.length_squared() > 0.09 {
             let current = facing_now.normalize_or(planned);
             let most = 4.0 * dt;
@@ -574,6 +608,38 @@ impl Steer {
             progress: Some(forward),
         }
     }
+}
+
+/// `offset`, or as much of it as keeps a walker whose plan has them at `at` clear of
+/// `walls`: no nearer than `radius` to one, or than the plan has them, and on the plan's
+/// side of each.
+fn kept_off(at: Vec2, offset: Vec2, walls: &[(Vec2, Vec2)], radius: f32) -> Vec2 {
+    let room = |p: Vec2| {
+        walls
+            .iter()
+            .map(|&(a, b)| {
+                let ab = b - a;
+                let share = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+                p.distance(a + ab * share)
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let crosses = |p: Vec2| {
+        walls.iter().any(|&(a, b)| {
+            let side = |o: Vec2, q: Vec2, r: Vec2| (q - o).perp_dot(r - o);
+            side(a, b, at) * side(a, b, p) < 0.0 && side(at, p, a) * side(at, p, b) < 0.0
+        })
+    };
+    let wanted = room(at).min(radius) - 1e-3;
+    let mut offset = offset;
+    for _ in 0..8 {
+        let p = at + offset;
+        if !crosses(p) && room(p) >= wanted {
+            return offset;
+        }
+        offset *= 0.5;
+    }
+    Vec2::ZERO
 }
 
 /// Gathers into `out` everybody in `agents` but `me` and every one of `feet` that stands
@@ -601,11 +667,73 @@ fn neighbours(
 }
 
 /// Snapshot of nearby villagers for local ORCA crowd steering: who, how high they stand,
-/// and how they move.
+/// and how they move, filed by the cell of a grid they stand in; and the ways' walls,
+/// filed the same way.
 #[derive(Default)]
 pub(crate) struct CrowdScratch {
     agents: Vec<(usize, f32, CrowdAgent)>,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+    near: Vec<(usize, f32, CrowdAgent)>,
     neighbors: Vec<CrowdAgent>,
+    walls: Walls,
+    wall_near: Vec<(Vec2, Vec2)>,
+}
+
+/// The ways' walls, filed by the cell of a grid each crosses, kept while the ways are the
+/// same.
+#[derive(Default)]
+struct Walls {
+    all: Vec<(Vec2, Vec2, Option<i32>)>,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+    side: f32,
+}
+
+/// The cell of a grid of cells `side` metres across that `at` is in.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a settlement is a few kilometres across at most"
+)]
+fn cell_of(at: Vec2, side: f32) -> (i32, i32) {
+    ((at.x / side).floor() as i32, (at.y / side).floor() as i32)
+}
+
+impl Walls {
+    /// Files `walls` again if they are not the ones filed, in cells `side` across.
+    fn file(&mut self, walls: &[(Vec2, Vec2, Option<i32>)], side: f32) {
+        if self.all.as_slice() == walls && (self.side - side).abs() < 1e-6 {
+            return;
+        }
+        self.all = walls.to_vec();
+        self.side = side;
+        self.cells.clear();
+        for (k, &(a, b, _)) in walls.iter().enumerate() {
+            let (low, high) = (cell_of(a.min(b), side), cell_of(a.max(b), side));
+            for x in low.0..=high.0 {
+                for z in low.1..=high.1 {
+                    self.cells.entry((x, z)).or_default().push(k);
+                }
+            }
+        }
+    }
+
+    /// The walls within a cell of `at` that stand on `storey`, each once, in filing order.
+    fn near(&self, at: Vec2, storey: Option<i32>, out: &mut Vec<(Vec2, Vec2)>) {
+        out.clear();
+        let (x, z) = cell_of(at, self.side);
+        let mut found: Vec<usize> = (x - 1..=x + 1)
+            .flat_map(|x| (z - 1..=z + 1).map(move |z| (x, z)))
+            .filter_map(|cell| self.cells.get(&cell))
+            .flatten()
+            .copied()
+            .filter(|&k| match (storey, self.all[k].2) {
+                (Some(mine), Some(theirs)) => mine == theirs,
+                _ => true,
+            })
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        out.extend(found.into_iter().map(|k| (self.all[k].0, self.all[k].1)));
+    }
 }
 
 #[allow(
@@ -645,13 +773,25 @@ pub(crate) fn drive_villagers<F: Footing>(
     let dt = time.delta_secs();
     let passing = if day.running { dt } else { 0.0 };
 
-    // Build snapshot of spawned villagers + player/presence feet for ORCA steering.
+    // Build snapshot of spawned villagers + player/presence feet for ORCA steering, filed
+    // in cells as wide as a walker looks round them, and the ways' walls likewise.
     let crowd = &mut *crowd;
+    let side = settings.avoidance.neighbor_dist.max(0.5);
+    let walled = !life.navigator().walls().is_empty();
+    if walled {
+        crowd.walls.file(life.navigator().walls(), side);
+    }
     crowd.agents.clear();
+    crowd.cells.clear();
     if settings.avoid_radius > 0.0 {
         for (villager, _, _, drive) in &people {
             if drive.seen {
                 let stationary = villager.steer.velocity.length_squared() < 0.02;
+                crowd
+                    .cells
+                    .entry(cell_of(drive.at.xz(), side))
+                    .or_default()
+                    .push(crowd.agents.len());
                 crowd.agents.push((
                     villager.index,
                     drive.at.y,
@@ -701,17 +841,34 @@ pub(crate) fn drive_villagers<F: Footing>(
         let near = |y: f32| (y - level).abs() < STOREY_APART;
         let steering = walking && day.running && settings.avoid_radius > 0.0 && dt > 0.0;
         if steering {
+            // Only the cells round the walker are looked in, in the snapshot's order.
+            let (x, z) = cell_of(moment.at, side);
+            let mut near: Vec<usize> = (x - 1..=x + 1)
+                .flat_map(|x| (z - 1..=z + 1).map(move |z| (x, z)))
+                .filter_map(|cell| crowd.cells.get(&cell))
+                .flatten()
+                .copied()
+                .collect();
+            near.sort_unstable();
+            crowd.near.clear();
+            crowd.near.extend(near.into_iter().map(|k| crowd.agents[k]));
             neighbours(
-                &crowd.agents,
+                &crowd.near,
                 (index, level),
                 &presence.feet,
                 settings.avoid_radius,
                 &mut crowd.neighbors,
             );
+            if walled {
+                crowd
+                    .walls
+                    .near(moment.at, moment.storey, &mut crowd.wall_near);
+            }
         }
-        let steered = villager.steer.step(
+        let steered = villager.steer.step_among(
             &moment,
             steering.then_some(crowd.neighbors.as_slice()),
+            walled.then_some(crowd.wall_near.as_slice()),
             drive.facing,
             dt,
             &settings,
@@ -1226,6 +1383,50 @@ mod tests {
         }
         assert!(was.at.distance(line) < 0.01, "back on the spot");
         assert!(was.facing.angle_to(Vec2::X).abs() < 0.01);
+    }
+
+    #[test]
+    fn where_the_ways_know_their_walls_a_walker_steers_further_aside_and_never_into_one() {
+        let settings = LifeSettings::default();
+        let dt = 1.0 / 60.0;
+        // Somebody stands a hand's breadth off the line, a couple of metres on, in a
+        // corridor `wide` across.
+        let stander = [CrowdAgent::stander(Vec2::new(2.0, 0.1), 0.4)];
+        let pass = |wide: f32| {
+            let half = wide * 0.5;
+            let walls = [
+                (Vec2::new(-10.0, -half), Vec2::new(10.0, -half)),
+                (Vec2::new(-10.0, half), Vec2::new(10.0, half)),
+            ];
+            let mut steer = Steer::NONE;
+            let mut facing = Vec2::X;
+            let (mut aside, mut wall) = (0.0_f32, f32::INFINITY);
+            for frame in 0..150 {
+                #[allow(clippy::cast_precision_loss, reason = "a few frames")]
+                let on = Vec2::new(frame as f32 * 1.2 * dt, 0.0);
+                let steered = steer.step_among(
+                    &walking(on),
+                    Some(&stander),
+                    Some(&walls),
+                    facing,
+                    dt,
+                    &settings,
+                );
+                aside = aside.max(steered.at.distance(on));
+                wall = wall.min(half - steered.at.y.abs());
+                facing = steered.facing;
+            }
+            (aside, wall)
+        };
+        // In the station's corridor, 2.25 m across, they go round the one standing, further
+        // than the cap where the ways know no walls, and keep off the walls.
+        let (aside, wall) = pass(2.25);
+        assert!(aside > settings.avoid_most + 0.1, "{aside} m aside");
+        assert!(wall >= settings.avoid_radius - 1e-3, "{wall} m from a wall");
+        assert!(aside <= 2.5 * settings.avoid_radius + 1e-4);
+        // In a passage 1.2 m across they keep off its walls as far as their own radius.
+        let (_, wall) = pass(1.2);
+        assert!(wall >= settings.avoid_radius - 1e-3, "{wall} m from a wall");
     }
 
     #[test]

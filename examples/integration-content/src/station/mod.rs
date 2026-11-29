@@ -151,7 +151,7 @@ pub fn sections() -> Result<Vec<Section>> {
         out.push(section);
     }
     // The crew's tools lie where their work is done, which the crew's village says.
-    let (_, _, _, mut places) = village::places(&out)?;
+    let mut places = village::places(&out)?;
     village::tool_spots(&mut places)?;
     let laid = tools::placements(&places, &out)?;
     tools::lay(&mut out, &laid)?;

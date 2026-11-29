@@ -229,6 +229,9 @@ pub struct GeneratedCharacter {
     pub body_regions: Vec<BodyRegion>,
     /// Pack-declared region index of each triangle of `body_mesh`.
     pub body_region_ids: Vec<u16>,
+    /// The [`BodyPack::materials`] index of each triangle of `body_mesh`. Empty for a pack
+    /// drawn in the library's human skin.
+    pub body_material_ids: Vec<u16>,
     /// Auxiliary anatomical meshes (e.g. teeth, tongue, eyes, claws) deformed with the body.
     pub aux_meshes: Vec<BakedMesh>,
     /// Solved left & right eyeball anchors (`[left, right]`) if defined by the pack.
@@ -304,23 +307,7 @@ pub fn generate_character(
     spec: &CharacterSpec,
     hidden_regions: BodyRegionMask,
 ) -> Result<GeneratedCharacter, EvalError> {
-    generate(pack, spec, None, hidden_regions, None)
-}
-
-/// Bake a [`CharacterSpec`] against `pack`, culling faces matching an open
-/// pack-declared [`RegionSet`].
-pub fn generate_character_with_region_set(
-    pack: &BodyPack,
-    spec: &CharacterSpec,
-    hidden_region_set: RegionSet,
-) -> Result<GeneratedCharacter, EvalError> {
-    generate(
-        pack,
-        spec,
-        None,
-        BodyRegionMask::NONE,
-        Some(hidden_region_set),
-    )
+    generate(pack, spec, None, hidden_regions)
 }
 
 /// Bake the body `body` describes with the head of the person `head` describes on it.
@@ -346,7 +333,7 @@ pub fn generate_character_with_head(
     head: &CharacterSpec,
     hidden_regions: BodyRegionMask,
 ) -> Result<GeneratedCharacter, EvalError> {
-    generate(pack, body, Some(head), hidden_regions, None)
+    generate(pack, body, Some(head), hidden_regions)
 }
 
 /// Deformed rest positions, height scale, and any resting expression morph
@@ -382,8 +369,9 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
         }
     }
 
-    // 2. A slight, seeded asymmetry.
-    if spec.phenotype.asymmetry > 1e-4 {
+    // 2. A slight, seeded asymmetry, on the library's own people only: a character from
+    //    another source is drawn as it was made.
+    if pack.is_human() && spec.phenotype.asymmetry > 1e-4 {
         apply_subtle_asymmetry(&mut deformed, spec.seed, spec.phenotype.asymmetry);
     }
 
@@ -395,7 +383,9 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
         spec.phenotype.height_m,
     );
 
-    crate::figure::fit_missing_targets(pack, spec, &mut deformed);
+    if pack.is_human() {
+        crate::figure::fit_missing_targets(pack, spec, &mut deformed);
+    }
     DeformedRest {
         positions: deformed,
         height_scale,
@@ -410,6 +400,7 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
 fn put_head(
     pack: &BodyPack,
     deformed: &mut [Vec3],
+    body_scale: f32,
     theirs: &CharacterSpec,
 ) -> (Vec<f32>, f32, BTreeMap<String, f32>) {
     let head_rest = deform(pack, theirs);
@@ -427,7 +418,9 @@ fn put_head(
     let shift = head_bone_idx
         .and_then(|idx| pack.bones.get(idx as usize))
         .map_or(Vec3::ZERO, |bone| {
-            bone.head.evaluate(&head_rest.positions) - bone.head.evaluate(deformed)
+            bone.head
+                .evaluate_scaled(&head_rest.positions, head_rest.height_scale)
+                - bone.head.evaluate_scaled(deformed, body_scale)
         });
     let reach = head_reach(pack, deformed);
     for ((position, target), &r) in deformed.iter_mut().zip(&head_rest.positions).zip(&reach) {
@@ -660,6 +653,8 @@ struct Surviving {
     regions: Vec<BodyRegion>,
     region_ids: Vec<u16>,
     face_uvs: Vec<[u32; 4]>,
+    /// Each face's pack material; empty for a pack with none.
+    materials: Vec<u16>,
 }
 
 /// Rest skin mesh intermediate built from surviving quads (reused cleanly for
@@ -674,6 +669,7 @@ struct RestSkinMesh {
     indices: Vec<u32>,
     body_regions: Vec<BodyRegion>,
     body_region_ids: Vec<u16>,
+    body_material_ids: Vec<u16>,
     /// Maps each render vertex -> subdivided/working topological vertex index.
     render_to_work: Vec<u32>,
     /// Deterministic `(work_topo_idx, uv_slot_or_dup_id)` key invariant between
@@ -773,6 +769,19 @@ fn build_rest_skin_mesh(
     };
 
     let split_active = !work_uv_pool.is_empty() && work_face_uvs.len() == work_quads.len();
+    // Each face's material, through the subdivision: it puts three faces for a triangle
+    // and four for a quad, in the order of the faces they came from.
+    let work_materials: Vec<u16> = if surviving.materials.is_empty() || subdiv.is_none() {
+        surviving.materials.clone()
+    } else {
+        surviving_quads
+            .iter()
+            .zip(&surviving.materials)
+            .flat_map(|(quad, &material)| {
+                std::iter::repeat_n(material, if quad[2] == quad[3] { 3 } else { 4 })
+            })
+            .collect()
+    };
 
     // The skin as one surface, before the seams are cut: a shape's normals are worked out
     // over it, as these are, and each vertex cut off a seam is the one it was cut from.
@@ -781,6 +790,7 @@ fn build_rest_skin_mesh(
     let mut welded_indices = Vec::with_capacity(work_quads.len() * 6);
     let mut body_regions = Vec::with_capacity(work_quads.len() * 2);
     let mut body_region_ids = Vec::with_capacity(work_quads.len() * 2);
+    let mut body_material_ids = Vec::with_capacity(work_materials.len() * 2);
 
     let mut get_welded = |work_idx: u32| -> u32 {
         if let Some(w) = topo_to_welded[work_idx as usize] {
@@ -799,11 +809,14 @@ fn build_rest_skin_mesh(
         welded_indices.extend_from_slice(&[wa, wb, wc]);
         body_regions.push(work_regions[fi]);
         body_region_ids.push(work_region_ids[fi]);
+        let material = work_materials.get(fi).copied();
+        body_material_ids.extend(material);
         if quad[2] != quad[3] {
             let wd = get_welded(quad[3]);
             welded_indices.extend_from_slice(&[wa, wc, wd]);
             body_regions.push(work_regions[fi]);
             body_region_ids.push(work_region_ids[fi]);
+            body_material_ids.extend(material);
         }
     }
     let welded_normals = compute_smooth_normals(&welded_positions, &welded_indices);
@@ -865,6 +878,7 @@ fn build_rest_skin_mesh(
             indices,
             body_regions,
             body_region_ids,
+            body_material_ids,
             render_to_work,
             render_keys,
             welded_indices,
@@ -938,6 +952,7 @@ fn build_rest_skin_mesh(
         indices,
         body_regions,
         body_region_ids,
+        body_material_ids,
         render_to_work,
         render_keys,
         welded_indices,
@@ -954,7 +969,6 @@ fn generate(
     spec: &CharacterSpec,
     head: Option<&CharacterSpec>,
     hidden_regions: BodyRegionMask,
-    hidden_region_set: Option<RegionSet>,
 ) -> Result<GeneratedCharacter, EvalError> {
     // `RigProfile::HeroRig` adds twist and eye bones. Only the bones, skin weights and
     // eye bindings are built anew; the pack's mesh and morphs are read where they are.
@@ -990,8 +1004,9 @@ fn generate(
     let mut deformed = body_positions.clone();
 
     // 4. Solve landmark-driven skeleton, sockets, and colliders on the body.
-    let skeleton = fit_skeleton(rigging.bones, &deformed)?;
-    let sockets = fit_sockets(pack, &deformed, &skeleton);
+    let scale = body_rest.height_scale;
+    let skeleton = fit_skeleton(rigging.bones, &deformed, scale)?;
+    let sockets = fit_sockets(pack, &deformed, &skeleton, scale);
     let colliders = fit_colliders(pack, &deformed, &skeleton);
 
     // Optional head swap: check whether the head spec genuinely differs on head-shaping fields.
@@ -1009,7 +1024,8 @@ fn generate(
         theirs.phenotype.height_m = spec.phenotype.height_m;
         theirs.rig = spec.rig;
         theirs.lod = spec.lod;
-        let (reach, head_scale, head_baked) = put_head(pack, &mut deformed, &theirs);
+        let (reach, head_scale, head_baked) =
+            put_head(pack, &mut deformed, body_rest.height_scale, &theirs);
         (theirs, Some(reach), head_scale, head_baked)
     } else if let Some(h) = head {
         let mut theirs = h.clone();
@@ -1035,14 +1051,16 @@ fn generate(
         .eyes
         .map(|[l, r]| [fit_eye(l, &deformed), fit_eye(r, &deformed)]);
 
-    // 5. Filter surviving (unculled) quads by RegionSet or legacy BodyRegionMask.
+    // 5. Filter surviving (unculled) quads by the humanoid regions hidden.
     let mut surviving = Surviving {
         quads: Vec::with_capacity(cm.quads.len()),
         regions: Vec::with_capacity(cm.quads.len()),
         region_ids: Vec::with_capacity(cm.quads.len()),
         face_uvs: Vec::with_capacity(cm.face_uvs.len()),
+        materials: Vec::with_capacity(cm.face_materials.len()),
     };
     let has_face_uvs = cm.face_uvs.len() == cm.quads.len();
+    let has_materials = cm.face_materials.len() == cm.quads.len();
 
     for (fi, (&q, &r)) in cm.quads.iter().zip(&cm.face_regions).enumerate() {
         let rid = cm
@@ -1050,17 +1068,16 @@ fn generate(
             .get(fi)
             .copied()
             .unwrap_or_else(|| u16::from(r as u8));
-        let culled = if let Some(set) = hidden_region_set {
-            set.contains(rid)
-        } else {
-            hidden_regions.contains(r)
-        };
+        let culled = hidden_regions.contains(r);
         if !culled {
             surviving.quads.push(q);
             surviving.regions.push(r);
             surviving.region_ids.push(rid);
             if has_face_uvs {
                 surviving.face_uvs.push(cm.face_uvs[fi]);
+            }
+            if has_materials {
+                surviving.materials.push(cm.face_materials[fi]);
             }
         }
     }
@@ -1185,25 +1202,13 @@ fn generate(
         return Err(EvalError::TooManyMorphTargets(morph_targets.len()));
     }
 
-    let skin_material = MaterialBinding::new(
-        "skin:human",
-        PbrFallback {
-            base_color: active_spec.appearance.skin_albedo_linear(),
-            metallic: 0.0,
-            roughness: active_spec.appearance.skin_roughness.clamp(0.25, 0.85),
-            ior: 1.4,
-            clearcoat: 0.05,
-            clearcoat_roughness: 0.45,
-        },
-    )
-    .with_param(
-        "melanin",
-        MaterialParam::Float(active_spec.appearance.melanin),
-    )
-    .with_param(
-        "hemoglobin",
-        MaterialParam::Float(active_spec.appearance.hemoglobin),
-    );
+    let skin_material = if let Some(first) = pack.materials.first() {
+        // The pack's own materials, by face in `body_material_ids`; the first stands for
+        // the whole where one binding is read.
+        pack_binding(0, first)
+    } else {
+        human_skin(&active_spec)
+    };
 
     let body_mesh = BakedMesh {
         name: "human_body".into(),
@@ -1241,6 +1246,7 @@ fn generate(
         body_mesh,
         body_regions: skin.body_regions,
         body_region_ids: skin.body_region_ids,
+        body_material_ids: skin.body_material_ids,
         aux_meshes,
         eyes,
         skeleton,
@@ -1248,6 +1254,48 @@ fn generate(
         colliders,
         hidden_regions,
     })
+}
+
+/// The key of the binding a part drawn in a pack's own material carries: `pack:` and the
+/// material's index in [`BodyPack::materials`].
+pub const PACK_MATERIAL_KEY: &str = "pack:";
+
+/// The binding of the pack's material `index`.
+fn pack_binding(index: usize, material: &crate::pack::PackMaterial) -> MaterialBinding {
+    MaterialBinding::new(
+        format!("{PACK_MATERIAL_KEY}{index}"),
+        PbrFallback {
+            base_color: material.base_color,
+            metallic: material.metallic,
+            roughness: material.roughness,
+            ior: 1.5,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.5,
+        },
+    )
+}
+
+/// The library's human skin, in the colouring `spec` gives it.
+fn human_skin(active_spec: &CharacterSpec) -> MaterialBinding {
+    MaterialBinding::new(
+        "skin:human",
+        PbrFallback {
+            base_color: active_spec.appearance.skin_albedo_linear(),
+            metallic: 0.0,
+            roughness: active_spec.appearance.skin_roughness.clamp(0.25, 0.85),
+            ior: 1.4,
+            clearcoat: 0.05,
+            clearcoat_roughness: 0.45,
+        },
+    )
+    .with_param(
+        "melanin",
+        MaterialParam::Float(active_spec.appearance.melanin),
+    )
+    .with_param(
+        "hemoglobin",
+        MaterialParam::Float(active_spec.appearance.hemoglobin),
+    )
 }
 
 /// The share of an expression morph still to play at runtime. A resting expression
@@ -1367,7 +1415,10 @@ fn build_aux_mesh(
         joint_indices,
         joint_weights,
         morph_targets,
-        material: MaterialBinding::new(aux.material_key.clone(), aux.fallback),
+        material: match aux.material {
+            Some(index) => pack_binding(usize::from(index), &pack.materials[usize::from(index)]),
+            None => MaterialBinding::new(aux.material_key.clone(), aux.fallback),
+        },
     }
 }
 
@@ -1464,12 +1515,10 @@ fn fit_eye(tpl: &EyeTemplate, deformed: &[Vec3]) -> EyeAnchor {
     }
 }
 
-/// Resolve pack-declared custom sliders, synthetic phenotype names, and
-/// MakeHuman/ANNY multi-dimensional macro/face/figure targets.
-#[allow(clippy::too_many_lines)]
+/// The weight of each identity target: the pack's own sliders, the library's controls
+/// on a human pack ([`BodyPack::is_human`]), and the targets `spec` names directly.
 fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<String, f32> {
     let mut map = BTreeMap::new();
-    let p = &spec.phenotype;
 
     // 0. Pack-declared open-schema sliders (`pack.sliders` + `spec.sliders`).
     for slider in &pack.sliders {
@@ -1500,6 +1549,33 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
         }
     }
 
+    // 1 to 3. The library's own controls, on the targets its human packs carry.
+    if pack.is_human() {
+        human_identity_weights(&mut map, spec);
+    }
+
+    // Explicit direct slider names in `spec.sliders` can also drive morphs directly
+    // if no `SliderDef` claimed them.
+    for (k, &v) in &spec.sliders {
+        if v.is_finite() && !pack.sliders.iter().any(|s| s.name == *k) {
+            map.insert(k.clone(), v.clamp(-2.0, 2.0));
+        }
+    }
+
+    for (k, &v) in &spec.sculpt_overrides {
+        if v.is_finite() {
+            map.insert(k.clone(), v.clamp(-2.0, 2.0));
+        }
+    }
+    map
+}
+
+/// The weights the library's own controls give the targets its human packs carry: the
+/// synthetic phenotype names, the `MakeHuman` macro cube, the figure, and the regional body
+/// and face sculpts.
+#[allow(clippy::too_many_lines)]
+fn human_identity_weights(map: &mut BTreeMap<String, f32>, spec: &CharacterSpec) {
+    let p = &spec.phenotype;
     // 1. Simple synthetic names (preserved for synthetic-humanoid)
     map.insert("phenotype.weight".into(), p.weight.clamp(-1.0, 1.0));
     map.insert("phenotype.muscle".into(), p.muscle.clamp(-1.0, 1.0));
@@ -1680,21 +1756,6 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
         "face.mouth_width_incr",
         "face.mouth_width_decr",
     );
-
-    // Explicit direct slider names in `spec.sliders` can also drive morphs directly
-    // if no `SliderDef` claimed them.
-    for (k, &v) in &spec.sliders {
-        if v.is_finite() && !pack.sliders.iter().any(|s| s.name == *k) {
-            map.insert(k.clone(), v.clamp(-2.0, 2.0));
-        }
-    }
-
-    for (k, &v) in &spec.sculpt_overrides {
-        if v.is_finite() {
-            map.insert(k.clone(), v.clamp(-2.0, 2.0));
-        }
-    }
-    map
 }
 
 fn apply_subtle_asymmetry(positions: &mut [Vec3], seed: u64, amount: f32) {
@@ -1759,9 +1820,12 @@ fn apply_height_policy(
     }
 }
 
+/// The skeleton on `deformed`, whose size is `scale` times the pack's own: each landmark's
+/// offset, authored at the pack's size, is taken `scale` times.
 fn fit_skeleton(
     templates: &[BoneTemplate],
     deformed: &[Vec3],
+    scale: f32,
 ) -> Result<FittedSkeleton, EvalError> {
     let mut world_heads = Vec::with_capacity(templates.len());
     let mut world_tails = Vec::with_capacity(templates.len());
@@ -1775,8 +1839,8 @@ fn fit_skeleton(
                 bone.name
             )));
         }
-        world_heads.push(bone.head.evaluate(deformed));
-        world_tails.push(bone.tail.evaluate(deformed));
+        world_heads.push(bone.head.evaluate_scaled(deformed, scale));
+        world_tails.push(bone.tail.evaluate_scaled(deformed, scale));
         let rot = if bone.world_bind_rotation.is_finite()
             && bone.world_bind_rotation.length_squared() > 1e-6
         {
@@ -1820,15 +1884,20 @@ fn fit_skeleton(
     Ok(FittedSkeleton { bones })
 }
 
-fn fit_sockets(pack: &BodyPack, deformed: &[Vec3], skeleton: &FittedSkeleton) -> SocketTable {
+fn fit_sockets(
+    pack: &BodyPack,
+    deformed: &[Vec3],
+    skeleton: &FittedSkeleton,
+    scale: f32,
+) -> SocketTable {
     let mut sockets = BTreeMap::new();
     let mut named = BTreeMap::new();
     for tpl in &pack.sockets {
         let Some(parent_bone) = skeleton.bones.get(tpl.parent_bone as usize) else {
             continue;
         };
-        let origin = tpl.origin.evaluate(deformed);
-        let fwd_target = tpl.frame.forward_target.evaluate(deformed);
+        let origin = tpl.origin.evaluate_scaled(deformed, scale);
+        let fwd_target = tpl.frame.forward_target.evaluate_scaled(deformed, scale);
         let fwd_raw = fwd_target - origin;
         let z_axis = if fwd_raw.length_squared() > 1e-8 {
             fwd_raw.normalize()

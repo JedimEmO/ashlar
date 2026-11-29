@@ -632,6 +632,23 @@ pub struct Village {
     /// [`KEEP_RIGHT`]: crate::KEEP_RIGHT
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_right: Option<f32>,
+    /// The walls the ways keep to, where they were derived from buildings that say where
+    /// theirs are: a walk joining or leaving the ways does not cross one, and crowd
+    /// steering keeps a walker off them. Empty for ways laid by hand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walls: Vec<Wall>,
+}
+
+/// A wall the ways keep to: a segment in the plane, world `[x, z]`, on a storey or on all.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Wall {
+    /// One end.
+    pub from: [f32; 2],
+    /// The other end.
+    pub to: [f32; 2],
+    /// The storey it stands on, or `None` for every storey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storey: Option<i32>,
 }
 
 impl Village {

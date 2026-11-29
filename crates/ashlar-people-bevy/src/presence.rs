@@ -30,7 +30,7 @@ use crate::{
     AshlarPerson, PersonAnimation, PersonClips, PersonDrive, PersonLevel, Posed,
     dress::{
         Dressing, FromRecipe, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead,
-        PersonMotionBank, PersonSpawned, Wearing,
+        PersonSpawned, Wearing,
     },
     drive::DrivePeople,
     levels::PeopleView,
@@ -222,14 +222,7 @@ fn take_away(commands: &mut Commands, person: Entity, wearing: Option<&Wearing>)
         }
     }
     commands.entity(person).remove::<(
-        (
-            PersonFile,
-            PersonBody,
-            PersonHead,
-            PersonMotionBank,
-            Outfit,
-            FromRecipe,
-        ),
+        (PersonFile, PersonBody, PersonHead, Outfit, FromRecipe),
         (Wearing, PersonSpawned, PersonFailed, Dressing),
         (
             AshlarPerson,

@@ -1146,6 +1146,7 @@ pub fn build_synthetic_pack() -> BodyPack {
             face_region_ids,
             joint_indices: b.joint_indices,
             joint_weights: b.joint_weights,
+            face_materials: Vec::new(),
         },
         regions: RegionDef::standard_humanoid(),
         morphs,
@@ -1168,6 +1169,8 @@ pub fn build_synthetic_pack() -> BodyPack {
             free_m: 0.07,
         }),
         height_policy: HeightPolicy::default(),
+        materials: Vec::new(),
+        images: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack

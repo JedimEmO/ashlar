@@ -17,7 +17,7 @@ pub use plan::{Plan, Step, StepKind};
 use plan::{Planner, day_of, end, scramble};
 pub use village::{
     ActivityDef, ActivityId, ActivityTable, Gather, Place, PlayedClip, Resident, Routine, Spot,
-    Task, Tool, Village, VillageError, Where,
+    Task, Tool, Village, VillageError, Wall, Where,
 };
 
 /// The longest a person takes to turn where they stand, seconds.
@@ -257,7 +257,14 @@ impl Life {
                 len,
             },
             WaysError::TooMany(_) => VillageError::Resident(error.to_string()),
-        })?;
+        })?
+        .with_obstacles(
+            village
+                .walls
+                .iter()
+                .map(|wall| (wall.from.into(), wall.to.into(), wall.storey))
+                .collect(),
+        );
         Self::checked(village, Box::new(ways))
     }
 
@@ -306,6 +313,12 @@ impl Life {
     #[must_use]
     pub const fn village(&self) -> &Village {
         &self.village
+    }
+
+    /// How the village's people find their way: its ways, and the walls they keep to.
+    #[must_use]
+    pub fn navigator(&self) -> &dyn Navigator {
+        self.planner.navigator.as_ref()
     }
 
     /// Seconds since the first midnight at `hour` of day `day`, the first day being 1.

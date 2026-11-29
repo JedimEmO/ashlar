@@ -1,7 +1,7 @@
 //! A skeleton measured for animation: its bones found by role, its bind rotations, the
 //! twist bones that share a limb's roll, and the eyes.
 
-use ashlar_people::{BoneRole, FittedSkeleton, cooked::CookedBone, infer_bone_role};
+use ashlar_people::{BoneRole, FittedSkeleton, TwistDriver, cooked::CookedBone, infer_bone_role};
 use glam::{Quat, Vec3};
 
 use crate::pose::Pose;
@@ -49,6 +49,15 @@ pub struct Limb {
     pub tip: Option<usize>,
 }
 
+/// What a skeleton says of its bones by index: names, parents, and the roles and twist
+/// drivers its pack declares.
+struct Bones {
+    names: Vec<String>,
+    parents: Vec<Option<usize>>,
+    roles: Vec<Option<BoneRole>>,
+    twists: Vec<Option<TwistDriver>>,
+}
+
 /// A twist bone and the roll it takes a share of.
 ///
 /// A twist bone on a forearm or a calf takes half the roll of the hand or the foot below
@@ -83,9 +92,10 @@ pub struct EyeLidFollow {
 /// A fitted skeleton with the bones an animation needs looked up once.
 ///
 /// Positions are in character space in the bind pose: metres, `+Y` up, `+Z` forward,
-/// the ground at `y = 0`. Bones are found by the [`BoneRole`] their names give, so the
-/// naming of `MakeHuman`, the UE Mannequin, Mixamo, Rigify and VRM all serve, and a bone
-/// may rest with any rotation.
+/// the ground at `y = 0`. Bones are found by the [`BoneRole`]s their pack declares, or on
+/// a skeleton that declares none by the roles their names give, so the naming of
+/// `MakeHuman`, the UE Mannequin, Mixamo, Rigify and VRM all serve, and a bone may rest
+/// with any rotation. A twist bone with a [`TwistDriver`] takes the roll it says.
 #[derive(Clone, Debug)]
 pub struct Rig {
     names: Vec<String>,
@@ -127,12 +137,16 @@ impl Rig {
             world_rots.push((parent_rot * bone.local_rotation).normalize());
         }
         Self::from_parts(
-            skeleton.bones.iter().map(|b| b.name.clone()).collect(),
-            skeleton
-                .bones
-                .iter()
-                .map(|b| b.parent.map(usize::from))
-                .collect(),
+            Bones {
+                names: skeleton.bones.iter().map(|b| b.name.clone()).collect(),
+                parents: skeleton
+                    .bones
+                    .iter()
+                    .map(|b| b.parent.map(usize::from))
+                    .collect(),
+                roles: skeleton.bones.iter().map(|b| b.role.clone()).collect(),
+                twists: skeleton.bones.iter().map(|b| b.twist).collect(),
+            },
             skeleton.bones.iter().map(|b| b.world_position).collect(),
             world_rots,
             skeleton.bones.iter().map(|b| b.local_rotation).collect(),
@@ -162,8 +176,12 @@ impl Rig {
         let bind = placed.iter().map(|(at, _)| *at).collect();
         let world_rots = placed.into_iter().map(|(_, rot)| rot).collect();
         Self::from_parts(
-            bones.iter().map(|b| b.name.clone()).collect(),
-            bones.iter().map(|b| b.parent.map(usize::from)).collect(),
+            Bones {
+                names: bones.iter().map(|b| b.name.clone()).collect(),
+                parents: bones.iter().map(|b| b.parent.map(usize::from)).collect(),
+                roles: bones.iter().map(|b| b.role.clone()).collect(),
+                twists: bones.iter().map(|b| b.twist).collect(),
+            },
             bind,
             world_rots,
             local_rots,
@@ -172,13 +190,23 @@ impl Rig {
 
     #[allow(clippy::too_many_lines)]
     fn from_parts(
-        names: Vec<String>,
-        parents: Vec<Option<usize>>,
+        bones: Bones,
         bind: Vec<Vec3>,
         bind_world_rotations: Vec<Quat>,
         bind_local_rotations: Vec<Quat>,
     ) -> Option<Self> {
-        let roles: Vec<Option<BoneRole>> = names.iter().map(|n| infer_bone_role(n)).collect();
+        let Bones {
+            names,
+            parents,
+            roles,
+            twists,
+        } = bones;
+        // The roles the pack declares; a skeleton that declares none is read by its names.
+        let roles: Vec<Option<BoneRole>> = if roles.iter().any(Option::is_some) {
+            roles
+        } else {
+            names.iter().map(|n| infer_bone_role(n)).collect()
+        };
 
         let by_role = |target: BoneRole| roles.iter().position(|r| r.as_ref() == Some(&target));
         let find_name = |options: &[&str]| names.iter().position(|n| options.contains(&n.as_str()));
@@ -261,16 +289,36 @@ impl Rig {
             }
         }
 
-        // A twist bone on a forearm or a calf takes the roll of the hand or foot below it;
-        // one on an upper arm or a thigh takes back that bone's own.
+        // A twist bone takes the share of a roll its pack's driver says. One with no driver,
+        // on a forearm or a calf, takes half the roll of the hand or foot below it; on an
+        // upper arm or a thigh it takes back half that bone's own.
         let mut twist_links = Vec::new();
         for (bone, role) in roles.iter().enumerate() {
-            if *role != Some(BoneRole::Twist) {
-                continue;
-            }
             let Some(parent) = parents[bone] else {
                 continue;
             };
+            if let Some(driver) = twists[bone]
+                && usize::from(driver.source_bone) < names.len()
+            {
+                let source = usize::from(driver.source_bone);
+                // A source the twist bone hangs from carries it round: it turns back by
+                // the rest of the roll.
+                let weight = if source == parent {
+                    driver.weight - 1.0
+                } else {
+                    driver.weight
+                };
+                twist_links.push(TwistLink {
+                    bone,
+                    parent,
+                    source,
+                    weight,
+                });
+                continue;
+            }
+            if *role != Some(BoneRole::Twist) {
+                continue;
+            }
             let found = arms.iter().chain(&legs).find_map(|limb| {
                 if parent == limb.lower {
                     Some((limb.end, 0.5))
@@ -634,6 +682,8 @@ mod tests {
                     rotation: (turned.inverse() * rest(index)).normalize().to_array(),
                     relaxed: [0.0, 0.0, 0.0, 1.0],
                     relaxed_offset: [0.0; 3],
+                    role: None,
+                    twist: None,
                 }
             })
             .collect()
@@ -712,6 +762,69 @@ mod tests {
             }
         }
         assert!(Rig::from_cooked(&bones).is_none());
+    }
+
+    #[test]
+    fn a_skeleton_that_declares_its_roles_is_read_by_them_and_keeps_its_twist_drivers() {
+        // The synthetic skeleton with every bone renamed to say nothing, its roles declared.
+        let mut bones = cooked(|_| Quat::IDENTITY);
+        bones.retain(|bone| infer_bone_role(&bone.name) != Some(BoneRole::Twist));
+        let declared: Vec<CookedBone> = bones
+            .iter()
+            .enumerate()
+            .map(|(index, bone)| CookedBone {
+                name: format!("bone_{index}"),
+                role: infer_bone_role(&bone.name),
+                twist: None,
+                ..bone.clone()
+            })
+            .collect();
+        let unnamed: Vec<CookedBone> = declared
+            .iter()
+            .map(|bone| CookedBone {
+                role: None,
+                ..bone.clone()
+            })
+            .collect();
+        assert!(
+            Rig::from_cooked(&unnamed).is_none(),
+            "the names say nothing"
+        );
+        let rig = Rig::from_cooked(&declared).expect("read by its roles");
+        // A twist bone on the left forearm, its driver taking 0.3 of the hand's roll, and
+        // one on the upper arm taking 0.4 of the upper arm's own, which carries it round.
+        let (forearm, hand, upper) = (
+            rig.arm(Side::Left).lower,
+            rig.arm(Side::Left).end,
+            rig.arm(Side::Left).upper,
+        );
+        let mut more = declared.clone();
+        for (parent, source, weight) in [(forearm, hand, 0.3), (upper, upper, 0.4)] {
+            more.push(CookedBone {
+                name: format!("helper_{parent}"),
+                parent: Some(parent as u16),
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                relaxed: [0.0, 0.0, 0.0, 1.0],
+                relaxed_offset: [0.0; 3],
+                role: Some(BoneRole::Custom("helper".into())),
+                twist: Some(TwistDriver {
+                    source_bone: source as u16,
+                    weight,
+                }),
+            });
+        }
+        let rig = Rig::from_cooked(&more).expect("a rig");
+        let link = |parent: usize| {
+            *rig.twist_links()
+                .iter()
+                .find(|link| link.parent == parent)
+                .expect("a link")
+        };
+        assert_eq!(link(forearm).source, hand);
+        assert!((link(forearm).weight - 0.3).abs() < 1e-6);
+        assert_eq!(link(upper).source, upper);
+        assert!((link(upper).weight + 0.6).abs() < 1e-6);
     }
 
     #[test]

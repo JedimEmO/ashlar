@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::Mutex;
 
 use glam::{Vec2, Vec3};
 
@@ -61,6 +62,39 @@ impl PartialOrd for OpenNode {
     }
 }
 
+/// What a search keeps of each node, kept between searches so a walk allocates nothing
+/// once the first has grown it to the graph's size.
+#[derive(Debug, Default)]
+struct Search {
+    cost: Vec<f32>,
+    came_from: Vec<u16>,
+    closed: Vec<bool>,
+    open: BinaryHeap<OpenNode>,
+}
+
+impl Search {
+    fn reset(&mut self, n: usize) {
+        self.cost.clear();
+        self.cost.resize(n, f32::INFINITY);
+        self.came_from.clear();
+        self.came_from.resize(n, u16::MAX);
+        self.closed.clear();
+        self.closed.resize(n, false);
+        self.open.clear();
+    }
+}
+
+/// A [`Search`] for whichever walk takes it first; another walk at the same moment, on
+/// another thread, makes its own.
+#[derive(Debug, Default)]
+struct Scratch(Mutex<Search>);
+
+impl Clone for Scratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// A sparse 3D graph of ways between nodes, queried by A\*.
 ///
 /// Memory and construction are $O(V + E)$ (scaling cleanly to thousands of city or station
@@ -82,6 +116,7 @@ pub struct Ways {
     /// Optional 2D wall/obstacle segments `(a, b)` with optional storey filter, used to keep
     /// off-graph rejoin and corner shortcuts from cutting through walls.
     obstacles: Vec<(Vec2, Vec2, Option<i32>)>,
+    scratch: Scratch,
 }
 
 impl Ways {
@@ -177,6 +212,7 @@ impl Ways {
             adj,
             component,
             obstacles: Vec::new(),
+            scratch: Scratch::default(),
         })
     }
 
@@ -186,6 +222,31 @@ impl Ways {
     pub fn with_obstacles(mut self, obstacles: Vec<(Vec2, Vec2, Option<i32>)>) -> Self {
         self.obstacles = obstacles;
         self
+    }
+
+    /// The ways, each once, its lower node first, in node order.
+    #[must_use]
+    pub fn ways(&self) -> Vec<[u16; 2]> {
+        let mut out: Vec<[u16; 2]> = self
+            .adj
+            .iter()
+            .enumerate()
+            .flat_map(|(a, next)| {
+                let a = index(a);
+                next.iter()
+                    .filter(move |(b, _)| a < *b)
+                    .map(move |(b, _)| [a, *b])
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The walls the ways hold: segments `(a, b, storey)` a walk leaving or joining the
+    /// ways does not cross.
+    #[must_use]
+    pub fn walls(&self) -> &[(Vec2, Vec2, Option<i32>)] {
+        &self.obstacles
     }
 
     /// Number of nodes in the graph.
@@ -295,7 +356,9 @@ impl Ways {
             .or_else(|| self.nearest_3d(end.position(), end.storey))
     }
 
-    /// Shortest node sequence from `start` to `goal` using A\*.
+    /// Shortest node sequence from `start` to `goal` using A\*. Of two as short, the one
+    /// whose nodes come off the search first, by length so far and then by the lower
+    /// number, is taken, the same on every run.
     fn shortest_nodes(&self, start: u16, goal: u16) -> Option<Vec<u16>> {
         if !self.nodes_joined(start, goal) {
             return None;
@@ -305,10 +368,19 @@ impl Ways {
         }
         let n = self.nodes.len();
         let goal_pos = self.nodes[usize::from(goal)];
-        let mut g_score = vec![f32::INFINITY; n];
-        let mut came_from = vec![u16::MAX; n];
-        let mut closed = vec![false; n];
-        let mut open = BinaryHeap::new();
+        let mut taken = self.scratch.0.try_lock();
+        let mut own = Search::default();
+        let search = match taken.as_deref_mut() {
+            Ok(search) => search,
+            Err(_) => &mut own,
+        };
+        search.reset(n);
+        let Search {
+            cost: g_score,
+            came_from,
+            closed,
+            open,
+        } = search;
 
         let s = usize::from(start);
         g_score[s] = 0.0;
@@ -432,6 +504,10 @@ impl Navigator for Ways {
             (Some(a), Some(b)) => self.nodes_joined(a, b),
             _ => false,
         }
+    }
+
+    fn walls(&self) -> &[(Vec2, Vec2, Option<i32>)] {
+        &self.obstacles
     }
 }
 
@@ -619,6 +695,58 @@ mod tests {
                 len: 5
             })
         );
+    }
+
+    #[test]
+    fn of_two_ways_as_long_the_one_by_the_lower_node_is_taken_whatever_order_they_come_in() {
+        // A square walked corner to corner: by node 1 or by node 2, both exactly 2 m.
+        let nodes = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let by_one = [Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::ONE];
+        for ways in [
+            [[0, 1], [1, 3], [0, 2], [2, 3]],
+            [[2, 3], [0, 2], [1, 3], [0, 1]],
+            [[3, 2], [2, 0], [3, 1], [1, 0]],
+        ] {
+            let graph = Ways::new(&nodes, &ways, &[]).expect("the ways are sound");
+            for _ in 0..3 {
+                let walk = graph.walk(End::by(Vec2::ZERO, 0), End::by(Vec2::ONE, 3), 0.0);
+                assert_eq!(walk.points(), by_one, "{ways:?}");
+            }
+            // And a clone, with its own scratch, the same.
+            let walk = graph
+                .clone()
+                .walk(End::by(Vec2::ZERO, 0), End::by(Vec2::ONE, 3), 0.0);
+            assert_eq!(walk.points(), by_one);
+        }
+        // With the two corners' numbers swapped, it is by the other corner, now node 1.
+        let swapped = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]];
+        let graph = Ways::new(&swapped, &[[0, 1], [1, 3], [0, 2], [2, 3]], &[]).expect("sound");
+        let walk = graph.walk(End::by(Vec2::ZERO, 0), End::by(Vec2::ONE, 3), 0.0);
+        assert_eq!(walk.points(), [Vec2::ZERO, Vec2::new(0.0, 1.0), Vec2::ONE]);
+    }
+
+    #[test]
+    fn walks_from_many_threads_at_once_agree() {
+        let ways = square(&[]);
+        let alone = ways.walk(
+            End::by(Vec2::ZERO, 0),
+            End::by(Vec2::new(0.0, 10.0), 3),
+            0.3,
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let walk = ways.walk(
+                            End::by(Vec2::ZERO, 0),
+                            End::by(Vec2::new(0.0, 10.0), 3),
+                            0.3,
+                        );
+                        assert_eq!(walk, alone);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

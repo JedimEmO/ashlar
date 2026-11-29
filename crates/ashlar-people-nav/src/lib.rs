@@ -1,30 +1,25 @@
 //! How ashlar's people find their way from one point to another.
 //!
-//! - [`Walk`]: a 3D floor-aware polyline walked from end to end, with corner-rounding
-//!   headings and exact planar/3D arc-length sampling.
-//! - [`Ways`]: a sparse A\* waypoint graph with $O(1)$ connected-component queries,
-//!   multi-storey awareness, wall-segment LOS protection when joining or leaving the graph,
-//!   and automatic derivation from [`ashlar::CookedBuilding`] rooms and portals
-//!   ([`BuildingNav`]).
-//! - [`avoid`]: local 2D ORCA (Optimal Reciprocal Collision Avoidance) velocity steering so
-//!   walking crowds flow smoothly around each other and stationary obstacles.
-//! - [`WorldStage`]: the shared 3D world query interface (ground height/normal/storey,
-//!   navigation paths, and camera occlusion raycasts) consumed by both daily life and staged
-//!   scenes.
+//! - [`Walk`]: a line walked from end to end, with heights, rounded at its corners.
+//! - [`Ways`]: a graph of ways between nodes, searched by A\*, that knows which nodes are
+//!   joined, which storey each is on, and which walls a walker must not cut through when
+//!   it leaves or joins the graph.
+//! - [`BuildingNav`]: the ways of an `ashlar` building, derived from its rooms, its
+//!   portals, its storeys and its stairs.
+//! - [`avoid`]: ORCA, the velocity two walkers take to pass each other.
 //!
-//! Pure Rust: zero Bevy, zero solid kernel.
+//! Plain Rust: no Bevy and no solid kernel.
 
 pub mod avoid;
 pub mod building;
-pub mod stage;
+mod plane;
 mod walk;
 mod ways;
 
 use glam::{Vec2, Vec3};
 
 pub use avoid::{AvoidanceConfig, CrowdAgent, avoid_velocity};
-pub use building::{BuildingNav, NavPortal, RoomNavBuilder, StairLink};
-pub use stage::{GroundQuery, GroundSample, OpenWorldStage, WorldStage};
+pub use building::{BuildingNav, NavPortal, NavSolid, RoomNavBuilder};
 pub use walk::Walk;
 pub use ways::{Ways, WaysError};
 
@@ -130,4 +125,10 @@ pub trait Navigator: Send + Sync {
 
     /// Whether `to` can be walked to from `from`.
     fn joined(&self, from: End, to: End) -> bool;
+
+    /// The walls the ways keep to, segments `(a, b, storey)` in the plane: what crowd
+    /// steering keeps a walker from. A navigator that knows none has none.
+    fn walls(&self) -> &[(Vec2, Vec2, Option<i32>)] {
+        &[]
+    }
 }

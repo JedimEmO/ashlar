@@ -526,6 +526,7 @@ pub fn village(pace_of: impl Fn(&str) -> [f32; 2], lamps: &[[f32; 2]]) -> Villag
         places,
         residents,
         keep_right: None,
+        walls: Vec::new(),
         activities: hamlet_activities(),
         indoor_activity: Some(ActivityId::from("housework")),
     }

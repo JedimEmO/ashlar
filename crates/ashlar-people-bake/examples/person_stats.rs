@@ -136,7 +136,11 @@ fn stats(path: &Path) -> Result<(), String> {
             let beside = path.parent().unwrap_or(Path::new("."));
             let body_bytes = read(&beside.join(&recipe.body))?;
             let body = CookedBody::from_bytes(&body_bytes).map_err(|e| format!("{e}"))?;
-            let head_bytes = read(&beside.join(&recipe.head))?;
+            let head_file = recipe
+                .head
+                .clone()
+                .ok_or_else(|| format!("{name}: a character cooked whole has no head to weigh"))?;
+            let head_bytes = read(&beside.join(&head_file))?;
             let head = CookedHead::from_bytes(&head_bytes).map_err(|e| format!("{e}"))?;
             let mut covers = BodyRegionMask::NONE;
             let mut hair = HairClipMode::Full;
@@ -179,7 +183,7 @@ fn stats(path: &Path) -> Result<(), String> {
                 "{name}: {}, {} and {} garments, {:.2} MB on disk with them; {parts} parts and \
                  {} triangles drawn, {drawn} of the body, {headed} of the head and {worn} worn",
                 recipe.body,
-                recipe.head,
+                head_file,
                 recipe.garments.len(),
                 megabytes(disk),
                 drawn + headed + worn

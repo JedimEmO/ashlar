@@ -30,7 +30,8 @@ pub use ashlar_people_anim as anim;
 /// [`PeopleWorkshop::drawn_whole`] take it.
 pub use ashlar_people_skin::HairStyle;
 pub use cook::{
-    COOK_REVISION, CookError, casts_thin_shadow, cooked_clip, near_only, slot_layer_order,
+    COOK_REVISION, CookError, ImportedClip, casts_thin_shadow, cooked_clip, near_only,
+    slot_layer_order,
 };
 pub use distant::{DISTANT_LEVELS, DistantLevel, drawn_far};
 #[cfg(feature = "bc")]

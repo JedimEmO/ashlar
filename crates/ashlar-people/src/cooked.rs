@@ -7,33 +7,29 @@
 //! `.person` recipes:
 //!
 //! - [`CookedBody`] (`.body`): a skeleton, the skin below the neck cut into pieces by
-//!   region, its maps, and optional retargeted clips;
+//!   region, its maps, and the clips retargeted onto it;
 //! - [`CookedHead`] (`.head`): one person's head and neck on that body, with sparse
 //!   quantized facial morphs, eyes, teeth, beard, and hair cuts;
 //! - [`CookedGarment`] (`.garment`): what one slot of a wardrobe puts on one body, its
 //!   `layer_order`, covered skin regions, and hair clip mode;
-//! - [`CookedMotionBank`] (`.motion`): shared compressed animation bank (static-track
-//!   stripping + smallest-three 48-bit quaternion packing);
-//! - [`PersonRecipe`] (`.person`): plain UTF-8 RON naming which body, head, optional
-//!   motion bank, and garments compose one character.
+//! - [`PersonRecipe`] (`.person`): plain UTF-8 RON naming which body, head and garments
+//!   compose one character.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{BodyRegionMask, HairClipMode, SocketId};
+use crate::{BodyRegionMask, BoneRole, HairClipMode, SocketId, TwistDriver};
 
 mod body;
 pub(crate) mod container;
 mod garment;
 mod head;
-mod motion;
 mod person;
 mod quat48;
 
 pub use body::{BODY_EXTENSION, BODY_MAGIC, BODY_VERSION, CookedBody};
 pub use garment::{CookedGarment, GARMENT_EXTENSION, GARMENT_MAGIC, GARMENT_VERSION};
 pub use head::{CookedHead, HEAD_EXTENSION, HEAD_MAGIC, HEAD_VERSION};
-pub use motion::{CookedMotionBank, MOTION_EXTENSION, MOTION_MAGIC, MOTION_VERSION};
 pub use person::{PERSON_EXTENSION, PERSON_VERSION, PersonRecipe};
 pub use quat48::PackedQuat;
 
@@ -390,13 +386,40 @@ pub struct CookedBone {
     pub relaxed: [f32; 4],
     /// How far it is moved when the person stands at rest.
     pub relaxed_offset: [f32; 3],
+    /// What the bone is, as its pack declares. `None` for a bone the pack gives no role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<BoneRole>,
+    /// The roll a twist bone takes of another bone's, as its pack declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twist: Option<TwistDriver>,
+}
+
+/// The bone a cooked clip's pelvis offset moves: the bone whose role is
+/// [`BoneRole::Pelvis`], or one whose name says it is the pelvis, or failing both the
+/// first bone with no parent.
+#[must_use]
+pub fn motion_bone(bones: &[CookedBone]) -> Option<usize> {
+    let pelvis = |role: Option<&BoneRole>| role == Some(&BoneRole::Pelvis);
+    bones
+        .iter()
+        .position(|bone| pelvis(bone.role.as_ref()))
+        .or_else(|| {
+            bones
+                .iter()
+                .position(|bone| pelvis(crate::infer_bone_role(&bone.name).as_ref()))
+        })
+        .or_else(|| bones.iter().position(|bone| bone.parent.is_none()))
 }
 
 /// A place on the skeleton where a game can attach something.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedSocket {
-    /// Which socket it is.
-    pub id: SocketId,
+    /// The socket's name, as its pack names it, such as `socket_hand_grip_r` or
+    /// `socket_tail_tip`.
+    pub name: String,
+    /// Which of the standard sockets it is, if it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<SocketId>,
     /// The bone it hangs from.
     pub bone: u16,
     /// Translation from the bone.
@@ -996,6 +1019,8 @@ mod tests {
                     rotation: [0.0, 0.0, 0.0, 1.0],
                     relaxed: [0.0, 0.0, 0.0, 1.0],
                     relaxed_offset: [0.0; 3],
+                    role: None,
+                    twist: None,
                 },
                 CookedBone {
                     name: "head".into(),
@@ -1004,6 +1029,8 @@ mod tests {
                     rotation: [0.0, 0.0, 0.0, 1.0],
                     relaxed: [0.0, 0.0, 0.0, 1.0],
                     relaxed_offset: [0.0; 3],
+                    role: None,
+                    twist: None,
                 },
             ],
             inverse_bindposes: vec![[0.0; 16]; 2],
@@ -1087,22 +1114,9 @@ mod tests {
             garment
         );
 
-        let bank = CookedMotionBank {
-            fits: body.fit(),
-            bones: vec!["pelvis".into(), "head".into()],
-            clips: body.clips.clone(),
-        };
-        let bytes = bank.to_bytes().expect("motion bank encodes");
-        assert_eq!(bytes[..12], MOTION_MAGIC);
-        assert_eq!(
-            CookedMotionBank::from_bytes(&bytes).expect("motion bank decodes"),
-            bank
-        );
-
         let recipe = PersonRecipe {
             body: "watch.body".into(),
-            head: "night-watch.head".into(),
-            motion_bank: Some("humanoid.motion".into()),
+            head: Some("night-watch.head".into()),
             garments: vec!["watch.legs.0a1b.garment".into()],
         };
         let bytes = recipe.to_bytes().expect("it encodes");
@@ -1140,13 +1154,22 @@ mod tests {
             travel: Vec::new(),
             contacts: (0..frames).map(|f| [f % 2 == 0, f % 3 == 0]).collect(),
         };
-        let bank = CookedMotionBank {
-            fits: 7,
-            bones: vec!["pelvis".into(), "spine_01".into(), "head".into()],
-            clips: vec![clip.clone()],
-        };
-        let bytes = bank.to_bytes().expect("it encodes");
-        let read = CookedMotionBank::from_bytes(&bytes).expect("it decodes");
+        // A body of three bones, the clip its only one.
+        let mut body = body();
+        body.bones.push(CookedBone {
+            name: "spine_01".into(),
+            parent: Some(0),
+            translation: [0.0, 0.2, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            relaxed: [0.0, 0.0, 0.0, 1.0],
+            relaxed_offset: [0.0; 3],
+            role: None,
+            twist: None,
+        });
+        body.inverse_bindposes.push([0.0; 16]);
+        body.clips = vec![clip.clone()];
+        let bytes = body.to_bytes().expect("it encodes");
+        let read = CookedBody::from_bytes(&bytes).expect("it decodes");
         let again = &read.clips[0];
         assert_eq!(again.pelvis_offsets, clip.pelvis_offsets);
         assert_eq!(again.contacts, clip.contacts);
@@ -1307,8 +1330,7 @@ mod tests {
         ] {
             let recipe = PersonRecipe {
                 body: "watch.body".into(),
-                head: name.into(),
-                motion_bank: None,
+                head: Some(name.into()),
                 garments: Vec::new(),
             };
             assert!(
@@ -1318,8 +1340,7 @@ mod tests {
         }
         let recipe = PersonRecipe {
             body: "watch.body".into(),
-            head: "night-watch.head".into(),
-            motion_bank: Some("shared.motion".into()),
+            head: Some("night-watch.head".into()),
             garments: vec!["watch/cloak.garment".into()],
         };
         recipe.check().expect("files beside it, and one under it");

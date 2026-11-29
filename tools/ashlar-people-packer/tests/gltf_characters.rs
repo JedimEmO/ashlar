@@ -1,0 +1,2002 @@
+//! Two characters made here as `.glb` bytes, taken through `pack-gltf`, the cook, the
+//! cooked file and a headless Bevy app, where the skin each is drawn with, skinned to the
+//! bones the app poses from the cooked clip, lies where the source glTF's own skinning
+//! puts it.
+//!
+//! - A quadruped with a tail, under an armature node turned from Z up and scaled by a
+//!   half, its skinned mesh node moved and turned (which glTF says is not read), two
+//!   materials, some vertices with six influences, two shape keys, a mane with a skin of
+//!   its own, a socket on the tail and a cubic-spline walk. No bone has a humanoid name.
+//! - A stylized biped 1.1 m tall with Mixamo's names, bound in a T-pose under Mixamo's
+//!   armature of a hundredth, cooked at 1.75 m.
+//!
+//! The source skinning is worked out here from the glTF's own numbers, with every
+//! influence a vertex has; the app's is worked out from the meshes, inverse bind poses
+//! and joint transforms it holds.
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "test geometry of a few hundred vertices, counted in the integers glTF stores"
+)]
+
+use std::path::{Path, PathBuf};
+
+use ashlar_people::{
+    BoneRole, CharacterSpec, HeightPolicy, MorphCategory, SliderDef, SliderRule,
+    cooked::CookedBody, decode_body_pack, encode_body_pack,
+};
+use ashlar_people_anim::from_gltf;
+use ashlar_people_bake::{ImportedClip, PeopleDetail, PeopleWorkshop};
+use ashlar_people_bevy::{
+    AnimatePlugin, AshlarPerson, ClothMaterial, DressPlugin, EyeMaterial, HairMaterial,
+    PersonAnimation, PersonBody, PersonFace, PersonLevel, PersonSpawned, SkinMaterial,
+    socket_named,
+};
+use ashlar_people_packer::gltf_pack::{GltfPackManifest, GltfSocketSpec, compile_gltf_slice};
+use bevy::{
+    mesh::{
+        VertexAttributeValues,
+        morph::MeshMorphWeights,
+        skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
+    },
+    prelude::*,
+};
+use serde_json::{Value, json};
+
+/// A millimetre, the most the app's skin may stray from the source's.
+const MILLIMETRE: f32 = 0.001;
+
+/// How a channel goes from key to key.
+#[derive(Clone, Copy, PartialEq)]
+enum Interp {
+    Linear,
+    Cubic,
+}
+
+/// One joint of a character, as it rests in the armature's space.
+#[derive(Clone)]
+struct Joint {
+    name: String,
+    parent: Option<usize>,
+    at: Vec3,
+    turn: Quat,
+}
+
+/// One primitive: vertices in the armature's space, as authored.
+#[derive(Clone, Default)]
+struct Prim {
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    uvs: Vec<Vec2>,
+    /// Every influence, by the joint's index in the character.
+    influences: Vec<Vec<(usize, f32)>>,
+    indices: Vec<u32>,
+    material: usize,
+    /// Each shape key's deltas, in the mesh's order of shape keys.
+    morphs: Vec<Vec<Vec3>>,
+    /// Draws a triangle strip rather than a list.
+    strip: bool,
+}
+
+/// An animation channel: a joint, a path, keys and values (with tangents for a cubic).
+struct Channel {
+    joint: usize,
+    rotation: bool,
+    interp: Interp,
+    times: Vec<f32>,
+    /// Per key: `[in, value, out]` for a cubic, `[value]` for a linear, each 3 or 4 wide.
+    values: Vec<Vec<f32>>,
+}
+
+struct Mesh {
+    name: String,
+    /// Joints of its skin, in the skin's order.
+    skin: Vec<usize>,
+    prims: Vec<Prim>,
+    morph_names: Vec<String>,
+}
+
+struct Character {
+    armature: (Vec3, Quat, f32),
+    /// The skinned mesh node's own transform, which glTF says is not read.
+    mesh_node: (Vec3, Quat),
+    joints: Vec<Joint>,
+    meshes: Vec<Mesh>,
+    materials: Vec<(String, [f32; 4], Option<Vec<u8>>)>,
+    clip: Vec<Channel>,
+    /// Empty nodes: a name, the joint they hang from and where, in the armature's space.
+    sockets: Vec<(String, usize, Vec3)>,
+}
+
+impl Character {
+    fn armature(&self) -> Mat4 {
+        let (t, r, s) = self.armature;
+        Mat4::from_scale_rotation_translation(Vec3::splat(s), r, t)
+    }
+
+    /// Each joint's local transform at rest.
+    fn rest_local(&self, j: usize) -> (Vec3, Quat) {
+        let joint = &self.joints[j];
+        match joint.parent {
+            Some(p) => {
+                let parent = &self.joints[p];
+                (
+                    parent.turn.inverse() * (joint.at - parent.at),
+                    (parent.turn.inverse() * joint.turn).normalize(),
+                )
+            }
+            None => (joint.at, joint.turn),
+        }
+    }
+
+    /// Each joint's local transform at `t`, as the clip has it.
+    fn local_at(&self, j: usize, t: f32) -> (Vec3, Quat) {
+        let (mut at, mut turn) = self.rest_local(j);
+        for channel in self.clip.iter().filter(|c| c.joint == j) {
+            let v = sample(channel, t);
+            if channel.rotation {
+                turn = Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize();
+            } else {
+                at = Vec3::new(v[0], v[1], v[2]);
+            }
+        }
+        (at, turn)
+    }
+
+    /// Each joint's transform in the scene at `t`, or at rest with `None`.
+    fn worlds(&self, t: Option<f32>) -> Vec<Mat4> {
+        let mut out: Vec<Mat4> = Vec::with_capacity(self.joints.len());
+        for j in 0..self.joints.len() {
+            let (at, turn) = t.map_or_else(|| self.rest_local(j), |t| self.local_at(j, t));
+            let local = Mat4::from_rotation_translation(turn, at);
+            let parent = self.joints[j].parent.map_or(self.armature(), |p| out[p]);
+            out.push(parent * local);
+        }
+        out
+    }
+
+    /// Each vertex of each mesh, mesh after mesh and primitive after primitive, skinned at
+    /// `t` with every influence it has, as glTF says: the inverse bind matrices are each
+    /// joint's rest in the armature's space, where the vertices are authored.
+    fn skinned(&self, t: f32) -> Vec<Vec3> {
+        let now = self.worlds(Some(t));
+        let rest = self.worlds(None);
+        let armature = self.armature();
+        let mut out = Vec::new();
+        for mesh in &self.meshes {
+            for prim in &mesh.prims {
+                for (p, influences) in prim.positions.iter().zip(&prim.influences) {
+                    let mut at = Vec3::ZERO;
+                    for &(j, w) in influences {
+                        let ibm = (armature.inverse() * rest[j]).inverse();
+                        at += (now[j] * ibm).transform_point3(*p) * w;
+                    }
+                    out.push(at);
+                }
+            }
+        }
+        out
+    }
+
+    /// The vertices at rest in the scene.
+    fn at_rest(&self) -> Vec<Vec3> {
+        let armature = self.armature();
+        self.meshes
+            .iter()
+            .flat_map(|m| &m.prims)
+            .flat_map(|p| &p.positions)
+            .map(|p| armature.transform_point3(*p))
+            .collect()
+    }
+
+    /// The lowest and highest the first mesh's vertices are at rest, which the height
+    /// policy measures.
+    fn body_span(&self) -> (f32, f32) {
+        let armature = self.armature();
+        self.meshes[0]
+            .prims
+            .iter()
+            .flat_map(|p| &p.positions)
+            .map(|p| armature.transform_point3(*p).y)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), y| {
+                (l.min(y), h.max(y))
+            })
+    }
+}
+
+/// The value of `channel` at `t`, by glTF's rules: a cubic is Hermite on the out-tangent
+/// of the key before and the in-tangent of the key after, each times the span.
+fn sample(channel: &Channel, t: f32) -> Vec<f32> {
+    let value = |k: usize| match channel.interp {
+        Interp::Cubic => channel.values[k * 3 + 1].clone(),
+        Interp::Linear => channel.values[k].clone(),
+    };
+    let times = &channel.times;
+    if t <= times[0] {
+        return value(0);
+    }
+    if t >= times[times.len() - 1] {
+        return value(times.len() - 1);
+    }
+    let hi = times.iter().position(|&k| k > t).expect("a key after");
+    let lo = hi - 1;
+    let span = times[hi] - times[lo];
+    let s = (t - times[lo]) / span;
+    let (v0, v1) = (value(lo), value(hi));
+    let out: Vec<f32> = match channel.interp {
+        Interp::Linear => {
+            if channel.rotation {
+                let q = Quat::from_slice(&v0).slerp(Quat::from_slice(&v1), s);
+                q.to_array().to_vec()
+            } else {
+                v0.iter().zip(&v1).map(|(a, b)| a + (b - a) * s).collect()
+            }
+        }
+        Interp::Cubic => {
+            let b0 = &channel.values[lo * 3 + 2];
+            let a1 = &channel.values[hi * 3];
+            let (s2, s3) = (s * s, s * s * s);
+            (0..v0.len())
+                .map(|c| {
+                    (2.0 * s3 - 3.0 * s2 + 1.0) * v0[c]
+                        + (s3 - 2.0 * s2 + s) * span * b0[c]
+                        + (-2.0 * s3 + 3.0 * s2) * v1[c]
+                        + (s3 - s2) * span * a1[c]
+                })
+                .collect()
+        }
+    };
+    if channel.rotation {
+        Quat::from_slice(&out).normalize().to_array().to_vec()
+    } else {
+        out
+    }
+}
+
+/// Buffer views and accessors over one binary chunk.
+#[derive(Default)]
+struct Bin {
+    bytes: Vec<u8>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+
+impl Bin {
+    fn view(&mut self, data: &[u8]) -> usize {
+        while !self.bytes.len().is_multiple_of(4) {
+            self.bytes.push(0);
+        }
+        self.views
+            .push(json!({ "buffer": 0, "byteOffset": self.bytes.len(), "byteLength": data.len() }));
+        self.bytes.extend_from_slice(data);
+        self.views.len() - 1
+    }
+
+    fn floats(&mut self, values: &[f32], kind: &str, count: usize, bounds: bool) -> usize {
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view = self.view(&data);
+        let mut accessor = json!({
+            "bufferView": view, "componentType": 5126, "count": count, "type": kind
+        });
+        if bounds {
+            let width = values.len() / count.max(1);
+            let min: Vec<f32> = (0..width)
+                .map(|c| {
+                    values
+                        .iter()
+                        .skip(c)
+                        .step_by(width)
+                        .copied()
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .collect();
+            let max: Vec<f32> = (0..width)
+                .map(|c| {
+                    values
+                        .iter()
+                        .skip(c)
+                        .step_by(width)
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max)
+                })
+                .collect();
+            accessor["min"] = json!(min);
+            accessor["max"] = json!(max);
+        }
+        self.accessors.push(accessor);
+        self.accessors.len() - 1
+    }
+
+    fn shorts(&mut self, values: &[u16], kind: &str, count: usize) -> usize {
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view = self.view(&data);
+        self.accessors.push(json!({
+            "bufferView": view, "componentType": 5123, "count": count, "type": kind
+        }));
+        self.accessors.len() - 1
+    }
+}
+
+/// The character as a `.glb`.
+#[allow(clippy::too_many_lines)]
+fn glb(character: &Character) -> Vec<u8> {
+    glb_with(character, |_| {})
+}
+
+/// The character as a `.glb`, its JSON changed by `edit` first.
+#[allow(clippy::too_many_lines)]
+fn glb_with(character: &Character, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut bin = Bin::default();
+    let mut nodes: Vec<Value> = Vec::new();
+    let (at, turn, scale) = character.armature;
+    nodes.push(json!({
+        "name": "Armature", "translation": at.to_array(), "rotation": turn.to_array(),
+        "scale": [scale, scale, scale], "children": []
+    }));
+    let joint_node = |j: usize| j + 1;
+    for (j, joint) in character.joints.iter().enumerate() {
+        let (t, r) = character.rest_local(j);
+        nodes.push(
+            json!({ "name": joint.name, "translation": t.to_array(), "rotation": r.to_array() }),
+        );
+        let parent = joint.parent.map_or(0, joint_node);
+        nodes[parent]["children"]
+            .as_array_mut()
+            .map(|c| c.push(json!(joint_node(j))))
+            .or_else(|| {
+                nodes[parent]["children"] = json!([joint_node(j)]);
+                Some(())
+            });
+    }
+    let rest = character.worlds(None);
+    let armature = character.armature();
+    for (name, joint, at) in &character.sockets {
+        let local = rest[*joint].inverse() * armature * Mat4::from_translation(*at);
+        let (_, r, t) = local.to_scale_rotation_translation();
+        let index = nodes.len();
+        nodes.push(json!({ "name": name, "translation": t.to_array(), "rotation": r.to_array() }));
+        let parent = joint_node(*joint);
+        if nodes[parent]["children"].is_null() {
+            nodes[parent]["children"] = json!([]);
+        }
+        nodes[parent]["children"]
+            .as_array_mut()
+            .expect("children")
+            .push(json!(index));
+    }
+
+    let mut images = Vec::new();
+    let mut textures = Vec::new();
+    let mut materials = Vec::new();
+    for (name, color, png) in &character.materials {
+        let mut pbr =
+            json!({ "baseColorFactor": color, "metallicFactor": 0.0, "roughnessFactor": 0.6 });
+        if let Some(png) = png {
+            let view = bin.view(png);
+            images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+            textures.push(json!({ "source": images.len() - 1 }));
+            pbr["baseColorTexture"] = json!({ "index": textures.len() - 1 });
+        }
+        materials.push(json!({ "name": name, "pbrMetallicRoughness": pbr }));
+    }
+
+    let mut meshes = Vec::new();
+    let mut skins = Vec::new();
+    for mesh in &character.meshes {
+        let mut prims = Vec::new();
+        for prim in &mesh.prims {
+            let n = prim.positions.len();
+            let flat = |v: &[Vec3]| v.iter().flat_map(Vec3::to_array).collect::<Vec<f32>>();
+            let pos = bin.floats(&flat(&prim.positions), "VEC3", n, true);
+            let nrm = bin.floats(&flat(&prim.normals), "VEC3", n, false);
+            let uv: Vec<f32> = prim.uvs.iter().flat_map(Vec2::to_array).collect();
+            let uv = bin.floats(&uv, "VEC2", n, false);
+            // Two sets of four: the second holds a vertex's fifth and sixth influence.
+            let mut sets = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+            for influences in &prim.influences {
+                for (set, (joints, weights)) in sets.iter_mut().enumerate() {
+                    for k in 0..4 {
+                        let (j, w) = influences
+                            .get(set * 4 + k)
+                            .copied()
+                            .unwrap_or((mesh.skin[0], 0.0));
+                        let local = mesh
+                            .skin
+                            .iter()
+                            .position(|&s| s == j)
+                            .expect("a joint of the skin");
+                        joints.push(local as u16);
+                        weights.push(w);
+                    }
+                }
+            }
+            let mut attributes = json!({ "POSITION": pos, "NORMAL": nrm, "TEXCOORD_0": uv });
+            for (set, (joints, weights)) in sets.iter().enumerate() {
+                attributes[format!("JOINTS_{set}")] = json!(bin.shorts(joints, "VEC4", n));
+                attributes[format!("WEIGHTS_{set}")] = json!(bin.floats(weights, "VEC4", n, false));
+            }
+            let indices: Vec<u16> = prim.indices.iter().map(|&i| i as u16).collect();
+            let idx = bin.shorts(&indices, "SCALAR", indices.len());
+            let targets: Vec<Value> = prim
+                .morphs
+                .iter()
+                .map(|deltas| json!({ "POSITION": bin.floats(&flat(deltas), "VEC3", n, true) }))
+                .collect();
+            let mut out = json!({
+                "attributes": attributes, "indices": idx, "material": prim.material,
+                "mode": if prim.strip { 5 } else { 4 }
+            });
+            if !targets.is_empty() {
+                out["targets"] = json!(targets);
+            }
+            prims.push(out);
+        }
+        let mut entry = json!({ "name": mesh.name, "primitives": prims });
+        if !mesh.morph_names.is_empty() {
+            entry["extras"] = json!({ "targetNames": mesh.morph_names });
+            entry["weights"] = json!(vec![0.0; mesh.morph_names.len()]);
+        }
+        meshes.push(entry);
+        let ibms: Vec<f32> = mesh
+            .skin
+            .iter()
+            .flat_map(|&j| (armature.inverse() * rest[j]).inverse().to_cols_array())
+            .collect();
+        let ibm = bin.floats(&ibms, "MAT4", mesh.skin.len(), false);
+        skins.push(json!({
+            "joints": mesh.skin.iter().map(|&j| joint_node(j)).collect::<Vec<_>>(),
+            "inverseBindMatrices": ibm
+        }));
+        let (mt, mr) = character.mesh_node;
+        let index = nodes.len();
+        nodes.push(json!({
+            "name": mesh.name, "mesh": meshes.len() - 1, "skin": skins.len() - 1,
+            "translation": mt.to_array(), "rotation": mr.to_array()
+        }));
+        nodes[0]["children"]
+            .as_array_mut()
+            .expect("children")
+            .push(json!(index));
+    }
+
+    let mut samplers = Vec::new();
+    let mut channels = Vec::new();
+    for channel in &character.clip {
+        let input = bin.floats(&channel.times, "SCALAR", channel.times.len(), true);
+        let values: Vec<f32> = channel.values.iter().flatten().copied().collect();
+        let width = if channel.rotation { 4 } else { 3 };
+        let output = bin.floats(
+            &values,
+            if channel.rotation { "VEC4" } else { "VEC3" },
+            values.len() / width,
+            false,
+        );
+        samplers.push(json!({
+            "input": input, "output": output,
+            "interpolation": if channel.interp == Interp::Cubic { "CUBICSPLINE" } else { "LINEAR" }
+        }));
+        channels.push(json!({
+            "sampler": samplers.len() - 1,
+            "target": { "node": joint_node(channel.joint), "path": if channel.rotation { "rotation" } else { "translation" } }
+        }));
+    }
+
+    while !bin.bytes.len().is_multiple_of(4) {
+        bin.bytes.push(0);
+    }
+    let mut doc = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": nodes,
+        "meshes": meshes,
+        "skins": skins,
+        "materials": materials,
+        "buffers": [{ "byteLength": bin.bytes.len() }],
+        "bufferViews": bin.views,
+        "accessors": bin.accessors,
+        "animations": [{ "name": "walk", "samplers": samplers, "channels": channels }]
+    });
+    if !images.is_empty() {
+        doc["images"] = json!(images);
+        doc["textures"] = json!(textures);
+        doc["samplers"] = json!([{}]);
+    }
+    edit(&mut doc);
+    let mut json_bytes = serde_json::to_vec(&doc).expect("json");
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.bytes.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    out.extend_from_slice(&bin.bytes);
+    out
+}
+
+/// A closed tube along a bone from `from` to `to`: rings at its ends and its middle,
+/// `sides` round with the seam's vertices twice (once at `u = 0` and once at `u = 1`), and
+/// a flat cap at each end, wound counterclockwise seen from outside as glTF draws a front
+/// face. It is weighted to the bone and at its ends a share to the bones either side.
+#[allow(clippy::too_many_arguments)]
+fn tube(
+    prim: &mut Prim,
+    (from, to): (Vec3, Vec3),
+    radius: f32,
+    bone: usize,
+    before: Option<usize>,
+    after: Option<usize>,
+    morph_count: usize,
+) -> Vec<u32> {
+    let axis = (to - from).normalize();
+    let side = axis.any_orthonormal_vector();
+    let other = axis.cross(side);
+    let sides = 6u32;
+    let influence = |ring: usize| match (ring, before, after) {
+        (0, Some(b), _) => vec![(bone, 0.75), (b, 0.25)],
+        (2, _, Some(a)) => vec![(bone, 0.75), (a, 0.25)],
+        _ => vec![(bone, 1.0)],
+    };
+    let base = prim.positions.len() as u32;
+    for (ring, t) in [0.0f32, 0.5, 1.0].into_iter().enumerate() {
+        let centre = from.lerp(to, t);
+        for s in 0..=sides {
+            let angle = std::f32::consts::TAU * s as f32 / sides as f32;
+            let out = side * angle.cos() + other * angle.sin();
+            prim.positions.push(centre + out * radius);
+            prim.normals.push(out);
+            prim.uvs.push(Vec2::new(s as f32 / sides as f32, t * 0.5));
+            prim.influences.push(influence(ring));
+        }
+    }
+    let stride = sides + 1;
+    let mut tri = Vec::new();
+    for ring in 0..2 {
+        for s in 0..sides {
+            let a = base + ring * stride + s;
+            let (b, c) = (a + 1, a + stride);
+            let d = c + 1;
+            tri.extend([a, b, c, b, d, c]);
+        }
+    }
+    // The caps: a centre and the ring again with the cap's normal, so the edge is hard.
+    for (ring, normal) in [(0usize, -axis), (2, axis)] {
+        let centre = from.lerp(to, ring as f32 * 0.5);
+        let first = prim.positions.len() as u32;
+        prim.positions.push(centre);
+        prim.normals.push(normal);
+        prim.uvs.push(Vec2::new(0.5, 0.75));
+        prim.influences.push(influence(ring));
+        for s in 0..sides {
+            let angle = std::f32::consts::TAU * s as f32 / sides as f32;
+            let out = side * angle.cos() + other * angle.sin();
+            prim.positions.push(centre + out * radius);
+            prim.normals.push(normal);
+            prim.uvs
+                .push(Vec2::new(0.5, 0.75) + Vec2::new(angle.cos(), angle.sin()) * 0.2);
+            prim.influences.push(influence(ring));
+        }
+        for s in 0..sides {
+            let (a, b) = (first + 1 + s, first + 1 + (s + 1) % sides);
+            // Seen from outside the cap, along `normal`, the rim runs counterclockwise.
+            if ring == 0 {
+                tri.extend([first, b, a]);
+            } else {
+                tri.extend([first, a, b]);
+            }
+        }
+    }
+    for _ in 0..morph_count {
+        prim.morphs
+            .iter_mut()
+            .for_each(|deltas| deltas.resize(prim.positions.len(), Vec3::ZERO));
+    }
+    prim.indices.extend(&tri);
+    (base..base + 3 * stride).collect()
+}
+
+/// A small PNG of `side` texels of one colour.
+fn png(side: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(side, side, image::Rgba(rgba));
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("a png");
+    bytes
+}
+
+fn joint(name: &str, parent: Option<usize>, at: Vec3, turn: Quat) -> Joint {
+    Joint {
+        name: name.to_owned(),
+        parent,
+        at,
+        turn,
+    }
+}
+
+/// The quadruped, authored Z up in its armature's space: `+Z` up, `-Y` forward.
+#[allow(clippy::too_many_lines)]
+fn quadruped() -> Character {
+    let q = Quat::IDENTITY;
+    let tilt = Quat::from_rotation_x(0.3);
+    let joints = vec![
+        joint("Barrel", None, Vec3::new(0.0, 0.0, 1.4), q),
+        joint("Withers", Some(0), Vec3::new(0.0, -0.7, 1.5), tilt),
+        joint(
+            "Skull",
+            Some(1),
+            Vec3::new(0.0, -1.1, 1.9),
+            Quat::from_rotation_z(0.2) * tilt,
+        ),
+        joint("LegFrontL", Some(1), Vec3::new(0.25, -0.7, 1.1), q),
+        joint("ShinFrontL", Some(3), Vec3::new(0.25, -0.7, 0.55), q),
+        joint("LegFrontR", Some(1), Vec3::new(-0.25, -0.7, 1.1), q),
+        joint("ShinFrontR", Some(5), Vec3::new(-0.25, -0.7, 0.55), q),
+        joint("LegBackL", Some(0), Vec3::new(0.25, 0.6, 1.1), q),
+        joint("ShinBackL", Some(7), Vec3::new(0.25, 0.6, 0.55), q),
+        joint("LegBackR", Some(0), Vec3::new(-0.25, 0.6, 1.1), q),
+        joint("ShinBackR", Some(9), Vec3::new(-0.25, 0.6, 0.55), q),
+        joint(
+            "tail_01",
+            Some(0),
+            Vec3::new(0.0, 0.8, 1.5),
+            Quat::from_rotation_x(-0.4),
+        ),
+        joint(
+            "tail_02",
+            Some(11),
+            Vec3::new(0.0, 1.2, 1.4),
+            Quat::from_rotation_x(-0.7),
+        ),
+    ];
+    let at = |j: usize| joints[j].at;
+    let ends = |j: usize, to: Vec3| (at(j), to);
+    let mut hide = Prim {
+        material: 0,
+        morphs: vec![Vec::new(), Vec::new()],
+        ..Prim::default()
+    };
+    let mut horn = Prim {
+        material: 1,
+        morphs: vec![Vec::new(), Vec::new()],
+        ..Prim::default()
+    };
+    let barrel = tube(
+        &mut hide,
+        // The trunk, from the rump to the withers.
+        (at(0) + Vec3::new(0.0, 0.75, 0.0), at(1)),
+        0.36,
+        0,
+        None,
+        Some(1),
+        2,
+    );
+    let _ = tube(&mut hide, ends(1, at(2)), 0.14, 1, Some(0), Some(2), 2);
+    tube(
+        &mut horn,
+        ends(2, at(2) + Vec3::new(0.0, -0.35, -0.1)),
+        0.11,
+        2,
+        Some(1),
+        None,
+        2,
+    );
+    for (leg, shin) in [(3, 4), (5, 6), (7, 8), (9, 10)] {
+        let parent = joints[leg].parent;
+        tube(
+            &mut hide,
+            // From inside the trunk down to the knee.
+            (at(leg) + Vec3::new(0.0, 0.0, 0.2), at(shin)),
+            0.08,
+            leg,
+            parent,
+            Some(shin),
+            2,
+        );
+        tube(
+            &mut horn,
+            ends(shin, at(shin) + Vec3::new(0.0, 0.0, -0.5)),
+            0.06,
+            shin,
+            Some(leg),
+            None,
+            2,
+        );
+    }
+    tube(&mut hide, ends(11, at(12)), 0.06, 11, Some(0), Some(12), 2);
+    tube(
+        &mut hide,
+        ends(12, at(12) + Vec3::new(0.0, 0.35, -0.2)),
+        0.04,
+        12,
+        Some(11),
+        None,
+        2,
+    );
+    for prim in [&mut hide, &mut horn] {
+        for deltas in &mut prim.morphs {
+            deltas.resize(prim.positions.len(), Vec3::ZERO);
+        }
+    }
+    // The barrel's middle ring has six influences, the last two small: a vertex keeps the
+    // four largest. Its first ring breathes and its underside, the belly, sags.
+    for &v in &barrel {
+        let v = v as usize;
+        let ring = (v - barrel[0] as usize) / 7;
+        if ring == 1 {
+            hide.influences[v] = vec![
+                (0, 0.62),
+                (1, 0.2),
+                (7, 0.1),
+                (9, 0.076),
+                (11, 0.002),
+                (3, 0.002),
+            ];
+        }
+        if ring == 0 {
+            hide.morphs[0][v] = hide.normals[v] * 0.03;
+        }
+        if hide.normals[v].z < -0.4 {
+            hide.morphs[1][v] = Vec3::new(0.0, 0.0, -0.04);
+        }
+    }
+    // A mane over the neck with a skin of its own, its joints in another order, and a
+    // shape key of its own.
+    let mut mane = Prim {
+        material: 0,
+        morphs: vec![Vec::new()],
+        ..Prim::default()
+    };
+    let lift = Vec3::new(0.0, 0.0, 0.3);
+    tube(
+        &mut mane,
+        (at(1) + lift, at(2) + lift),
+        0.05,
+        1,
+        None,
+        Some(2),
+        1,
+    );
+    mane.morphs[0] = mane.normals.iter().map(|n| *n * 0.02).collect();
+
+    let tail_tip = at(12) + Vec3::new(0.0, 0.35, -0.2);
+    let s = |a: f32| (a * 0.5).sin();
+    let c = |a: f32| (a * 0.5).cos();
+    let about_x = |a: f32| vec![s(a), 0.0, 0.0, c(a)];
+    let rest_local = |j: usize| {
+        let joint = &joints[j];
+        let parent = joint.parent.map(|p| &joints[p]);
+        parent.map_or((joint.at, joint.turn), |p| {
+            (
+                p.turn.inverse() * (joint.at - p.at),
+                (p.turn.inverse() * joint.turn).normalize(),
+            )
+        })
+    };
+    let (barrel_at, _) = rest_local(0);
+    let rest_turn = |j: usize| rest_local(j).1;
+    let with = |j: usize, swing: Quat| (rest_turn(j) * swing).normalize().to_array().to_vec();
+    let lift_by = |dz: f32| (barrel_at + Vec3::new(0.0, 0.0, dz)).to_array().to_vec();
+    let zero3 = vec![0.0; 3];
+    let clip = vec![
+        // The barrel bobs, on a cubic spline with tangents of its own.
+        Channel {
+            joint: 0,
+            rotation: false,
+            interp: Interp::Cubic,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![
+                zero3.clone(),
+                lift_by(0.0),
+                vec![0.0, 0.0, 0.12],
+                vec![0.0, 0.0, -0.05],
+                lift_by(0.04),
+                vec![0.0, 0.0, -0.08],
+                vec![0.0, 0.0, 0.1],
+                lift_by(0.0),
+                zero3.clone(),
+            ],
+        },
+        // The legs swing, front and back opposed, on cubic splines.
+        Channel {
+            joint: 3,
+            rotation: true,
+            interp: Interp::Cubic,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![
+                vec![0.0; 4],
+                with(3, Quat::from_rotation_x(0.35)),
+                about_x(-0.6),
+                about_x(0.2),
+                with(3, Quat::from_rotation_x(-0.35)),
+                about_x(0.5),
+                about_x(0.3),
+                with(3, Quat::from_rotation_x(0.35)),
+                vec![0.0; 4],
+            ],
+        },
+        Channel {
+            joint: 9,
+            rotation: true,
+            interp: Interp::Cubic,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![
+                vec![0.0; 4],
+                with(9, Quat::from_rotation_x(-0.3)),
+                about_x(0.4),
+                vec![0.0; 4],
+                with(9, Quat::from_rotation_x(0.3)),
+                about_x(-0.4),
+                vec![0.0; 4],
+                with(9, Quat::from_rotation_x(-0.3)),
+                vec![0.0; 4],
+            ],
+        },
+        // The tail wags, linearly.
+        Channel {
+            joint: 11,
+            rotation: true,
+            interp: Interp::Linear,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![
+                with(11, Quat::from_rotation_z(0.5)),
+                with(11, Quat::from_rotation_z(-0.5)),
+                with(11, Quat::from_rotation_z(0.5)),
+            ],
+        },
+        Channel {
+            joint: 2,
+            rotation: true,
+            interp: Interp::Cubic,
+            times: vec![0.0, 1.0],
+            values: vec![
+                vec![0.0; 4],
+                with(2, Quat::IDENTITY),
+                vec![0.1, 0.0, 0.0, 0.0],
+                vec![0.1, 0.0, 0.0, 0.0],
+                with(2, Quat::from_rotation_y(0.4)),
+                vec![0.0; 4],
+            ],
+        },
+    ];
+    Character {
+        armature: (
+            Vec3::new(0.3, 0.0, -0.2),
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Quat::from_rotation_z(0.25),
+            0.5,
+        ),
+        mesh_node: (Vec3::new(4.0, 1.0, -2.0), Quat::from_rotation_y(1.0)),
+        joints,
+        meshes: vec![
+            Mesh {
+                name: "Beast".into(),
+                skin: (0..13).collect(),
+                prims: vec![hide, horn],
+                morph_names: vec!["Breathe".into(), "Belly".into()],
+            },
+            Mesh {
+                name: "Mane".into(),
+                skin: vec![2, 1],
+                prims: vec![mane],
+                morph_names: vec!["Flare".into()],
+            },
+        ],
+        materials: vec![
+            ("Hide".into(), [0.3, 0.07, 0.03, 1.0], None),
+            (
+                "Horn".into(),
+                [1.0, 1.0, 1.0, 1.0],
+                Some(png(4, [200, 180, 150, 255])),
+            ),
+        ],
+        clip,
+        sockets: vec![("socket_tail_tip".into(), 12, tail_tip)],
+    }
+}
+
+/// The biped, 1.1 m tall in a T-pose, as Mixamo binds one: its joints under an armature
+/// turned a quarter about `x` and scaled a hundredth, in centimetres.
+#[allow(clippy::too_many_lines)]
+fn biped() -> Character {
+    let armature_turn = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let armature =
+        Mat4::from_scale_rotation_translation(Vec3::splat(0.01), armature_turn, Vec3::ZERO);
+    let to_arm = armature.inverse();
+    // Placed in the scene in metres, `+Y` up; each joint's rest turn in the scene is a turn
+    // about its own length, as Mixamo's are, taken into the armature.
+    let mut joints = Vec::new();
+    let mut add = |name: &str, parent: Option<usize>, world: Vec3, turn: Quat| {
+        joints.push(joint(
+            &format!("mixamorig:{name}"),
+            parent,
+            to_arm.transform_point3(world),
+            (armature_turn.inverse() * turn).normalize(),
+        ));
+        joints.len() - 1
+    };
+    let q = Quat::IDENTITY;
+    let hips = add("Hips", None, Vec3::new(0.0, 0.58, 0.0), q);
+    let spine = add("Spine", Some(hips), Vec3::new(0.0, 0.66, 0.0), q);
+    let spine1 = add(
+        "Spine1",
+        Some(spine),
+        Vec3::new(0.0, 0.74, 0.0),
+        Quat::from_rotation_x(0.1),
+    );
+    let spine2 = add("Spine2", Some(spine1), Vec3::new(0.0, 0.82, 0.0), q);
+    let neck = add("Neck", Some(spine2), Vec3::new(0.0, 0.9, 0.0), q);
+    let head = add("Head", Some(neck), Vec3::new(0.0, 0.95, 0.02), q);
+    let mut arms = Vec::new();
+    for (side, sign) in [("Left", 1.0f32), ("Right", -1.0)] {
+        let out = Quat::from_rotation_z(-sign * std::f32::consts::FRAC_PI_2);
+        let shoulder = add(
+            &format!("{side}Shoulder"),
+            Some(spine2),
+            Vec3::new(sign * 0.05, 0.86, 0.0),
+            out,
+        );
+        let arm = add(
+            &format!("{side}Arm"),
+            Some(shoulder),
+            Vec3::new(sign * 0.13, 0.86, 0.0),
+            out,
+        );
+        let fore = add(
+            &format!("{side}ForeArm"),
+            Some(arm),
+            Vec3::new(sign * 0.3, 0.86, 0.0),
+            out,
+        );
+        let hand = add(
+            &format!("{side}Hand"),
+            Some(fore),
+            Vec3::new(sign * 0.45, 0.86, 0.0),
+            out,
+        );
+        arms.push((shoulder, arm, fore, hand));
+    }
+    let mut legs = Vec::new();
+    for (side, sign) in [("Left", 1.0f32), ("Right", -1.0)] {
+        let down = Quat::from_rotation_z(std::f32::consts::PI);
+        let up = add(
+            &format!("{side}UpLeg"),
+            Some(hips),
+            Vec3::new(sign * 0.08, 0.54, 0.0),
+            down,
+        );
+        let leg = add(
+            &format!("{side}Leg"),
+            Some(up),
+            Vec3::new(sign * 0.08, 0.3, 0.0),
+            down,
+        );
+        let foot = add(
+            &format!("{side}Foot"),
+            Some(leg),
+            Vec3::new(sign * 0.08, 0.07, 0.0),
+            down,
+        );
+        let toe = add(
+            &format!("{side}ToeBase"),
+            Some(foot),
+            Vec3::new(sign * 0.08, 0.02, 0.08),
+            q,
+        );
+        legs.push((up, leg, foot, toe));
+    }
+    let world = |j: usize| armature.transform_point3(joints[j].at);
+    let mut skin = Prim::default();
+    // Tubes in the scene's metres, taken into the armature's centimetres.
+    let mut along = |from: Vec3, to: Vec3, r: f32, bone: usize, before, after| {
+        let first = skin.positions.len();
+        tube(&mut skin, (from, to), r, bone, before, after, 0);
+        for v in first..skin.positions.len() {
+            skin.positions[v] = to_arm.transform_point3(skin.positions[v]);
+            skin.normals[v] = (armature_turn.inverse() * skin.normals[v]).normalize();
+        }
+    };
+    // The pelvis, from below the hips' joint to the spine.
+    along(
+        world(hips) - Vec3::new(0.0, 0.08, 0.0),
+        world(spine),
+        0.09,
+        hips,
+        None,
+        Some(spine),
+    );
+    along(
+        world(spine),
+        world(spine1),
+        0.1,
+        spine,
+        Some(hips),
+        Some(spine1),
+    );
+    along(
+        world(spine1),
+        world(spine2),
+        0.1,
+        spine1,
+        Some(spine),
+        Some(spine2),
+    );
+    along(
+        world(spine2),
+        world(neck),
+        0.11,
+        spine2,
+        Some(spine1),
+        Some(neck),
+    );
+    along(
+        world(neck),
+        world(head),
+        0.04,
+        neck,
+        Some(spine2),
+        Some(head),
+    );
+    along(
+        world(head),
+        world(head) + Vec3::new(0.0, 0.15, 0.0),
+        0.08,
+        head,
+        Some(neck),
+        None,
+    );
+    for &(shoulder, arm, fore, hand) in &arms {
+        along(
+            world(shoulder),
+            world(arm),
+            0.04,
+            shoulder,
+            Some(spine2),
+            Some(arm),
+        );
+        along(
+            world(arm),
+            world(fore),
+            0.035,
+            arm,
+            Some(shoulder),
+            Some(fore),
+        );
+        along(world(fore), world(hand), 0.03, fore, Some(arm), Some(hand));
+        let tip = world(hand) + (world(hand) - world(fore)).normalize() * 0.06;
+        along(world(hand), tip, 0.025, hand, Some(fore), None);
+    }
+    for &(up, leg, foot, toe) in &legs {
+        along(world(up), world(leg), 0.05, up, Some(hips), Some(leg));
+        along(world(leg), world(foot), 0.04, leg, Some(up), Some(foot));
+        along(world(foot), world(toe), 0.03, foot, Some(leg), Some(toe));
+        along(
+            world(toe),
+            world(toe) + Vec3::new(0.0, 0.0, 0.05),
+            0.02,
+            toe,
+            Some(foot),
+            None,
+        );
+    }
+    skin.material = 0;
+    // The lowest vertex stands on the ground, so the figure is the 1.1 m it is drawn.
+    let rest_local = |j: usize| {
+        let joint = &joints[j];
+        joint.parent.map_or((joint.at, joint.turn), |p| {
+            let p = &joints[p];
+            (
+                p.turn.inverse() * (joint.at - p.at),
+                (p.turn.inverse() * joint.turn).normalize(),
+            )
+        })
+    };
+    let turn_of = |j: usize, swing: Quat| (rest_local(j).1 * swing).normalize().to_array().to_vec();
+    let (hips_at, _) = rest_local(hips);
+    let linear = |joint, times: Vec<f32>, values| Channel {
+        joint,
+        rotation: true,
+        interp: Interp::Linear,
+        times,
+        values,
+    };
+    let times = vec![0.0, 0.5, 1.0];
+    let clip = vec![
+        // The hips bob in the armature's centimetres, along its `-z`, the scene's up.
+        Channel {
+            joint: hips,
+            rotation: false,
+            interp: Interp::Linear,
+            times: times.clone(),
+            values: vec![
+                hips_at.to_array().to_vec(),
+                (hips_at + Vec3::new(0.0, 0.0, -3.0)).to_array().to_vec(),
+                hips_at.to_array().to_vec(),
+            ],
+        },
+        linear(
+            arms[0].1,
+            times.clone(),
+            vec![
+                turn_of(arms[0].1, q),
+                turn_of(arms[0].1, Quat::from_rotation_x(0.9)),
+                turn_of(arms[0].1, q),
+            ],
+        ),
+        linear(
+            arms[1].2,
+            times.clone(),
+            vec![
+                turn_of(arms[1].2, q),
+                turn_of(arms[1].2, Quat::from_rotation_z(0.8)),
+                turn_of(arms[1].2, q),
+            ],
+        ),
+        linear(
+            legs[0].0,
+            times.clone(),
+            vec![
+                turn_of(legs[0].0, Quat::from_rotation_x(0.4)),
+                turn_of(legs[0].0, Quat::from_rotation_x(-0.4)),
+                turn_of(legs[0].0, Quat::from_rotation_x(0.4)),
+            ],
+        ),
+        linear(
+            spine1,
+            times.clone(),
+            vec![
+                turn_of(spine1, q),
+                turn_of(spine1, Quat::from_rotation_y(0.3)),
+                turn_of(spine1, q),
+            ],
+        ),
+    ];
+    Character {
+        armature: (Vec3::ZERO, armature_turn, 0.01),
+        mesh_node: (Vec3::ZERO, Quat::IDENTITY),
+        joints,
+        meshes: vec![Mesh {
+            name: "Toon".into(),
+            skin: (0..22).collect(),
+            prims: vec![skin],
+            morph_names: Vec::new(),
+        }],
+        materials: vec![("Toon".into(), [0.9, 0.7, 0.5, 1.0], None)],
+        clip,
+        sockets: Vec::new(),
+    }
+}
+
+/// A directory of the test's own.
+fn scratch(test: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("ashlar-gltf-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a directory of its own");
+    directory
+}
+
+fn app(assets: &Path) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin {
+            file_path: assets.to_string_lossy().into_owned(),
+            ..default()
+        },
+        bevy::image::ImagePlugin::default(),
+        bevy::mesh::MeshPlugin,
+        bevy::transform::TransformPlugin,
+    ));
+    app.init_asset::<StandardMaterial>()
+        .init_asset::<SkinMaterial>()
+        .init_asset::<HairMaterial>()
+        .init_asset::<EyeMaterial>()
+        .init_asset::<ClothMaterial>()
+        .init_asset::<SkinnedMeshInverseBindposes>()
+        .add_plugins((DressPlugin, AnimatePlugin));
+    app
+}
+
+/// Every skinned part under `person`, skinned on the CPU from what the app holds: each
+/// vertex by its joints' global transforms and the inverse bind poses, in the person's
+/// space. Each vertex comes with where it rests and its bones' weights by bone.
+fn skinned_in_app(world: &mut World, person: Entity) -> Vec<(Vec3, Vec3, Vec<(usize, f32)>)> {
+    let mut out = Vec::new();
+    let mut pending = vec![person];
+    let root = world
+        .get::<GlobalTransform>(person)
+        .expect("placed")
+        .affine();
+    while let Some(entity) = pending.pop() {
+        if let Some(children) = world.get::<Children>(entity) {
+            pending.extend(children.iter());
+        }
+        let (Some(mesh), Some(skinned)) = (
+            world.get::<Mesh3d>(entity),
+            world.get::<SkinnedMesh>(entity),
+        ) else {
+            continue;
+        };
+        let meshes = world.resource::<Assets<bevy::mesh::Mesh>>();
+        let mesh = meshes.get(&mesh.0).expect("the mesh is loaded");
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("positions");
+        };
+        let Some(VertexAttributeValues::Uint16x4(joints)) =
+            mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_JOINT_INDEX)
+        else {
+            panic!("joints");
+        };
+        let Some(VertexAttributeValues::Float32x4(weights)) =
+            mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_JOINT_WEIGHT)
+        else {
+            panic!("weights");
+        };
+        let poses = world.resource::<Assets<SkinnedMeshInverseBindposes>>();
+        let ibps = poses
+            .get(&skinned.inverse_bindposes)
+            .expect("inverse bind poses");
+        let matrices: Vec<Mat4> = skinned
+            .joints
+            .iter()
+            .zip(ibps.iter())
+            .map(|(&joint, ibp)| {
+                let at = world
+                    .get::<GlobalTransform>(joint)
+                    .expect("a joint")
+                    .affine();
+                Mat4::from(root.inverse() * at) * *ibp
+            })
+            .collect();
+        for ((p, j), w) in positions.iter().zip(joints).zip(weights) {
+            let p = Vec3::from_array(*p);
+            let mut at = Vec3::ZERO;
+            for k in 0..4 {
+                at += matrices[usize::from(j[k])].transform_point3(p) * w[k];
+            }
+            let weights = (0..4)
+                .filter(|&k| w[k] > 0.0)
+                .map(|k| (usize::from(j[k]), w[k]))
+                .collect();
+            out.push((p, at, weights));
+        }
+    }
+    out
+}
+
+/// How far apart two sets of bone weights are, the source's cut to its four largest and
+/// renormalised as the pack keeps them.
+fn weights_apart(source: &[(usize, f32)], drawn: &[(usize, f32)]) -> f32 {
+    let mut kept = source.to_vec();
+    kept.sort_by(|a, b| b.1.total_cmp(&a.1));
+    kept.truncate(4);
+    let sum: f32 = kept.iter().map(|(_, w)| w).sum();
+    let of = |list: &[(usize, f32)], bone: usize, by: f32| {
+        list.iter()
+            .filter(|(b, _)| *b == bone)
+            .map(|(_, w)| w / by)
+            .sum::<f32>()
+    };
+    kept.iter()
+        .chain(drawn)
+        .map(|&(bone, _)| (of(&kept, bone, sum) - of(drawn, bone, 1.0)).abs())
+        .sum()
+}
+
+/// The cooked body draws the source's surface whole, facing out: for each of the source's
+/// meshes and materials, the part made of it has as many triangles and as much area, and
+/// each of its triangles faces the way the source's normals there do.
+fn surface_holds(character: &Character, body: &CookedBody, placed: &dyn Fn(Vec3) -> Vec3) {
+    let armature = character.armature();
+    let turn = character.armature.1;
+    // The source's triangles by the cooked part they become: the first mesh's a part a
+    // material, the others a part each primitive.
+    let mut groups: Vec<(String, Vec<[(Vec3, Vec3); 3]>)> = Vec::new();
+    for (m, mesh) in character.meshes.iter().enumerate() {
+        for (p, prim) in mesh.prims.iter().enumerate() {
+            let name = if m == 0 {
+                format!("body_{}", character.materials[prim.material].0)
+            } else if p == 0 {
+                mesh.name.clone()
+            } else {
+                format!("{}_{p}", mesh.name)
+            };
+            let triangles = prim.indices.chunks(3).map(|t| {
+                [t[0], t[1], t[2]].map(|i| {
+                    let i = i as usize;
+                    (
+                        placed(armature.transform_point3(prim.positions[i])),
+                        turn * prim.normals[i],
+                    )
+                })
+            });
+            match groups.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, list)) => list.extend(triangles),
+                None => groups.push((name, triangles.collect())),
+            }
+        }
+    }
+    let area = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).length() * 0.5;
+    for (name, source) in &groups {
+        let part = body
+            .drawn
+            .parts
+            .iter()
+            .find(|part| part.name == *name)
+            .unwrap_or_else(|| panic!("no cooked part `{name}`"));
+        let mesh = &body.drawn.meshes[part.mesh as usize];
+        let cooked: Vec<[Vec3; 3]> = mesh
+            .indices
+            .chunks(3)
+            .map(|t| [t[0], t[1], t[2]].map(|i| Vec3::from_array(mesh.positions[i as usize])))
+            .collect();
+        assert_eq!(
+            cooked.len(),
+            source.len(),
+            "`{name}` draws its every triangle"
+        );
+        let source_area: f32 = source.iter().map(|t| area(t.map(|(p, _)| p))).sum();
+        let cooked_area: f32 = cooked.iter().copied().map(area).sum();
+        assert!(
+            (cooked_area - source_area).abs() < 1e-3 * source_area,
+            "`{name}` covers {cooked_area} m², its source {source_area} m²"
+        );
+        // Each triangle by its corners, and which way it faces against a direction fixed
+        // by its corners alone: the cooked one by its winding, the source's by its normals.
+        // Where two tubes meet, two caps share their corners and face apart; each must be
+        // there facing its own way.
+        let key = |corners: [Vec3; 3]| {
+            let mut sorted = corners.map(|p| {
+                let q = (p * 1e4).round();
+                ([q.x as i64, q.y as i64, q.z as i64], p)
+            });
+            sorted.sort_by_key(|(q, _)| *q);
+            let reference = (sorted[1].1 - sorted[0].1).cross(sorted[2].1 - sorted[0].1);
+            (sorted.map(|(q, _)| q), reference)
+        };
+        let mut wanted: Vec<([[i64; 3]; 3], bool)> = source
+            .iter()
+            .map(|t| {
+                let (corners, reference) = key(t.map(|(p, _)| p));
+                let outward: Vec3 = t.iter().map(|(_, n)| *n).sum();
+                (corners, outward.dot(reference) > 0.0)
+            })
+            .collect();
+        let mut drawn: Vec<([[i64; 3]; 3], bool)> = cooked
+            .iter()
+            .map(|t| {
+                let (corners, reference) = key(*t);
+                let facing = (t[1] - t[0]).cross(t[2] - t[0]);
+                (corners, facing.dot(reference) > 0.0)
+            })
+            .collect();
+        wanted.sort_unstable();
+        drawn.sort_unstable();
+        let wrong = wanted.iter().zip(&drawn).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            wrong, 0,
+            "{wrong} triangles of `{name}` are not the source's, or face against its normals"
+        );
+    }
+}
+
+/// Runs the app until `done` holds, and fails after a few seconds of frames.
+fn run_until(app: &mut App, mut done: impl FnMut(&mut World) -> bool) {
+    for _ in 0..3000 {
+        app.update();
+        if done(app.world_mut()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the app did not get there");
+}
+
+/// Packs, cooks and spawns `character`, plays its walk at each of `times`, and holds the
+/// app's skin to the source's; returns the pack, the cooked body and the app at the end.
+#[allow(
+    clippy::too_many_lines,
+    reason = "pack, cook, file, app, then each time held to the source"
+)]
+fn through_the_app(
+    test: &str,
+    character: &Character,
+    manifest: &GltfPackManifest,
+    spec: &CharacterSpec,
+    level: PersonLevel,
+    times: &[f32],
+) -> (ashlar_people::BodyPack, CookedBody, App, Entity, PathBuf) {
+    let bytes = glb(character);
+    let pack = compile_gltf_slice(&bytes, Some(manifest), false).expect("pack-gltf");
+    let pack_bytes = encode_body_pack(&pack, true).expect("encodes");
+    let pack = decode_body_pack(&pack_bytes).expect("decodes");
+    let clips = from_gltf(&bytes, 30.0).expect("the clip reads");
+    let detail = PeopleDetail {
+        skin: 64,
+        ..PeopleDetail::STREET
+    };
+    let workshop = PeopleWorkshop::new(pack.clone(), detail);
+    let body = workshop
+        .cook_body_with_clips(
+            spec,
+            &[],
+            &[ImportedClip {
+                clip: clips[0].clone(),
+                looped: true,
+            }],
+        )
+        .expect("cooks");
+    let file = body.to_bytes().expect("the body encodes");
+    let body = CookedBody::from_bytes(&file).expect("the body decodes");
+    let directory = scratch(test);
+    std::fs::write(directory.join("character.body"), &file).expect("writes");
+    // To look at one: `ASHLAR_GLTF_CHARACTERS_OUT=dir cargo test ...`, then
+    // `people-studio --body dir/quadruped.body`.
+    if let Ok(out) = std::env::var("ASHLAR_GLTF_CHARACTERS_OUT") {
+        let out = Path::new(&out);
+        std::fs::create_dir_all(out).expect("the directory asked for");
+        std::fs::write(out.join(format!("{test}.glb")), &bytes).expect("writes");
+        std::fs::write(out.join(format!("{test}.body")), &file).expect("writes");
+    }
+
+    let mut app = app(&directory);
+    let handle = app.world().resource::<AssetServer>().load("character.body");
+    let person = app
+        .world_mut()
+        .spawn((
+            PersonBody(handle),
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    run_until(&mut app, |world| {
+        world.get::<PersonSpawned>(person).is_some()
+    });
+
+    // Hidden once, so the clip is not blended in from the pose they were spawned in.
+    app.world_mut()
+        .entity_mut(person)
+        .insert(Visibility::Hidden);
+    app.update();
+    let (low, high) = character.body_span();
+    let scale = match pack.height_policy {
+        HeightPolicy::Normalize { min_m, max_m } => {
+            spec.phenotype.height_m.clamp(min_m, max_m) / (high - low)
+        }
+        HeightPolicy::PreserveAuthored { .. } => 1.0,
+    };
+    let ground = match pack.height_policy {
+        HeightPolicy::PreserveAuthored { ground_y: false } => 0.0,
+        _ => low,
+    };
+    let placed = |p: Vec3| (p - Vec3::Y * ground) * scale;
+    let rest: Vec<Vec3> = character.at_rest().into_iter().map(placed).collect();
+    let influences: Vec<Vec<(usize, f32)>> = character
+        .meshes
+        .iter()
+        .flat_map(|m| &m.prims)
+        .flat_map(|p| &p.influences)
+        .cloned()
+        .collect();
+    surface_holds(character, &body, &placed);
+    for (step, &t) in times.iter().enumerate() {
+        {
+            let mut entity = app.world_mut().entity_mut(person);
+            // No visibility is worked out in this app: the person is shown by hand.
+            entity.insert((Visibility::Inherited, InheritedVisibility::VISIBLE, level));
+            let mut animation = entity.get_mut::<PersonAnimation>().expect("animated");
+            animation.playing = false;
+            animation.clip = Some("walk".into());
+            animation.time = t;
+        }
+        app.update();
+        let source: Vec<Vec3> = character.skinned(t).into_iter().map(placed).collect();
+        let drawn = skinned_in_app(app.world_mut(), person);
+        assert!(
+            drawn.len() >= rest.len() / 2,
+            "{} drawn of {}",
+            drawn.len(),
+            rest.len()
+        );
+        let mut worst = 0.0f32;
+        for (at_rest, now, weights) in &drawn {
+            // The source vertex a drawn one was made from rests where it rests, and of
+            // those that do (where two tubes meet) the one its bones' weights are.
+            let nearest = (0..rest.len())
+                .filter(|&i| rest[i].distance(*at_rest) < 1e-4)
+                .min_by(|&a, &b| {
+                    weights_apart(&influences[a], weights)
+                        .total_cmp(&weights_apart(&influences[b], weights))
+                })
+                .unwrap_or_else(|| panic!("no source vertex rests at {at_rest}"));
+            worst = worst.max(now.distance(source[nearest]));
+        }
+        eprintln!(
+            "{test} at {t:.3} s: {} vertices, the worst {:.4} mm off",
+            drawn.len(),
+            worst * 1000.0
+        );
+        assert!(
+            worst < MILLIMETRE,
+            "at {t} s (step {step}) a vertex is {:.3} mm from where the source skins it",
+            worst * 1000.0
+        );
+    }
+    (pack, body, app, person, directory)
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "what the pack, the cooked file and the app each hold of one character"
+)]
+fn a_quadruped_from_a_z_up_scaled_armature_moves_in_the_app_as_its_gltf_skins_it() {
+    let character = quadruped();
+    let manifest = GltfPackManifest {
+        name: Some("test-quadruped".into()),
+        height_policy: HeightPolicy::PreserveAuthored { ground_y: true },
+        sliders: vec![SliderDef {
+            name: "belly".into(),
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            rule: SliderRule::Direct {
+                target: "Belly".into(),
+                bias: 0.0,
+            },
+        }],
+        ..GltfPackManifest::default()
+    };
+    let spec = CharacterSpec::default();
+    let (pack, body, mut app, person, directory) = through_the_app(
+        "quadruped",
+        &character,
+        &manifest,
+        &spec,
+        PersonLevel::Street,
+        &[0.0, 10.0 / 30.0, 0.5, 22.0 / 30.0, 29.0 / 30.0],
+    );
+
+    // What the pack kept.
+    assert!(!pack.is_human());
+    assert_eq!(pack.bones.len(), 13);
+    assert_eq!(pack.bones[11].role, Some(BoneRole::Tail(0)));
+    assert!(
+        pack.bones
+            .iter()
+            .all(|b| !matches!(b.role, Some(BoneRole::Pelvis | BoneRole::Head)))
+    );
+    assert_eq!(pack.materials.len(), 2);
+    assert_eq!(pack.images.len(), 1);
+    assert_eq!(pack.materials[1].base_color_map, Some(0));
+    assert_eq!(
+        pack.regions
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Hide", "Horn"]
+    );
+    let category = |name: &str| {
+        pack.morphs
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.category)
+    };
+    assert_eq!(category("Breathe"), Some(MorphCategory::Expression));
+    assert_eq!(category("Belly"), Some(MorphCategory::Identity));
+    assert_eq!(category("Flare"), Some(MorphCategory::Expression));
+    // The mane rides its own skin's joints: the skull and the withers, not the barrel and
+    // the withers as the body's skin would have them.
+    let mane = pack
+        .aux_submeshes
+        .iter()
+        .find(|a| a.name == "Mane")
+        .expect("the mane");
+    let mane_bones: std::collections::BTreeSet<u16> = mane
+        .quads
+        .iter()
+        .flatten()
+        .flat_map(|&v| {
+            let (j, w) = (
+                pack.mesh.joint_indices[v as usize],
+                pack.mesh.joint_weights[v as usize],
+            );
+            (0..4).filter(move |&k| w[k] > 0.0).map(move |k| j[k])
+        })
+        .collect();
+    assert_eq!(mane_bones, [1u16, 2].into_iter().collect());
+    // Six influences are cut to the four largest, renormalised.
+    let cut = pack
+        .mesh
+        .joint_weights
+        .iter()
+        .zip(&pack.mesh.joint_indices)
+        .find(|(w, _)| (w[3] - 0.076 / 0.996).abs() < 1e-4)
+        .expect("a vertex of six influences");
+    assert!((cut.0.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    assert_eq!(cut.1.map(|j| j), [0, 1, 7, 9]);
+
+    // What the cooked body holds: a part a material, the mane, the tail's socket.
+    let names: Vec<&str> = body.drawn.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["body_Hide", "body_Horn", "Mane"]);
+    // Each in its own material, the horn's with its map.
+    let material = |part: usize| &body.drawn.materials[body.drawn.parts[part].material as usize];
+    assert_eq!(material(0).base.base_color, [0.3, 0.07, 0.03, 1.0]);
+    assert!(material(0).base.base_color_texture.is_none());
+    let horn_map = material(1).base.base_color_texture.expect("the horn's map");
+    let image = &body.drawn.images[horn_map as usize];
+    assert_eq!((image.width, image.height), (4, 4));
+    assert!(image.srgb);
+    assert!(
+        body.sockets
+            .iter()
+            .any(|s| s.name == "socket_tail_tip" && s.id.is_none())
+    );
+    assert!(!body.distant.is_empty(), "pieces for further off");
+    // Its head is its body's, and the wardrobe's garments are cut for the library's people.
+    let workshop = PeopleWorkshop::new(
+        pack.clone(),
+        PeopleDetail {
+            skin: 64,
+            ..PeopleDetail::STREET
+        },
+    );
+    let refused = |result: Result<(), ashlar_people_bake::CookError>| {
+        format!("{}", result.expect_err("refused"))
+    };
+    assert!(
+        refused(
+            workshop
+                .cook_head(&spec, &spec, ashlar_people_bake::HairStyle::Bald, &[])
+                .map(|_| ())
+        )
+        .contains("cooks whole")
+    );
+    assert!(
+        refused(
+            workshop
+                .cook_garments(&spec, &ashlar_people_wardrobe::WardrobeSpec::default())
+                .map(|_| ())
+        )
+        .contains("garments")
+    );
+
+    // The live shapes are driven by name.
+    app.world_mut().entity_mut(person).insert(PersonFace(vec![
+        ("Breathe".into(), 0.8),
+        ("Flare".into(), 0.5),
+    ]));
+    app.update();
+    let ash = app.world().get::<AshlarPerson>(person).expect("spawned");
+    assert_eq!(ash.morph_names, ["Breathe"]);
+    let weights = |entity| match app.world().get::<MeshMorphWeights>(entity) {
+        Some(MeshMorphWeights::Value { weights }) => weights.clone(),
+        _ => Vec::new(),
+    };
+    assert_eq!(weights(ash.body_entity), [0.8]);
+    let (mane_entity, mane_shapes) = ash
+        .shaped_parts
+        .first()
+        .expect("the mane is shaped")
+        .clone();
+    assert_eq!(mane_shapes, ["Flare"]);
+    assert_eq!(weights(mane_entity), [0.5]);
+
+    // The tail's socket rides the tail.
+    let mut state: bevy::ecs::system::SystemState<(
+        Query<&Children>,
+        Query<&ashlar_people_bevy::PersonSocket>,
+        Query<&GlobalTransform>,
+    )> = bevy::ecs::system::SystemState::new(app.world_mut());
+    let (children, sockets, globals) = state.get(app.world()).expect("the queries");
+    let tip =
+        socket_named(person, "tail_tip", &children, &sockets).expect("the socket by its name");
+    let at = globals.get(tip).expect("placed").translation();
+    let (low, _) = character.body_span();
+    let worlds = character.worlds(Some(29.0 / 30.0));
+    let rest = character.worlds(None);
+    let tail = 12;
+    let source_tip = worlds[tail]
+        * rest[tail].inverse()
+        * character.armature()
+        * Vec4::from((character.sockets[0].2, 1.0));
+    let expected = source_tip.truncate() - Vec3::Y * low;
+    assert!(
+        at.distance(expected) < MILLIMETRE,
+        "the tip at {at}, its source at {expected}"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_stylized_mixamo_biped_cooked_taller_moves_in_the_app_as_its_gltf_skins_it() {
+    let character = biped();
+    // A socket a hand's breadth in front of the face, away from any vertex: its offset
+    // from the vertex it is anchored to grows with the figure.
+    let manifest = GltfPackManifest {
+        name: Some("test-biped".into()),
+        sockets: vec![GltfSocketSpec {
+            name: "socket_lantern".into(),
+            parent_bone: "mixamorig:Head".into(),
+            offset: [0.0, 0.0, 0.3],
+            forward: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+        }],
+        // Cooked at a person's height and not its own, so every offset has to grow.
+        height_policy: HeightPolicy::default(),
+        ..GltfPackManifest::default()
+    };
+    let (low, high) = character.body_span();
+    assert!(
+        (high - low - 1.1).abs() < 0.05,
+        "the figure is {} m",
+        high - low
+    );
+    let spec = CharacterSpec::default();
+    assert!((spec.phenotype.height_m - 1.75).abs() < 1e-6);
+    let (pack, body, _app, _person, directory) = through_the_app(
+        "biped",
+        &character,
+        &manifest,
+        &spec,
+        PersonLevel::Mid,
+        &[0.0, 0.2, 0.5, 0.8],
+    );
+    assert!(!pack.is_human());
+    assert!(pack.has_humanoid_regions());
+    // Not all chest: the head's front is the face, the feet are feet.
+    let has = |region| pack.mesh.face_regions.contains(&region);
+    for region in [
+        ashlar_people::BodyRegion::Face,
+        ashlar_people::BodyRegion::Feet,
+        ashlar_people::BodyRegion::HandL,
+        ashlar_people::BodyRegion::ThighR,
+    ] {
+        assert!(has(region), "{region:?}");
+    }
+    assert_eq!(
+        pack.bones
+            .iter()
+            .find(|b| b.name == "mixamorig:Hips")
+            .and_then(|b| b.role.clone()),
+        Some(BoneRole::Pelvis)
+    );
+    assert!(
+        ashlar_people_anim::Rig::from_cooked(&body.bones).is_some(),
+        "a humanoid rig"
+    );
+    let lantern = body
+        .sockets
+        .iter()
+        .find(|socket| socket.name == "socket_lantern")
+        .expect("the manifest's socket is cooked");
+    let scale = 1.75 / (high - low);
+    let local = Vec3::from_array(lantern.translation);
+    assert!(
+        local.distance(Vec3::new(0.0, 0.0, 0.3 * scale)) < 1e-4,
+        "the lantern {local} from the head, where {} is wanted",
+        0.3 * scale
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// One primitive of `positions`, `normals`, influences and shape-key deltas, drawn as
+/// `indices`, in a character of two joints.
+fn tiny(prim: Prim, morphs: usize) -> Character {
+    Character {
+        armature: (Vec3::ZERO, Quat::IDENTITY, 1.0),
+        mesh_node: (Vec3::ZERO, Quat::IDENTITY),
+        joints: vec![
+            joint("a", None, Vec3::ZERO, Quat::IDENTITY),
+            joint("b", Some(0), Vec3::Y, Quat::IDENTITY),
+        ],
+        meshes: vec![Mesh {
+            name: "tiny".into(),
+            skin: vec![0, 1],
+            prims: vec![prim],
+            morph_names: (0..morphs).map(|m| format!("m{m}")).collect(),
+        }],
+        materials: vec![("only".into(), [1.0; 4], None)],
+        clip: vec![Channel {
+            joint: 1,
+            rotation: true,
+            interp: Interp::Linear,
+            times: vec![0.0],
+            values: vec![vec![0.0, 0.0, 0.0, 1.0]],
+        }],
+        sockets: Vec::new(),
+    }
+}
+
+/// A quad of two triangles at `z`, its corners at `x` and `y` of 0 and 1.
+fn quad(prim: &mut Prim, z: f32, normal: Vec3, bone: usize) {
+    let base = prim.positions.len() as u32;
+    for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        prim.positions.push(Vec3::new(x, y, z));
+        prim.normals.push(normal);
+        prim.uvs.push(Vec2::new(x, y));
+        prim.influences.push(vec![(bone, 1.0)]);
+    }
+    prim.indices
+        .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[test]
+fn vertices_that_differ_only_in_their_uvs_join_and_a_hard_edge_or_a_shape_keeps_them_apart() {
+    // Two faces meeting along an edge at a right angle, the edge's vertices twice: with
+    // one normal they join, with each face's own they stay apart.
+    let folded = |shared_normal: bool| {
+        let mut prim = Prim::default();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let side = Vec3::new(1.0, 0.0, 0.0);
+        let blend = (up + side).normalize();
+        for (corners, normal) in [
+            (
+                [
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.0, 1.0, 0.0),
+                ],
+                up,
+            ),
+            (
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, -1.0),
+                    Vec3::new(1.0, 1.0, 0.0),
+                ],
+                side,
+            ),
+        ] {
+            for (k, p) in corners.into_iter().enumerate() {
+                prim.positions.push(p);
+                prim.normals.push(
+                    if shared_normal && (p.x - 1.0).abs() < 1e-6 && p.z.abs() < 1e-6 {
+                        blend
+                    } else {
+                        normal
+                    },
+                );
+                prim.uvs.push(Vec2::new(k as f32, normal.x));
+                prim.influences.push(vec![(0, 1.0)]);
+            }
+        }
+        prim.indices = (0..6).collect();
+        let pack = compile_gltf_slice(&glb(&tiny(prim, 0)), None, false).expect("packs");
+        pack.mesh.positions.len()
+    };
+    assert_eq!(
+        folded(true),
+        4,
+        "smooth: the edge's two vertices are shared"
+    );
+    assert_eq!(folded(false), 6, "hard: each face keeps its own");
+
+    // Closed lips: two quads resting on each other, on two bones, or on one bone with a
+    // shape key that opens them, never become one.
+    let mut lips = Prim::default();
+    quad(&mut lips, 0.0, Vec3::Z, 0);
+    quad(&mut lips, 0.0, Vec3::Z, 1);
+    let pack = compile_gltf_slice(&glb(&tiny(lips, 0)), None, false).expect("packs");
+    assert_eq!(
+        pack.mesh.positions.len(),
+        8,
+        "other weights keep them apart"
+    );
+    let mut lips = Prim::default();
+    quad(&mut lips, 0.0, Vec3::Z, 0);
+    quad(&mut lips, 0.0, Vec3::Z, 0);
+    lips.morphs = vec![
+        (0..8)
+            .map(|v| if v < 4 { Vec3::ZERO } else { Vec3::Y * 0.01 })
+            .collect(),
+    ];
+    let pack = compile_gltf_slice(&glb(&tiny(lips, 1)), None, false).expect("packs");
+    assert_eq!(
+        pack.mesh.positions.len(),
+        8,
+        "a shape that parts them keeps them apart"
+    );
+    let opened = &pack.morphs[0];
+    assert_eq!(opened.deltas.len(), 4);
+}
+
+#[test]
+fn a_strip_is_made_triangles_and_lines_are_refused() {
+    let mut strip = Prim::default();
+    for (x, y) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0), (2.0, 0.0)] {
+        strip.positions.push(Vec3::new(x, y, 0.0));
+        strip.normals.push(Vec3::Z);
+        strip.uvs.push(Vec2::new(x, y));
+        strip.influences.push(vec![(0, 1.0)]);
+    }
+    strip.indices = (0..5).collect();
+    strip.strip = true;
+    let pack = compile_gltf_slice(&glb(&tiny(strip.clone(), 0)), None, false).expect("packs");
+    assert_eq!(pack.mesh.quads.len(), 3);
+    // Each triangle of the strip faces the same way.
+    let first = |q: &[u32; 4]| {
+        let [a, b, c] = [q[0], q[1], q[2]].map(|v| pack.mesh.positions[v as usize]);
+        (b - a).cross(c - a).z.signum()
+    };
+    assert!(
+        pack.mesh
+            .quads
+            .iter()
+            .all(|q| (first(q) > 0.0) == (first(&pack.mesh.quads[0]) > 0.0))
+    );
+
+    // The same primitive as lines: mode 1.
+    let bytes = glb_with(&tiny(strip, 0), |doc| {
+        doc["meshes"][0]["primitives"][0]["mode"] = json!(1);
+    });
+    let err = compile_gltf_slice(&bytes, None, false).expect_err("lines are no surface");
+    assert!(format!("{err:#}").contains("triangles"), "{err:#}");
+}
+
+#[test]
+fn a_bone_bound_with_an_uneven_scale_is_refused() {
+    let mut prim = Prim::default();
+    quad(&mut prim, 0.0, Vec3::Z, 0);
+    let mut character = tiny(prim, 0);
+    character.armature.2 = 1.0;
+    // The armature is stretched along `y` after the inverse bind matrices were written for
+    // it unstretched: the bones are bound stretched.
+    let bytes = glb_with(&character, |doc| {
+        doc["nodes"][0]["scale"] = json!([1.0, 2.0, 1.0]);
+    });
+    let err = compile_gltf_slice(&bytes, None, false).expect_err("refused");
+    assert!(format!("{err:#}").contains("uneven scale"), "{err:#}");
+}
+
+#[test]
+fn a_mesh_under_a_mirroring_node_faces_the_way_it_is_drawn() {
+    // A skinned quad, and beside it a quad with no skin under a node mirrored along `x`,
+    // which glTF draws with its winding reversed.
+    let mut body = Prim::default();
+    quad(&mut body, 0.0, Vec3::Z, 0);
+    let mut mirrored = Prim::default();
+    quad(&mut mirrored, 2.0, Vec3::Z, 0);
+    let mut character = tiny(body, 0);
+    character.meshes.push(Mesh {
+        name: "mirror".into(),
+        skin: vec![0, 1],
+        prims: vec![mirrored],
+        morph_names: Vec::new(),
+    });
+    let bytes = glb_with(&character, |doc| {
+        for node in doc["nodes"].as_array_mut().expect("nodes") {
+            if node["name"] == "mirror" {
+                node.as_object_mut().expect("a node").remove("skin");
+                node["scale"] = json!([-1.0, 1.0, 1.0]);
+            }
+        }
+    });
+    let pack = compile_gltf_slice(&bytes, None, false).expect("packs");
+    let part = pack
+        .aux_submeshes
+        .iter()
+        .find(|a| a.name == "mirror")
+        .expect("the mirrored part");
+    for quad in &part.quads {
+        let [a, b, c] = [quad[0], quad[1], quad[2]].map(|v| pack.mesh.positions[v as usize]);
+        assert!(a.x <= 0.0 && b.x <= 0.0 && c.x <= 0.0, "it is mirrored");
+        assert!(
+            (b - a).cross(c - a).z > 0.0,
+            "it faces +z as it is drawn, not -z as its indices alone wind"
+        );
+    }
+}

@@ -1,15 +1,28 @@
-//! Open-schema Blender / glTF 2.0 (`.glb`/`.gltf`) → `.bodypack` v3 compiler.
+//! A rigged glTF 2.0 character (`.glb`, or `.gltf` with its files beside it), with an
+//! optional `.bodypack.ron` manifest, compiled into a `.bodypack` v3.
 //!
-//! Compiles any rigged glTF 2.0 character (realistic human, stylized hero,
-//! fantasy species with tails/wings/horns, robot, quadruped) together with an
-//! optional `.bodypack.ron` sidecar manifest into a validated `.bodypack` v3
-//! archive with:
-//! - True split-seam face-varying UVs (`uv_pool` + `face_uvs`)
-//! - Arbitrary non-identity bone bind rotations in topological parent order
-//! - Automatic semantic [`BoneRole`] inference (Rigify, Mixamo, UE, VRM, HM08)
-//! - Shape keys / morph targets packed as sparse quantized [`MorphTargetDef`]s
-//! - Pack-declared regions, sockets (including `socket_*` empty nodes),
-//!   landmarks, custom sliders, head-swap rules, and height policies.
+//! What the file holds comes through as the file has it:
+//! - The skeleton is every skinned mesh's joints, bound where the inverse bind matrices
+//!   put them, in the space of the scene: a Z-up export's turn and an armature's scale
+//!   (Mixamo's `0.01`) are taken into the bind, so the pack is in metres with `+Y` up. A
+//!   bone bound with an uneven or mirroring scale is refused.
+//! - Every vertex is put into that bind by its own skin, the skinned mesh node's own
+//!   transform ignored as glTF says. More than four influences are cut to the four
+//!   largest and renormalised.
+//! - Vertices are joined where the file split them only for their UVs: two with another
+//!   normal, other weights or another shape key's delta stay apart, so hard edges and
+//!   closed lips keep.
+//! - Shape keys on every mesh are kept, merged by name. A shape a manifest slider names,
+//!   or one the manifest lists as `identity_morphs`, is baked at build; the rest stay
+//!   live.
+//! - Each primitive's material comes through with its factors and its base colour,
+//!   normal, metallic-roughness, occlusion and emissive maps. The manifest says which are
+//!   skin.
+//! - Triangle strips and fans are made triangles; points and lines are refused.
+//! - A skeleton with a pelvis, a head, arms and legs gives each face the humanoid region
+//!   of the bone that moves it most. Any other is given a region a material.
+//! - Bone roles come from their names (Rigify, Mixamo, UE, VRM, HM08) unless the manifest
+//!   says otherwise; sockets are `socket_*` empty nodes and the manifest's own.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -20,15 +33,16 @@ use anyhow::{Context, Result, bail};
 use ashlar_people::{
     AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BoneRole, BoneTemplate,
     CanonicalMesh, ColliderTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule,
-    MorphCategory, MorphTargetDef, PbrFallback, RegionDef, SliderDef, SocketTemplate,
-    ensure_hero_rig, infer_bone_role, normalize_weights, populate_standard_landmarks,
+    MorphCategory, MorphTargetDef, PackAlpha, PackImage, PackMaterial, PbrFallback, RegionDef,
+    SliderDef, SliderRule, SocketTemplate, TwistDriver, ensure_hero_rig, infer_bone_role,
+    populate_standard_landmarks,
 };
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Optional `.bodypack.ron` sidecar manifest controlling how a glTF/Blender
 /// character is compiled into a `.bodypack` v3 archive.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GltfPackManifest {
     /// Human-readable pack identifier.
@@ -39,25 +53,63 @@ pub struct GltfPackManifest {
     pub primary_mesh: Option<String>,
     /// Explicit bone-name → semantic [`BoneRole`] overrides.
     pub bone_roles: BTreeMap<String, BoneRole>,
-    /// Pack-declared region definitions (if empty, derived from material names or humanoid defaults).
+    /// Twist bones by name, and the bone whose roll each takes a share of.
+    pub twist_drivers: BTreeMap<String, GltfTwistSpec>,
+    /// Pack-declared regions. Empty: humanoid regions for a humanoid skeleton, a region a
+    /// material otherwise.
     pub regions: Vec<RegionDef>,
-    /// Map glTF material or primitive name → region name in [`Self::regions`].
+    /// glTF material name → region name in [`Self::regions`]. With `regions` given, every
+    /// material must be mapped or named as a region.
     pub material_regions: BTreeMap<String, String>,
+    /// glTF material names drawn with the people's skin shader, over their own maps.
+    pub skin_materials: Vec<String>,
     /// Pack-declared named sockets (in addition to any `socket_*` empty nodes in the glTF).
     pub sockets: Vec<GltfSocketSpec>,
     /// Pack-declared named landmarks (in addition to bone-derived landmarks).
     pub landmarks: BTreeMap<String, GltfLandmarkSpec>,
     /// Pack-declared custom sliders mapping named controls onto glTF shape keys.
     pub sliders: Vec<SliderDef>,
-    /// Shape-key names treated as runtime [`MorphCategory::Expression`] targets
-    /// (in addition to standard `ARKit` names which are auto-classified).
-    pub expression_morphs: Vec<String>,
+    /// Shape keys baked at build, as identity morphs, besides those a slider names. Every
+    /// other shape key stays live.
+    pub identity_morphs: Vec<String>,
     /// Optional head-swap seam specification for shared-body composition.
     pub head_swap: Option<GltfHeadSwapSpec>,
-    /// Height normalization & grounding policy.
+    /// How tall the character is cooked. By default the size it was drawn at, stood on the
+    /// ground; `Normalize` cooks it at each person's own height, as the library's people are.
     pub height_policy: HeightPolicy,
-    /// When `true`, synthesizes missing `HeroRig` twist, jaw, and eye bones.
+    /// When `true`, synthesizes missing `HeroRig` twist and eye bones.
     pub hero_rig: bool,
+}
+
+impl Default for GltfPackManifest {
+    fn default() -> Self {
+        Self {
+            name: None,
+            license: None,
+            primary_mesh: None,
+            bone_roles: BTreeMap::new(),
+            twist_drivers: BTreeMap::new(),
+            regions: Vec::new(),
+            material_regions: BTreeMap::new(),
+            skin_materials: Vec::new(),
+            sockets: Vec::new(),
+            landmarks: BTreeMap::new(),
+            sliders: Vec::new(),
+            identity_morphs: Vec::new(),
+            head_swap: None,
+            height_policy: HeightPolicy::PreserveAuthored { ground_y: true },
+            hero_rig: false,
+        }
+    }
+}
+
+/// A twist bone's driver in a `.bodypack.ron` manifest.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GltfTwistSpec {
+    /// The bone whose roll the twist bone takes a share of.
+    pub source: String,
+    /// The share, typically `0.5`.
+    pub weight: f32,
 }
 
 /// Socket declaration in a `.bodypack.ron` manifest.
@@ -144,6 +196,7 @@ pub fn compile_gltf_pack(
     compile_gltf_document(
         &parsed.document,
         &buffers,
+        base_dir,
         manifest.as_ref(),
         force_hero_rig,
     )
@@ -158,7 +211,7 @@ pub fn compile_gltf_slice(
 ) -> Result<BodyPack> {
     let parsed = gltf::Gltf::from_slice(glb_bytes).context("parsing glTF slice")?;
     let buffers = load_gltf_buffers(&parsed, None)?;
-    compile_gltf_document(&parsed.document, &buffers, manifest, force_hero_rig)
+    compile_gltf_document(&parsed.document, &buffers, None, manifest, force_hero_rig)
 }
 
 fn load_gltf_buffers(parsed: &gltf::Gltf, base_dir: Option<&Path>) -> Result<Vec<Vec<u8>>> {
@@ -172,26 +225,23 @@ fn load_gltf_buffers(parsed: &gltf::Gltf, base_dir: Option<&Path>) -> Result<Vec
                     .context("glTF buffer references BIN chunk, but none is present")?;
                 buffers.push(blob.clone());
             }
-            gltf::buffer::Source::Uri(uri) => {
-                if let Some(rest) = uri.strip_prefix("data:") {
-                    let (_, b64) = rest
-                        .split_once(";base64,")
-                        .context("only base64 data URIs are supported for embedded glTF buffers")?;
-                    buffers.push(decode_base64(b64)?);
-                } else {
-                    let dir = base_dir.context(
-                        "external glTF buffer URI cannot be resolved from an in-memory slice",
-                    )?;
-                    let path = dir.join(uri);
-                    let data = std::fs::read(&path).with_context(|| {
-                        format!("reading external glTF buffer {}", path.display())
-                    })?;
-                    buffers.push(data);
-                }
-            }
+            gltf::buffer::Source::Uri(uri) => buffers.push(read_uri(uri, base_dir)?),
         }
     }
     Ok(buffers)
+}
+
+/// The bytes a glTF URI names: a base64 data URI, or a file beside the glTF.
+fn read_uri(uri: &str, base_dir: Option<&Path>) -> Result<Vec<u8>> {
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once(";base64,")
+            .context("only base64 data URIs are supported in a glTF")?;
+        return decode_base64(b64);
+    }
+    let dir = base_dir.context("a glTF URI cannot be resolved from an in-memory slice")?;
+    let path = dir.join(uri);
+    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>> {
@@ -220,17 +270,167 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The skeleton, in the pack's bone order: each joint node's bind in scene space.
+struct Skeleton {
+    /// glTF node of each pack bone.
+    nodes: Vec<usize>,
+    /// Pack bone of each glTF node that is a joint.
+    bone_of: HashMap<usize, u16>,
+    parents: Vec<Option<u16>>,
+    /// Each bone's bind, rigid: its place and turn in scene space.
+    binds: Vec<Mat4>,
+    /// Each bone's bind with its scale, as the inverse bind matrices give it.
+    scaled: Vec<Mat4>,
+}
+
+impl Skeleton {
+    fn bind_position(&self, bone: usize) -> Vec3 {
+        self.binds[bone].w_axis.truncate()
+    }
+
+    fn bind_rotation(&self, bone: usize) -> Quat {
+        Quat::from_mat4(&self.binds[bone]).normalize()
+    }
+}
+
+/// A primitive read into the pack's bind: what every corner of its triangles carries.
+struct Primitive {
+    positions: Vec<Vec3>,
+    normals: Option<Vec<Vec3>>,
+    uvs: Vec<Vec2>,
+    /// The four largest influences of each vertex, by pack bone, renormalised.
+    influences: Vec<[(u16, f32); 4]>,
+    triangles: Vec<[u32; 3]>,
+    /// Each shape key by name, and its delta at each vertex in the bind.
+    morphs: Vec<(String, Vec<Vec3>)>,
+    material: u16,
+    material_name: String,
+}
+
+/// How a vertex is told from another when vertices are joined: a quantised place, normal,
+/// influences and shape-key deltas. The UV is not in it; split UVs are kept per face.
+type WeldKey = ([i32; 3], [i16; 3], [(u16, u16); 4], Vec<(u16, [i32; 3])>);
+
+fn quantised(v: Vec3, by: f32) -> [i32; 3] {
+    [
+        (v.x * by).round() as i32,
+        (v.y * by).round() as i32,
+        (v.z * by).round() as i32,
+    ]
+}
+
+fn weld_key(prim: &Primitive, vertex: usize, morph_ids: &[u16], face: usize) -> WeldKey {
+    // With no normals glTF draws every face flat: no two faces share a vertex.
+    let normal = match &prim.normals {
+        Some(normals) => {
+            let n = normals[vertex];
+            [
+                (n.x * 1000.0).round() as i16,
+                (n.y * 1000.0).round() as i16,
+                (n.z * 1000.0).round() as i16,
+            ]
+        }
+        None => [i16::MIN, (face >> 15) as i16, (face & 0x7fff) as i16],
+    };
+    let mut joints = prim.influences[vertex].map(|(j, w)| (j, (w * 10_000.0).round() as u16));
+    joints.sort_unstable();
+    let mut shapes = Vec::new();
+    for (k, (_, deltas)) in prim.morphs.iter().enumerate() {
+        let d = deltas[vertex];
+        if d.length_squared() > 1e-14 {
+            shapes.push((morph_ids[k], quantised(d, 100_000.0)));
+        }
+    }
+    shapes.sort_unstable();
+    (
+        quantised(prim.positions[vertex], 100_000.0),
+        normal,
+        joints,
+        shapes,
+    )
+}
+
+/// The pack's vertices as they are gathered: each joined vertex's attributes, the UV pool
+/// and each shape key's deltas by vertex.
+#[derive(Default)]
+struct Gathered {
+    positions: Vec<Vec3>,
+    uvs: Vec<Vec2>,
+    joint_indices: Vec<[u16; 4]>,
+    joint_weights: Vec<[f32; 4]>,
+    uv_pool: Vec<Vec2>,
+    uv_dedup: HashMap<[u32; 2], u32>,
+    morphs: BTreeMap<u16, Vec<(u32, Vec3)>>,
+}
+
+impl Gathered {
+    fn push_uv(&mut self, uv: Vec2) -> u32 {
+        let pool = &mut self.uv_pool;
+        *self
+            .uv_dedup
+            .entry([uv.x.to_bits(), uv.y.to_bits()])
+            .or_insert_with(|| {
+                pool.push(uv);
+                (pool.len() - 1) as u32
+            })
+    }
+
+    /// The primitives of one mesh joined into one surface: each primitive's faces as quads
+    /// of joined vertices, and each face's corners' UVs.
+    fn weld(
+        &mut self,
+        prims: &[Primitive],
+        morph_names: &[String],
+    ) -> Vec<(Vec<[u32; 4]>, Vec<[u32; 4]>)> {
+        let morph_id = |name: &str| morph_names.iter().position(|n| n == name).unwrap_or(0) as u16;
+        let mut map: HashMap<WeldKey, u32> = HashMap::new();
+        let mut out = Vec::with_capacity(prims.len());
+        for prim in prims {
+            let ids: Vec<u16> = prim.morphs.iter().map(|(n, _)| morph_id(n)).collect();
+            let mut quads = Vec::with_capacity(prim.triangles.len());
+            let mut face_uvs = Vec::with_capacity(prim.triangles.len());
+            for (face, tri) in prim.triangles.iter().enumerate() {
+                let mut topo = [0u32; 3];
+                let mut corner_uvs = [0u32; 3];
+                for (c, &v) in tri.iter().enumerate() {
+                    let v = v as usize;
+                    let key = weld_key(prim, v, &ids, face);
+                    topo[c] = *map.entry(key).or_insert_with(|| {
+                        let id = self.positions.len() as u32;
+                        self.positions.push(prim.positions[v]);
+                        self.uvs.push(prim.uvs[v]);
+                        self.joint_indices.push(prim.influences[v].map(|(j, _)| j));
+                        self.joint_weights.push(prim.influences[v].map(|(_, w)| w));
+                        for (k, (_, deltas)) in prim.morphs.iter().enumerate() {
+                            if deltas[v].length_squared() > 1e-14 {
+                                self.morphs.entry(ids[k]).or_default().push((id, deltas[v]));
+                            }
+                        }
+                        id
+                    });
+                    corner_uvs[c] = self.push_uv(prim.uvs[v]);
+                }
+                quads.push([topo[0], topo[1], topo[2], topo[2]]);
+                face_uvs.push([corner_uvs[0], corner_uvs[1], corner_uvs[2], corner_uvs[2]]);
+            }
+            out.push((quads, face_uvs));
+        }
+        out
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn compile_gltf_document(
     doc: &gltf::Document,
     buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
     manifest: Option<&GltfPackManifest>,
     force_hero_rig: bool,
 ) -> Result<BodyPack> {
     let default_manifest = GltfPackManifest::default();
     let cfg = manifest.unwrap_or(&default_manifest);
 
-    // 1. Compute world transforms & parent links for every glTF node.
+    // 1. Each node's parent and its transform in the scene as the file rests it.
     let node_count = doc.nodes().len();
     let mut node_parent: Vec<Option<usize>> = vec![None; node_count];
     for node in doc.nodes() {
@@ -244,11 +444,18 @@ fn compile_gltf_document(
         compute_node_world(doc, &node_parent, i, &mut node_world, &mut computed);
     }
 
-    // 2. Select primary mesh node (prefer manifest.primary_mesh, else largest skinned mesh).
-    let mut mesh_nodes: Vec<gltf::Node<'_>> = doc.nodes().filter(|n| n.mesh().is_some()).collect();
+    // 2. The primary mesh: the manifest's, or the skinned mesh with the most vertices.
+    let mesh_nodes: Vec<gltf::Node<'_>> = doc.nodes().filter(|n| n.mesh().is_some()).collect();
     if mesh_nodes.is_empty() {
         bail!("glTF contains no mesh nodes");
     }
+    let vertices_of = |n: &gltf::Node<'_>| -> usize {
+        n.mesh().map_or(0, |m| {
+            m.primitives()
+                .filter_map(|p| p.get(&gltf::Semantic::Positions).map(|a| a.count()))
+                .sum()
+        })
+    };
     let primary_pos = if let Some(target_name) = &cfg.primary_mesh {
         mesh_nodes
             .iter()
@@ -261,362 +468,340 @@ fn compile_gltf_document(
         mesh_nodes
             .iter()
             .enumerate()
-            .max_by_key(|(_, n)| {
-                let skinned_bonus = usize::from(n.skin().is_some()) * 10_000_000;
-                let verts: usize = n.mesh().map_or(0, |m| {
-                    m.primitives()
-                        .filter_map(|p| p.get(&gltf::Semantic::Positions).map(|a| a.count()))
-                        .sum()
-                });
-                skinned_bonus + verts
-            })
+            .max_by_key(|(_, n)| (n.skin().is_some(), vertices_of(n)))
             .map_or(0, |(idx, _)| idx)
     };
-    let primary_node = mesh_nodes.remove(primary_pos);
+    let primary_node = mesh_nodes[primary_pos].clone();
     let primary_mesh = primary_node.mesh().context("primary node missing mesh")?;
-    let primary_world = node_world[primary_node.index()];
 
-    // 3. Extract skeleton in guaranteed parent-before-child topological order.
-    let (raw_bones, gltf_joint_to_pack, node_to_pack_bone) = extract_skeleton(
-        primary_node.skin(),
-        doc,
-        buffers,
-        &node_parent,
-        &node_world,
-        cfg,
-    )?;
-
-    // 4. Extract primary mesh with welded topological positions + split-seam face_uvs.
-    let mut regions: Vec<RegionDef> = if cfg.regions.is_empty() {
-        RegionDef::standard_humanoid()
-    } else {
-        cfg.regions.clone()
-    };
-    let mut region_by_name: HashMap<String, u16> = regions
+    // 3. The skeleton: every skin's joints, bound by the inverse bind matrices.
+    let ordered: Vec<gltf::Node<'_>> = std::iter::once(primary_node.clone())
+        .chain(
+            mesh_nodes
+                .iter()
+                .filter(|n| n.index() != primary_node.index())
+                .cloned(),
+        )
+        .collect();
+    let skeleton = extract_skeleton(doc, buffers, &ordered, &node_parent, &node_world)?;
+    let bone_count = skeleton.nodes.len();
+    let bone_names: Vec<String> = skeleton
+        .nodes
         .iter()
-        .enumerate()
-        .map(|(i, r)| (r.name.clone(), i as u16))
+        .map(|&n| {
+            doc.nodes()
+                .nth(n)
+                .and_then(|node| node.name().map(str::to_owned))
+                .unwrap_or_else(|| format!("bone_{n}"))
+        })
         .collect();
 
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut uvs: Vec<Vec2> = Vec::new();
-    let mut uv_pool: Vec<Vec2> = Vec::new();
-    let mut face_uvs: Vec<[u32; 4]> = Vec::new();
-    let mut quads: Vec<[u32; 4]> = Vec::new();
-    let mut face_regions: Vec<BodyRegion> = Vec::new();
-    let mut face_region_ids: Vec<u16> = Vec::new();
-    let mut joint_indices: Vec<[u16; 4]> = Vec::new();
-    let mut joint_weights: Vec<[f32; 4]> = Vec::new();
-
-    // Weld identical positions (within 0.01 mm) + primary joint to keep topology continuous
-    // across UV seams while storing every distinct UV corner in `uv_pool`.
-    let mut weld_map: HashMap<([i32; 3], u16), u32> = HashMap::new();
-    let mut uv_dedup: HashMap<[u32; 2], u32> = HashMap::new();
-    let mut push_uv = |uv: Vec2| -> u32 {
-        let key = [uv.x.to_bits(), uv.y.to_bits()];
-        *uv_dedup.entry(key).or_insert_with(|| {
-            let id = uv_pool.len() as u32;
-            uv_pool.push(uv);
-            id
-        })
-    };
-
-    let target_names = extract_mesh_target_names(&primary_mesh);
-    let mut morph_accum: BTreeMap<String, Vec<Vec3>> = BTreeMap::new();
-    let mut morph_order: Vec<String> = Vec::new();
-
-    for (prim_idx, prim) in primary_mesh.primitives().enumerate() {
-        let reader = prim.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
-        let Some(pos_iter) = reader.read_positions() else {
-            continue;
-        };
-        let raw_pos: Vec<Vec3> = pos_iter
-            .map(|p| primary_world.transform_point3(Vec3::from_array(p)))
-            .collect();
-        let raw_uv: Vec<Vec2> = reader.read_tex_coords(0).map_or_else(
-            || vec![Vec2::ZERO; raw_pos.len()],
-            |tc| tc.into_f32().map(Vec2::from_array).collect(),
-        );
-        let raw_joints: Vec<[u16; 4]> = reader.read_joints(0).map_or_else(
-            || vec![[0; 4]; raw_pos.len()],
-            |j| {
-                j.into_u16()
-                    .map(|arr| {
-                        arr.map(|g| gltf_joint_to_pack.get(usize::from(g)).copied().unwrap_or(0))
-                    })
-                    .collect()
-            },
-        );
-        let raw_weights: Vec<[f32; 4]> = reader.read_weights(0).map_or_else(
-            || vec![[1.0, 0.0, 0.0, 0.0]; raw_pos.len()],
-            |w| w.into_f32().map(normalize_weights).collect(),
-        );
-        let raw_idx: Vec<u32> = reader.read_indices().map_or_else(
-            || (0..raw_pos.len() as u32).collect(),
-            |idx| idx.into_u32().collect(),
-        );
-
-        let mut local_to_topo = Vec::with_capacity(raw_pos.len());
-        let mut local_to_uv = Vec::with_capacity(raw_pos.len());
-        for i in 0..raw_pos.len() {
-            let p = raw_pos[i];
-            let uv = raw_uv.get(i).copied().unwrap_or(Vec2::ZERO);
-            let ji = raw_joints[i];
-            let jw = raw_weights[i];
-            let quant = [
-                (p.x * 100_000.0).round() as i32,
-                (p.y * 100_000.0).round() as i32,
-                (p.z * 100_000.0).round() as i32,
-            ];
-            let topo = *weld_map.entry((quant, ji[0])).or_insert_with(|| {
-                let id = positions.len() as u32;
-                positions.push(p);
-                uvs.push(uv);
-                joint_indices.push(ji);
-                joint_weights.push(jw);
-                id
-            });
-            local_to_topo.push(topo);
-            local_to_uv.push(push_uv(uv));
-        }
-
-        // Determine region for this primitive from material name or manifest.
-        let mat_name = prim
-            .material()
-            .name()
-            .map_or_else(|| format!("part_{prim_idx}"), str::to_owned);
-        let region_name = cfg
-            .material_regions
-            .get(&mat_name)
-            .cloned()
-            .unwrap_or_else(|| mat_name.clone());
-        let region_id = if let Some(&id) = region_by_name.get(&region_name) {
-            id
-        } else if cfg.regions.is_empty() && BodyRegion::from_name(&region_name).is_none() {
-            let id = regions.len() as u16;
-            regions.push(RegionDef {
-                name: region_name.clone(),
-                legacy: BodyRegion::from_name(&region_name),
-            });
-            region_by_name.insert(region_name.clone(), id);
-            id
-        } else {
-            region_by_name.get("chest").copied().unwrap_or(0)
-        };
-        let legacy_region = regions
-            .get(usize::from(region_id))
-            .and_then(|r| r.legacy)
-            .unwrap_or(BodyRegion::Chest);
-
-        for tri in raw_idx.as_chunks::<3>().0 {
-            let a = local_to_topo[tri[0] as usize];
-            let b = local_to_topo[tri[1] as usize];
-            let c = local_to_topo[tri[2] as usize];
-            let ua = local_to_uv[tri[0] as usize];
-            let ub = local_to_uv[tri[1] as usize];
-            let uc = local_to_uv[tri[2] as usize];
-            quads.push([a, b, c, c]);
-            face_uvs.push([ua, ub, uc, uc]);
-            face_regions.push(legacy_region);
-            face_region_ids.push(region_id);
-        }
-
-        // Read glTF morph targets (shape keys).
-        for (ti, (disp_opt, _, _)) in reader.read_morph_targets().enumerate() {
-            let Some(disp_iter) = disp_opt else {
-                continue;
-            };
-            let t_name = target_names
-                .get(ti)
-                .cloned()
-                .unwrap_or_else(|| format!("morph_{ti}"));
-            if !morph_accum.contains_key(&t_name) {
-                morph_order.push(t_name.clone());
-            }
-            let dense = morph_accum
-                .entry(t_name)
-                .or_insert_with(|| vec![Vec3::ZERO; positions.len()]);
-            if dense.len() < positions.len() {
-                dense.resize(positions.len(), Vec3::ZERO);
-            }
-            for (local_vi, d) in disp_iter.enumerate() {
-                let d_world = primary_world.transform_vector3(Vec3::from_array(d));
-                let topo = local_to_topo[local_vi] as usize;
-                if d_world.length_squared() > dense[topo].length_squared() {
-                    dense[topo] = d_world;
-                }
+    // 4. Every mesh's primitives in the bind, their materials gathered.
+    let mut materials = Materials::new(buffers, base_dir, &cfg.skin_materials);
+    let mut read = Vec::with_capacity(ordered.len());
+    for node in &ordered {
+        read.push(read_mesh_node(
+            node,
+            buffers,
+            &skeleton,
+            &node_parent,
+            &node_world,
+            &mut materials,
+        )?);
+    }
+    let mut morph_names: Vec<String> = Vec::new();
+    for prim in read.iter().flatten() {
+        for (name, _) in &prim.morphs {
+            if !morph_names.contains(name) {
+                morph_names.push(name.clone());
             }
         }
     }
 
-    if positions.is_empty() || quads.is_empty() {
+    // 5. The primary mesh joined into one surface, its UVs kept per face corner.
+    let mut gathered = Gathered::default();
+    let primary_prims = &read[0];
+    let welded = gathered.weld(primary_prims, &morph_names);
+    let mut quads = Vec::new();
+    let mut face_uvs = Vec::new();
+    let mut face_materials = Vec::new();
+    let mut face_material_names = Vec::new();
+    for (prim, (q, f)) in primary_prims.iter().zip(welded) {
+        face_materials.extend(std::iter::repeat_n(prim.material, q.len()));
+        face_material_names.extend(std::iter::repeat_n(prim.material_name.clone(), q.len()));
+        quads.extend(q);
+        face_uvs.extend(f);
+    }
+    if gathered.positions.is_empty() || quads.is_empty() {
         bail!("primary glTF mesh had no triangles");
     }
+    let body_vertices = gathered.positions.len();
 
-    // 5. Extract secondary mesh nodes as auxiliary submeshes sharing `positions` & `uv_pool`.
+    // 6. The other meshes as parts sharing the pack's vertices, each joined on its own.
     let mut aux_submeshes = Vec::new();
-    for aux_node in mesh_nodes {
-        let Some(aux_mesh) = aux_node.mesh() else {
-            continue;
-        };
-        let aux_world = node_world[aux_node.index()];
-        let aux_name = aux_node
+    for (node, prims) in ordered.iter().zip(&read).skip(1) {
+        let aux_name = node
             .name()
-            .or_else(|| aux_mesh.name())
+            .or_else(|| node.mesh().and_then(|m| m.name()))
             .unwrap_or("aux")
             .to_owned();
-        let aux_parent_bone =
-            node_parent[aux_node.index()].and_then(|p| node_to_pack_bone.get(&p).copied());
-        for (pi, prim) in aux_mesh.primitives().enumerate() {
-            let reader = prim.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
-            let Some(pos_iter) = reader.read_positions() else {
-                continue;
-            };
-            let raw_pos: Vec<Vec3> = pos_iter
-                .map(|p| aux_world.transform_point3(Vec3::from_array(p)))
-                .collect();
-            let raw_uv: Vec<Vec2> = reader.read_tex_coords(0).map_or_else(
-                || vec![Vec2::ZERO; raw_pos.len()],
-                |tc| tc.into_f32().map(Vec2::from_array).collect(),
-            );
-            let raw_joints: Vec<[u16; 4]> = reader.read_joints(0).map_or_else(
-                || vec![[aux_parent_bone.unwrap_or(0), 0, 0, 0]; raw_pos.len()],
-                |j| {
-                    j.into_u16()
-                        .map(|arr| {
-                            arr.map(|g| {
-                                gltf_joint_to_pack.get(usize::from(g)).copied().unwrap_or(0)
-                            })
-                        })
-                        .collect()
-                },
-            );
-            let raw_weights: Vec<[f32; 4]> = reader.read_weights(0).map_or_else(
-                || vec![[1.0, 0.0, 0.0, 0.0]; raw_pos.len()],
-                |w| w.into_f32().map(normalize_weights).collect(),
-            );
-            let raw_idx: Vec<u32> = reader.read_indices().map_or_else(
-                || (0..raw_pos.len() as u32).collect(),
-                |idx| idx.into_u32().collect(),
-            );
-
-            let base_v = positions.len() as u32;
-            let mut local_uv_ids = Vec::with_capacity(raw_pos.len());
-            for i in 0..raw_pos.len() {
-                positions.push(raw_pos[i]);
-                let uv = raw_uv.get(i).copied().unwrap_or(Vec2::ZERO);
-                uvs.push(uv);
-                local_uv_ids.push(push_uv(uv));
-                joint_indices.push(raw_joints[i]);
-                joint_weights.push(raw_weights[i]);
-            }
-            let mut aux_quads = Vec::with_capacity(raw_idx.len() / 3);
-            let mut aux_fuvs = Vec::with_capacity(raw_idx.len() / 3);
-            for tri in raw_idx.as_chunks::<3>().0 {
-                aux_quads.push([
-                    base_v + tri[0],
-                    base_v + tri[1],
-                    base_v + tri[2],
-                    base_v + tri[2],
-                ]);
-                aux_fuvs.push([
-                    local_uv_ids[tri[0] as usize],
-                    local_uv_ids[tri[1] as usize],
-                    local_uv_ids[tri[2] as usize],
-                    local_uv_ids[tri[2] as usize],
-                ]);
-            }
-            let pbr = prim.material().pbr_metallic_roughness();
-            let fallback = PbrFallback {
-                base_color: pbr.base_color_factor(),
-                metallic: pbr.metallic_factor(),
-                roughness: pbr.roughness_factor(),
-                ior: 1.45,
-                clearcoat: 0.0,
-                clearcoat_roughness: 0.2,
-            };
+        let parent_bone = joint_above(node.index(), &node_parent, &skeleton);
+        let welded = gathered.weld(prims, &morph_names);
+        for (pi, (prim, (q, f))) in prims.iter().zip(welded).enumerate() {
             let part_name = if pi == 0 {
                 aux_name.clone()
             } else {
                 format!("{aux_name}_{pi}")
             };
-            let material_key = prim
-                .material()
-                .name()
-                .map_or_else(|| format!("custom:{part_name}"), str::to_owned);
+            let material = &materials.list[usize::from(prim.material)];
             aux_submeshes.push(AuxSubmeshTemplate {
                 name: part_name,
-                material_key,
-                quads: aux_quads,
-                face_uvs: aux_fuvs,
-                default_bone: aux_parent_bone,
+                material_key: format!("pack:{}", prim.material),
+                quads: q,
+                face_uvs: f,
+                default_bone: Some(parent_bone),
                 recess_z: 0.0,
-                fallback,
+                fallback: PbrFallback {
+                    base_color: material.base_color,
+                    metallic: material.metallic,
+                    roughness: material.roughness,
+                    ior: 1.5,
+                    clearcoat: 0.0,
+                    clearcoat_roughness: 0.5,
+                },
                 morph_policy: AuxMorphPolicy::PackMatched,
+                material: Some(prim.material),
             });
         }
     }
+    let Gathered {
+        positions,
+        uvs,
+        joint_indices,
+        joint_weights,
+        uv_pool,
+        morphs: dense_morphs,
+        ..
+    } = gathered;
+    let body = &positions[..body_vertices];
 
-    // 6. Anchor bone head/tail rules onto nearest mesh vertices + exact residual offset
-    //    so rest positions stay exact while tracking morph deformations.
-    let bones: Vec<BoneTemplate> = raw_bones
-        .into_iter()
-        .map(|rb| {
-            let head = anchor_point(&positions, rb.world_head);
-            let tail = anchor_point(&positions, rb.world_tail);
+    // 7. Bones anchored on their nearest vertex of the body, the offset from it exact at
+    //    rest.
+    let figure = {
+        let (lo, hi) = body
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), p| {
+                (l.min(p.y), h.max(p.y))
+            });
+        (hi - lo).max(1e-3)
+    };
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); bone_count];
+    for (b, parent) in skeleton.parents.iter().enumerate() {
+        if let Some(p) = parent {
+            children[usize::from(*p)].push(b);
+        }
+    }
+    let mut roles: Vec<Option<BoneRole>> = bone_names
+        .iter()
+        .map(|name| {
+            cfg.bone_roles
+                .get(name)
+                .cloned()
+                .or_else(|| infer_bone_role(name))
+        })
+        .collect();
+    // A spine's bones are numbered up from the pelvis in the order they hang: Mixamo's
+    // `Spine`, `Spine1` and `Spine2` are the first, second and third, where a name alone
+    // would make `Spine1` the first as it is in SMPL's `spine1..3`.
+    let mut level = 0u8;
+    for (bone, role) in roles.iter_mut().enumerate() {
+        if matches!(role, Some(BoneRole::Spine(_)))
+            && !cfg.bone_roles.contains_key(&bone_names[bone])
+        {
+            *role = Some(BoneRole::Spine(level));
+            level = level.saturating_add(1);
+        }
+    }
+    let bone_by_name: HashMap<&str, u16> = bone_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i as u16))
+        .collect();
+    let find_bone = |name: &str, what: &str| -> Result<u16> {
+        bone_by_name
+            .get(name)
+            .copied()
+            .with_context(|| format!("{what} names `{name}`, which is no bone of the skeleton"))
+    };
+    let mut twists = vec![None; bone_count];
+    for (twist, spec) in &cfg.twist_drivers {
+        let bone = find_bone(twist, "a twist driver")?;
+        twists[usize::from(bone)] = Some(TwistDriver {
+            source_bone: find_bone(&spec.source, "a twist driver")?,
+            weight: spec.weight,
+        });
+    }
+    let bones: Vec<BoneTemplate> = (0..bone_count)
+        .map(|b| {
+            let head_at = skeleton.bind_position(b);
+            let tail_at = if children[b].is_empty() {
+                let along = skeleton.parents[b]
+                    .map_or(figure * 0.05, |p| {
+                        head_at.distance(skeleton.bind_position(usize::from(p))) * 0.5
+                    })
+                    .max(figure * 0.01);
+                head_at + (skeleton.bind_rotation(b) * Vec3::Y) * along
+            } else {
+                children[b]
+                    .iter()
+                    .map(|&c| skeleton.bind_position(c))
+                    .sum::<Vec3>()
+                    / children[b].len() as f32
+            };
             BoneTemplate {
-                name: rb.name,
-                parent: rb.parent,
-                head,
-                tail,
-                world_bind_rotation: rb.world_rotation,
-                role: rb.role,
-                twist: None,
+                name: bone_names[b].clone(),
+                parent: skeleton.parents[b],
+                head: anchor_point(body, head_at),
+                tail: anchor_point(body, tail_at),
+                world_bind_rotation: skeleton.bind_rotation(b),
+                role: roles[b].clone(),
+                twist: twists[b],
             }
         })
         .collect();
-    let bone_by_name: HashMap<String, u16> = bones
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.name.clone(), i as u16))
-        .collect();
 
-    // 7. Build sparse quantized morph targets (auto-classifying ARKit / expression morphs).
-    let expr_set: BTreeSet<&str> = cfg.expression_morphs.iter().map(String::as_str).collect();
-    let mut morphs = Vec::with_capacity(morph_order.len());
-    for name in morph_order {
-        if let Some(mut dense) = morph_accum.remove(&name) {
-            if dense.len() < positions.len() {
-                dense.resize(positions.len(), Vec3::ZERO);
+    // 8. Shape keys: those a slider names, or the manifest lists, baked at build.
+    let mut identity: BTreeSet<&str> = cfg.identity_morphs.iter().map(String::as_str).collect();
+    for slider in &cfg.sliders {
+        match &slider.rule {
+            SliderRule::Direct { target, .. } => {
+                identity.insert(target);
             }
-            let category = if expr_set.contains(name.as_str()) || is_standard_expression(&name) {
-                MorphCategory::Expression
-            } else {
-                MorphCategory::Identity
-            };
-            morphs.push(MorphTargetDef::from_dense(name, category, &dense, 1e-5));
+            SliderRule::Bipolar { pos, neg, .. } => {
+                identity.insert(pos);
+                identity.insert(neg);
+            }
         }
     }
+    let mut morphs = Vec::with_capacity(morph_names.len());
+    for (id, name) in morph_names.iter().enumerate() {
+        let mut dense = vec![Vec3::ZERO; positions.len()];
+        for &(vertex, delta) in dense_morphs.get(&(id as u16)).into_iter().flatten() {
+            dense[vertex as usize] = delta;
+        }
+        let category = if identity.contains(name.as_str()) {
+            MorphCategory::Identity
+        } else {
+            MorphCategory::Expression
+        };
+        morphs.push(MorphTargetDef::from_dense(
+            name.clone(),
+            category,
+            &dense,
+            1e-6,
+        ));
+    }
 
-    // 8. Discover `socket_*` empty child nodes in the glTF AND apply manifest sockets.
+    // 9. Regions.
+    let humanoid = [
+        BoneRole::Pelvis,
+        BoneRole::Head,
+        BoneRole::ThighLeft,
+        BoneRole::ThighRight,
+        BoneRole::UpperArmLeft,
+        BoneRole::UpperArmRight,
+    ]
+    .iter()
+    .all(|role| roles.contains(&Some(role.clone())));
+    let (regions, face_regions, face_region_ids) = if !cfg.regions.is_empty() {
+        let mut ids = Vec::with_capacity(quads.len());
+        for name in &face_material_names {
+            let region = cfg.material_regions.get(name).unwrap_or(name);
+            let id = cfg
+                .regions
+                .iter()
+                .position(|r| r.name == *region)
+                .with_context(|| {
+                    format!(
+                        "material `{name}` is in no region of the manifest's ({}); map it with \
+                         `material_regions`",
+                        cfg.regions
+                            .iter()
+                            .map(|r| r.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?;
+            ids.push(id as u16);
+        }
+        let legacy = ids
+            .iter()
+            .map(|&id| {
+                cfg.regions[usize::from(id)]
+                    .legacy
+                    .unwrap_or(BodyRegion::Chest)
+            })
+            .collect();
+        (cfg.regions.clone(), legacy, ids)
+    } else if humanoid {
+        let regions: Vec<BodyRegion> = quads
+            .iter()
+            .map(|q| {
+                face_region(
+                    &q[..3],
+                    &positions,
+                    &joint_indices,
+                    &joint_weights,
+                    &roles,
+                    &skeleton,
+                )
+            })
+            .collect();
+        let ids = regions.iter().map(|&r| u16::from(r as u8)).collect();
+        (RegionDef::standard_humanoid(), regions, ids)
+    } else {
+        // A region a material. No face is in a humanoid region, so the humanoid tag each
+        // face must carry is read by nothing.
+        let mut regions: Vec<RegionDef> = Vec::new();
+        let mut ids = Vec::with_capacity(quads.len());
+        for name in &face_material_names {
+            let id = regions
+                .iter()
+                .position(|r| r.name == *name)
+                .unwrap_or_else(|| {
+                    regions.push(RegionDef {
+                        name: name.clone(),
+                        legacy: None,
+                    });
+                    regions.len() - 1
+                });
+            ids.push(id as u16);
+        }
+        (regions, vec![BodyRegion::Chest; quads.len()], ids)
+    };
+
+    // 10. Sockets: `socket_*` empty nodes, at their bind under their bone, and the
+    //     manifest's own.
     let mut sockets = Vec::new();
     let mut seen_sockets = BTreeSet::new();
     for node in doc.nodes() {
         let Some(name) = node.name() else {
             continue;
         };
-        if node.mesh().is_some() || !name.starts_with("socket_") {
+        if node.mesh().is_some()
+            || !name.starts_with("socket_")
+            || skeleton.bone_of.contains_key(&node.index())
+        {
             continue;
         }
-        let parent_bone = node_parent[node.index()]
-            .and_then(|p| node_to_pack_bone.get(&p).copied())
-            .unwrap_or(0);
-        let (_, rot, pos) = node_world[node.index()].to_scale_rotation_translation();
-        let origin = anchor_point(&positions, pos);
-        let fwd_dir = (rot * Vec3::Z).normalize_or(Vec3::Z);
-        let up_dir = (rot * Vec3::Y).normalize_or(Vec3::Y);
+        let parent_bone = joint_above(node.index(), &node_parent, &skeleton);
+        let parent_node = skeleton.nodes[usize::from(parent_bone)];
+        let relative = rigid(node_world[parent_node]).inverse() * rigid(node_world[node.index()]);
+        let world = skeleton.binds[usize::from(parent_bone)] * relative;
+        let (_, rot, pos) = world.to_scale_rotation_translation();
+        let origin = anchor_point(body, pos);
         let mut forward_target = origin.clone();
-        forward_target.offset += fwd_dir;
+        forward_target.offset += (rot * Vec3::Z).normalize_or(Vec3::Z);
         seen_sockets.insert(name.to_owned());
         sockets.push(SocketTemplate::named(
             name,
@@ -624,7 +809,7 @@ fn compile_gltf_document(
             origin,
             FrameRule {
                 forward_target,
-                up_hint: up_dir,
+                up_hint: (rot * Vec3::Y).normalize_or(Vec3::Y),
             },
         ));
     }
@@ -632,11 +817,9 @@ fn compile_gltf_document(
         if seen_sockets.contains(&spec.name) {
             continue;
         }
-        let parent_bone = bone_by_name.get(&spec.parent_bone).copied().unwrap_or(0);
-        let base_pos = bones
-            .get(usize::from(parent_bone))
-            .map_or(Vec3::ZERO, |b| b.head.evaluate(&positions));
-        let origin = anchor_point(&positions, base_pos + Vec3::from_array(spec.offset));
+        let parent_bone = find_bone(&spec.parent_bone, &format!("socket `{}`", spec.name))?;
+        let base_pos = skeleton.bind_position(usize::from(parent_bone));
+        let origin = anchor_point(body, base_pos + Vec3::from_array(spec.offset));
         let mut forward_target = origin.clone();
         forward_target.offset += Vec3::from_array(spec.forward).normalize_or(Vec3::Z);
         sockets.push(SocketTemplate::named(
@@ -650,12 +833,13 @@ fn compile_gltf_document(
         ));
     }
 
-    // 9. Build automatic per-bone capsule colliders from vertex weights.
+    // 11. A capsule a bone, from the vertices it moves most.
     let mut bone_verts: HashMap<u16, BTreeSet<u32>> = HashMap::new();
     for q in &quads {
         for &vi in q {
-            let b = joint_indices[vi as usize][0];
-            bone_verts.entry(b).or_default().insert(vi);
+            let (ji, jw) = (joint_indices[vi as usize], joint_weights[vi as usize]);
+            let most = (0..4).max_by(|&a, &b| jw[a].total_cmp(&jw[b])).unwrap_or(0);
+            bone_verts.entry(ji[most]).or_default().insert(vi);
         }
     }
     let colliders: Vec<ColliderTemplate> = bones
@@ -663,10 +847,7 @@ fn compile_gltf_document(
         .enumerate()
         .filter_map(|(i, b)| {
             let verts = bone_verts.get(&(i as u16))?;
-            if verts.len() < 3 {
-                return None;
-            }
-            Some(ColliderTemplate {
+            (verts.len() >= 3).then(|| ColliderTemplate {
                 name: b.name.clone(),
                 bone: i as u16,
                 sample_vertices: verts.iter().step_by(2).copied().collect(),
@@ -674,23 +855,26 @@ fn compile_gltf_document(
         })
         .collect();
 
-    // 10. Named landmarks & optional head-swap spec.
+    // 12. Named landmarks & optional head-swap spec.
     let mut landmarks = BTreeMap::new();
     for (lname, lspec) in &cfg.landmarks {
-        let base_pos = bone_by_name
-            .get(&lspec.bone)
-            .and_then(|&bi| bones.get(usize::from(bi)))
-            .map_or(Vec3::ZERO, |b| b.head.evaluate(&positions));
+        let bone = find_bone(&lspec.bone, &format!("landmark `{lname}`"))?;
+        let base_pos = skeleton.bind_position(usize::from(bone));
         landmarks.insert(
             lname.clone(),
-            anchor_point(&positions, base_pos + Vec3::from_array(lspec.offset)),
+            anchor_point(body, base_pos + Vec3::from_array(lspec.offset)),
         );
     }
     let head_swap = cfg.head_swap.as_ref().map(|hs| HeadSwapSpec {
         head_regions: hs
             .head_regions
             .iter()
-            .filter_map(|name| region_by_name.get(name).copied())
+            .filter_map(|name| {
+                regions
+                    .iter()
+                    .position(|r| r.name == *name)
+                    .map(|i| i as u16)
+            })
             .collect(),
         head_bone: hs
             .head_bone
@@ -700,6 +884,7 @@ fn compile_gltf_document(
         free_m: hs.free_m,
     });
 
+    let (materials_list, images) = materials.finish();
     let mut pack = BodyPack {
         name: cfg
             .name
@@ -720,6 +905,7 @@ fn compile_gltf_document(
             face_region_ids,
             joint_indices,
             joint_weights,
+            face_materials,
         },
         regions,
         morphs,
@@ -732,6 +918,8 @@ fn compile_gltf_document(
         sliders: cfg.sliders.clone(),
         head_swap,
         height_policy: cfg.height_policy,
+        materials: materials_list,
+        images,
     };
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {
@@ -741,13 +929,91 @@ fn compile_gltf_document(
     Ok(pack)
 }
 
-struct RawBone {
-    name: String,
-    parent: Option<u16>,
-    world_head: Vec3,
-    world_tail: Vec3,
-    world_rotation: Quat,
-    role: Option<BoneRole>,
+/// The humanoid region of a face: that of the bone moving its corners most, or of the
+/// nearest bone above it that has one. The front of the head is the face and its back the
+/// scalp; the front of the torso is the chest and the abdomen, its back the back.
+fn face_region(
+    corners: &[u32],
+    positions: &[Vec3],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    roles: &[Option<BoneRole>],
+    skeleton: &Skeleton,
+) -> BodyRegion {
+    let mut weight_of: BTreeMap<u16, f32> = BTreeMap::new();
+    let mut centre = Vec3::ZERO;
+    for &v in corners {
+        let v = v as usize;
+        centre += positions[v];
+        for k in 0..4 {
+            *weight_of.entry(joints[v][k]).or_default() += weights[v][k];
+        }
+    }
+    centre /= corners.len() as f32;
+    let mut bone = weight_of
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(&b, _)| usize::from(b));
+    loop {
+        let front = centre.z >= skeleton.bind_position(bone).z;
+        let side = |front_region, back_region| if front { front_region } else { back_region };
+        let found = match &roles[bone] {
+            Some(BoneRole::Head | BoneRole::Jaw | BoneRole::EyeLeft | BoneRole::EyeRight) => {
+                Some(side(BodyRegion::Face, BodyRegion::Scalp))
+            }
+            Some(BoneRole::Ear { .. }) => Some(BodyRegion::Ears),
+            Some(BoneRole::Neck(_)) => Some(BodyRegion::Neck),
+            Some(BoneRole::Pelvis | BoneRole::Root) => Some(BodyRegion::Pelvis),
+            Some(BoneRole::Spine(0)) => Some(side(BodyRegion::Abdomen, BodyRegion::LowerBack)),
+            Some(BoneRole::Spine(_)) => Some(side(BodyRegion::Chest, BodyRegion::UpperBack)),
+            Some(BoneRole::ClavicleLeft) => Some(BodyRegion::ShoulderL),
+            Some(BoneRole::ClavicleRight) => Some(BodyRegion::ShoulderR),
+            Some(BoneRole::UpperArmLeft) => Some(BodyRegion::UpperArmL),
+            Some(BoneRole::UpperArmRight) => Some(BodyRegion::UpperArmR),
+            Some(BoneRole::LowerArmLeft) => Some(BodyRegion::ForearmL),
+            Some(BoneRole::LowerArmRight) => Some(BodyRegion::ForearmR),
+            Some(BoneRole::HandLeft) => Some(BodyRegion::HandL),
+            Some(BoneRole::HandRight) => Some(BodyRegion::HandR),
+            Some(BoneRole::Finger { left, .. }) => Some(if *left {
+                BodyRegion::HandL
+            } else {
+                BodyRegion::HandR
+            }),
+            Some(BoneRole::ThighLeft) => Some(BodyRegion::ThighL),
+            Some(BoneRole::ThighRight) => Some(BodyRegion::ThighR),
+            Some(BoneRole::CalfLeft) => Some(BodyRegion::ShinL),
+            Some(BoneRole::CalfRight) => Some(BodyRegion::ShinR),
+            Some(
+                BoneRole::FootLeft | BoneRole::FootRight | BoneRole::ToeLeft | BoneRole::ToeRight,
+            ) => Some(BodyRegion::Feet),
+            _ => None,
+        };
+        if let Some(region) = found {
+            return region;
+        }
+        match skeleton.parents[bone] {
+            Some(parent) => bone = usize::from(parent),
+            None => return BodyRegion::Pelvis,
+        }
+    }
+}
+
+/// The transform without its scale.
+fn rigid(matrix: Mat4) -> Mat4 {
+    let (_, rotation, translation) = matrix.to_scale_rotation_translation();
+    Mat4::from_rotation_translation(rotation.normalize(), translation)
+}
+
+/// The nearest bone at or above `node`, or the first bone.
+fn joint_above(node: usize, parents: &[Option<usize>], skeleton: &Skeleton) -> u16 {
+    let mut at = Some(node);
+    while let Some(n) = at {
+        if let Some(&bone) = skeleton.bone_of.get(&n) {
+            return bone;
+        }
+        at = parents[n];
+    }
+    0
 }
 
 fn compute_node_world(
@@ -775,138 +1041,614 @@ fn compute_node_world(
     done[idx] = true;
 }
 
-#[allow(clippy::too_many_lines)]
+/// A skin's joints and inverse bind matrices.
+fn skin_joints(skin: &gltf::Skin<'_>, buffers: &[Vec<u8>]) -> Result<(Vec<usize>, Vec<Mat4>)> {
+    let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+    let reader = skin.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+    let ibms: Vec<Mat4> = reader.read_inverse_bind_matrices().map_or_else(
+        || vec![Mat4::IDENTITY; joints.len()],
+        |it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
+    );
+    let name = skin.name().unwrap_or("?");
+    if ibms.len() != joints.len() {
+        bail!(
+            "skin `{name}` has {} inverse bind matrices for {} joints",
+            ibms.len(),
+            joints.len()
+        );
+    }
+    if ibms.iter().any(|m| m.determinant().abs() < 1e-12) {
+        bail!("skin `{name}` has a singular inverse bind matrix");
+    }
+    Ok((joints, ibms))
+}
+
+/// Puts `n` in `order` after the joints above it, if it is a joint not yet placed.
+fn place(
+    n: usize,
+    parents: &[Option<usize>],
+    is_joint: &[bool],
+    placed: &mut [bool],
+    order: &mut Vec<usize>,
+) {
+    if placed[n] || !is_joint[n] {
+        return;
+    }
+    placed[n] = true;
+    let mut up = parents[n];
+    while let Some(p) = up {
+        if is_joint[p] {
+            place(p, parents, is_joint, placed, order);
+            break;
+        }
+        up = parents[p];
+    }
+    order.push(n);
+}
+
+/// The joints of every skin of `meshes`, parents first, each bound where its skin's
+/// inverse bind matrix puts it in the scene.
+///
+/// A skin's bind is in its mesh's space, which glTF does not place; it is placed where the
+/// skin's root-most joint is as the file rests it, which is where the mesh is drawn when
+/// the file rests in its bind pose. A joint two skins share is bound by the first.
+#[allow(
+    clippy::too_many_lines,
+    reason = "each skin's binds, the joints in order, then each bind checked"
+)]
 fn extract_skeleton(
-    skin: Option<gltf::Skin<'_>>,
     doc: &gltf::Document,
     buffers: &[Vec<u8>],
+    meshes: &[gltf::Node<'_>],
     node_parent: &[Option<usize>],
     node_world: &[Mat4],
-    cfg: &GltfPackManifest,
-) -> Result<(Vec<RawBone>, Vec<u16>, HashMap<usize, u16>)> {
-    let Some(skin) = skin else {
-        // Unskinned mesh: synthesize a single root bone at origin.
-        let bone = RawBone {
-            name: "root".into(),
-            parent: None,
-            world_head: Vec3::ZERO,
-            world_tail: Vec3::Y * 0.2,
-            world_rotation: Quat::IDENTITY,
-            role: Some(BoneRole::Root),
+) -> Result<Skeleton> {
+    let mut is_joint = vec![false; node_parent.len()];
+    let mut scaled_bind: HashMap<usize, Mat4> = HashMap::new();
+    for node in meshes {
+        let Some(skin) = node.skin() else {
+            continue;
         };
-        return Ok((vec![bone], vec![0], HashMap::new()));
-    };
+        let (joints, ibms) = skin_joints(&skin, buffers)?;
+        // The root-most joint: the one with fewest joints of this skin above it.
+        let depth = |n: usize| {
+            let mut d = 0;
+            let mut at = node_parent[n];
+            while let Some(p) = at {
+                if joints.contains(&p) {
+                    d += 1;
+                }
+                at = node_parent[p];
+            }
+            d
+        };
+        let root = (0..joints.len())
+            .min_by_key(|&i| depth(joints[i]))
+            .unwrap_or(0);
+        let placed = node_world[joints[root]] * ibms[root];
+        for (i, &joint) in joints.iter().enumerate() {
+            is_joint[joint] = true;
+            scaled_bind
+                .entry(joint)
+                .or_insert(placed * ibms[i].inverse());
+        }
+    }
+    if scaled_bind.is_empty() {
+        // Nothing skinned: one bone where the primary mesh is, which every vertex follows.
+        let root = meshes[0].index();
+        is_joint[root] = true;
+        scaled_bind.insert(root, node_world[root]);
+    }
 
-    let joints: Vec<gltf::Node<'_>> = skin.joints().collect();
-    let reader = skin.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
-    let ibms: Vec<Mat4> = reader
-        .read_inverse_bind_matrices()
-        .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
-        .unwrap_or_default();
-
-    let joint_node_to_gltf_idx: HashMap<usize, usize> = joints
+    // Parents first.
+    let mut order = Vec::new();
+    let mut placed = vec![false; node_parent.len()];
+    for n in 0..node_parent.len() {
+        place(n, node_parent, &is_joint, &mut placed, &mut order);
+    }
+    let bone_of: HashMap<usize, u16> = order
         .iter()
         .enumerate()
-        .map(|(ji, n)| (n.index(), ji))
+        .map(|(b, &n)| (n, b as u16))
         .collect();
-
-    // Find parent joint index within the skin (walking up non-joint ancestors if any).
-    let mut parent_gltf_joint: Vec<Option<usize>> = vec![None; joints.len()];
-    for (ji, node) in joints.iter().enumerate() {
-        let mut cur = node_parent[node.index()];
-        while let Some(p) = cur {
-            if let Some(&pji) = joint_node_to_gltf_idx.get(&p) {
-                parent_gltf_joint[ji] = Some(pji);
-                break;
+    let parents: Vec<Option<u16>> = order
+        .iter()
+        .map(|&n| {
+            let mut up = node_parent[n];
+            while let Some(p) = up {
+                if let Some(&b) = bone_of.get(&p) {
+                    return Some(b);
+                }
+                up = node_parent[p];
             }
-            cur = node_parent[p];
+            None
+        })
+        .collect();
+    let mut binds = Vec::with_capacity(order.len());
+    let mut scaled = Vec::with_capacity(order.len());
+    for &n in &order {
+        let bind = scaled_bind[&n];
+        let (scale, rotation, translation) = bind.to_scale_rotation_translation();
+        let name = doc
+            .nodes()
+            .nth(n)
+            .and_then(|node| node.name().map(str::to_owned))
+            .unwrap_or_else(|| format!("node {n}"));
+        if bind.determinant() <= 0.0 {
+            bail!(
+                "bone `{name}` is bound mirrored (scale {scale}); apply the scale in the source \
+                 before export"
+            );
         }
+        if scale.max_element() - scale.min_element() > 1e-3 * scale.max_element() {
+            bail!(
+                "bone `{name}` is bound with an uneven scale {scale}; apply the scale in the \
+                 source before export"
+            );
+        }
+        if !rotation.is_finite() || !translation.is_finite() {
+            bail!("bone `{name}` has a bind that is not finite");
+        }
+        binds.push(Mat4::from_rotation_translation(
+            rotation.normalize(),
+            translation,
+        ));
+        scaled.push(bind);
     }
+    Ok(Skeleton {
+        nodes: order,
+        bone_of,
+        parents,
+        binds,
+        scaled,
+    })
+}
 
-    // Topological sort: parent before child.
-    let mut order = Vec::with_capacity(joints.len());
-    let mut placed = vec![false; joints.len()];
-    while order.len() < joints.len() {
-        let mut progressed = false;
-        for ji in 0..joints.len() {
-            if placed[ji] {
+/// Reads one mesh node's primitives into the pack's bind: each vertex skinned by its own
+/// skin's inverse bind matrices onto the skeleton's binds, or for a mesh with no skin hung
+/// rigidly from the bone above it.
+#[allow(clippy::too_many_lines)]
+fn read_mesh_node(
+    node: &gltf::Node<'_>,
+    buffers: &[Vec<u8>],
+    skeleton: &Skeleton,
+    node_parent: &[Option<usize>],
+    node_world: &[Mat4],
+    materials: &mut Materials<'_>,
+) -> Result<Vec<Primitive>> {
+    let mesh = node.mesh().context("a mesh node without a mesh")?;
+    let mesh_name = mesh.name().or(node.name()).unwrap_or("mesh").to_owned();
+    let target_names = extract_mesh_target_names(&mesh);
+    // Each skin joint's pack bone, and the matrix taking the mesh's space to the pack's
+    // bind for a vertex wholly on it.
+    let skin = node.skin();
+    let (joint_bones, joint_matrices): (Vec<u16>, Vec<Mat4>) = if let Some(skin) = &skin {
+        let (joints, ibms) = skin_joints(skin, buffers)?;
+        joints
+            .iter()
+            .zip(&ibms)
+            .map(|(j, ibm)| {
+                let bone = skeleton.bone_of[j];
+                (bone, skeleton.scaled[usize::from(bone)] * *ibm)
+            })
+            .unzip()
+    } else {
+        let bone = joint_above(node.index(), node_parent, skeleton);
+        let bone_node = skeleton.nodes[usize::from(bone)];
+        let relative = node_world[bone_node].inverse() * node_world[node.index()];
+        (
+            vec![bone],
+            vec![skeleton.scaled[usize::from(bone)] * relative],
+        )
+    };
+
+    let mut out = Vec::new();
+    for (pi, prim) in mesh.primitives().enumerate() {
+        let what = format!("primitive {pi} of mesh `{mesh_name}`");
+        let reader = prim.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+        let Some(pos_iter) = reader.read_positions() else {
+            continue;
+        };
+        let raw_pos: Vec<Vec3> = pos_iter.map(Vec3::from_array).collect();
+        let n = raw_pos.len();
+        let raw_normals: Option<Vec<Vec3>> = reader
+            .read_normals()
+            .map(|it| it.map(Vec3::from_array).collect());
+        let uvs: Vec<Vec2> = reader.read_tex_coords(0).map_or_else(
+            || vec![Vec2::ZERO; n],
+            |tc| tc.into_f32().map(Vec2::from_array).collect(),
+        );
+        // Every set of joints and weights, merged by joint and cut to the four largest.
+        let mut sets: Vec<(Vec<[u16; 4]>, Vec<[f32; 4]>)> = Vec::new();
+        if skin.is_some() {
+            let mut set = 0;
+            while let (Some(j), Some(w)) = (reader.read_joints(set), reader.read_weights(set)) {
+                sets.push((j.into_u16().collect(), w.into_f32().collect()));
+                set += 1;
+            }
+        }
+        let mut influences = Vec::with_capacity(n);
+        for v in 0..n {
+            let mut all: Vec<(u16, f32)> = Vec::new();
+            for (joints, weights) in &sets {
+                let (Some(j), Some(w)) = (joints.get(v), weights.get(v)) else {
+                    bail!("{what} has fewer joints or weights than positions");
+                };
+                for k in 0..4 {
+                    if w[k] <= 0.0 {
+                        continue;
+                    }
+                    if usize::from(j[k]) >= joint_bones.len() {
+                        bail!(
+                            "{what} names joint {} of a skin of {}",
+                            j[k],
+                            joint_bones.len()
+                        );
+                    }
+                    match all.iter_mut().find(|(local, _)| *local == j[k]) {
+                        Some((_, total)) => *total += w[k],
+                        None => all.push((j[k], w[k])),
+                    }
+                }
+            }
+            if all.is_empty() {
+                all.push((0, 1.0));
+            }
+            all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            all.truncate(4);
+            let sum: f32 = all.iter().map(|(_, w)| w).sum();
+            let mut four = [(0u16, 0.0f32); 4];
+            for (slot, (local, w)) in all.iter().enumerate() {
+                four[slot] = (*local, w / sum);
+            }
+            influences.push(four);
+        }
+        // Into the bind, blended by the vertex's own influences.
+        let matrices: Vec<Mat4> = influences
+            .iter()
+            .map(|four| {
+                four.iter()
+                    .filter(|(_, w)| *w > 0.0)
+                    .fold(Mat4::ZERO, |m, &(local, w)| {
+                        m + joint_matrices[usize::from(local)] * w
+                    })
+            })
+            .collect();
+        let positions: Vec<Vec3> = raw_pos
+            .iter()
+            .zip(&matrices)
+            .map(|(p, m)| m.transform_point3(*p))
+            .collect();
+        let normals: Option<Vec<Vec3>> = raw_normals.map(|normals| {
+            normals
+                .iter()
+                .zip(&matrices)
+                .map(|(nrm, m)| {
+                    (Mat3::from_mat4(*m).inverse().transpose() * *nrm).normalize_or(Vec3::Y)
+                })
+                .collect()
+        });
+        let mut morphs: Vec<(String, Vec<Vec3>)> = Vec::new();
+        for (ti, (disp, _, _)) in reader.read_morph_targets().enumerate() {
+            let Some(disp) = disp else {
                 continue;
+            };
+            let deltas: Vec<Vec3> = disp
+                .zip(&matrices)
+                .map(|(d, m)| m.transform_vector3(Vec3::from_array(d)))
+                .collect();
+            if deltas.len() != n {
+                bail!(
+                    "{what}'s shape key {ti} has {} deltas for {n} vertices",
+                    deltas.len()
+                );
             }
-            if parent_gltf_joint[ji].is_none_or(|p| placed[p]) {
-                placed[ji] = true;
-                order.push(ji);
-                progressed = true;
+            let name = target_names
+                .get(ti)
+                .cloned()
+                .unwrap_or_else(|| format!("morph_{ti}"));
+            match morphs.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, existing)) => {
+                    for (e, d) in existing.iter_mut().zip(deltas) {
+                        *e += d;
+                    }
+                }
+                None => morphs.push((name, deltas)),
             }
         }
-        if !progressed {
-            bail!("cycle detected in glTF skin joint hierarchy");
+        let indices: Vec<u32> = reader
+            .read_indices()
+            .map_or_else(|| (0..n as u32).collect(), |idx| idx.into_u32().collect());
+        if let Some(&bad) = indices.iter().find(|&&i| i as usize >= n) {
+            bail!("{what} names vertex {bad} of {n}");
         }
-    }
-
-    let mut gltf_joint_to_pack = vec![0u16; joints.len()];
-    let mut node_to_pack_bone = HashMap::with_capacity(joints.len());
-    for (pack_idx, &gltf_ji) in order.iter().enumerate() {
-        gltf_joint_to_pack[gltf_ji] = pack_idx as u16;
-        node_to_pack_bone.insert(joints[gltf_ji].index(), pack_idx as u16);
-    }
-
-    // Bind world poses (prefer IBM inverse when invertible, else node world transform).
-    let mut bind_pos = vec![Vec3::ZERO; joints.len()];
-    let mut bind_rot = vec![Quat::IDENTITY; joints.len()];
-    for (ji, node) in joints.iter().enumerate() {
-        let bind_m = ibms
-            .get(ji)
-            .filter(|m| m.determinant().abs() > 1e-8)
-            .map_or_else(|| node_world[node.index()], Mat4::inverse);
-        let (_, r, t) = bind_m.to_scale_rotation_translation();
-        bind_pos[ji] = t;
-        bind_rot[ji] = if r.is_finite() && r.length_squared() > 1e-6 {
-            r.normalize()
-        } else {
-            Quat::IDENTITY
-        };
-    }
-
-    // Children per glTF joint (for tail estimation).
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); joints.len()];
-    for (ji, p) in parent_gltf_joint.iter().enumerate() {
-        if let Some(pj) = *p {
-            children[pj].push(ji);
+        let mut triangles = triangles_of(prim.mode(), &indices).with_context(|| what.clone())?;
+        // glTF draws a face counterclockwise under a transform that keeps handedness and
+        // clockwise under one that mirrors it: a mirrored face is turned to wind as the
+        // pack's every face does.
+        for triangle in &mut triangles {
+            if matrices[triangle[0] as usize].determinant() < 0.0 {
+                triangle.swap(1, 2);
+            }
         }
-    }
-
-    let _ = doc;
-    let mut raw_bones = Vec::with_capacity(joints.len());
-    for &gltf_ji in &order {
-        let node = &joints[gltf_ji];
-        let name = node
-            .name()
-            .map_or_else(|| format!("bone_{gltf_ji}"), str::to_owned);
-        let parent = parent_gltf_joint[gltf_ji].map(|p| gltf_joint_to_pack[p]);
-        let world_head = bind_pos[gltf_ji];
-        let world_rotation = bind_rot[gltf_ji];
-        let world_tail = if children[gltf_ji].is_empty() {
-            world_head + (world_rotation * Vec3::Y) * 0.1
-        } else {
-            let sum: Vec3 = children[gltf_ji].iter().map(|&c| bind_pos[c]).sum();
-            sum / (children[gltf_ji].len() as f32)
-        };
-        let role = cfg
-            .bone_roles
-            .get(&name)
-            .cloned()
-            .or_else(|| infer_bone_role(&name));
-        raw_bones.push(RawBone {
-            name,
-            parent,
-            world_head,
-            world_tail,
-            world_rotation,
-            role,
+        // A face wound against the normals the file gives its corners is drawn as wound,
+        // with its normals worked out from its winding: said, as an exporter seldom
+        // writes such a mesh by mistake.
+        if let Some(normals) = &normals {
+            let against = triangles
+                .iter()
+                .filter(|t| {
+                    let [a, b, c] = t.map(|v| positions[v as usize]);
+                    let given: Vec3 = t.iter().map(|&v| normals[v as usize]).sum();
+                    (b - a).cross(c - a).dot(given) < 0.0
+                })
+                .count();
+            if against * 2 > triangles.len() {
+                eprintln!(
+                    "warning: {what} winds {against} of its {} faces against its normals; \
+                     they face the way they wind",
+                    triangles.len()
+                );
+            }
+        }
+        let material = materials.material(&prim.material())?;
+        let material_name = materials.list[usize::from(material)].name.clone();
+        // The pack names bones, not a skin's joints.
+        let influences = influences
+            .into_iter()
+            .map(|four| four.map(|(local, w)| (joint_bones[usize::from(local)], w)))
+            .collect();
+        out.push(Primitive {
+            positions,
+            normals,
+            uvs,
+            influences,
+            triangles,
+            morphs,
+            material,
+            material_name,
         });
     }
+    Ok(out)
+}
 
-    Ok((raw_bones, gltf_joint_to_pack, node_to_pack_bone))
+/// A primitive's triangles in the order it draws them: a list as it is, a strip and a fan
+/// unrolled with their winding kept. Degenerate triangles are dropped.
+fn triangles_of(mode: gltf::mesh::Mode, indices: &[u32]) -> Result<Vec<[u32; 3]>> {
+    use gltf::mesh::Mode;
+    let mut out = Vec::new();
+    match mode {
+        Mode::Triangles => {
+            if !indices.len().is_multiple_of(3) {
+                bail!("a triangle list of {} indices", indices.len());
+            }
+            out.extend(indices.as_chunks::<3>().0.iter().copied());
+        }
+        Mode::TriangleStrip => {
+            for i in 2..indices.len() {
+                let (a, b, c) = (indices[i - 2], indices[i - 1], indices[i]);
+                out.push(if i % 2 == 0 { [a, b, c] } else { [b, a, c] });
+            }
+        }
+        Mode::TriangleFan => {
+            for i in 2..indices.len() {
+                out.push([indices[0], indices[i - 1], indices[i]]);
+            }
+        }
+        other => bail!("it draws {other:?}; a character's surface must be triangles"),
+    }
+    out.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+    Ok(out)
+}
+
+/// What a map is changed by before it is stored: glTF's normal scale, applied to the
+/// normals' slope, and its occlusion strength.
+#[derive(Clone, Copy, PartialEq)]
+enum Tweak {
+    None,
+    NormalScale(f32),
+    Occlusion(f32),
+}
+
+/// The pack's materials and maps, gathered from the glTF's as primitives use them.
+struct Materials<'a> {
+    buffers: &'a [Vec<u8>],
+    base_dir: Option<&'a Path>,
+    skin: &'a [String],
+    list: Vec<PackMaterial>,
+    by_gltf: HashMap<Option<usize>, u16>,
+    images: Vec<PackImage>,
+    image_of: Vec<((usize, bool, u32, u32), u32)>,
+    decoded: HashMap<usize, image::RgbaImage>,
+}
+
+impl<'a> Materials<'a> {
+    fn new(buffers: &'a [Vec<u8>], base_dir: Option<&'a Path>, skin: &'a [String]) -> Self {
+        Self {
+            buffers,
+            base_dir,
+            skin,
+            list: Vec::new(),
+            by_gltf: HashMap::new(),
+            images: Vec::new(),
+            image_of: Vec::new(),
+            decoded: HashMap::new(),
+        }
+    }
+
+    fn finish(self) -> (Vec<PackMaterial>, Vec<PackImage>) {
+        (self.list, self.images)
+    }
+
+    /// The pack material a glTF material became.
+    fn material(&mut self, material: &gltf::Material<'_>) -> Result<u16> {
+        if let Some(&id) = self.by_gltf.get(&material.index()) {
+            return Ok(id);
+        }
+        let name = material.name().map_or_else(
+            || {
+                material
+                    .index()
+                    .map_or_else(|| "default".to_owned(), |i| format!("material_{i}"))
+            },
+            str::to_owned,
+        );
+        let what = format!("material `{name}`");
+        let pbr = material.pbr_metallic_roughness();
+        let mut map = |info: Option<(gltf::Texture<'_>, u32)>,
+                       srgb: bool,
+                       tweak: Tweak|
+         -> Result<Option<u32>> {
+            let Some((texture, set)) = info else {
+                return Ok(None);
+            };
+            if set != 0 {
+                bail!("{what} reads a map through UV set {set}; only the first is kept");
+            }
+            self.image(&texture, srgb, tweak)
+                .map(Some)
+                .with_context(|| what.clone())
+        };
+        let base_color_map = map(
+            pbr.base_color_texture()
+                .map(|i| (i.texture(), i.tex_coord())),
+            true,
+            Tweak::None,
+        )?;
+        let metallic_roughness_map = map(
+            pbr.metallic_roughness_texture()
+                .map(|i| (i.texture(), i.tex_coord())),
+            false,
+            Tweak::None,
+        )?;
+        let normal = material.normal_texture();
+        let normal_map = map(
+            normal.as_ref().map(|n| (n.texture(), n.tex_coord())),
+            false,
+            normal
+                .as_ref()
+                .map_or(Tweak::None, |n| Tweak::NormalScale(n.scale())),
+        )?;
+        let occlusion = material.occlusion_texture();
+        let occlusion_map = map(
+            occlusion.as_ref().map(|o| (o.texture(), o.tex_coord())),
+            false,
+            occlusion
+                .as_ref()
+                .map_or(Tweak::None, |o| Tweak::Occlusion(o.strength())),
+        )?;
+        let emissive_map = map(
+            material
+                .emissive_texture()
+                .map(|i| (i.texture(), i.tex_coord())),
+            true,
+            Tweak::None,
+        )?;
+        let alpha = match material.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => PackAlpha::Opaque,
+            gltf::material::AlphaMode::Mask => {
+                PackAlpha::Mask(material.alpha_cutoff().unwrap_or(0.5))
+            }
+            gltf::material::AlphaMode::Blend => PackAlpha::Blend,
+        };
+        let pack = PackMaterial {
+            skin: self.skin.contains(&name),
+            name,
+            base_color: pbr.base_color_factor(),
+            metallic: pbr.metallic_factor(),
+            roughness: pbr.roughness_factor(),
+            emissive: material.emissive_factor(),
+            alpha,
+            double_sided: material.double_sided(),
+            base_color_map,
+            normal_map,
+            metallic_roughness_map,
+            occlusion_map,
+            emissive_map,
+        };
+        let id = self.list.len() as u16;
+        self.list.push(pack);
+        self.by_gltf.insert(material.index(), id);
+        Ok(id)
+    }
+
+    /// The pack image a glTF texture became, decoded once and changed by `tweak`.
+    fn image(&mut self, texture: &gltf::Texture<'_>, srgb: bool, tweak: Tweak) -> Result<u32> {
+        let source = texture.source();
+        let index = source.index();
+        let (tag, value) = match tweak {
+            Tweak::None => (0, 0),
+            Tweak::NormalScale(s) => (1, s.to_bits()),
+            Tweak::Occlusion(s) => (2, s.to_bits()),
+        };
+        let key = (index, srgb, tag, value);
+        if let Some(&(_, id)) = self.image_of.iter().find(|(k, _)| *k == key) {
+            return Ok(id);
+        }
+        if !self.decoded.contains_key(&index) {
+            let bytes = match source.source() {
+                gltf::image::Source::View { view, .. } => {
+                    let buffer = self
+                        .buffers
+                        .get(view.buffer().index())
+                        .context("an image's buffer")?;
+                    buffer
+                        .get(view.offset()..view.offset() + view.length())
+                        .context("an image's view reads past its buffer")?
+                        .to_vec()
+                }
+                gltf::image::Source::Uri { uri, .. } => read_uri(uri, self.base_dir)?,
+            };
+            let decoded = image::load_from_memory(&bytes)
+                .with_context(|| format!("decoding image {index}"))?
+                .to_rgba8();
+            self.decoded.insert(index, decoded);
+        }
+        let mut rgba = self.decoded[&index].clone();
+        match tweak {
+            Tweak::NormalScale(scale) if (scale - 1.0).abs() > 1e-4 => {
+                for px in rgba.pixels_mut() {
+                    let unit = |c: u8| f32::from(c) / 127.5 - 1.0;
+                    let n = Vec3::new(
+                        unit(px[0]) * scale,
+                        unit(px[1]) * scale,
+                        unit(px[2]).max(0.0),
+                    )
+                    .normalize_or(Vec3::Z);
+                    let byte = |v: f32| ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+                    px[0] = byte(n.x);
+                    px[1] = byte(n.y);
+                    px[2] = byte(n.z);
+                }
+            }
+            Tweak::Occlusion(strength) if (strength - 1.0).abs() > 1e-4 => {
+                for px in rgba.pixels_mut() {
+                    let ao = f32::from(px[0]) / 255.0;
+                    px[0] = ((1.0 + strength * (ao - 1.0)) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+            _ => {}
+        }
+        let sampler = texture.sampler();
+        let repeats =
+            |mode: gltf::texture::WrappingMode| mode != gltf::texture::WrappingMode::ClampToEdge;
+        let id = self.images.len() as u32;
+        self.images.push(PackImage {
+            name: source
+                .name()
+                .map_or_else(|| format!("image_{index}"), str::to_owned),
+            width: rgba.width(),
+            height: rgba.height(),
+            srgb,
+            repeat_u: repeats(sampler.wrap_s()),
+            repeat_v: repeats(sampler.wrap_t()),
+            rgba: rgba.into_raw(),
+        });
+        self.image_of.push((key, id));
+        Ok(id)
+    }
 }
 
 fn anchor_point(positions: &[Vec3], world: Vec3) -> LandmarkRule {
@@ -941,22 +1683,6 @@ fn extract_mesh_target_names(mesh: &gltf::Mesh<'_>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn is_standard_expression(name: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "jaw",
-        "mouth",
-        "eyeBlink",
-        "eyeWide",
-        "eyeSquint",
-        "eyeLook",
-        "brow",
-        "cheek",
-        "noseSneer",
-        "tongueOut",
-    ];
-    PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 #[cfg(test)]
@@ -1189,8 +1915,19 @@ mod tests {
             None,
         );
 
+        let normals = [Vec3::Z; 8];
+        let normal_view = push_view(&pack_v3(&normals), Some(json::buffer::Target::ArrayBuffer));
+        let normal_acc = push_acc(
+            normal_view,
+            normals.len(),
+            json::accessor::ComponentType::F32,
+            json::accessor::Type::Vec3,
+            None,
+            None,
+        );
         let mut attributes = BTreeMap::new();
         attributes.insert(Valid(json::mesh::Semantic::Positions), pos_acc);
+        attributes.insert(Valid(json::mesh::Semantic::Normals), normal_acc);
         attributes.insert(Valid(json::mesh::Semantic::TexCoords(0)), uv_acc);
         attributes.insert(Valid(json::mesh::Semantic::Joints(0)), joint_acc);
         attributes.insert(Valid(json::mesh::Semantic::Weights(0)), weight_acc);
@@ -1439,7 +2176,7 @@ mod tests {
 
     #[test]
     fn non_humanoid_glb_cooks_end_to_end_through_people_workshop() {
-        use ashlar_people::cooked::{CookedBody, CookedClip, CookedMotionBank, PersonRecipe};
+        use ashlar_people::cooked::{CookedBody, CookedClip, PersonRecipe};
         use ashlar_people_bake::{PeopleDetail, PeopleWorkshop};
 
         let glb = build_non_humanoid_test_glb();
@@ -1497,7 +2234,7 @@ mod tests {
                     .all(|m| !m.positions.is_empty())
         );
 
-        // 4. Build and round-trip a shared compressed `.motion` bank + `.person` recipe.
+        // 4. Round-trip a clip on the body's own skeleton, and a `.person` recipe.
         let bone_count = reloaded_body.bones.len();
         let frames = 12;
         let idle = CookedClip {
@@ -1511,21 +2248,17 @@ mod tests {
             travel: Vec::new(),
             contacts: Vec::new(),
         };
-        let cooked_bank = CookedMotionBank {
-            fits: reloaded_body.fit(),
-            bones: reloaded_body.bones.iter().map(|b| b.name.clone()).collect(),
-            clips: vec![idle],
-        };
-        let bank_bytes = cooked_bank.to_bytes().expect("encode .motion");
-        let decoded_bank = CookedMotionBank::from_bytes(&bank_bytes).expect("decode .motion");
-        assert_eq!(decoded_bank.clips.len(), 1);
-        assert_eq!(decoded_bank.clips[0].name, "idle");
-        assert_eq!(decoded_bank.bones.len(), 4);
+        let mut moving = reloaded_body;
+        moving.clips = vec![idle];
+        let moving_bytes = moving.to_bytes().expect("encode .body with a clip");
+        let decoded = CookedBody::from_bytes(&moving_bytes).expect("decode .body with a clip");
+        assert_eq!(decoded.clips.len(), 1);
+        assert_eq!(decoded.clips[0].name, "idle");
+        assert_eq!(decoded.clips[0].bones, 4);
 
         let recipe = PersonRecipe {
             body: "creature.body".into(),
-            head: "creature.head".into(),
-            motion_bank: Some("shared.motion".into()),
+            head: None,
             garments: Vec::new(),
         };
         let recipe_bytes = recipe.to_bytes().expect("encode .person");

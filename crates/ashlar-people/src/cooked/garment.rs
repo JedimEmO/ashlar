@@ -16,7 +16,7 @@ pub const GARMENT_MAGIC: [u8; 12] = [
 ///
 /// Version 3 moves to the unified Ashlar RON-manifest + `meshopt` binary-table container
 /// and carries explicit `layer_order` for inner-to-outer LOD standoff.
-pub const GARMENT_VERSION: u32 = 3;
+pub const GARMENT_VERSION: u32 = 4;
 /// The extension a cooked garment is written under.
 pub const GARMENT_EXTENSION: &str = "garment";
 

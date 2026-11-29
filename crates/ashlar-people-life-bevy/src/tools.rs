@@ -4,7 +4,7 @@
 use ashlar_bevy::prelude::AshlarThing;
 use ashlar_people_bevy::{
     AnimatePeople, AshlarPerson, DrivePeople, PersonAnimation, PersonClips, PersonReach, PersonRig,
-    PersonSpawned, Reach, SocketId, anim::Side,
+    PersonSocket, PersonSpawned, Reach, SocketId, anim::Side, socket_named,
 };
 use bevy::{prelude::*, transform::helper::TransformHelper};
 
@@ -40,8 +40,9 @@ pub struct Grip {
 /// it at its grip, and its head lies past the other, the hand the clip of the work works
 /// furthest from the chest with ([`Villager::far_hand`]). A tool's handle has to lie along
 /// its own `x` with the head at `-x`, as the kit's tools lie flat. One for one hand is in
-/// the right hand, turned as its grip is. A tool the village hangs from another socket, a
-/// hip or the back, is put there, and no hand reaches for it.
+/// the right hand, turned as its grip is. A tool the village hangs from a socket, a hip, the
+/// back or one of a character's own such as `tail_tip`, is put there, and no hand reaches
+/// for it.
 ///
 /// [`Life::takes_tool`]: ashlar_people_life::Life::takes_tool
 #[derive(Default)]
@@ -241,7 +242,7 @@ fn reach_for_tools(
                     .find(|tool| &tool.doing == doing)?;
                 Some((doing, tool))
             })
-            .filter(|(_, tool)| tool.socket.as_deref().and_then(parse_socket).is_none())
+            .filter(|(_, tool)| tool.socket.is_none())
             .filter(|(_, tool)| {
                 held.iter()
                     .all(|(holder, thing)| *holder == entity || *thing != tool.thing)
@@ -350,7 +351,8 @@ fn carry_tools(
     mut commands: Commands,
     village: Res<VillageLife>,
     grip: Res<ToolGrip>,
-    people: Query<(&Villager, &AshlarPerson, &Visibility), With<PersonSpawned>>,
+    people: Query<(Entity, &Villager, &AshlarPerson, &Visibility), With<PersonSpawned>>,
+    (children, sockets): (Query<&Children>, Query<&PersonSocket>),
     mut world: ParamSet<(
         TransformHelper,
         Query<(Entity, &AshlarThing, &mut Transform, &ChildOf, Option<&Lay>)>,
@@ -361,7 +363,7 @@ fn carry_tools(
     };
     let places = &life.village().places;
     let mut held: Vec<(&str, [Entity; 2], f32)> = Vec::new();
-    for (villager, person, visibility) in &people {
+    for (entity, villager, person, visibility) in &people {
         let Some((doing, place)) = villager.doing() else {
             continue;
         };
@@ -378,11 +380,12 @@ fn carry_tools(
         if held.iter().any(|(thing, ..)| *thing == tool.thing) {
             continue;
         }
-        let socket = tool
-            .socket
-            .as_deref()
-            .and_then(parse_socket)
-            .and_then(|socket| person.socket_entities.get(&socket).copied());
+        // A standard socket by any of its names, or one of the character's own by its name.
+        let socket = tool.socket.as_deref().and_then(|name| {
+            parse_socket(name)
+                .and_then(|socket| person.socket_entities.get(&socket).copied())
+                .or_else(|| socket_named(entity, name, &children, &sockets))
+        });
         let hands = if let Some(socket) = socket {
             [socket, socket]
         } else {

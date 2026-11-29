@@ -2,7 +2,7 @@
 //! does not move stored once.
 //!
 //! A [`Clip`] holds a full rotation for every bone of every pose. A bank holds a clip as
-//! [`PackedQuat`] codes, the same codes a cooked `.motion` file stores, so a clip read
+//! [`PackedQuat`] codes, the same codes a cooked `.body` file stores, so a clip read
 //! from a file and one compressed from a live [`ClipSet`] hold the same values. A bone
 //! whose every pose packs to the same code is stored once: it moves less than the codec
 //! can show, about `1e-4` rad (0.006°) at most. A bank is immutable, so one `Arc` serves a
@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use ashlar_people::cooked::{CookedClip, CookedMotionBank, PackedQuat};
+use ashlar_people::cooked::{CookedClip, PackedQuat};
 use glam::{Quat, Vec3};
 
 use crate::clip::{
@@ -168,10 +168,11 @@ impl CompressedClip {
         ))
     }
 
-    /// Expands back to a [`CookedClip`] for a `.motion` or `.body` file. Its rotations are
-    /// the decoded codes, so writing it packs each to the code it came from.
-    #[must_use]
-    pub fn to_cooked(&self) -> CookedClip {
+    /// Expands back to a [`CookedClip`] for a `.body` file. Its rotations are
+    /// the decoded codes, so writing it packs each to the code it came from. The tests
+    /// write a live clip through a file with it.
+    #[cfg(test)]
+    fn to_cooked(&self) -> CookedClip {
         let mut rotations = Vec::with_capacity(self.frame_count * self.bone_count);
         let mut scratch = vec![Quat::IDENTITY; self.bone_count];
         let stride = self.animated_bones.len();
@@ -320,19 +321,7 @@ impl MotionBank {
         bank
     }
 
-    /// Builds a compressed bank from a cooked `.motion` file (`CookedMotionBank`).
-    #[must_use]
-    pub fn from_cooked(cooked: &CookedMotionBank) -> Self {
-        let mut bank = Self::default();
-        for clip in &cooked.clips {
-            if let Some(comp) = CompressedClip::from_cooked(clip) {
-                bank.insert(comp);
-            }
-        }
-        bank
-    }
-
-    /// Builds a compressed bank from an array of [`CookedClip`]s (such as embedded in `.body`).
+    /// Builds a compressed bank from a cooked body's [`CookedClip`]s.
     #[must_use]
     pub fn from_cooked_clips(clips: &[CookedClip]) -> Self {
         let mut bank = Self::default();
@@ -396,7 +385,11 @@ impl MotionBank {
 
 #[cfg(test)]
 mod tests {
-    use ashlar_people::{BodyRegionMask, CharacterSpec, build_synthetic_pack, generate_character};
+    use ashlar_people::{
+        BodyRegionMask, CharacterSpec, build_synthetic_pack,
+        cooked::{CookedBody, CookedBone, CookedDrawn},
+        generate_character,
+    };
 
     use super::*;
     use crate::feet::Contacts;
@@ -503,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_read_from_a_motion_file_is_the_clip_compressed_live() {
+    fn a_clip_read_from_a_body_file_is_the_clip_compressed_live() {
         let rig = rig();
         let clip = walk(&rig);
         assert!(
@@ -511,14 +504,30 @@ mod tests {
             "the walk's take reports its feet"
         );
         let live = CompressedClip::from_clip(&clip);
-        let file = CookedMotionBank {
-            fits: 0,
-            bones: (0..rig.len()).map(|b| rig.name(b).to_owned()).collect(),
+        let file = CookedBody {
+            bones: (0..rig.len())
+                .map(|b| CookedBone {
+                    name: rig.name(b).to_owned(),
+                    parent: rig.parent(b).and_then(|p| u16::try_from(p).ok()),
+                    translation: [0.0; 3],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    relaxed: [0.0, 0.0, 0.0, 1.0],
+                    relaxed_offset: [0.0; 3],
+                    role: None,
+                    twist: None,
+                })
+                .collect(),
+            inverse_bindposes: vec![glam::Mat4::IDENTITY.to_cols_array(); rig.len()],
+            sockets: Vec::new(),
+            envelope_hash: 0,
+            drawn: CookedDrawn::default(),
             clips: vec![live.to_cooked()],
+            distant: Vec::new(),
         };
         let bytes = file.to_bytes().expect("it encodes");
-        let read =
-            MotionBank::from_cooked(&CookedMotionBank::from_bytes(&bytes).expect("it decodes"));
+        let read = MotionBank::from_cooked_clips(
+            &CookedBody::from_bytes(&bytes).expect("it decodes").clips,
+        );
         let cooked = read.get("walk").expect("walk");
         assert_eq!(
             cooked.contacts(),

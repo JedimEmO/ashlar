@@ -3,6 +3,7 @@
 //! Example:
 //! `people-studio --capture out.png --hero mira --camera portrait --hide-ui`
 //! `people-studio --pack custom.bodypack --cast 7:worker`
+//! `people-studio --body out/fox.body --body-clip walk --capture fox.png --hide-ui`
 
 use std::path::PathBuf;
 
@@ -85,6 +86,15 @@ pub(crate) struct StudioCli {
     /// Comma-separated entity names to hide (useful for visual inspection).
     #[arg(long, value_delimiter = ',')]
     pub(crate) hide: Vec<String>,
+
+    /// A cooked `.body` to show in place of the studio's own person, such as one
+    /// `ashlar-people-packer cook-character` wrote from a glTF character.
+    #[arg(long)]
+    pub(crate) body: Option<PathBuf>,
+
+    /// The clip the `--body` character plays; its first when not given.
+    #[arg(long)]
+    pub(crate) body_clip: Option<String>,
 
     /// Number of settle frames before capturing an offscreen still.
     #[arg(long, default_value_t = 40)]

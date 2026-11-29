@@ -408,8 +408,14 @@ pub(crate) fn hero_rig(pack: &BodyPack) -> Option<HeroRig> {
     }
 
     // 2. Eye bones under the head from the eye anchors (or an offset from the head),
-    //    and the eye templates re-bound to them.
-    if let Some(head_idx) = find_role(&bones, &BoneRole::Head) {
+    //    and the eye templates re-bound to them. Only a pack with eyes, or one of the
+    //    library's people, has eyes to put them at: an offset from the head is a human's.
+    //    The offset is for a figure of 1.75 m, and is taken in proportion to the pack's.
+    let figure = pack.figure_height();
+    let size = if figure > 1e-4 { figure / 1.75 } else { 1.0 };
+    if let Some(head_idx) =
+        find_role(&bones, &BoneRole::Head).filter(|_| pack.eyes.is_some() || pack.is_human())
+    {
         let head_rot = bones[head_idx as usize].world_bind_rotation;
         let head_landmark = bones[head_idx as usize].head.clone();
         let eye_verts = pack.eyes.clone();
@@ -432,12 +438,12 @@ pub(crate) fn hero_rig(pack: &BodyPack) -> Option<HeroRig> {
                 },
                 _ => {
                     let mut rule = head_landmark.clone();
-                    rule.offset += fallback_offset;
+                    rule.offset += fallback_offset * size;
                     rule
                 }
             };
             let mut tail_rule = head_rule.clone();
-            tail_rule.offset += Vec3::new(0.0, 0.0, 0.02);
+            tail_rule.offset += Vec3::new(0.0, 0.0, 0.02) * size;
             bones.push(BoneTemplate {
                 name: name.to_owned(),
                 parent: Some(head_idx),
@@ -706,5 +712,34 @@ mod tests {
         assert_eq!(ji, [3, 7, 20, 0]);
         assert!((jw[0] - 0.6).abs() < 1e-6 && (jw[2] - 0.2).abs() < 1e-6);
         assert!((jw.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn eye_bones_go_only_to_a_human_and_at_its_own_size() {
+        let find = |pack: &BodyPack, name: &str| pack.bones.iter().position(|b| b.name == name);
+        // The library's person, at half the size: the eye's offset from the head is half
+        // the full-size one.
+        let mut small = build_synthetic_pack();
+        for p in &mut small.mesh.positions {
+            *p *= 0.5;
+        }
+        let size = small.figure_height() / 1.75;
+        ensure_hero_rig(&mut small);
+        let eye = find(&small, "eye_l").expect("an eye");
+        let head = small.bone_by_role(&BoneRole::Head).expect("a head") as usize;
+        let offset = small.bones[eye].head.offset - small.bones[head].head.offset;
+        assert!(
+            offset.distance(Vec3::new(0.032, 0.065, 0.085) * size) < 1e-6,
+            "{offset} at a size of {size}"
+        );
+        // A pack that is not one of the library's people has no eyes to put bones at.
+        let mut other = build_synthetic_pack();
+        other.head_swap = None;
+        ensure_hero_rig(&mut other);
+        assert!(find(&other, "eye_l").is_none());
+        assert!(
+            find(&other, "lowerarm_twist_l").is_some(),
+            "its limbs still twist"
+        );
     }
 }

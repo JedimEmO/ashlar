@@ -205,8 +205,13 @@ impl PeopleWorkshop {
         self.dress_with(spec, wardrobe, &EquipmentLoadout::default())
     }
 
-    /// Drops facial morph targets not requested by [`Self::detail`] / [`Self::shapes`].
+    /// Drops facial morph targets not requested by [`Self::detail`] / [`Self::shapes`]. A
+    /// pack that is not one of the library's people keeps every shape it has: they are its
+    /// own, not a face's the detail drops.
     pub(crate) fn keep_expressions(&self, character: &mut GeneratedCharacter) {
+        if !self.pack.is_human() {
+            return;
+        }
         let kept = |name: &str| {
             name.starts_with("eyeBlink")
                 || (self.detail.expressions

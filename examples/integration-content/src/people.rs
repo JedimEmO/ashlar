@@ -995,8 +995,7 @@ fn cook_files(cast: &Cast, assets: &Path, source: &Path, threads: usize) -> Resu
                     for (name, garments) in outfits {
                         let mut recipe = PersonRecipe {
                             body: body_file(body.name),
-                            head: head_file(villager.name),
-                            motion_bank: None,
+                            head: Some(head_file(villager.name)),
                             garments: Vec::new(),
                         };
                         for (garment, cut_in) in garments {

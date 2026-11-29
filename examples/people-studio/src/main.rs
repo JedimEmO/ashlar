@@ -19,6 +19,7 @@
 )]
 mod capture;
 mod motion;
+mod shown;
 mod studio;
 mod ui;
 
@@ -163,7 +164,7 @@ pub(crate) struct ViewerState {
     pub(crate) camera_preset: CameraPreset,
     pub(crate) anim_mode: AnimMode,
     pub(crate) expression: ExpressionPreset,
-    current_root: Option<Entity>,
+    pub(crate) current_root: Option<Entity>,
     /// The person on show, and the hair they were drawn with.
     current_equipped: Option<(EquippedCharacter, HairStyle)>,
     status_line: String,
@@ -364,6 +365,7 @@ fn main() {
     let capture = cli.capture_request();
     let clip_override = cli.clip_override();
     let mut app = App::new();
+    shown::register(&mut app, &cli);
     if let Some(request) = capture {
         // Offscreen run: no window, render to an image, save it and exit.
         app.add_plugins((
@@ -421,6 +423,7 @@ fn main() {
         app.insert_resource(clip);
     }
     studio::configure(&mut app);
+    shown::configure(&mut app);
     app.sub_app_mut(RenderApp)
         .add_systems(RenderStartup, cap_mesh_slabs);
     app.run();
