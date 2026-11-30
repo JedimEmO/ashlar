@@ -46,6 +46,8 @@ const usage = `node probe.mjs [options]
                       visitor's connection would
   --click X,Y[;X,Y]   click these points, in CSS pixels, a second apart, after
                       loading and before the window: a button of the game's panel
+  --hold KEYS         hold these keys down through the window, e.g. "w" or "w,d",
+                      after a click on the canvas: a walk, to measure hitches
   --capture           read the canvas's own texture back from the GPU after the
                       window and write it as LABEL.canvas.png: the frame the
                       browser drew, which a headless screenshot does not show
@@ -56,7 +58,7 @@ function parse(argv) {
     build: "names", app: "demo", dist: join(repo, "target/slice/dist"), url: "", scene: "metropolis", material: null, query: "", label: null,
     out: join(repo, "target/web-probe/results"), angle: "vulkan", uncapped: false,
     window: 5, settle: 1, quiet: 2000, timeout: 120, size: "1600x900", phone: false,
-    dpr: null, profile: false, draws: false, headful: false, capture: false, click: "", mbps: 0,
+    dpr: null, profile: false, draws: false, headful: false, capture: false, click: "", hold: "", mbps: 0,
   };
   const flags = { uncapped: 1, phone: 1, profile: 1, draws: 1, headful: 1, capture: 1 };
   for (let i = 0; i < argv.length; i++) {
@@ -108,7 +110,7 @@ function serve(root) {
 function instrument(opts) {
   const probe = {
     frames: [], recording: true, firstDraw: null, contextCreated: null, started: null,
-    lost: [], draws: 0, drawCounts: [],
+    lost: [], draws: 0, drawCounts: [], passes: {}, lastPasses: {},
   };
   window.__probe = probe;
   addEventListener("TrunkApplicationStarted", () => { probe.started = performance.now(); });
@@ -116,6 +118,8 @@ function instrument(opts) {
   window.requestAnimationFrame = (callback) => raf((stamp) => {
     const start = performance.now();
     probe.draws = 0;
+    if (Object.keys(probe.passes).length) probe.lastPasses = probe.passes;
+    probe.passes = {};
     try {
       callback(stamp);
       if (probe.afterFrame) probe.afterFrame();
@@ -183,9 +187,19 @@ function instrument(opts) {
       const original = proto[name];
       proto[name] = function (...args) {
         probe.draws++;
+        const pass = probe.passes[this.__label] ??= { draws: 0, instances: 0 };
+        pass.draws++;
+        if (name === "draw" || name === "drawIndexed") pass.instances += args[1] ?? 1;
         return original.apply(this, args);
       };
     }
+    // Which pass each draw belongs to, by the label Bevy gives the pass.
+    const begin = GPUCommandEncoder.prototype.beginRenderPass;
+    GPUCommandEncoder.prototype.beginRenderPass = function (descriptor) {
+      const pass = begin.call(this, descriptor);
+      pass.__label = descriptor?.label || "(unnamed)";
+      return pass;
+    };
   }
 }
 
@@ -397,15 +411,22 @@ async function main() {
       await cdp.send("Profiler.enable");
       await cdp.send("Profiler.setSamplingInterval", { interval: 200 });
     }
+    const held = o.hold ? o.hold.split(",").filter(Boolean) : [];
+    if (held.length) {
+      await page.mouse.click(200, 200);
+      await new Promise((r) => setTimeout(r, 500));
+      for (const key of held) await page.keyboard.down(key);
+    }
     await page.evaluate(() => { window.__probe.frames = []; window.__probe.drawCounts = []; });
     if (o.profile) await cdp.send("Profiler.start");
     await new Promise((r) => setTimeout(r, o.window * 1000));
     let profile = null;
     if (o.profile) profile = (await cdp.send("Profiler.stop")).profile;
+    for (const key of held) await page.keyboard.up(key);
     const window_ = await page.evaluate(() => {
       const p = window.__probe;
       p.recording = false;
-      return { frames: p.frames, draws: p.drawCounts, lost: p.lost };
+      return { frames: p.frames, draws: p.drawCounts, lost: p.lost, passes: p.lastPasses };
     });
     const intervals = window_.frames.slice(1).map(([s], i) => s - window_.frames[i][0]);
     result.frames = {
@@ -413,8 +434,12 @@ async function main() {
       fps: Math.round((window_.frames.length / o.window) * 10) / 10,
       intervalMs: stats(intervals),
       callbackMs: stats(window_.frames.map(([, d]) => d)),
+      over25ms: window_.frames.filter(([, d]) => d > 25).length,
+      over50ms: window_.frames.filter(([, d]) => d > 50).length,
+      worst: window_.frames.map(([, d]) => Math.round(d)).sort((a, b) => b - a).slice(0, 8),
     };
     if (o.draws) result.frames.drawsPerFrame = stats(window_.draws.filter((d) => d > 0));
+    if (o.draws) result.frames.drawsByPass = window_.passes;
     result.deviceLost = window_.lost.length > 0 || undefined;
     // Bevy quits on an internal render error, and the page then stops
     // drawing without losing its device.

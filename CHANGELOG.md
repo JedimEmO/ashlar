@@ -24,6 +24,9 @@ been released yet, so this section is the whole story so far.
   - Added: `CollisionWorld::set_deck_rise`, so people stand on a road, a kerb and a lobby's floor in a place with no height field.
   - Added: `slice-stats --place metropolis` and the place's chunk row in `budgets.ron`. `slice-stats` counts a far chunk past its own world's load distance.
   - Changed: `integration_game::Options::crowd` is an `Option<usize>`, so `--crowd 0` means nobody.
+  - Fixed: the city hung a light for every room of every tower, 8,905 in the first three blocks, and asked which of a block's 8,000 rooms the camera saw at each step and turn. It hangs the ground floors' 1,130, ranks them by distance and asks nothing, so a room's lights no longer turn up and down as the camera moves. In a browser a walk's frame went from 19.9 ms to 8.5 ms and its 42 stalls over 50 ms to one.
+  - Changed: by night the city's key light casts no shadow and gives no light. Its three cascades were 2,620 of a frame's 5,036 draws.
+  - Added: `probe.mjs --hold KEYS` walks the page through the window and counts its long frames, and `--draws` says which pass each draw was in.
   - Fixed: the walker stood still a step short of a lowered kerb. Its snap to the ground takes the feet down and no longer takes a push back from the edge below.
 - **The template game is the live demo** (2026-11-29).
   - Added: the metropolis is in the site's place list, `examples/web/site/places.sh`, with the settlement and the station. The site is 816 MB of GitHub Pages' 1 GB.

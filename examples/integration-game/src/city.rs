@@ -160,6 +160,11 @@ pub const GLOWS: [Glow; 14] = [
 /// stretches toward the eye and not a dull patch.
 pub const SOURCE: [f32; 2] = [0.2, 0.12];
 
+/// The highest a room's floor may stand over its block's ground, metres, for
+/// its fixtures to be hung as lights: the ground floors, which are the rooms
+/// a walker reaches.
+pub const WALKED_FLOOR: f32 = 2.0;
+
 /// The most city lights burning at once.
 pub const BUDGET: usize = 72;
 /// The most on the handheld tier.
@@ -427,8 +432,36 @@ pub fn plugin(app: &mut App) {
     }
     app.insert_resource(SkyShare(0.12)).add_systems(
         PostUpdate,
-        (hang, burn).chain().after(TransformSystems::Propagate),
+        (hang, burn, moon_shadow)
+            .chain()
+            .after(TransformSystems::Propagate),
     );
+}
+
+/// The night factor past which the key casts no shadow in the city.
+pub const SHADOWLESS: f32 = 0.5;
+
+/// By night the city's key is the moon between towers, lost under the lamps,
+/// and its three cascades were over half of the frame's draws for a shadow
+/// nobody could see: it casts one by day only. Without its shadow the moon
+/// would light every room through its ceiling, so by night it is put out.
+fn moon_shadow(
+    day: Option<Res<DayCycle>>,
+    mut keys: Query<(
+        &mut DirectionalLight,
+        &mut ashlar_bevy::prelude::AtmosphereKeyLight,
+    )>,
+) {
+    let shadows = night(day.map_or(12.0, |day| day.hour)) <= SHADOWLESS;
+    let lux = (!shadows).then_some(0.0);
+    for (mut key, mut config) in &mut keys {
+        if key.shadow_maps_enabled != shadows {
+            key.shadow_maps_enabled = shadows;
+        }
+        if config.fixed_illuminance != lux {
+            config.fixed_illuminance = lux;
+        }
+    }
 }
 
 /// Hang, unlit, the lights of each root drawn whole, once its file has

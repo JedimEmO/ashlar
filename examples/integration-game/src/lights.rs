@@ -1087,6 +1087,15 @@ pub fn hang_lights(
             .map_or_else(String::new, ToString::to_string);
         for fixture in fixtures(instances, &spaces) {
             let room = spaces.rooms[fixture.room].clone();
+            // A city block has a room and a lamp on every storey of every
+            // tower, thousands a block, and the walker reaches its ground
+            // floors only: the rest glow by their panes and need no light.
+            #[expect(clippy::cast_possible_truncation, reason = "a height in metres")]
+            if place == Place::Metropolis
+                && room.pose.translation.y as f32 > crate::city::WALKED_FLOOR
+            {
+                continue;
+            }
             let mut light = commands.spawn((
                 Name::new(format!("{:?} {}", fixture.kind, room.id)),
                 RoomLight {
@@ -1520,19 +1529,19 @@ pub fn rank_lights(
         });
     }
     let mut order: Vec<usize> = (0..ranked.len()).collect();
-    // By the way to each light's room. In the station, among the lights of
+    // By the way to each light's room. In the station and the city, among the lights of
     // one room, the camera's own among them, by the way to the light: the
     // shadows go to the strips overhead and not to the far end of a
     // corridor. A house's room has one lamp, and keeps its order.
     order.sort_by(|&a, &b| {
         let by_room = ranked[a].distance.total_cmp(&ranked[b].distance);
-        if place == Place::Station {
+        if place == Place::Settlement {
+            by_room
+        } else {
             by_room.then(
                 eye.distance(ranked[a].at)
                     .total_cmp(&eye.distance(ranked[b].at)),
             )
-        } else {
-            by_room
         }
     });
     let which: Vec<&RoomLight> = lights.iter().map(|(_, light, ..)| light).collect();
@@ -1547,7 +1556,12 @@ pub fn rank_lights(
         .map(|light| light.root)
         .collect();
     sights.retain(|root, _| near.contains(root));
-    for &root in &near {
+    // A city block is one root of thousands of rooms behind glass, so what
+    // the camera sees of it changes with every step and turn: asking is
+    // work over every one of them and turned its lights up and down. Its lights are
+    // ranked by distance alone, and a strip's reach already ends at its
+    // room's walls.
+    for &root in near.iter().filter(|_| place != Place::Metropolis) {
         let Ok((placed, Some(spaces), shut)) = roots.get(root) else {
             continue;
         };
