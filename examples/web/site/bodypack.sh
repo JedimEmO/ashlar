@@ -23,7 +23,17 @@ if [ -f "$pack" ]; then
     exit 0
 fi
 
-if [ ! -d "$anny/src/anny/data" ]; then
+# A clone is taken as it is only when it is whole and at the commit: the
+# packer's first file is there and HEAD is the pin. A build cache can restore
+# `target/` with the clone's directories and without their files, which is
+# what a hosted run met on 2026-11-30, so a clone that fails either test is
+# fetched again.
+whole() {
+    [ -f "$anny/src/anny/data/mpfb2/3dobjs/base.obj" ] \
+        && [ "$(git -C "$anny" rev-parse HEAD 2>/dev/null)" = "$anny_commit" ] \
+        && git -C "$anny" diff --quiet HEAD 2>/dev/null
+}
+if ! whole; then
     # One commit and no history: the data is about 130 MB.
     rm -rf "$anny"
     mkdir -p "$anny"
