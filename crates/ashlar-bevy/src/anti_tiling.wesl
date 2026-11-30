@@ -2205,6 +2205,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let rough_pull = (0.35 + 0.50 * porous) * (1.0 - fibrous_matte * 0.82);
             smart_color = mix(smart_color, wet_tint, scene_wet * porous * (0.85 - fibrous_matte * 0.25));
             smart_rough = mix(smart_rough, max(min_wet_rough, smart_rough * 0.35), scene_wet * rough_pull);
+            // The film on level ground is near a mirror seen at a grazing angle and
+            // unchanged seen from above: a wet road streaks a lamp's light toward
+            // the eye and stays dull underfoot. Above the puddles' own floor.
+            let film_ground = smoothstep(0.955, 0.994, geom_n.y) * (1.0 - fibrous_matte);
+            let film_graze = pow(1.0 - saturate(dot(pbr_input.N, pbr_input.V)), 3.0);
+            smart_rough = mix(smart_rough, min(smart_rough, 0.10), scene_wet * film_ground * film_graze * 0.85);
         }
 
         // Subtle vertical masonry/timber rain runoff streaks on exposed outdoor walls.

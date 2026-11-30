@@ -521,6 +521,12 @@ pub enum Shape {
         /// Reflection plane in this expression's local frame.
         plane: MirrorPlane,
     },
+    /// A generated prop piece with its own topology, UVs and vertex streams.
+    /// It can only be drawn as a whole element.
+    SurfaceMesh {
+        /// Untransformed vertices in the element's frame.
+        mesh: Box<crate::TriangleMesh>,
+    },
 }
 
 /// Upper bound on one array node's copies. An array is a convenience over a
@@ -545,6 +551,14 @@ impl Geometry {
             cut_slot: None,
             portal: None,
         }
+    }
+
+    /// Draw a generated prop surface as a recipe element. Use intrinsic UVs
+    /// to retain the generator's atlas coordinates.
+    pub fn surface_mesh(mesh: crate::TriangleMesh) -> Self {
+        Self::new(Shape::SurfaceMesh {
+            mesh: Box::new(mesh),
+        })
     }
 
     /// Describe a box with an origin at its minimum corner.
@@ -1343,6 +1357,7 @@ impl Geometry {
             // lattice point inside and one outside, so it can stand up to an
             // edge past the field's own bounds.
             Shape::Sdf { field, edge } => crate::sdf::mesh_bounds(field, *edge),
+            Shape::SurfaceMesh { mesh } => boxed(mesh.positions.iter().copied()),
             Shape::Facets { quads } => boxed(quads.iter().flatten().map(|c| DVec3::from_array(*c))),
             // A sheet's back stands at most its thickness from its front.
             Shape::Grid { points, back, .. } => match back {
@@ -1705,6 +1720,7 @@ impl Geometry {
             | Shape::Revolve { .. }
             | Shape::Hull { .. }
             | Shape::Sdf { .. }
+            | Shape::SurfaceMesh { .. }
             | Shape::Facets { .. }
             | Shape::Grid { .. } => {}
         }
@@ -1798,6 +1814,19 @@ impl Geometry {
             } => validate_revolve_full(profile, shape_2d.as_ref(), *segments, *sweep, path),
             Shape::Hull { points } => validate_hull_shape(points, path),
             Shape::Sdf { field, edge } => validate_sdf(field, *edge, path),
+            Shape::SurfaceMesh { mesh } => {
+                require(
+                    scope.depth == 0 && context == CutContext::Solid,
+                    path,
+                    "a generated surface must be the whole element",
+                )?;
+                require(
+                    !mesh.indices.is_empty(),
+                    path,
+                    "a generated surface needs triangles",
+                )?;
+                mesh.check(path)
+            }
             Shape::Facets { quads } => {
                 require(
                     scope.depth == 0 && context == CutContext::Solid,

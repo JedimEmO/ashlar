@@ -13,7 +13,9 @@ pub const WELD_TOLERANCE: f64 = 1e-6;
 ///
 /// Non-exhaustive: a new kind of subtraction must not break a consumer that
 /// matches on the origin.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[non_exhaustive]
 pub enum FaceOrigin {
     /// The operand's own surface.
@@ -29,7 +31,9 @@ pub enum FaceOrigin {
 /// The operand is an index among the geometries handed to the mesher in one
 /// call, not an instance: the mesher is given geometry and nothing else, and
 /// the caller holds the table from operand to whatever placed it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub struct FaceSource {
     /// Index of the geometry this face came from, among those handed to the
     /// mesher in one call. Always 0 out of [`GeometryMesher::mesh`].
@@ -66,7 +70,7 @@ impl FaceSource {
 /// ambient occlusion term, a branch level. It crosses to the GPU as it is.
 ///
 /// Non-exhaustive: a new width must not break a consumer that matches on it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum VertexData {
     /// One float per vertex.
@@ -163,7 +167,7 @@ impl VertexData {
 /// with a prop, for a shader to read. A building never has them, because the
 /// kernel has no rule for what a vertex a boolean makes would carry, so every
 /// mesher output leaves both empty and a building file refuses them (ADR 0007).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TriangleMesh {
     /// Part-local vertex positions in metres.
     pub positions: Vec<DVec3>,
@@ -804,10 +808,8 @@ impl GroupMesh {
 
 /// Solid evaluation boundary. Implementations validate editable geometry before use.
 ///
-/// What a mesher answers carries no vertex colours or attributes: a boolean
-/// makes vertices no input had, and there is no rule for what data they would
-/// carry. Buildings never have them for that reason; a prop's meshes come from
-/// a game's own generator, not from here.
+/// Boolean results have no vertex colours or attributes because intersections
+/// create vertices. A standalone surface mesh retains its generator data.
 pub trait GeometryMesher: Send + Sync {
     /// Evaluate an expression in its parent's frame. Empty solids return empty meshes.
     fn mesh(&self, geometry: &Geometry) -> Result<TriangleMesh, MeshError>;

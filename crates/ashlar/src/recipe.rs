@@ -2132,7 +2132,10 @@ fn dynamic(part: &Part, element: &Element, path: &str) -> Result<(), ValidationE
         )?;
         name(&fracture.slot, &format!("{path}.fracture.slot"))?;
         require(
-            !matches!(element.geometry.shape, crate::Shape::Facets { .. }),
+            !matches!(
+                element.geometry.shape,
+                crate::Shape::Facets { .. } | crate::Shape::SurfaceMesh { .. }
+            ),
             &format!("{path}.geometry"),
             "facets are a surface with no inside, and have nothing to break",
         )?;
@@ -2155,7 +2158,10 @@ fn surface(element: &Element, path: &str) -> Result<(), ValidationError> {
             ),
         )?;
     }
-    if matches!(element.geometry.shape, crate::Shape::Facets { .. }) {
+    if matches!(
+        element.geometry.shape,
+        crate::Shape::Facets { .. } | crate::Shape::SurfaceMesh { .. }
+    ) {
         require(
             element.collision == Collision::None,
             &format!("{path}.collision"),
@@ -2403,7 +2409,10 @@ fn merged_standalone(parts: &[Part]) -> Result<(), ValidationError> {
             }
             let path = format!("parts[{}].elements[{}]", part.id, element.id);
             require(
-                !matches!(element.geometry.shape, crate::Shape::Facets { .. }),
+                !matches!(
+                    element.geometry.shape,
+                    crate::Shape::Facets { .. } | crate::Shape::SurfaceMesh { .. }
+                ),
                 &path,
                 "facets in a merged building are drawn as they are, not unioned into a group: mark the element standalone",
             )?;

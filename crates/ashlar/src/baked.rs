@@ -360,7 +360,6 @@ impl BakedBuilding {
             if container::origin_overflows(mesh) {
                 return Err(BakedError::Mesh("a face origin index past 2^30".into()));
             }
-            no_vertex_data(mesh)?;
         }
         Ok(())
     }
@@ -510,15 +509,11 @@ impl From<ContainerError> for BakedError {
     }
 }
 
-/// A building's meshes carry no vertex colours or attributes: the kernel has
-/// no rule for what a vertex a boolean makes would carry, so no mesher sets
-/// them (ADR 0007). Refusing them here keeps every building file one that a
-/// reader from before vertex data reads, because the table only sets the bits
-/// that mark them when a mesh has some.
+/// Boolean results have no rule for interpolating arbitrary vertex attributes.
 fn no_vertex_data(mesh: &TriangleMesh) -> Result<(), BakedError> {
     if mesh.has_vertex_data() {
         return Err(BakedError::Mesh(
-            "a building mesh carries vertex colours or attributes, which only a prop holds".into(),
+            "a solid building mesh carries vertex colours or attributes".into(),
         ));
     }
     Ok(())
@@ -556,17 +551,23 @@ fn check_against_recipe(
         for (id, elements) in &level.parts {
             let declared = part(id)?;
             for element in elements {
-                let known = declared.elements.iter().any(|authored| {
+                let authored = declared.elements.iter().find(|authored| {
                     authored.id == element.id
                         && authored.slots().any(|slot| slot == element.material_slot)
                 });
-                if !known {
+                let Some(authored) = authored else {
                     return Err(BakedError::Mesh(format!(
                         "level {index}: part {id} has no element {} on slot {}",
                         element.id, element.material_slot
                     )));
+                };
+                if !matches!(authored.geometry.shape, crate::Shape::SurfaceMesh { .. }) {
+                    no_vertex_data(&element.mesh)?;
                 }
             }
+        }
+        for batch in level.groups.iter().flat_map(|group| &group.batches) {
+            no_vertex_data(&batch.mesh)?;
         }
         if level.until.is_none() && index + 1 < levels.len() {
             return Err(BakedError::Mesh(format!(
@@ -645,7 +646,7 @@ fn decode_element(element: ManifestElement, mesh: &MeshOf<'_>) -> Result<Element
         is_cut: element.is_cut,
         side: element.side,
         zone: element.zone,
-        mesh: drawable(mesh(element.mesh)?)?,
+        mesh: container::drawable(mesh(element.mesh)?)?,
     })
 }
 
@@ -717,6 +718,7 @@ fn check_fractures(
                     )));
                 }
                 for batch in &shard.meshes {
+                    no_vertex_data(&batch.mesh)?;
                     if !element.slots().any(|slot| slot == batch.material_slot) {
                         return Err(BakedError::Mesh(format!(
                             "a shard of {id}/{} wears slot {}, which the element does not name",

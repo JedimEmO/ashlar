@@ -545,7 +545,7 @@ impl ManifoldMesher {
                 result
             }
             Shape::Hull { points } => Manifold::hull_pts(points),
-            Shape::Facets { .. } => {
+            Shape::SurfaceMesh { .. } | Shape::Facets { .. } => {
                 return Err(error(
                     path,
                     "facets are a surface with no inside and cannot be cut, joined or deformed",
@@ -864,6 +864,14 @@ impl GeometryMesher for ManifoldMesher {
                 .tessellate(self.sharp_angle)
                 .map_err(|reason| error("geometry", reason))?;
             return self.direct_surface(mesh, geometry.pose, "grid");
+        }
+        if let Shape::SurfaceMesh { mesh } = &geometry.shape {
+            if mesh.triangle_count() > self.max_triangles {
+                return Err(error("geometry", "surface exceeds triangle budget"));
+            }
+            let mut mesh = mesh.as_ref().clone();
+            apply_pose_and_weld(&mut mesh, geometry.pose, self.weld_tolerance);
+            return Ok(mesh);
         }
         if let Shape::Facets { quads } = &geometry.shape {
             // Open by design, so the kernel never sees them and the closed
