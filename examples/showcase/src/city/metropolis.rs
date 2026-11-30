@@ -322,6 +322,12 @@ pub(crate) fn tower(
             Some(below) => Instance::new(&id, &level.part).attach_aligned("bottom", below, "top"),
         }
         .group(&group);
+        let drop = if level.lobby {
+            super::ground::floor_drop(level.plan)
+        } else {
+            0.0
+        };
+        let floor_base = local.compose(Pose::at([0.0, -drop, 0.0]));
         let floor = i64::from(storey);
         if level.storey {
             if !level.lobby {
@@ -346,20 +352,26 @@ pub(crate) fn tower(
             if level.lobby {
                 instance = instance.material("crown", crown);
             }
-            let (min, mut size) = level.plan.room(level.height);
+            let (min, mut size) = level.plan.room(level.height + drop);
             if level.lobby {
                 size[0] = super::ground::division(level.plan) - min[0];
             }
             let mut room = Room::new(format!("{prefix}/room-{index:03}"), size)
-                .placed(local.compose(Pose::at(min)))
+                .placed(floor_base.compose(Pose::at(min)))
                 .group(&group);
             for portal in portals(level.lobby) {
                 room = room.portal(portal);
             }
             if level.lobby {
                 room = room.portal("display-left").portal("arcade");
-                builder =
-                    super::ground::furnish(builder, prefix, local, level.plan, level.height, seed);
+                builder = super::ground::furnish(
+                    builder,
+                    prefix,
+                    floor_base,
+                    level.plan,
+                    level.height + drop,
+                    seed,
+                );
             }
             builder = builder.room(room);
         } else {
@@ -395,7 +407,7 @@ pub(crate) fn tower(
             builder = builder.instance(
                 Instance::new(format!("{id}/doors"), super::storey::LOBBY_DOORS)
                     .material("glass", "library:window-glass")
-                    .placed(local.compose(Pose::at([level.plan.width / 2.0, 0.0, 0.0])))
+                    .placed(floor_base.compose(Pose::at([level.plan.width / 2.0, 0.0, 0.0])))
                     .group(&group),
             );
         }
@@ -876,7 +888,7 @@ impl City {
                 let [x, z] = point(16.4, 0.52);
                 self.add(
                     Instance::new(format!("bench-{i}-{j}-{side}"), "city:bench")
-                        .placed(Pose::at([x, KERB, z]).rotated(face)),
+                        .placed(Pose::at([x, KERB, z]).rotated(face * super::yaw(PI))),
                 );
             }
             if self.roll(ii, jj, 48 + salt) < 0.65 {
@@ -889,8 +901,11 @@ impl City {
             if self.roll(ii, jj, 540 + salt) < 0.42 {
                 let [x, z] = point(8.4, 0.52);
                 self.add(
-                    Instance::new(format!("tree-{i}-{j}-{side}"), "city:street-tree")
-                        .placed(Pose::at([x, KERB, z]).rotated(face)),
+                    Instance::new(
+                        format!("tree-{i}-{j}-{side}"),
+                        one_of(&super::street::trees::TREES, self.roll(ii, jj, 550 + salt)),
+                    )
+                    .placed(Pose::at([x, KERB, z]).rotated(face)),
                 );
             }
             // Drain frames sit in the carriageway against the kerb, away from crossings.

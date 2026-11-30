@@ -16,6 +16,8 @@ mod lobby;
 mod market;
 pub(super) mod print;
 mod shop;
+mod threshold;
+pub(super) use threshold::floor_drop;
 
 pub(super) use finishes::mat_pocket;
 pub(super) use market::{WIDTH as MARKET_WIDTH, place as market_shop};
@@ -75,50 +77,8 @@ pub(super) fn walls(mut part: PartBuilder, plan: &Plan, height: f64) -> PartBuil
     let end = plan.width - inset;
     let back = plan.depth - inset;
     let core = back - plan.core[1];
-    let middle = plan.width * 0.5;
     part = frontage::finish(part, plan, height);
-    let ramp = Geometry::hull([middle + 0.23, middle + 1.59].into_iter().flat_map(|x| {
-        [
-            [x, 0.0, -1.8],
-            [x, 0.004, -1.8],
-            [x, FLOOR, inset - LINER],
-            [x, 0.0, inset - LINER],
-        ]
-    }));
-    part = part.element(
-        Element::new("entrance-ramp", ramp, "concrete")
-            .collision(Collision::Hull)
-            .lod_size(0.0),
-    );
-    // Two 160 mm rises share a landing with the ramp. Each tread has
-    // its own walkable top all the way to the next riser.
-    for (i, (front, rear, top)) in [(-0.88, -0.52, FLOOR * 0.5), (-0.52, inset - LINER, FLOOR)]
-        .into_iter()
-        .enumerate()
-    {
-        let width = 1.82;
-        part = part
-            .element(
-                Element::new(
-                    format!("entrance-tread-{i}"),
-                    block([width, top, rear - front], [middle - 1.59, 0.0, front]),
-                    "concrete",
-                )
-                .collision(Collision::Bounds)
-                .lod_size(0.0),
-            )
-            .element(
-                Element::new(
-                    format!("entrance-nosing-{i}"),
-                    block(
-                        [width - 0.044, 0.027, 0.054],
-                        [middle - 1.568, top - 0.025, front - 0.006],
-                    ),
-                    "copper",
-                )
-                .lod_size(0.0),
-            );
-    }
+    part = threshold::entrance(part, plan, inset - LINER);
     // Local +X runs towards the back of the building, local +Z to the left.
     part = partition(
         part,

@@ -14,6 +14,8 @@ use super::{
     UvMode, ValidationError, along_x, at, beacon, plate, yaw,
 };
 
+mod impostor;
+pub(super) mod trees;
 mod vehicles;
 pub(super) use vehicles::Vehicle;
 
@@ -412,6 +414,17 @@ fn bench() -> Result<Part, ValidationError> {
         ])
     });
     Part::builder("city:bench")
+        .socket(ashlar::Socket::new("approach", Pose::at([0.0, 0.0, -0.92])))
+        .socket(ashlar::Socket::surface(
+            "seat-0",
+            Pose::at([-0.43, 0.495, -0.015]).rotated(yaw(PI)),
+            ashlar::SocketSurface::new([0.52, 0.36]),
+        ))
+        .socket(ashlar::Socket::surface(
+            "seat-1",
+            Pose::at([0.43, 0.495, -0.015]).rotated(yaw(PI)),
+            ashlar::SocketSurface::new([0.52, 0.36]),
+        ))
         .element(
             Element::new(
                 "seat",
@@ -488,6 +501,22 @@ fn tram_stop() -> Result<Part, ValidationError> {
             bar([5.86, 0.14, 0.12], [-2.93, 2.394, 0.40]),
             "metal",
         ));
+    part = part
+        .socket(ashlar::Socket::new(
+            "approach",
+            Pose::at([0.0, 0.0, 1.24]).rotated(yaw(PI)),
+        ))
+        .socket(ashlar::Socket::new(
+            "wait-0",
+            Pose::at([1.98, 0.0, 0.52]).rotated(yaw(PI)),
+        ));
+    for (i, x) in [-0.98, 0.0, 0.98].into_iter().enumerate() {
+        part = part.socket(ashlar::Socket::surface(
+            format!("seat-{i}"),
+            Pose::at([x, 0.505, 0.015]),
+            ashlar::SocketSurface::new([0.55, 0.35]),
+        ));
+    }
     for (i, [x, z]) in [[-2.88, -0.48], [-2.88, 0.48], [2.74, -0.48], [2.74, 0.48]]
         .into_iter()
         .enumerate()
@@ -605,67 +634,6 @@ fn facade_sign() -> Result<Part, ValidationError> {
         .build()
 }
 
-/// A pollarded street tree. The rooted trunk and the cast grille share
-/// one part so they stay together when a block streams in.
-fn street_tree() -> Result<Part, ValidationError> {
-    let pit = Geometry::cuboid([1.32, 0.012, 0.82]).placed(Pose::at([-0.66, 0.0, -0.41]));
-    let opening = Geometry::cylinder(0.19, 0.10, 12).placed(Pose::at([0.0, -0.02, 0.0]));
-    let bars = Geometry::cuboid([0.042, 0.022, 0.74])
-        .placed(Pose::at([-0.60, 0.013, -0.37]))
-        .arrayed(15, Pose::at([0.082, 0.0, 0.0]))
-        .subtract(opening);
-    let trunk = Geometry::revolve(
-        [
-            [0.0, 0.0],
-            [0.115, 0.0],
-            [0.083, 0.34],
-            [0.067, 2.22],
-            [0.043, 2.82],
-            [0.0, 3.15],
-        ],
-        9,
-    );
-    let mut branches = Vec::new();
-    let mut leaves = Vec::new();
-    for i in 0..9 {
-        let theta = f64::from(i) * 2.40;
-        let rise = f64::from(i % 4) * 0.23;
-        let pose = Pose::default().rotated(yaw(theta));
-        branches.push(at(
-            Geometry::hull([
-                [0.0, 1.76 + rise, -0.05],
-                [-0.055, 1.78 + rise, 0.0],
-                [0.06, 1.83 + rise, 0.0],
-                [0.02, 2.57 + rise, 0.50],
-                [-0.02, 2.62 + rise, 0.53],
-            ]),
-            pose,
-        ));
-        let crown = Geometry::hull((0..11).flat_map(|n| {
-            let a = f64::from(n) * 2.40;
-            let y = f64::from(n) / 10.0;
-            let radius = 0.15 + 0.45 * (PI * y).sin();
-            [[
-                radius * a.cos(),
-                2.43 + rise + y * 1.02,
-                0.54 + radius * a.sin(),
-            ]]
-        }));
-        leaves.push(at(crown, pose));
-    }
-    Part::builder("city:street-tree")
-        .element(Element::new("earth", pit, "dark"))
-        .element(Element::new("grille", bars, "metal").lod_size(0.0))
-        .element(Element::new("trunk", trunk, "walnut").collision(Collision::Hull))
-        .element(Element::new("forks", Geometry::union_all(branches), "walnut").lod_size(0.0))
-        .element(Element::new(
-            "crown",
-            Geometry::union_all(leaves),
-            "foliage",
-        ))
-        .build()
-}
-
 /// Every part of the street kit.
 pub(super) fn parts() -> Result<Vec<Part>, ValidationError> {
     Ok(vec![
@@ -673,7 +641,8 @@ pub(super) fn parts() -> Result<Vec<Part>, ValidationError> {
         intersection()?,
         crosswalk()?,
         block()?,
-        street_tree()?,
+        trees::tree(0)?,
+        trees::tree(1)?,
         plaza()?,
         lamp()?,
         billboard()?,

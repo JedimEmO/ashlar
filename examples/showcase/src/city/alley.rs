@@ -554,6 +554,12 @@ fn stall() -> Result<Part, ValidationError> {
         Geometry::cylinder(0.05, height, 8).placed(Pose::at([x, 0.0, z]))
     };
     Part::builder("city:stall")
+        .socket(ashlar::Socket::new("approach", Pose::at([0.0, 0.0, -2.12])))
+        .socket(ashlar::Socket::new("order-0", Pose::at([0.0, 0.0, -0.93])))
+        .socket(ashlar::Socket::new(
+            "serve-0",
+            Pose::at([0.0, 0.0, 0.94]).rotated(super::yaw(super::PI)),
+        ))
         .element(
             Element::new(
                 "counter",
@@ -664,7 +670,7 @@ fn bollard() -> Result<Part, ValidationError> {
             )
             .uv(UvMode::Cylindrical { axis: Axis::Y })
             .standalone()
-            .far(),
+            .lod_size(0.4),
         )
         .element(Element::new(
             "socket",
@@ -910,6 +916,8 @@ fn steam_grate() -> Result<Part, ValidationError> {
 /// A pavement news terminal with a deep display hood and a collection tray.
 fn newsstand() -> Result<Part, ValidationError> {
     Part::builder("city:newsstand")
+        .socket(ashlar::Socket::new("approach", Pose::at([0.0, 0.0, -1.50])))
+        .socket(ashlar::Socket::new("browse-0", Pose::at([0.0, 0.0, -0.91])))
         .element(
             Element::new(
                 "cabinet",
@@ -971,6 +979,20 @@ fn cycle_rack() -> Result<Part, ValidationError> {
 fn noodle_bar() -> Result<Part, ValidationError> {
     let mut part = stall()?;
     part.id = "city:noodle-bar".into();
+    // Order from the end so a standing customer clears all three stools.
+    if let Some(approach) = part.sockets.iter_mut().find(|s| s.id == "approach") {
+        approach.pose = Pose::at([1.73, 0.0, -2.12]);
+    }
+    if let Some(order) = part.sockets.iter_mut().find(|s| s.id == "order-0") {
+        order.pose = Pose::at([1.73, 0.0, -0.42]).rotated(super::yaw(-FRAC_PI_2));
+    }
+    for (i, x) in [-0.75, 0.0, 0.75].into_iter().enumerate() {
+        part.sockets.push(ashlar::Socket::surface(
+            format!("seat-{i}"),
+            Pose::at([x, 0.74, -1.25]),
+            ashlar::SocketSurface::new([0.32, 0.32]),
+        ));
+    }
     part.elements.extend([
         Element::new(
             "serving-shelf",

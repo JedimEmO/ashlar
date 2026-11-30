@@ -154,18 +154,40 @@ pub(super) fn tenant(
 
 fn prices(part: PartBuilder, left: f64, end: f64, y: f64) -> PartBuilder {
     let sign = spot(left + 0.058, y + 1.61, 5.38, -super::FRAC_PI_2);
-    part.element(inside(
-        "price-board",
-        at(block([1.18, 0.79, 0.045], [-0.59, 0.0, 0.0]), sign),
-        "ink",
-    ))
+    part.element(
+        inside(
+            "price-board",
+            at(block([1.18, 0.79, 0.045], [-0.59, 0.0, 0.0]), sign),
+            "price-board",
+        )
+        .standalone(),
+    )
     .element(inside(
         "price-board-type",
         at(
             print::word("DAILY", 0.043),
             sign.compose(Pose::at([-0.44, 0.47, -0.01])),
         ),
-        "paper",
+        "price-lettering",
+    ))
+    .element(
+        inside(
+            "drinks-board",
+            at(block([1.06, 0.79, 0.045], [0.65, 0.0, 0.0]), sign),
+            "price-board",
+        )
+        .standalone(),
+    )
+    .element(inside(
+        "drinks-prices",
+        at(
+            Geometry::union_all([
+                print::word("TEA 2", 0.044).placed(Pose::at([0.76, 0.45, -0.009])),
+                print::word("CAN 3", 0.044).placed(Pose::at([0.76, 0.15, -0.009])),
+            ]),
+            sign,
+        ),
+        "price-lettering",
     ))
     .element(inside(
         "price-list",

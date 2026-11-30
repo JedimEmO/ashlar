@@ -95,7 +95,7 @@ const ROUND: u32 = 48;
 const SMALL: u32 = 20;
 
 /// Slot to material key for every piece of the city kit.
-pub const PALETTE: [(&str, &str); 60] = [
+pub const PALETTE: [(&str, &str); 64] = [
     // Structure.
     ("clad", "showcase:stained-concrete"),
     ("concrete", "showcase:dark-concrete"),
@@ -132,6 +132,10 @@ pub const PALETTE: [(&str, &str); 60] = [
     ("amber", "showcase:printed-ochre"),
     ("ink", "showcase:printed-teal"),
     ("foliage", "showcase:hedge"),
+    ("bark", "library:tree-bark"),
+    ("sprig", "foliage:broadleaf-sprig"),
+    ("price-board", "showcase:printed-teal"),
+    ("price-lettering", "showcase:print-stock"),
     // Glazing: every pane dark until a storey lights it.
     ("glass", "showcase:window-dark"),
     ("pane-a", "showcase:window-dark"),

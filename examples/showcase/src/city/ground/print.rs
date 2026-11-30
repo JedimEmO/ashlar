@@ -5,6 +5,8 @@ pub(in crate::city) fn word(text: &str, size: f64) -> Geometry {
     let mut shapes = Vec::new();
     for (column, ch) in (0_u32..).zip(text.chars().rev()) {
         let mut rows = match ch {
+            '2' => [7, 1, 7, 4, 7],
+            '3' => [7, 1, 3, 1, 7],
             'A' => [2, 5, 7, 5, 5],
             'B' => [6, 5, 6, 5, 6],
             'C' => [7, 4, 4, 4, 7],

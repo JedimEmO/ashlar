@@ -207,7 +207,7 @@ pub(super) fn rack(
     for row in 0..4_u32 {
         for column in 0..7_u32 {
             let index = row * 7 + column;
-            if seed.rotate_right(index).trailing_zeros() >= 4 || chiller && column % 3 == 1 {
+            if (seed.rotate_right(index) & 31) == 13 {
                 continue;
             }
             let family = match (row + column / 3 + u32::from((seed & 1) != 0)) % 4 {
@@ -232,9 +232,7 @@ pub(super) fn rack(
     }
 }
 
-pub(super) fn place(layout: &mut Layout<'_>, x: f64, end: f64, back: f64, seed: u64) {
-    let noodle = seed & 1 == 0;
-    let mid = f64::midpoint(x, end);
+fn stockroom(layout: &mut Layout<'_>, x: f64, end: f64, back: f64) {
     layout.put(
         "stock-door",
         "stock-door",
@@ -257,6 +255,27 @@ pub(super) fn place(layout: &mut Layout<'_>, x: f64, end: f64, back: f64, seed: 
             0.0,
         );
     }
+    for (n, (dx, y, dz, turn)) in [
+        (0.0, 0.0, 0.0, 0.0),
+        (0.67, 0.0, 0.04, 0.04),
+        (0.02, 0.323, 0.01, -0.055),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        layout.put(
+            &format!("delivery-case-{n}"),
+            "shipping-case",
+            [end - 1.30 + dx, y, STOCK_Z + 0.80 + dz],
+            turn,
+        );
+    }
+}
+
+pub(super) fn place(layout: &mut Layout<'_>, x: f64, end: f64, back: f64, seed: u64) {
+    let noodle = seed & 1 == 0;
+    let mid = f64::midpoint(x, end);
+    stockroom(layout, x, end, back);
     rack(
         layout,
         "back-display",
@@ -275,11 +294,19 @@ pub(super) fn place(layout: &mut Layout<'_>, x: f64, end: f64, back: f64, seed: 
     let cx = end - 1.44;
     layout.put("shop-counter", "fluted-counter", [cx, 0.0, 4.35], FRAC_PI_2);
     layout.put("shop-till", "till", [cx, 1.125, 5.38], FRAC_PI_2);
-    super::fittings::stock_aisle(layout, x + 2.45, 6.44, seed);
+    super::fittings::stock_aisle(layout, "aisle-shelf", x + 2.45, 7.06, 0.0, seed);
+    super::fittings::stock_aisle(
+        layout,
+        "window-aisle",
+        x + 2.38,
+        1.54,
+        FRAC_PI_2,
+        seed.rotate_left(27),
+    );
     layout.put(
         "counter-display",
         "counter-display",
-        [cx, 1.125, 3.61],
+        [cx + 0.18, 1.125, 3.61],
         FRAC_PI_2,
     );
     let rack_id = if noodle {
@@ -294,19 +321,26 @@ pub(super) fn place(layout: &mut Layout<'_>, x: f64, end: f64, back: f64, seed: 
         [end - 0.28, 0.0, 2.17],
         FRAC_PI_2,
     );
+    layout.lamp(
+        "light-strip",
+        "chiller",
+        "chiller-strip",
+        [end - 0.28 - 0.264, 2.16, 2.17],
+        FRAC_PI_2,
+    );
     if noodle {
         for n in 0..3 {
-            let z = 3.35 + f64::from(n) * 0.82;
+            let z = 3.23 + f64::from(n) * 0.71;
             layout.put(
                 &format!("counter-stool-{n}"),
                 "counter-stool",
-                [cx - 1.05, 0.0, z],
+                [cx - 0.96, 0.0, z],
                 0.0,
             );
             layout.put(
                 &format!("counter/bowls#{n}"),
                 "rice-bowl",
-                [cx - 0.19, 1.125, 4.31 + f64::from(n) * 0.34],
+                [cx - 0.27, 1.125, z],
                 0.0,
             );
         }

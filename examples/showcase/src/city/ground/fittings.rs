@@ -51,7 +51,28 @@ pub(super) fn shop_parts() -> Result<Vec<Part>, ValidationError> {
             "ink",
         ))
         .build()?;
-    let display = Part::builder("city:counter-display")
+    let lens = Part::builder("city:chiller-strip")
+        .element(
+            inside(
+                "lens",
+                block([2.52, 0.027, 0.045], [-1.26, 0.0, -0.0225]),
+                "opal",
+            )
+            .standalone(),
+        )
+        .build()?;
+    Ok(vec![
+        rack,
+        chiller,
+        can,
+        counter_display()?,
+        shipping_case()?,
+        lens,
+    ])
+}
+
+fn counter_display() -> Result<Part, ValidationError> {
+    Part::builder("city:counter-display")
         .collated()
         .element(inside(
             "tray",
@@ -69,12 +90,49 @@ pub(super) fn shop_parts() -> Result<Vec<Part>, ValidationError> {
         )
         .element(inside(
             "cakes",
-            block([0.12, 0.085, 0.105], [-0.33, 0.056, -0.066])
-                .arrayed(4, Pose::at([0.176, 0.0, 0.0])),
+            Geometry::revolve(
+                [
+                    [0.0, 0.0],
+                    [0.061, 0.0],
+                    [0.070, 0.033],
+                    [0.064, 0.061],
+                    [0.042, 0.079],
+                    [0.0, 0.088],
+                ],
+                8,
+            )
+            .placed(Pose::at([-0.275, 0.056, -0.012]))
+            .arrayed(4, Pose::at([0.176, 0.0, 0.0])),
             "amber",
         ))
-        .build()?;
-    Ok(vec![rack, chiller, can, display])
+        .element(inside(
+            "case-rails",
+            block([0.022, 0.253, 0.022], [-0.414, 0.0525, -0.179])
+                .arrayed(2, Pose::at([0.806, 0.0, 0.0])),
+            "trim",
+        ))
+        .build()
+}
+
+fn shipping_case() -> Result<Part, ValidationError> {
+    Part::builder("city:shipping-case")
+        .collated()
+        .element(solid(
+            "carton",
+            block([0.64, 0.32, 0.39], [-0.32, 0.0, -0.195]),
+            "walnut",
+        ))
+        .element(inside(
+            "paper-tape",
+            block([0.077, 0.018, 0.392], [-0.0385, 0.305, -0.196]),
+            "amber",
+        ))
+        .element(inside(
+            "stock-label",
+            block([0.14, 0.087, 0.004], [0.09, 0.17, -0.198]),
+            "paper",
+        ))
+        .build()
 }
 
 fn chiller() -> Result<Part, ValidationError> {
@@ -97,9 +155,10 @@ fn chiller() -> Result<Part, ValidationError> {
             "ink",
         ))
         .element(inside(
-            "case-light",
-            block([2.52, 0.027, 0.045], [-1.26, 2.16, -0.286]),
-            "opal",
+            "insulated-ends",
+            block([0.045, 1.91, 0.55], [-1.377, 0.278, -0.33])
+                .arrayed(2, Pose::at([2.709, 0.0, 0.0])),
+            "ink",
         ))
         .element(inside(
             "door-stiles",
@@ -276,29 +335,35 @@ pub(super) fn lobby_parts() -> Result<Vec<Part>, ValidationError> {
     Ok(vec![table, directory, post])
 }
 
-pub(super) fn stock_aisle(layout: &mut super::Layout<'_>, x: f64, z: f64, seed: u64) {
-    let turn = super::FRAC_PI_2;
-    layout.put("aisle-shelf", "aisle-shelf", [x, 0.0, z], turn);
+pub(super) fn stock_aisle(
+    layout: &mut super::Layout<'_>,
+    id: &str,
+    x: f64,
+    z: f64,
+    turn: f64,
+    seed: u64,
+) {
+    layout.put(id, "aisle-shelf", [x, 0.0, z], turn);
     let frame = spot(x, 0.0, z, turn);
     for row in 0..2_u8 {
         for side in 0..2_u8 {
             for column in 0..4 {
                 let bit = row * 8 + side * 4 + column;
-                if (seed >> bit).trailing_zeros() >= 3 {
+                if side == 1 && column == 3 || (seed.rotate_right(u32::from(bit)) & 31) == 13 {
                     continue;
                 }
                 let part = ["tea-carton", "drink-can", "round-bottle"]
-                    [(usize::from(bit) + usize::from((seed & 1) != 0)) % 3];
+                    [(usize::from(row + side + column / 2) + usize::from((seed & 1) != 0)) % 3];
                 let pos = frame.transform_point(glam::DVec3::new(
                     -0.54 + 0.34 * f64::from(column),
                     0.272 + 0.45 * f64::from(row),
                     if side == 0 { -0.255 } else { 0.14 },
                 ));
                 layout.put(
-                    &format!("aisle-shelf/face-{side}/shelf-{row}/goods#{column}"),
+                    &format!("{id}/face-{side}/shelf-{row}/goods#{column}"),
                     part,
                     pos.to_array(),
-                    turn,
+                    turn + f64::from(side) * std::f64::consts::PI,
                 );
             }
         }

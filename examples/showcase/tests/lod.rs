@@ -184,6 +184,10 @@ fn every_simplified_part_meshes_to_closed_solids() {
                 .expect("a scene survives");
             for part in &simplified.recipe().parts {
                 for element in &part.elements {
+                    if let Shape::SurfaceMesh { mesh } = &element.geometry.shape {
+                        assert!(element.standalone && mesh.check(&element.id).is_ok());
+                        continue;
+                    }
                     // Facets are a surface on purpose, and only a stand-in
                     // wears them: its panes on a closed shell.
                     if matches!(element.geometry.shape, Shape::Facets { .. }) {
@@ -217,6 +221,22 @@ fn a_baked_metropolis_writes_and_reads_back() {
     let baked = baked(Scene::Metropolis);
     let bytes = baked.write().unwrap();
     let back = BakedBuilding::read(&bytes).unwrap();
+    for part in ["city:street-tree", "city:street-tree-upright"] {
+        let leaves = |b: &BakedBuilding| {
+            b.levels[0].parts[part]
+                .iter()
+                .find(|element| element.id == "leaves-0")
+                .unwrap()
+                .mesh
+                .attributes["ashlar:wind_weight"]
+                .clone()
+        };
+        let wind = leaves(&back);
+        assert!(
+            matches!(&wind, ashlar::VertexData::F32(values) if values.iter().any(|&weight| weight > 0.0))
+        );
+        assert_eq!(wind, leaves(&baked));
+    }
     assert_eq!(back.triangles(), baked.triangles());
     assert_eq!(back.levels.len(), baked.levels.len());
     assert_eq!(

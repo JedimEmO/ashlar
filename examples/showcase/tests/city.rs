@@ -27,7 +27,13 @@ fn every_piece_of_the_kit_is_a_closed_solid() {
                 element.id
             );
             assert!(
-                common::closed(&mesh, 1e6),
+                if matches!(element.geometry.shape, ashlar::Shape::SurfaceMesh { .. }) {
+                    mesh.is_consistent()
+                        && element.standalone
+                        && element.collision == ashlar::Collision::None
+                } else {
+                    common::closed(&mesh, 1e6)
+                },
                 "{}/{} is not closed",
                 part.id,
                 element.id
@@ -307,6 +313,7 @@ fn metropolis_retains_the_recovered_draw_budget_at_every_level() {
         let level = city.simplified(policy).unwrap().unwrap();
         let mesh = mesh_building(&level, &ManifoldMesher::default()).unwrap();
         let drawn: usize = mesh.pieces().map(|piece| piece.mesh.triangle_count()).sum();
+        println!("LOD {lod}: {drawn} / {limit}");
         assert!(drawn <= limit, "LOD {lod}: {drawn} exceeds {limit}");
     }
 }

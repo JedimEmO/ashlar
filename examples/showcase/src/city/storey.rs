@@ -819,6 +819,12 @@ pub(super) fn rect_storey(
     lobby: bool,
 ) -> Result<Part, ValidationError> {
     let (w, d) = (plan.width, plan.depth);
+    let drop = if lobby {
+        super::ground::floor_drop(plan)
+    } else {
+        0.0
+    };
+    let height = height + drop;
     let sky = !lobby && height > STOREY;
     let look = storey_look(plan, height, lobby);
     let t = look.wall;
@@ -828,7 +834,6 @@ pub(super) fn rect_storey(
     let mut part = Part::builder(id);
     let mut panes: [Vec<Geometry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut coarse_panes: [Vec<Geometry>; 3] = std::array::from_fn(|_| Vec::new());
-    let mut window_backings = Vec::new();
     // Steel: sills, mullions and transoms.
     let mut metal = Vec::new();
     let mut strips = Vec::new();
@@ -894,15 +899,6 @@ pub(super) fn rect_storey(
                 ));
             }
             let mut mullions = Vec::new();
-            // An opaque office pane sits on a single steel backing. Its
-            // exposed border forms all four rails around the opening.
-            if !lobby {
-                window_backings.push(local(reveal_bar(width, tall, 0.032).placed(Pose::at([
-                    x0,
-                    bottom,
-                    look.glass + 0.043,
-                ]))));
-            }
             for bay in bays.clone() {
                 let from = (centres[bay] - pitch / 2.0).max(x0);
                 let to = (centres[bay] + pitch / 2.0).min(x1);
@@ -914,13 +910,10 @@ pub(super) fn rect_storey(
                 let pane = if lobby {
                     Geometry::cuboid([to - from, tall, 0.04])
                 } else {
-                    // From 60 m the unbroken pane spans the six-centimetre
-                    // frame as well. The steel backing drops with the lip.
-                    coarse_panes[slot].push(local(at(reveal_bar(to - from, tall, 0.04), position)));
-                    let left = if bay == bays.start { 0.06 } else { 0.0 };
-                    let right = if bay + 1 == bays.end { 0.06 } else { 0.0 };
-                    reveal_bar(to - from - left - right, tall - 0.12, 0.04)
-                        .placed(Pose::at([left, 0.06, 0.0]))
+                    // The dark cut face of the reveal frames the opaque pane.
+                    let glass = reveal_bar(to - from, tall, 0.04);
+                    coarse_panes[slot].push(local(at(glass.clone(), position)));
+                    glass
                 };
                 panes[slot].push(local(at(pane, position)));
                 // Mullions between a bay's lights and at the bay lines inside
@@ -964,12 +957,20 @@ pub(super) fn rect_storey(
                     .map(|bar| at(bar, Pose::at([0.0, 0.0, look.glass - 0.1])))
                     .map(local),
             );
-            // In the opening's head, two centimetres back from the face.
-            strips.push(local(reveal_bar(width, 0.05, 0.08).placed(Pose::at([
-                x0,
-                top - 0.05,
-                0.02,
-            ]))));
+            if lobby {
+                strips.push(local(reveal_bar(width, 0.05, 0.08).placed(Pose::at([
+                    x0,
+                    top - 0.05,
+                    0.02,
+                ]))));
+            }
+        }
+        if !lobby {
+            // One recessed lighting channel runs behind the piers. The
+            // openings expose the same short lengths seen from the street.
+            strips.push(local(
+                reveal_bar(end - start, 0.05, 0.08).placed(Pose::at([start, top - 0.05, 0.02])),
+            ));
         }
         let mut finished = Element::new(format!("wall-{side}"), wall, "clad")
             .cut_material("dark")
@@ -1038,9 +1039,6 @@ pub(super) fn rect_storey(
     }
     if let Some(bands) = fuse(bands) {
         part = part.element(Element::new("bands", bands, "concrete").uv(UvMode::Box));
-    }
-    if let Some(backings) = fuse(window_backings) {
-        part = part.element(Element::new("window-backings", backings, "metal").lod_size(0.0));
     }
     for ((slot, glass), coarse) in PANES.into_iter().zip(panes).zip(coarse_panes) {
         if let Some(glass) = fuse(glass) {
@@ -1144,8 +1142,12 @@ pub(super) fn rect_storey(
     } else {
         part = office(part, plan);
     }
-    let [bottom, top] = stacking([w / 2.0, d / 2.0], height);
-    part.socket(bottom).socket(top).build()
+    let [bottom, top] = stacking([w / 2.0, d / 2.0], height - drop);
+    let mut part = part.socket(bottom).socket(top).build()?;
+    for element in &mut part.elements {
+        element.geometry.pose.translation.y -= drop;
+    }
+    Ok(part)
 }
 
 /// A chair's bent seat/back and pedestal, kept separate so their joint does
@@ -1228,13 +1230,7 @@ fn office(mut part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
     let work_w = (min[0] + size[0] - work_x - 0.65).min(5.0);
     let mut screens = Vec::new();
     let mut dividers = Vec::new();
-    let rows = if size[2] > 10.0 {
-        3
-    } else if size[2] > 6.0 {
-        2
-    } else {
-        1
-    };
+    let rows = if size[2] > 10.0 { 2 } else { 1 };
     for row in 0..rows {
         let z = front + f64::from(row) * 2.3;
         tops.push(bar([work_w, 0.07, 0.85], [work_x, y + 0.73, z]));
@@ -1291,8 +1287,7 @@ fn office(mut part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
                 },
                 "light",
             )
-            .interior()
-            .standalone(),
+            .interior(),
         )
         .element(Element::new("server-rack", rack, "metal").interior())
         .element(Element::new("server-door", rack_face, "dark").interior())
@@ -1301,7 +1296,7 @@ fn office(mut part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
                 "server-trays",
                 reveal_bar(0.66, 0.035, 0.045)
                     .placed(Pose::at([rack_x + 0.09, y + 0.4, rack_z - 0.07]))
-                    .arrayed(5, Pose::at([0.0, 0.3, 0.0])),
+                    .arrayed(2, Pose::at([0.0, 0.75, 0.0])),
                 "trim",
             )
             .interior(),
@@ -1336,8 +1331,7 @@ fn lift_lobby(part: super::PartBuilder, plan: &Plan) -> super::PartBuilder {
             ])),
             "light",
         )
-        .interior()
-        .standalone(),
+        .interior(),
     )
     .element(
         Element::new(
