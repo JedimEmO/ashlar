@@ -408,6 +408,70 @@ struct PortalGraph {
     /// count: a storey whose windows nobody marked as portals would otherwise
     /// be culled from the street.
     reached: Vec<bool>,
+    /// The rooms by height, so a point is tested against the rooms of its
+    /// own storeys and not every room of a tower block.
+    levels: Levels,
+}
+
+/// The slack a room's box is given in [`Levels`], metres: more than any
+/// margin a room is grown by when a point is looked for in it, along any
+/// axis of a turned room.
+const LEVEL_SLACK: f32 = 1.0;
+
+/// Rooms in rows a metre high. A room is in every row its bounds, grown by
+/// [`LEVEL_SLACK`], reach, in the order of its index.
+#[derive(Clone, Debug, Default)]
+struct Levels {
+    base: f32,
+    rows: Vec<Vec<usize>>,
+}
+
+impl Levels {
+    fn new(rooms: &[LocalRoom]) -> Self {
+        let base = rooms
+            .iter()
+            .map(|room| room.min.y)
+            .fold(f32::INFINITY, f32::min)
+            - LEVEL_SLACK;
+        let mut levels = Self {
+            base,
+            rows: Vec::new(),
+        };
+        for (index, room) in rooms.iter().enumerate() {
+            let (Some(low), Some(high)) = (
+                levels.row(room.min.y - LEVEL_SLACK),
+                levels.row(room.max.y + LEVEL_SLACK),
+            ) else {
+                continue;
+            };
+            if levels.rows.len() <= high {
+                levels.rows.resize(high + 1, Vec::new());
+            }
+            for row in &mut levels.rows[low..=high] {
+                row.push(index);
+            }
+        }
+        levels
+    }
+
+    /// The row a height falls in, or `None` under the lowest room.
+    fn row(&self, y: f32) -> Option<usize> {
+        let row = (y - self.base).floor();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a row of a building, not negative"
+        )]
+        (row >= 0.0 && row.is_finite()).then_some(row as usize)
+    }
+
+    /// The rooms that may hold a point at height `y`, in the order of their
+    /// indexes.
+    fn at(&self, y: f32) -> &[usize] {
+        self.row(y)
+            .and_then(|row| self.rows.get(row))
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 impl PortalGraph {
@@ -416,6 +480,7 @@ impl PortalGraph {
         let mut graph = Self {
             edges: vec![Vec::new(); rooms.len() + 1],
             reached: vec![false; rooms.len()],
+            levels: Levels::new(&rooms),
             rooms,
         };
         for (index, portal) in spaces.portals.iter().enumerate() {
@@ -452,11 +517,15 @@ impl PortalGraph {
     }
 
     fn rooms_containing(&self, p: Vec3, margin: f32) -> impl Iterator<Item = usize> + '_ {
-        self.rooms
+        debug_assert!(
+            margin < LEVEL_SLACK * 0.5,
+            "a margin the levels' slack covers"
+        );
+        self.levels
+            .at(p.y)
             .iter()
-            .enumerate()
-            .filter(move |(_, room)| room.contains(p, margin))
-            .map(|(index, _)| index)
+            .copied()
+            .filter(move |&index| self.rooms[index].contains(p, margin))
     }
 
     /// Join the rooms a wall portal opens onto. Two or more within
@@ -525,8 +594,19 @@ impl PortalGraph {
     /// floor slab (`<= 0.40 m` vertical separation, e.g. open stairwells and
     /// double-height mezzanines) via their horizontal overlap quad.
     fn join_storeys(&mut self) {
+        // Only a room whose floor or ceiling is within the slab of another's
+        // can join it, so each room is set against the rooms of the rows its
+        // floor and ceiling are in, later ones only and each once, in the
+        // order of their indexes.
+        let mut above: Vec<usize> = Vec::new();
         for i in 0..self.rooms.len() {
-            for j in (i + 1)..self.rooms.len() {
+            above.clear();
+            for y in [self.rooms[i].min.y, self.rooms[i].max.y] {
+                above.extend(self.levels.at(y).iter().filter(|&&j| j > i));
+            }
+            above.sort_unstable();
+            above.dedup();
+            for &j in &above {
                 let (a, b) = (&self.rooms[i], &self.rooms[j]);
                 let x0 = a.min.x.max(b.min.x);
                 let x1 = a.max.x.min(b.max.x);
@@ -1123,6 +1203,89 @@ mod tests {
             },
         ];
         AshlarSpaces { rooms, portals }
+    }
+
+    /// A tower: `storeys` of 3 m with a 0.3 m slab between, four rooms a
+    /// storey, the first of every other storey turned a quarter and one
+    /// storey's a mezzanine at half height.
+    fn tower(storeys: u32) -> AshlarSpaces {
+        let mut rooms = Vec::new();
+        for storey in 0..storeys {
+            let y = f64::from(storey) * 3.3;
+            for k in 0..4_u32 {
+                let (x, z) = (f64::from(k % 2) * 5.2, f64::from(k / 2) * 5.2);
+                let mut pose = Pose::at([x, y, z]);
+                if k == 0 && storey % 2 == 1 {
+                    pose = Pose::at([x + 5.0, y, z]).rotated(ashlar::glam::DQuat::from_rotation_y(
+                        std::f64::consts::FRAC_PI_2,
+                    ));
+                }
+                rooms.push(Room::new(format!("s{storey}-r{k}"), [5.0, 3.0, 5.0]).placed(pose));
+            }
+        }
+        rooms.push(Room::new("mezzanine", [5.0, 1.4, 5.0]).placed(Pose::at([0.0, 1.6, 0.0])));
+        AshlarSpaces {
+            rooms,
+            portals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_rooms_by_height_answer_as_every_room_does() {
+        let graph = PortalGraph::new(&tower(9));
+        // A point's rooms are the ones a look at every room finds.
+        for step in 0..400_u32 {
+            #[expect(clippy::cast_precision_loss, reason = "a few hundred probes")]
+            let t = step as f32;
+            let p = Vec3::new(
+                (t * 0.37).rem_euclid(11.0) - 0.4,
+                (t * 0.083).rem_euclid(31.0) - 0.6,
+                (t * 0.53).rem_euclid(11.0) - 0.4,
+            );
+            for margin in [0.0, CAMERA_ROOM_MARGIN, PORTAL_WALL_MARGIN] {
+                let all: Vec<usize> = (0..graph.rooms.len())
+                    .filter(|&room| graph.rooms[room].contains(p, margin))
+                    .collect();
+                let found: Vec<usize> = graph.rooms_containing(p, margin).collect();
+                assert_eq!(found, all, "at {p} grown {margin}");
+            }
+        }
+        // And the storeys joined are the ones every pair of rooms gives, in
+        // the same order.
+        let mut pairs = Vec::new();
+        for i in 0..graph.rooms.len() {
+            for j in (i + 1)..graph.rooms.len() {
+                let (a, b) = (&graph.rooms[i], &graph.rooms[j]);
+                let over = a.max.x.min(b.max.x) - a.min.x.max(b.min.x) > 0.35
+                    && a.max.z.min(b.max.z) - a.min.z.max(b.min.z) > 0.35;
+                let slab = (b.min.y - a.max.y).abs() <= 0.40 || (a.min.y - b.max.y).abs() <= 0.40;
+                if over && slab {
+                    pairs.push((i + 1, j + 1));
+                }
+            }
+        }
+        assert!(pairs.len() > 20, "{} pairs", pairs.len());
+        let joined: Vec<(usize, usize)> = graph
+            .edges
+            .iter()
+            .enumerate()
+            .flat_map(|(from, edges)| edges.iter().map(move |edge| (from, edge.target)))
+            .filter(|(from, to)| from < to)
+            .collect();
+        let mut wanted = pairs.clone();
+        wanted.sort_unstable();
+        let mut got = joined.clone();
+        got.sort_unstable();
+        assert_eq!(got, wanted);
+        // Each room's edges up are in the order of the rooms they reach.
+        for (from, edges) in graph.edges.iter().enumerate() {
+            let up: Vec<usize> = edges
+                .iter()
+                .map(|e| e.target)
+                .filter(|&to| to > from)
+                .collect();
+            assert!(up.is_sorted(), "room {from}: {up:?}");
+        }
     }
 
     fn perspective_clip(eye: Vec3, target: Vec3) -> Mat4 {

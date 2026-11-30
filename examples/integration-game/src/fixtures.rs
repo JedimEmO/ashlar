@@ -362,18 +362,26 @@ pub fn cone_reach(room: &Room, at: Vec3, aim: Vec3, outer: f32) -> f32 {
             #[expect(clippy::cast_precision_loss, reason = "a few spokes")]
             let turn = std::f32::consts::TAU * spoke as f32 / around as f32;
             let way = aim * off.cos() + (side * turn.cos() + up * turn.sin()) * off.sin();
-            let within = |t: f32| inside(room, in_room(room, at + way * t), 0.0);
-            let mut t = 0.0;
-            while t < REACH_ENTER && !within(t) {
-                t += REACH_STEP;
+            #[expect(clippy::cast_precision_loss, reason = "a few hundred steps")]
+            let along = |step: u32| step as f32 * REACH_STEP;
+            let within = |step: u32| inside(room, in_room(room, at + way * along(step)), 0.0);
+            let mut step = 0;
+            while along(step) < REACH_ENTER && !within(step) {
+                step += 1;
             }
-            if t >= REACH_ENTER {
+            if along(step) >= REACH_ENTER {
                 continue;
             }
-            while t < REACH_MOST && within(t) {
-                t += REACH_STEP;
+            // In strides while the stride's end is in the room, then step by
+            // step to the wall: a tenth of the tests, and the same answer
+            // unless the room has a notch narrower than a stride.
+            while along(step + REACH_STRIDE) < REACH_MOST && within(step + REACH_STRIDE) {
+                step += REACH_STRIDE;
             }
-            farthest = farthest.max(t);
+            while along(step) < REACH_MOST && within(step) {
+                step += 1;
+            }
+            farthest = farthest.max(along(step));
         }
     }
     farthest
@@ -381,6 +389,8 @@ pub fn cone_reach(room: &Room, at: Vec3, aim: Vec3, outer: f32) -> f32 {
 
 /// The step [`cone_reach`] marches its rays in, metres.
 pub const REACH_STEP: f32 = 0.02;
+/// The steps in a stride of [`cone_reach`]'s march: 0.2 m.
+const REACH_STRIDE: u32 = 10;
 /// The rings of rays [`cone_reach`] takes from the axis to the cone's edge.
 const REACH_RINGS: u32 = 6;
 /// The rays on each ring.

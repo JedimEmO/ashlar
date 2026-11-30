@@ -165,6 +165,39 @@ pub const SOURCE: [f32; 2] = [0.2, 0.12];
 /// a walker reaches.
 pub const WALKED_FLOOR: f32 = 2.0;
 
+/// How far over [`WALKED_FLOOR`] a portal's top may stand to belong to a
+/// walked room, metres: a double-height lobby's glass.
+pub const WALKED_GLASS: f32 = 8.0;
+
+/// The rooms of a block a walker reaches, and the portals at their height.
+/// A block declares a room on every storey of every tower, eight thousand of
+/// them, and working out the fixtures of them all as the block came in held
+/// a browser's frame for half a second.
+#[must_use]
+pub fn walked(spaces: &ashlar_bevy::prelude::AshlarSpaces) -> ashlar_bevy::prelude::AshlarSpaces {
+    #[expect(clippy::cast_possible_truncation, reason = "a height in metres")]
+    let low = |y: f64| y as f32;
+    ashlar_bevy::prelude::AshlarSpaces {
+        rooms: spaces
+            .rooms
+            .iter()
+            .filter(|room| low(room.pose.translation.y) <= WALKED_FLOOR)
+            .cloned()
+            .collect(),
+        portals: spaces
+            .portals
+            .iter()
+            .filter(|portal| {
+                portal
+                    .corners
+                    .iter()
+                    .all(|corner| low(corner.y) <= WALKED_FLOOR + WALKED_GLASS)
+            })
+            .cloned()
+            .collect(),
+    }
+}
+
 /// The most city lights burning at once.
 pub const BUDGET: usize = 72;
 /// The most on the handheld tier.

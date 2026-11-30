@@ -25,6 +25,8 @@ been released yet, so this section is the whole story so far.
   - Added: `slice-stats --place metropolis` and the place's chunk row in `budgets.ron`. `slice-stats` counts a far chunk past its own world's load distance.
   - Changed: `integration_game::Options::crowd` is an `Option<usize>`, so `--crowd 0` means nobody.
   - Fixed: the city hung a light for every room of every tower, 8,905 in the first three blocks, and asked which of a block's 8,000 rooms the camera saw at each step and turn. It hangs the ground floors' 1,130, ranks them by distance and asks nothing, so a room's lights no longer turn up and down as the camera moves. In a browser a walk's frame went from 19.9 ms to 8.5 ms and its 42 stalls over 50 ms to one.
+  - Fixed: a block coming into reach held a browser's frame for 617 ms. The fixtures and the air's effects are worked out from the block's ground-floor rooms, `fixtures::cone_reach` marches in strides of 0.2 m before its 2 cm steps, and `ashlar-bevy`'s portal graph looks a point's rooms up by height in place of testing every room, which also joins storeys without setting every pair of rooms against each other. The worst frame of a minute's walk is 96 ms.
+  - Fixed: the game's page names an empty icon, so a browser no longer asks the site for a `favicon.ico` it does not have.
   - Changed: by night the city's key light casts no shadow and gives no light. Its three cascades were 2,620 of a frame's 5,036 draws.
   - Added: `probe.mjs --hold KEYS` walks the page through the window and counts its long frames, and `--draws` says which pass each draw was in.
   - Fixed: the walker stood still a step short of a lowered kerb. Its snap to the ground takes the feet down and no longer takes a push back from the edge below.

@@ -1085,17 +1085,13 @@ pub fn hang_lights(
         let structure = building
             .and_then(|building| building.building.path())
             .map_or_else(String::new, ToString::to_string);
-        for fixture in fixtures(instances, &spaces) {
+        // A city block has a room and a lamp on every storey of every
+        // tower, thousands a block, and the walker reaches its ground
+        // floors only: the rest glow by their panes and need no light.
+        let walked = (place == Place::Metropolis).then(|| crate::city::walked(&spaces));
+        let spaces: &AshlarSpaces = walked.as_ref().unwrap_or(&spaces);
+        for fixture in fixtures(instances, spaces) {
             let room = spaces.rooms[fixture.room].clone();
-            // A city block has a room and a lamp on every storey of every
-            // tower, thousands a block, and the walker reaches its ground
-            // floors only: the rest glow by their panes and need no light.
-            #[expect(clippy::cast_possible_truncation, reason = "a height in metres")]
-            if place == Place::Metropolis
-                && room.pose.translation.y as f32 > crate::city::WALKED_FLOOR
-            {
-                continue;
-            }
             let mut light = commands.spawn((
                 Name::new(format!("{:?} {}", fixture.kind, room.id)),
                 RoomLight {

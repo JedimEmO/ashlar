@@ -345,7 +345,8 @@ async function main() {
     const byKind = {};
     let requests = 0;
     const t0 = Date.now();
-    page.on("request", (r) => { inflight.add(r); requests++; lastNet = Date.now(); });
+    const requestLog = [];
+    page.on("request", (r) => { inflight.add(r); requests++; lastNet = Date.now(); requestLog.push([Date.now(), new URL(r.url()).pathname.split("/").slice(-2).join("/")]); });
     page.on("requestfinished", async (r) => {
       inflight.delete(r); lastNet = Date.now();
       const response = r.response();
@@ -418,6 +419,7 @@ async function main() {
       for (const key of held) await page.keyboard.down(key);
     }
     await page.evaluate(() => { window.__probe.frames = []; window.__probe.drawCounts = []; });
+    const windowStart = Date.now();
     if (o.profile) await cdp.send("Profiler.start");
     await new Promise((r) => setTimeout(r, o.window * 1000));
     let profile = null;
@@ -437,7 +439,9 @@ async function main() {
       over25ms: window_.frames.filter(([, d]) => d > 25).length,
       over50ms: window_.frames.filter(([, d]) => d > 50).length,
       worst: window_.frames.map(([, d]) => Math.round(d)).sort((a, b) => b - a).slice(0, 8),
+      worstAt: window_.frames.filter(([, d]) => d > 25).map(([s, d]) => [Math.round((s - window_.frames[0][0]) / 100) / 10, Math.round(d)]).slice(0, 40),
     };
+    if (held.length) result.frames.requestsInWindow = requestLog.filter(([t]) => t >= windowStart).map(([t, path]) => [Math.round((t - windowStart) / 100) / 10, path]);
     if (o.draws) result.frames.drawsPerFrame = stats(window_.draws.filter((d) => d > 0));
     if (o.draws) result.frames.drawsByPass = window_.passes;
     result.deviceLost = window_.lost.length > 0 || undefined;

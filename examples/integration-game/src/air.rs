@@ -1069,6 +1069,7 @@ pub fn hang_effects(
     }
     let look = looks.map_or(AirLook::SOFT, |looks| looks.look().air);
     // The keep's smoke is the settlement's.
+    let city = place.as_deref() == Some(&Place::Metropolis);
     let settlement = place.is_none_or(|place| *place == Place::Settlement);
     if settlement && keep.is_empty() {
         let effect = Effect {
@@ -1115,6 +1116,9 @@ pub fn hang_effects(
             }
         }
         let spaces: &AshlarSpaces = spaces.as_deref().unwrap_or(&empty);
+        // A city block's rooms are the ones a walker reaches.
+        let walked = city.then(|| crate::city::walked(spaces));
+        let spaces = walked.as_ref().unwrap_or(spaces);
         let mut motes = Vec::new();
         for effect in effects(instances, spaces) {
             let room = effect.room.map(|index| spaces.rooms[index].clone());

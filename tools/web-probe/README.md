@@ -75,7 +75,7 @@ Without `--uncapped` the interval sits on the display's refresh and says little.
 | `--mbps N` | holds the page's downloads to N megabits a second; with the template game, `load.walkable` is the time, bytes and requests when its loading screen went |
 | `--click X,Y;X,Y` | clicks those points of the page, in CSS pixels and a second apart, after loading and before the window |
 | `--draws` | counts draw calls per frame, and in `frames.drawsByPass` the last frame's draws and instances by render pass; it wraps `GPURenderPassEncoder`'s draw entry points, which costs little but is not nothing |
-| `--hold KEYS` | clicks the canvas and holds those keys through the window, `w` or `w,a`: a walk. The result counts the frames over 25 and 50 ms and lists the eight worst |
+| `--hold KEYS` | clicks the canvas and holds those keys through the window, `w` or `w,a`: a walk. The result counts the frames over 25 and 50 ms, lists the eight worst and when each long one came, and lists the requests made in the window |
 
 ## What headless Chrome gets wrong
 
