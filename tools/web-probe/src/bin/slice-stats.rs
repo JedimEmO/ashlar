@@ -2,7 +2,7 @@
 //! far, counted headless so the same files give the same numbers on every
 //! machine.
 //!
-//! `slice-stats [--place settlement|station] <dir>`
+//! `slice-stats [--place settlement|station|metropolis] <dir>`
 //!
 //! The run cooks the place into `<dir>/assets` with no material copies, its
 //! bakes and meshings cached under `target/budgets/slice-cache`: the
@@ -70,8 +70,9 @@ use integration_content::{
 /// under.
 const SETTLEMENT: &str = "integration-settlement";
 const STATION: &str = "integration-station";
+const METROPOLIS: &str = "integration-metropolis";
 
-const USAGE: &str = "usage: slice-stats [--place settlement|station] <dir>";
+const USAGE: &str = "usage: slice-stats [--place settlement|station|metropolis] <dir>";
 
 /// Where the plain library is written, under the asset root.
 const PLAIN_LIBRARY: &str = "plain/library.materials.ron";
@@ -158,9 +159,9 @@ fn count_under(world: &World, root: Entity) -> Spawned {
 
 /// Spawn every file near and far in one headless app and count what each
 /// spawned.
-fn spawn_counts(root: &Path, files: &mut BTreeMap<String, File>) -> Result<()> {
+fn spawn_counts(root: &Path, files: &mut BTreeMap<String, File>, load: f32) -> Result<()> {
     let ring = WorldFarRing::new(FAR_DISTANCE);
-    let beyond = LOAD_DISTANCE - ring.overhang;
+    let beyond = load - ring.overhang;
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins.set(TaskPoolPlugin {
@@ -277,7 +278,10 @@ fn run() -> Result<()> {
                 place = match arguments.next().as_deref() {
                     Some("settlement") => SETTLEMENT,
                     Some("station") => STATION,
-                    other => bail!("--place wants settlement or station, not {other:?}\n{USAGE}"),
+                    Some("metropolis") => METROPOLIS,
+                    other => bail!(
+                        "--place wants settlement, station or metropolis, not {other:?}\n{USAGE}"
+                    ),
                 };
             }
             flag if flag.starts_with("--") => bail!("no option {flag}\n{USAGE}"),
@@ -305,6 +309,13 @@ fn run() -> Result<()> {
                 .context("cooking the station")?,
             integration_content::station::palette::materials(),
         )
+    } else if place == METROPOLIS {
+        let jobs = NonZeroUsize::new(THREADS).context("no threads")?;
+        (
+            integration_content::metropolis::cook(&content, &[], jobs)
+                .context("cooking the metropolis")?,
+            integration_content::metropolis::materials(),
+        )
     } else {
         (
             cook(
@@ -323,6 +334,12 @@ fn run() -> Result<()> {
         cooked.world.manifest.chunks.len(),
         started.elapsed().as_secs_f64()
     );
+    // A far root spawns what is drawn past its world's own load distance.
+    let load = if place == SETTLEMENT {
+        LOAD_DISTANCE
+    } else {
+        cooked.world.manifest.stream_load_distance
+    };
     let plain = assets.join(PLAIN_LIBRARY);
     std::fs::create_dir_all(plain.parent().context("a library path with no directory")?)?;
     std::fs::write(&plain, ron::to_string(&plain_library(&cooked.bound))?)?;
@@ -361,7 +378,7 @@ fn run() -> Result<()> {
             .collect();
         thing_bytes.insert(path.clone(), (bytes.len() as u64, keys));
     }
-    spawn_counts(&assets, &mut files)?;
+    spawn_counts(&assets, &mut files, load)?;
     eprintln!("file\tbytes\tnear pieces\tfar pieces\tfar impostors\tjoints\tthings");
     for (path, file) in &files {
         eprintln!(

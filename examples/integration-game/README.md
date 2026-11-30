@@ -39,7 +39,7 @@ You start on the road facing east.
   smoke from every chimney in the village, and dust in the rooms you are in, in `src/air.rs`.
   The haze and the dust are the look's, and `plain` has neither.
 - Portal culling on every building, with the HUD saying how many rooms it hides.
-- A day that runs in 24 minutes, and a storm that comes in over twenty seconds.
+- A day that runs in 24 minutes, and a storm that comes in over twenty seconds with its rain.
 - A loading screen that holds until every file is in and every chunk in range is spawned.
 
 ## The station
@@ -74,19 +74,19 @@ cargo run --release -p integration-game -- --place metropolis
 ```
 
 The third place is a district of a dark city: three by three blocks of towers, tenements, a night market and a landmark of 64 storeys, with a skyline round it.
-It is the showcase's city kit, laid a building a block so it streams: the blocks within 40 m are drawn whole and the rest from their far levels.
+It is the showcase's city kit, laid a building a block so it streams: the blocks within 64 m are drawn whole and the rest from their far levels.
 You start on a pavement at 21:00 in the rain. `N` and `R` give you the day and a dry night.
 
 A city has no ground under it but its streets, so the walker and the people stand on the kit's own proxies: the carriageway, a kerb above it, a lobby's floor a step above that.
 Lamps, signs, stalls and shopfronts throw light, which the game hangs from the cooked files; the 72 nearest burn.
 
 - `E` slides a lobby's doors, and people open them as they come.
-- Sixteen people live here and keep their own hours: clerks, stallholders, couriers, the patrol, residents and the street works. Half of them keep the night.
+- Nineteen people live here and keep their own hours: clerks, stallholders, couriers, the patrol, residents and the street works. Half of them keep the night.
 - A crowd of 40 more walks the pavements and stands in the market; `--crowd N` sets another number, and `--crowd 0` leaves the streets to the residents.
 - `integration-content diary --place metropolis --at 21` says where everybody is at an hour.
 
 `--tour DIR --place metropolis` takes its 18 stills.
-The place has no haze, no rain that falls and no traffic, and the handheld tier was not tuned for it.
+The place has no haze and no traffic, and the handheld tier was not tuned for it.
 
 ## Controls
 
@@ -228,6 +228,7 @@ which cooks the people's maps at half the side (`integration-content --people-ma
 | Fetched before the first walk, at 50 Mbit/s | 90 MB: the module, 44 MB of maps, 31 MB of buildings and terrain | 69 MB: the module, 25 MB of maps, 9 MB of the station, 21 MB of crew |
 | Fetched after it | 51 MB of people | 8 MB of crew |
 | The wait at 50 Mbit/s | 24 s | 21 s |
+| From the live site, where the host compresses the buildings' files | 80 MB and 16 s to the first walk | 63 MB and 9 s |
 | First frame and the loading screen gone, from a local server | 3.4 s and 7.1 s | 3.6 s and 7.1 s |
 | A frame in `plain`, `soft`, `heavy`, `paint` | 7.4, 7.3, 7.5 and 7.9 ms | 6.4, 7.6, 7.7 and 8.5 ms |
 
@@ -296,7 +297,7 @@ It is a slice of a game, not a game.
 There is no sound, no saving, no health and no combat, and no swimming or crouching.
 The settlement has no loose items to pick up; what you carry comes out of containers.
 Shards from a broken crate fall and rest but do not collide with each other.
-The storm has no falling rain.
+Rain falls near the camera and nowhere else, and through an awning you stand outside of.
 Room lights without a shadow leak a little: two rooms seen at once, both lit and neither shadowed, light each other, and an unshadowed pendant upstairs lights the walls below it through the ceiling.
 Only three shadow units go round, so from the street that is every room seen past the nearest few.
 Trees sway by Bevy's own clock, so a still with a tree in it can differ between runs; the rest of a still is held by `AshlarClock`.

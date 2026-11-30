@@ -55,16 +55,17 @@ pub const SKYLINE: &str = "metropolis-skyline";
 ///
 /// The walk starts in the south-west and the landmark stands in the middle,
 /// so it is over the rooftops from every street. The market is the block
-/// west of it and the tenements close the south-east and the north-east,
-/// the two corners whose south pavements have no tram shelter: a shelter's
-/// back would stand across a tenement's door.
+/// west of it, and the tenements stand south and north of the market, so
+/// the people who live in them are a street away from it: a game hour is a
+/// minute, and somebody who lives three blocks from the stalls spends the
+/// evening walking to them.
 #[must_use]
 pub fn lots() -> Vec<Vec<LotKind>> {
     use LotKind::{Landmark, Market, Tenements, Towers};
     vec![
-        vec![Towers(16), Towers(24), Tenements([7, 9])],
+        vec![Tenements([7, 9]), Towers(24), Towers(16)],
         vec![Market, Landmark(64), Towers(28)],
-        vec![Towers(20), Towers(22), Tenements([8, 6])],
+        vec![Tenements([8, 6]), Towers(22), Towers(20)],
     ]
 }
 
@@ -210,10 +211,25 @@ pub fn manifest() -> WorldManifest {
 }
 
 /// A chunk whose square comes this near the player is drawn whole: the block
-/// stood on and the ones across its streets.
-pub const LOAD_DISTANCE: f32 = 40.0;
+/// stood on and the ones across its streets. A far chunk spawns only what is
+/// drawn past this less the far ring's 20 m overhang, so it has to be that
+/// much more than where a block's nearest level ends ([`NEAR_LEVEL`]), or a
+/// far block spawns every chair and bottle it will never draw.
+pub const LOAD_DISTANCE: f32 = 64.0;
 /// A whole chunk is let go to its far levels past this.
-pub const UNLOAD_DISTANCE: f32 = 52.0;
+pub const UNLOAD_DISTANCE: f32 = 76.0;
+/// Where a block's nearest level ends, metres from a piece: its interiors,
+/// furniture and goods are drawn to here.
+pub const NEAR_LEVEL: f32 = 36.0;
+
+/// The ladder a block and the streets are cooked with: [`LodPolicy::ladder`]
+/// with its first level ending at [`NEAR_LEVEL`].
+#[must_use]
+pub fn block_ladder() -> Vec<LodPolicy> {
+    let mut ladder = LodPolicy::ladder();
+    ladder[0].until = Some(NEAR_LEVEL);
+    ladder
+}
 
 /// World `[x, z]` where the player starts: on the pavement at the district's
 /// south-west corner, under the first block's towers. The game's
@@ -299,8 +315,8 @@ pub fn cook(
 }
 
 /// Cook each of `structures` to [`structure_path`], `jobs` at once: the
-/// skyline with [`skyline_ladder`] and every other with
-/// [`LodPolicy::ladder`]. Answers each file and its bytes.
+/// skyline with [`skyline_ladder`] and every other with [`block_ladder`].
+/// Answers each file and its bytes.
 fn write(
     content: &Content,
     structures: &BTreeMap<String, Building>,
@@ -312,7 +328,7 @@ fn write(
         .map(|(key, building)| (key, (structure_path(key), building.clone())))
         .partition(|(key, _)| key.as_str() == SKYLINE);
     let mut written = Vec::new();
-    for (work, ladder) in [(near, LodPolicy::ladder()), (far, skyline_ladder())] {
+    for (work, ladder) in [(near, block_ladder()), (far, skyline_ladder())] {
         let work: Vec<(String, Building)> = work.into_iter().map(|(_, job)| job).collect();
         if work.is_empty() {
             continue;

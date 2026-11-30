@@ -328,25 +328,27 @@ pub fn activities() -> ActivityTable {
 }
 
 /// The days of the city's people. A task's two times are hours of the day
-/// and its two lengths are seconds of play, sixty to an hour.
+/// and its two lengths are seconds of play, sixty to an hour. A task at
+/// `Work` is done at somebody's work or at one of their haunts near home,
+/// whichever offers it (`village::HAUNTS`).
 pub mod routines {
     use super::{Routine, Task, Where};
-    use Where::{Anywhere, Home, Round, Work};
+    use Where::{Home, Round, Work};
 
     /// The evening out that most of the city has: the market, a corner, a
     /// tram shelter while the rain is heavy, from `from` until `until`.
     fn evening(from: f32, until: f32) -> Vec<Task> {
         vec![
-            Task::new("dine", Anywhere, [from, until], [70.0, 130.0])
-                .weight(5.0)
-                .times(1),
-            Task::new("browse", Anywhere, [from, until], [25.0, 50.0])
+            Task::new("dine", Work, [from, until], [110.0, 200.0])
+                .weight(8.0)
+                .times(2),
+            Task::new("browse", Work, [from, until], [25.0, 50.0])
                 .weight(3.0)
                 .times(2),
-            Task::new("chat", Anywhere, [from, until], [60.0, 150.0]).weight(5.0),
-            Task::new("shelter", Anywhere, [from, until], [30.0, 70.0]).weight(2.0),
-            Task::new("watch", Anywhere, [from, until], [20.0, 40.0]).weight(2.0),
-            Task::new("sit", Anywhere, [from, until], [60.0, 140.0]).weight(1.5),
+            Task::new("chat", Work, [from, until], [90.0, 200.0]).weight(5.0),
+            Task::new("shelter", Work, [from, until], [30.0, 70.0]).weight(2.0),
+            Task::new("watch", Work, [from, until], [20.0, 40.0]).weight(2.0),
+            Task::new("sit", Work, [from, until], [60.0, 140.0]).weight(1.5),
         ]
     }
 
@@ -354,11 +356,11 @@ pub mod routines {
     #[must_use]
     pub fn clerk() -> Routine {
         let mut tasks = vec![
-            Task::new("wait", Anywhere, [7.0, 8.0], [15.0, 30.0])
+            Task::new("wait", Work, [7.0, 8.0], [15.0, 30.0])
                 .weight(3.0)
                 .times(1),
             Task::new("office", Work, [8.0, 12.0], [180.0, 240.0]).must(),
-            Task::new("dine", Anywhere, [12.0, 13.5], [40.0, 70.0]).must(),
+            Task::new("dine", Work, [12.0, 13.5], [40.0, 70.0]).must(),
             Task::new("office", Work, [13.5, 17.5], [180.0, 240.0]).must(),
             Task::new("eat", Home, [22.5, 23.5], [30.0, 50.0]).must(),
         ];
@@ -375,7 +377,7 @@ pub mod routines {
     pub fn late_clerk() -> Routine {
         let mut tasks = vec![
             Task::new("eat", Home, [10.5, 12.0], [40.0, 70.0]).must(),
-            Task::new("read", Anywhere, [12.0, 14.0], [40.0, 80.0]).weight(2.0),
+            Task::new("read", Work, [12.0, 14.0], [40.0, 80.0]).weight(2.0),
             Task::new("office", Work, [14.0, 18.0], [200.0, 260.0]).must(),
             Task::new("shelter", Work, [18.0, 20.0], [20.0, 40.0])
                 .weight(3.0)
@@ -398,7 +400,7 @@ pub mod routines {
             bed: 5.5,
             tasks: vec![
                 Task::new("eat", Home, [12.5, 14.0], [40.0, 70.0]).must(),
-                Task::new("browse", Anywhere, [14.0, 16.0], [25.0, 50.0])
+                Task::new("browse", Work, [14.0, 16.0], [25.0, 50.0])
                     .weight(2.0)
                     .times(1),
                 Task::new("sell", Work, [16.0, 3.0], [200.0, 400.0]).weight(20.0),
@@ -417,7 +419,7 @@ pub mod routines {
                 Task::new("eat", Home, [9.0, 10.0], [30.0, 50.0]).must(),
                 Task::new("sell", Work, [10.5, 23.75], [200.0, 400.0]).weight(20.0),
                 Task::new("stretch", Work, [11.0, 23.5], [6.0, 10.0]).weight(0.8),
-                Task::new("chat", Anywhere, [15.0, 23.0], [40.0, 90.0])
+                Task::new("chat", Work, [15.0, 23.0], [40.0, 90.0])
                     .weight(1.0)
                     .times(1),
             ],
@@ -432,10 +434,10 @@ pub mod routines {
             bed,
             tasks: vec![
                 Task::new("deliver", Round, [from, meal[0]], [12.0, 24.0]).weight(10.0),
-                Task::new("dine", Anywhere, meal, [40.0, 70.0]).must(),
+                Task::new("dine", Work, meal, [40.0, 70.0]).must(),
                 Task::new("deliver", Round, [meal[1], until], [12.0, 24.0]).weight(10.0),
-                Task::new("shelter", Anywhere, [from, until], [20.0, 40.0]).weight(1.5),
-                Task::new("read", Anywhere, [from, until], [15.0, 30.0]).weight(1.0),
+                Task::new("shelter", Work, [from, until], [20.0, 40.0]).weight(1.5),
+                Task::new("read", Work, [from, until], [15.0, 30.0]).weight(1.0),
             ],
         }
     }
@@ -459,9 +461,9 @@ pub mod routines {
             bed,
             tasks: vec![
                 Task::new("guard", Round, [from, until], [60.0, 120.0]).weight(10.0),
-                Task::new("watch", Anywhere, [from, until], [20.0, 40.0]).weight(3.0),
-                Task::new("dine", Anywhere, meal, [40.0, 60.0]).must(),
-                Task::new("chat", Anywhere, [from, until], [30.0, 60.0])
+                Task::new("watch", Work, [from, until], [20.0, 40.0]).weight(3.0),
+                Task::new("dine", Work, meal, [40.0, 60.0]).must(),
+                Task::new("chat", Work, [from, until], [30.0, 60.0])
                     .weight(1.0)
                     .times(2),
             ],
@@ -485,11 +487,11 @@ pub mod routines {
     pub fn resident() -> Routine {
         let mut tasks = vec![
             Task::new("housework", Home, [7.5, 16.0], [60.0, 120.0]).weight(3.0),
-            Task::new("browse", Anywhere, [9.0, 17.0], [25.0, 50.0])
+            Task::new("browse", Work, [9.0, 17.0], [25.0, 50.0])
                 .weight(3.0)
                 .times(2),
             Task::new("rest", Home, [9.0, 17.0], [30.0, 60.0]).weight(2.0),
-            Task::new("sit", Anywhere, [10.0, 17.0], [90.0, 200.0]).weight(2.0),
+            Task::new("sit", Work, [10.0, 17.0], [90.0, 200.0]).weight(2.0),
             Task::new("eat", Home, [12.0, 13.5], [40.0, 70.0]).must(),
             Task::new("eat", Home, [22.0, 22.75], [30.0, 50.0]).must(),
         ];
@@ -507,7 +509,7 @@ pub mod routines {
         let mut tasks = vec![
             Task::new("eat", Home, [14.5, 16.0], [40.0, 70.0]).must(),
             Task::new("rest", Home, [16.0, 19.0], [30.0, 60.0]).weight(2.0),
-            Task::new("read", Anywhere, [16.0, 19.0], [40.0, 80.0]).weight(2.0),
+            Task::new("read", Work, [16.0, 19.0], [40.0, 80.0]).weight(2.0),
         ];
         tasks.extend(evening(19.0, 3.5));
         Routine {
@@ -526,9 +528,9 @@ pub mod routines {
             tasks: vec![
                 Task::new("mend", Round, [from, until], [50.0, 100.0]).weight(8.0),
                 Task::new("inspect", Round, [from, until], [20.0, 40.0]).weight(6.0),
-                Task::new("stretch", Anywhere, [from, until], [6.0, 10.0]).weight(0.6),
-                Task::new("dine", Anywhere, meal, [40.0, 60.0]).must(),
-                Task::new("shelter", Anywhere, [from, until], [20.0, 40.0]).weight(1.0),
+                Task::new("stretch", Work, [from, until], [6.0, 10.0]).weight(0.6),
+                Task::new("dine", Work, meal, [40.0, 60.0]).must(),
+                Task::new("shelter", Work, [from, until], [20.0, 40.0]).weight(1.0),
             ],
         }
     }

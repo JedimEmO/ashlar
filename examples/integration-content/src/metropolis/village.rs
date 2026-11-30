@@ -50,9 +50,9 @@ pub const INDOORS: f64 = 4.0;
 
 /// What each block is called, `NAMES[j][i]` for block `(i, j)`.
 pub const NAMES: [[&str; 3]; 3] = [
-    ["Kiln Row", "Cable Row", "Lantern Court"],
+    ["Lantern Court", "Cable Row", "Kiln Row"],
     ["the night market", "the Pinnacle", "Glass Row"],
-    ["Rain Row", "Signal Row", "Ash Court"],
+    ["Ash Court", "Signal Row", "Rain Row"],
 ];
 
 /// The nodes a block's ring has.
@@ -115,6 +115,9 @@ pub struct Streets {
     pub behind: Vec<([f64; 2], u16)>,
     /// How many of the nodes, from the first, are the pavements' rings.
     pub rings: usize,
+    /// How many, from the first, are on a pavement's line: the rings, and
+    /// after them a spur beside each thing that stands at a kerb.
+    pub pavement: usize,
     /// The shops and bars on the ground floors, each with the ways into it.
     pub tenants: Vec<Tenant>,
 }
@@ -159,7 +162,7 @@ impl Streets {
     /// is come to from the pavement, not from a way inside the lot behind it.
     #[must_use]
     pub fn nearest_on_a_ring(&self, point: [f64; 2]) -> u16 {
-        self.nearest_of(point, self.rings)
+        self.nearest_of(point, self.pavement)
     }
 
     fn nearest_of(&self, point: [f64; 2], among: usize) -> u16 {
@@ -211,6 +214,52 @@ pub fn streets(blocks: &[DistrictBlock]) -> Streets {
         }
     }
     streets.rings = streets.nodes.len();
+    // What stands at a kerb is come to from the point of the pavement's line
+    // beside it: a spur off the ring's nearest node, along the line.
+    for block in blocks {
+        let [x, z] = block_corner(block.coords);
+        let here = usize::from(ring_start(block.coords, across));
+        for instance in &block.building.recipe().instances {
+            if !KERBSIDE.contains(&instance.part.as_str()) {
+                continue;
+            }
+            let at = instance.pose.transform_point(DVec3::ZERO);
+            let (dx, dz) = (at.x - x, at.z - z);
+            let sides = [dz, BLOCK - dx, BLOCK - dz, dx];
+            let Some((side, inset)) = sides
+                .into_iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            else {
+                continue;
+            };
+            // Further in than the pavement is wide it stands in a yard.
+            if !(0.0..=SIDEWALK + 0.5).contains(&inset) {
+                continue;
+            }
+            let along = if side % 2 == 0 { dx } else { dz }.clamp(8.2, BLOCK - 8.2);
+            let point = match side {
+                0 => [x + along, z + LINE],
+                1 => [x + BLOCK - LINE, z + along],
+                2 => [x + along, z + BLOCK - LINE],
+                _ => [x + LINE, z + along],
+            };
+            let nearest = (here..here + usize::from(RING))
+                .min_by(|a, b| {
+                    let far = |k: &usize| {
+                        (streets.nodes[*k][0] - point[0]).hypot(streets.nodes[*k][1] - point[1])
+                    };
+                    far(a).total_cmp(&far(b))
+                })
+                .unwrap_or(here);
+            streets.nodes.push(point);
+            let spur = u16::try_from(streets.nodes.len() - 1).unwrap_or(0);
+            streets
+                .ways
+                .push([u16::try_from(nearest).unwrap_or(0), spur]);
+        }
+    }
+    streets.pavement = streets.nodes.len();
     let [sw, se, ne, nw] = CORNERS;
     for j in 0..up {
         for i in 0..across {
@@ -359,15 +408,10 @@ fn tenants(block: &DistrictBlock, streets: &mut Streets) {
                 at([division + 0.6, 2.48]),
                 at([division + 1.6, 2.48]),
             ];
-            // A pantry's keeper goes round the counter's far end. A noodle
-            // shop's stools stand in that gap, between the counter and the
-            // aisle's shelf, so its keeper serves from the counter's near end.
-            let keeper = if noodles {
-                (world([counter - 1.55, 2.95]), along([1.0, 0.0]), nodes[2])
-            } else {
-                nodes.extend([at([counter - 0.9, 6.35]), at([counter + 0.75, 6.35])]);
-                (world([counter + 0.75, 4.9]), along([-1.0, 0.0]), nodes[4])
-            };
+            // The keeper goes round the counter's far end, by the way the kit
+            // leaves between the stools and the cross aisle.
+            nodes.extend([at([counter - 0.9, 6.35]), at([counter + 0.75, 6.35])]);
+            let keeper = (world([counter + 0.75, 4.9]), along([-1.0, 0.0]), nodes[4]);
             streets.ways.push([door, nodes[0]]);
             streets
                 .ways
@@ -463,6 +507,17 @@ fn stalls(block: &DistrictBlock) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// The kit parts that stand at a kerb and are places people go to.
+pub const KERBSIDE: [&str; 4] = [
+    "city:tram-stop",
+    "city:bench",
+    "city:newsstand",
+    "city:vending",
+];
+
+/// How far before a seat a sitter's feet are, metres.
+pub const SEAT_REACH: f64 = 0.40;
+
 /// The words for the first twelve of a kind of thing.
 const ORDINALS: [&str; 12] = [
     "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
@@ -519,17 +574,17 @@ const FURNITURE: [Furniture; 6] = [
         "tram stop",
         &[
             (
-                [-1.6, 0.1],
+                [-1.2, 0.95],
                 [0.0, -1.0],
                 &["wait", "shelter", "read", "rest"],
             ),
             (
-                [0.4, 0.3],
+                [0.0, 0.95],
                 [0.0, -1.0],
                 &["wait", "shelter", "read", "rest"],
             ),
             (
-                [1.7, 0.0],
+                [1.2, 0.95],
                 [0.0, -1.0],
                 &["wait", "shelter", "read", "rest"],
             ),
@@ -658,6 +713,20 @@ pub fn places(blocks: &[DistrictBlock], streets: &Streets) -> Vec<Place> {
             if instance.part == "city:steam-grate" && !instance.id.starts_with("drain-") {
                 continue;
             }
+            // Nor one beside a door, whose steps and rail stand between it and
+            // the pavement's line.
+            if instance.part == "city:steam-grate"
+                && block.footprints.iter().any(|&(centre, [_, depth], turn)| {
+                    let out = if turn.abs() < 1e-6 { -1.0 } else { 1.0 };
+                    let door = [
+                        x + SIDEWALK + centre[0],
+                        z + SIDEWALK + centre[1] + out * depth / 2.0,
+                    ];
+                    (door[0] - at.x).hypot(door[1] - at.z) < 6.0
+                })
+            {
+                continue;
+            }
             // Nor is a drain a tram shelter stands over.
             if instance.part == "city:steam-grate"
                 && block.building.recipe().instances.iter().any(|other| {
@@ -665,6 +734,51 @@ pub fn places(blocks: &[DistrictBlock], streets: &Streets) -> Vec<Place> {
                         && other.pose.transform_point(DVec3::ZERO).distance(at) < 6.0
                 })
             {
+                continue;
+            }
+            // Where the kit says people stand or sit at a thing, it is read
+            // from the part's sockets: a socket's `+Z` is the way faced, and a
+            // seat's spot is where the feet are, before the seat.
+            let socketed: Vec<Spot> = block
+                .building
+                .part(&instance.part)
+                .map(|part| {
+                    part.sockets
+                        .iter()
+                        .filter_map(|socket| {
+                            let doing: &[&str] = match (instance.part.as_str(), &socket.id) {
+                                ("city:bench" | "city:tram-stop", id)
+                                    if id.starts_with("seat-") =>
+                                {
+                                    &["sit"]
+                                }
+                                ("city:tram-stop", id) if id.starts_with("wait-") => {
+                                    &["wait", "shelter", "read", "rest"]
+                                }
+                                ("city:newsstand", id) if id.starts_with("browse-") => &["browse"],
+                                _ => return None,
+                            };
+                            let pose = instance.pose.compose(socket.pose);
+                            let reach = if socket.id.starts_with("seat-") {
+                                SEAT_REACH
+                            } else {
+                                0.0
+                            };
+                            let mut spot = spot_at(&pose, [0.0, reach], [0.0, 1.0], doing);
+                            spot.node = Some(near([f64::from(spot.at[0]), f64::from(spot.at[1])]));
+                            Some(spot)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !socketed.is_empty() {
+                let thing = instance.part.trim_start_matches("city:").replace('-', " ");
+                places.push(Place {
+                    name: names.the(&thing, &on),
+                    node,
+                    spots: socketed,
+                    tools: Vec::new(),
+                });
                 continue;
             }
             if let Some((_, thing, spots)) =
@@ -815,6 +929,23 @@ pub struct Citizen {
     pub routine: fn() -> Routine,
 }
 
+/// How far from their door somebody's haunts are, metres: the market from
+/// either tenement, and the landmark's forecourt.
+pub const HAUNT: f64 = 95.0;
+/// What a haunt is, by a word of its name: somewhere to eat, talk, look
+/// about or wait. Doors, drains and lamps are work and nobody's haunt.
+pub const HAUNTS: [&str; 9] = [
+    "stall",
+    "noodle",
+    "pantry",
+    " bar ",
+    "holo pillar",
+    "corner",
+    "forecourt",
+    "tram stop",
+    "bench",
+];
+
 /// The four doors people live behind.
 const LANTERN_SOUTH: &str = "the south door of Lantern Court";
 const LANTERN_NORTH: &str = "the north door of Lantern Court";
@@ -822,7 +953,7 @@ const ASH_SOUTH: &str = "the south door of Ash Court";
 const ASH_NORTH: &str = "the north door of Ash Court";
 
 /// Who lives where and does what.
-pub const CITIZENS: [Citizen; 16] = [
+pub const CITIZENS: [Citizen; 19] = [
     Citizen {
         name: "clerk",
         calling: "clerk",
@@ -854,8 +985,8 @@ pub const CITIZENS: [Citizen; 16] = [
     Citizen {
         name: "tea-vendor",
         calling: "shopkeeper",
-        home: ASH_SOUTH,
-        work: (&["the pantry on Cable Row", "pantry on"], 1),
+        home: LANTERN_SOUTH,
+        work: (&["the pantry on Cable Row"], 1),
         routine: routines::vendor,
     },
     Citizen {
@@ -888,7 +1019,7 @@ pub const CITIZENS: [Citizen; 16] = [
                 "forecourt",
                 "the corner at",
                 "the corner on Cable Row",
-                "the corner on Kiln Row",
+                "the corner on Lantern Court",
             ],
             5,
         ),
@@ -904,7 +1035,7 @@ pub const CITIZENS: [Citizen; 16] = [
                 "the corner at the Pinnacle",
                 "the corner on Glass Row",
                 "the corner on Signal Row",
-                "the corner on Ash Court",
+                "the corner on Rain Row",
             ],
             5,
         ),
@@ -960,11 +1091,32 @@ pub const CITIZENS: [Citizen; 16] = [
             &[
                 "drain at the night market",
                 "lamp at the Pinnacle",
-                "lamp on Kiln Row",
+                "lamp on Ash Court",
             ],
             8,
         ),
         routine: routines::night_works,
+    },
+    Citizen {
+        name: "bar-keeper",
+        calling: "barkeeper",
+        home: LANTERN_NORTH,
+        work: (&["the bar on Lantern Court"], 1),
+        routine: routines::night_vendor,
+    },
+    Citizen {
+        name: "stall-keeper",
+        calling: "stallholder",
+        home: ASH_NORTH,
+        work: (&["the stall at the night market"], 1),
+        routine: routines::vendor,
+    },
+    Citizen {
+        name: "noodle-cook",
+        calling: "noodle cook",
+        home: LANTERN_SOUTH,
+        work: (&["the noodle shop on Cable Row"], 1),
+        routine: routines::night_vendor,
     },
 ];
 
@@ -997,6 +1149,27 @@ pub fn village(blocks: &[DistrictBlock], pace_of: impl Fn(&str) -> [f32; 2]) -> 
             .take(most)
             .map(|(at, _)| index(at))
             .collect::<Result<_>>()?;
+        let mut work = work;
+        // Their haunts: where they eat, talk and stand about, near home. A
+        // routine's tasks are done at these, since a task done "anywhere" is
+        // as likely done three blocks off, an evening's walk away.
+        let keeps_a_counter = (citizen.routine)()
+            .tasks
+            .iter()
+            .any(|task| task.doing.is("sell"));
+        let home_node = streets.nodes[usize::from(places[home].node)];
+        for (at, place) in places.iter().enumerate() {
+            let [x, z] = streets.nodes[usize::from(place.node)];
+            let near = (x - home_node[0]).hypot(z - home_node[1]) <= HAUNT;
+            let sold_at = place.offers(&ActivityId::from("sell"));
+            let haunt = HAUNTS.iter().any(|kind| place.name.contains(kind));
+            if near && haunt && !(keeps_a_counter && sold_at) {
+                let at = index(at)?;
+                if !work.contains(&at) {
+                    work.push(at);
+                }
+            }
+        }
         anyhow::ensure!(
             wanted.is_empty() || !work.is_empty(),
             "{} has nowhere to work: the city has none of {wanted:?}",

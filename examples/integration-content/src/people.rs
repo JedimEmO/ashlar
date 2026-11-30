@@ -216,11 +216,11 @@ pub const CREW: [Villager; 8] = [
 /// The takes of the city's work, which its people are given beside the ones everybody has.
 const CITY_WORK: &[&str] = &crate::metropolis::cast::WORK;
 
-/// Who lives in the metropolis: sixteen people on nine bodies, each with a head of their
-/// own, eight men and eight women. Two who share a body are of one sex and near one
+/// Who lives in the metropolis: nineteen people on nine bodies, each with a head of their
+/// own, ten men and nine women. Two who share a body are of one sex and near one
 /// height, and mostly keep different hours. The seeds were picked for a street of
 /// different ages and colouring, and for coats and tops that differ.
-pub const CITIZENS: [Villager; 16] = [
+pub const CITIZENS: [Villager; 19] = [
     villager("clerk", 6, Role::Clerk, "walk", CITY_WORK),
     villager("late-clerk", 17, Role::Clerk, "stroll", CITY_WORK).on("clerk"),
     villager("analyst", 39, Role::Clerk, "walk-elegant", CITY_WORK),
@@ -244,6 +244,11 @@ pub const CITIZENS: [Villager; 16] = [
     villager("student", 18, Role::Tenant, "walk", CITY_WORK).on("neighbour"),
     villager("works", 2, Role::Works, "walk", CITY_WORK),
     villager("night-works", 35, Role::Works, "stroll", CITY_WORK).on("works"),
+    // Three more keepers on two of the vendors' bodies, so the bar by the spawn, a
+    // second stall and a noodle shop are kept in the evening.
+    villager("bar-keeper", 20, Role::Vendor, "walk", CITY_WORK).on("noodle-vendor"),
+    villager("stall-keeper", 22, Role::Vendor, "walk-elegant", CITY_WORK).on("news-vendor"),
+    villager("noodle-cook", 16, Role::Vendor, "stroll", CITY_WORK).on("noodle-vendor"),
 ];
 
 /// Whom a cook makes and where it writes them.

@@ -12,13 +12,18 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
-- **A metropolis you can walk** (2026-11-29, ADR 0036).
-  - Added: the template's third place, `--place metropolis` on `integration-content` and `integration-game`: three by three blocks of the city kit at night in the rain, streamed a block a chunk, with a skyline round it.
+- **A metropolis you can walk** (2026-11-30, ADR 0036).
+  - Added: the template's third place, `--place metropolis` on `integration-content` and `integration-game`: three by three blocks of the city kit at night in the rain, with a skyline round it. A block is a chunk; one within 64 m is drawn whole and the rest from their far levels.
   - Added: `ashlar_showcase::city::{district, street_cell, skyline, footprints}`, which lay the city a building a block. `metropolis` lays what it laid.
   - Changed: a lobby's leaves are the part `city:lobby-doors`, on sliders that close the entrance; a billboard has a proxy for each post; a vending machine stands clear of a tower's door.
-  - Added: sixteen people of the city, with a `RoleTable`, an `ActivityTable` and routines in `integration_content::metropolis::cast`, a village derived from the blocks in `metropolis::village`, and a crowd of 40.
-  - Added: `integration_game::city`, the lights of lamps, signs and shopfronts read from the cooked files, and `SkyShare`.
+  - Added: nineteen people of the city on nine bodies, with a `RoleTable`, an `ActivityTable` and routines in `integration_content::metropolis::cast`, and a crowd of 40.
+  - Added: `integration_content::metropolis::village`, the city's ways and places derived from its blocks as built: pavements, crossings, alleys, the market's lanes, and the shops and bars behind the lobbies with a keeper's spot behind each counter. Everybody has haunts within 95 m of home, where their day's eating, talking and waiting is done.
+  - Added: `integration_game::city`, the lights of lamps, signs and shopfronts read from the cooked files, and `SkyShare`; `Place::night_bloom`, a place's gain on the look's night bloom.
+  - Added: rain. `integration_game::air::rain` keeps one emitter of streaks ahead of the camera in any place with weather, as heavy as the storm, and none indoors or in the station.
+  - Changed: in `ashlar-bevy`'s surface shader a wet, level surface is glossier seen at a grazing angle: its roughness eases toward 0.10 by the cube of one minus N·V. Dry surfaces draw as before; a storm's roads, cobbles and paving change.
   - Added: `CollisionWorld::set_deck_rise`, so people stand on a road, a kerb and a lobby's floor in a place with no height field.
+  - Added: `slice-stats --place metropolis` and the place's chunk row in `budgets.ron`. `slice-stats` counts a far chunk past its own world's load distance.
+  - Changed: `integration_game::Options::crowd` is an `Option<usize>`, so `--crowd 0` means nobody.
   - Fixed: the walker stood still a step short of a lowered kerb. Its snap to the ground takes the feet down and no longer takes a push back from the edge below.
 - **The template game is the live demo** (2026-11-29).
   - Changed: the site's `demo/` is `examples/integration-game` built for the browser, the hamlet and the station with their people. The viewer of single scenes and materials, `examples/web`, is at `demo/gallery/`.

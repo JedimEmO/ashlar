@@ -1016,7 +1016,8 @@ whose intensity the look sets from `AshlarAtmosphere::environment_illuminance` t
 
 `R` brings a storm in over twenty seconds, and out again.
 The storm is the sky clouding over, the fog thickening, the wind rising and every surface wetting through `AshlarWetness`.
-It has no falling rain; no rain material exists.
+A wet surface that lies level is glossier seen at a grazing angle, so a wet road streaks a lamp toward the eye.
+Rain is the template's own: one particle emitter of streaks kept ahead of the camera, in `air.rs`.
 
 Clouds and fog follow the storm's level continuously, since they are one material and one camera.
 Wetness and wind are written in sixteenths of the storm and at most four times a second.

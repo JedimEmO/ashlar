@@ -226,7 +226,7 @@ gate *args:
     step webgpu just webgpu
     step gpu cargo test -p ashlar-bevy --features gpu-bake,shader,strands --no-fail-fast --test draw --test conformance -- --include-ignored --test-threads 1
     step budgets-propose just budgets-propose
-    step budgets target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron
+    step budgets target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron --chunks target/budgets/metropolis/chunks.ron
     if [ ${#failed[@]} -gt 0 ]; then
       echo "failed: ${failed[*]}" >> "$out/summary.log"
     else
@@ -333,7 +333,7 @@ budget_world := "villa metropolis-large river-hamlet river-kingdom grove alpine 
 # `--all` prints every figure. Threads default to three.
 [doc('Run the web content step, the world scenes and the slice and hold them to tools/web-probe/budgets.ron.')]
 budgets *args: _budgets-measure
-    target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron {{args}}
+    target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron --chunks target/budgets/metropolis/chunks.ron {{args}}
 
 # Rewrite tools/web-probe/budgets.ron from a fresh run, when a change is meant
 # to cost more; the commit says why. A ceiling the run passed, or one more
@@ -341,7 +341,7 @@ budgets *args: _budgets-measure
 # plus the margin, and the rest are kept. `--rebase` rewrites every ceiling.
 [doc('Rewrite tools/web-probe/budgets.ron from a fresh run plus a margin.')]
 budgets-propose *args: _budgets-measure
-    target/release/budgets propose target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron --write {{args}}
+    target/release/budgets propose target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron --chunks target/budgets/metropolis/chunks.ron --write {{args}}
 
 _budgets-measure:
     cargo build --release -p ashlar-web --features content --example content
@@ -349,6 +349,7 @@ _budgets-measure:
     target/release/scene-stats target/budgets/showcase {{budget_world}} > /dev/null
     target/release/slice-stats target/budgets/slice > /dev/null
     target/release/slice-stats --place station target/budgets/station > /dev/null
+    target/release/slice-stats --place metropolis target/budgets/metropolis > /dev/null
 
 # The frame-time spikes of walking the template's two places, natively, on
 # this machine's GPU: `world-frames` walks the camera from the settlement's

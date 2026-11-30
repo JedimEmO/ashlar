@@ -895,11 +895,119 @@ fn placed(effect: &Effect) -> Transform {
 pub fn plugin(app: &mut App) {
     app.init_resource::<AirOn>().add_systems(
         PostUpdate,
-        (hang_effects, place_motes, drive_effects, drive_haze)
+        (hang_effects, place_motes, drive_effects, drive_haze, rain)
             .chain()
             .after(rank_lights)
             .after(adapt_exposure),
     );
+}
+
+/// The storm's rain: one emitter that follows the camera.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Rain;
+
+/// The box the rain is born in, in the camera's own level frame: how high
+/// over the eye, how far ahead of it its middle is, and half its width and
+/// half its depth, metres. It stands ahead of the camera and starts two
+/// metres from the lens, so the particles are spent where they are seen and
+/// none falls fat across the lens.
+pub const RAIN_BOX: [f32; 4] = [6.0, 7.5, 6.5, 5.5];
+
+/// Rain in the full storm: thin cool streaks falling at about nine metres a
+/// second and leaning with the wind, lit a little by the lamps they pass.
+#[must_use]
+pub fn rain_effect() -> AshlarEffect {
+    AshlarEffect {
+        rate: 3200.0,
+        lifetime: [0.95, 1.1],
+        prewarm: 1.2,
+        shape: SpawnShape::Box {
+            half: Vec3::new(RAIN_BOX[2], 0.6, RAIN_BOX[3]),
+        },
+        direction: Vec3::NEG_Y,
+        spread: 0.03,
+        speed: [8.5, 10.0],
+        acceleration: Vec3::ZERO,
+        // A drop keeps its fall: a strong drag eased it to the wind and it
+        // never reached the ground.
+        drag: 0.25,
+        wind: 1.0,
+        turbulence: [0.0, 1.0],
+        // A streak is eight times as long as it is wide: 11 cm of fall, and
+        // its soft edge leaves a core a few millimetres across.
+        size: [0.014, 0.014],
+        size_jitter: 0.3,
+        colour: [
+            colour([0.55, 0.68, 0.9], 1.0, 0.45),
+            colour([0.55, 0.68, 0.9], 1.0, 0.45),
+        ],
+        emissive: 0.0,
+        fade: [0.05, 0.1],
+        sprite: ParticleSprite::Streak,
+        blend: ParticleBlend::Alpha,
+        light: ParticleLight {
+            // A little of a lamp's light, so a streak under one is never
+            // brighter than the lamp's pool on the ground; the sky's cool
+            // fill otherwise.
+            sun: 0.6,
+            lamps: 0.18,
+            ambient: LinearRgba::rgb(12.0, 16.0, 24.0),
+        },
+        soft: 0.0,
+        bounds: RAIN_BOX[2] + RAIN_BOX[3] + 2.0,
+        ..AshlarEffect::DEFAULT
+    }
+}
+
+/// Keep the rain over the camera and as heavy as the storm: none in the
+/// station, none while the camera is in a room, a third of it on the
+/// handheld tier, and none with the air off.
+#[allow(clippy::too_many_arguments, reason = "a Bevy system's inputs")]
+pub fn rain(
+    mut commands: Commands,
+    (air, quality): (Res<AirOn>, Option<Res<SurfaceQuality>>),
+    weather: Option<Res<Weather>>,
+    place: Option<Res<Place>>,
+    indoors: Option<Res<crate::lights::Indoors>>,
+    cameras: Query<&GlobalTransform, With<SliceCamera>>,
+    mut rains: Query<(&mut AshlarEmitter, &mut Transform), With<Rain>>,
+) {
+    let Some(camera) = cameras.iter().next() else {
+        return;
+    };
+    let eye = camera.translation();
+    // The way the camera looks, on the level.
+    let ahead = Vec3::new(camera.forward().x, 0.0, camera.forward().z).normalize_or(Vec3::NEG_Z);
+    let level = weather.map_or(0.0, |weather| weather.level.clamp(0.0, 1.0));
+    let handheld = quality.is_some_and(|quality| *quality == SurfaceQuality::HANDHELD);
+    let sheltered = indoors.is_some_and(|indoors| indoors.0);
+    let rate = if !air.0 || sheltered || place.as_deref() == Some(&Place::Station) {
+        0.0
+    } else if handheld {
+        level / 3.0
+    } else {
+        level
+    };
+    // In 16ths, as the surfaces' wetness is written.
+    let rate = (rate * 16.0).round() / 16.0;
+    let over = Transform::from_translation(eye + ahead * RAIN_BOX[1] + Vec3::Y * RAIN_BOX[0])
+        .looking_to(ahead, Vec3::Y);
+    if let Some((mut emitter, mut at)) = rains.iter_mut().next() {
+        *at = over;
+        if (emitter.rate - rate).abs() > 1e-4 {
+            emitter.rate = rate;
+        }
+    } else if rate > 0.0 {
+        commands.spawn((
+            Name::new("rain"),
+            Rain,
+            AshlarEmitter::new(rain_effect(), seed_of("rain", 0))
+                .with_rate(rate)
+                .with_distances(40.0, 60.0),
+            over,
+            Visibility::Inherited,
+        ));
+    }
 }
 
 /// The night factor and storm level now in `place`, noon and dry without a

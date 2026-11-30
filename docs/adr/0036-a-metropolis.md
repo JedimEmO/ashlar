@@ -1,6 +1,7 @@
 # ADR 0036: A metropolis
 
 Status: accepted, 2026-11-29.
+Amended 2026-11-30: rain falls, a wet road is glossier at a grazing angle, the tenements stand beside the market and people keep to haunts near home, and the place has its budget row.
 
 ## Context
 
@@ -45,7 +46,8 @@ so it holds both carriageways whole and the block north-east of them.
 Its ground is its streets, as the station's is its hull, and its one structure is its block.
 Four street files serve all sixteen, placed by translation.
 
-A chunk within 40 m is drawn whole, and the rest from their far levels through the far ring the template already has;
+A chunk within 64 m is drawn whole, and the rest from their far levels through the far ring the template already has.
+A block's nearest level, its rooms, furniture and goods, ends at 36 m, so a far chunk spawns none of it: 1,310 pieces at most where a near one has 5,025;
 the kit's stand-ins are what a block 100 m off is.
 The skyline is one structure cooked at the ladder's last level only and placed by the middle chunk.
 
@@ -83,11 +85,23 @@ The 72 nearest within 85 m burn, and none casts a shadow.
 The storm's mist keeps a tenth of its density at night, and the night is exposed a stop under the settlement's.
 The settlement's moonlit night on a carriageway read as a flat grey day, lifted and milky beside the old scene's alley.
 The place has no haze: a block's room box is its towers and the streets between them,
-and a room's haze in it, lit by a street lamp, painted whole frames one colour.
+and a room's haze there would fill the whole canyon.
+The look's night bloom is multiplied by 2.5 here, `Place::night_bloom`, so the emitters halo at the darker exposure.
+
+Rain falls, in every place with weather. `integration_game::air::rain` keeps one emitter ahead of the camera:
+a box 13 m wide and 11 m deep that starts 2 m from the lens, 3,200 streaks a second in the full storm,
+cool, lit a little by the lamps they pass, and gone while the camera is in a room.
+One emitter holds 4,096 particles, which is why the box is no larger.
+
+A wet road did not streak. The surface shader took a wet road to a roughness near 0.44, and only puddles lower.
+It now eases a wet, level, non-fibrous surface toward 0.10 by the cube of one minus N·V,
+so the film is glossy toward the horizon and unchanged underfoot.
+This is the one library change the place brought. The hamlet's wet stills moved a little and its dry ones did not.
 
 ### People
 
-Sixteen people live in the district, on nine bodies with a head each, eight men and eight women.
+Nineteen people live in the district, on nine bodies with a head each, ten men and nine women.
+Somebody more on a body already cooked costs a head and their clothes, about 5 MB.
 Their roles, clothes, activities and days are the template's data, in `integration_content::metropolis::cast`.
 Six roles: a clerk, a stallholder, a courier, the patrol, a resident and the street works.
 
@@ -100,10 +114,22 @@ The village is derived from the blocks as built, `metropolis::village`.
 Every block has a ring round its pavement, 1.95 m in from the kerb, joined to its neighbours' on the crossings' stripes.
 A block of towers is crossed by its alleys, the market by two lanes and a way behind each row of stalls.
 A place is made for each door, stall, noodle bar, newsstand, vending machine, tram stop, bench, drain and holo pillar,
-where the block's recipe put it. That is 300 nodes and about 180 places.
+where the block's recipe put it.
+Where somebody sits on a bench, waits or sits at a tram stop, or browses at a newsstand is read from the part's sockets,
+so the kit says where people stand and which way they face.
 
-Half the city keeps the night: a noodle seller, a late clerk, the night patrol, a courier and the street works.
-Beside the sixteen the game stands a crowd of 40, `city::CROWD`, the residents' recipes again:
+A game hour is a minute, and somebody walks about 78 m in it.
+With homes three blocks from the market and tasks done at any place that offers them, people spent the evening walking and the bars stood empty.
+So the tenements stand south and north of the market, and each resident has haunts, `village::HAUNTS`:
+the stalls, shops, bars, corners, benches and tram stops within 95 m of their door.
+A routine's tasks are done at work or at a haunt.
+
+Behind each lobby is a shop or a bar, `village::Tenant`, with a keeper's spot behind its counter and two before it.
+Six of the nineteen keep a counter in the evening: two stalls of the market, both tenements' bars, a pantry and a noodle shop.
+The rest of the twenty shops are lit and empty.
+
+Half the city keeps the night: the keepers, a late clerk, the night patrol, a courier and the street works.
+Beside the nineteen the game stands a crowd of 40, `city::CROWD`, the residents' recipes again:
 half walk the pavements and half stand two by two in the market, on the forecourt and at corners.
 
 ## Alternatives we did not take
@@ -116,9 +142,13 @@ half walk the pavements and half stand two by two in the market, on the forecour
 
 ## What it costs
 
-The cook is 145 s cold on ten threads and under two seconds from the cache.
-It writes 14 structures in 19.2 MB, 54 materials in 30.2 MB as baked, and the people in 123.7 MB.
+The cook is two to three minutes cold on ten threads and under three seconds from the cache.
+It writes 14 structures in 29.8 MB, 71 materials in 40.3 MB as baked, and the people in 139.2 MB.
 The people are most of it, as they are in the hamlet.
+The worst near chunk spawns 5,025 pieces and 381 joints, and `budgets.ron` holds it there.
+
+In Chrome on the same GPU, 1600 by 900 with vsync, the median frame was 16.6 ms in `soft` and 16.7 in `paint`.
+With half-size maps for the people the page fetched 172 MB, 63 of it the module.
 
 Over 300 frames at 1280 by 800 on an RTX 4090, with other work on the machine,
 the median frame was 12 to 19 ms at night and 18 to 24 ms in the market by day with 37 people in view.
@@ -131,21 +161,22 @@ and the lobby's leaves did not move.
 
 ## What this does not do
 
-- Rain that falls. The storm is cloud, fog, wind and wet surfaces, as it is in the settlement.
 - Reflections of the signs in the wet road. The template has no screen-space reflections.
-- Rooms above the lobby, lifts that go anywhere, or furniture laid by rule.
+- Rain that stops at an awning, or splashes.
+- Rooms above the ground floor, or lifts that go anywhere.
+- A keeper for every counter, or extras that step round people: the crowd's extras are placed by the clock.
 - Traffic. Parked cars stand at the kerbs.
-- A cure for a still that comes out black or one colour when `soft` follows `paint` in one run. The station does it too, so it is the looks' and not the place's.
-- A budget in `budgets.ron`, a flicker ceiling or a ghost shot for the place.
+- A flicker ceiling or a ghost shot for the place.
 - The handheld tier. It runs with 24 lights and was not tuned.
 
 ## Consequences
 
 - `ashlar-showcase`: `city::{district, DistrictBlock, LotKind, street_cell, skyline, footprints}`, the part `city:lobby-doors`, a billboard with a proxy a post.
 - `integration-content`: `metropolis::{cook, lots, blocks, structures, manifest, cast, village}`, `Role::CITY`, `people::{CITIZENS, METROPOLIS, cook_metropolis}`, and `--place metropolis` on the step and on `diary`.
-- `integration-game`: `Place::Metropolis`, `city`, `landmarks::metropolis`, `capture::metropolis_tour` and its 18 stills, `CollisionWorld::set_deck_rise`.
+- `ashlar-bevy`: the wet film's grazing term in `anti_tiling.wesl`. No type changed.
+- `integration-game`: `air::rain`, `Place::night_bloom`, `Options::crowd` as an `Option`, `Place::Metropolis`, `city`, `landmarks::metropolis`, `capture::metropolis_tour` and its 18 stills, `CollisionWorld::set_deck_rise`.
 - `tools/web-probe`: `tests/metropolis_walk.rs`, which `just slice-check` runs.
-- No library crate changed, and no cooked format.
+- No cooked format changed.
 
 ## What was seen
 
