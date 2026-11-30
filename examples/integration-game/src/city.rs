@@ -388,6 +388,38 @@ pub fn crowd_place(index: usize) -> crate::crowd::Extra {
     }
 }
 
+/// Gives every tram stop a second place to wait, at the bench's other end.
+///
+/// The kit's shelter has one waiting socket and a day plans nobody round
+/// anybody else, so two who waited at one stop stood in each other. The second
+/// spot is the first one mirrored through the middle of the seats, along the
+/// bench, with the same facing and the same node. It is added as the village
+/// is read, which leaves the cooked file as it is.
+pub fn second_wait_spots(village: &mut ashlar_people_life_bevy::life::Village) {
+    let (wait, sit) = ("wait".into(), "sit".into());
+    for place in &mut village.places {
+        let Some(first) = place.spots.iter().find(|spot| spot.allows(&wait)).cloned() else {
+            continue;
+        };
+        let seats: Vec<Vec2> = place
+            .spots
+            .iter()
+            .filter(|spot| spot.allows(&sit))
+            .map(|spot| Vec2::from(spot.at))
+            .collect();
+        if seats.is_empty() {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss, reason = "a handful of seats")]
+        let middle = seats.iter().sum::<Vec2>() / seats.len() as f32;
+        let along = Vec2::from(first.facing).perp();
+        let at = Vec2::from(first.at);
+        let mut second = first;
+        second.at = (at - 2.0 * (at - middle).dot(along) * along).into();
+        place.spots.push(second);
+    }
+}
+
 /// Adds the city's lights.
 pub fn plugin(app: &mut App) {
     if !app.world().contains_resource::<crate::crowd::Crowd>() {

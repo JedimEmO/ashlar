@@ -26,6 +26,8 @@ been released yet, so this section is the whole story so far.
   - Changed: `integration_game::Options::crowd` is an `Option<usize>`, so `--crowd 0` means nobody.
   - Fixed: the walker stood still a step short of a lowered kerb. Its snap to the ground takes the feet down and no longer takes a push back from the edge below.
 - **The template game is the live demo** (2026-11-29).
+  - Added: the metropolis is in the site's place list, `examples/web/site/places.sh`, with the settlement and the station. The site is 816 MB of GitHub Pages' 1 GB.
+  - Fixed: `examples/web/site/bodypack.sh` fetches the anny clone again when it is not whole or not at the pinned commit; a build cache had restored its directories without their files. The site's API docs are built into an emptied `target/doc`, so they hold the published crates alone.
   - Changed: the site's `demo/` is `examples/integration-game` built for the browser, the hamlet and the station with their people. The viewer of single scenes and materials, `examples/web`, is at `demo/gallery/`.
   - Added: `ashlar_bevy::paint::AshlarPaintTaps` and `AshlarOilPaint::taps`. `Spokes` reads the anisotropic filter along its sectors' own strips, about a fifth of the last pass's time for the same strokes at a small zeta. `Kernel`, the default, draws as before.
   - Added: the template's panel, `integration_game::panel`: buttons for the place, the look, the time of day and the weather in every window, `F1` to hide it, and none in a still. `--no-panel` leaves it out.

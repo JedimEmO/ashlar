@@ -234,9 +234,10 @@ pub fn block_ladder() -> Vec<LodPolicy> {
 /// World `[x, z]` where the player starts: on the pavement at the district's
 /// south-west corner, under the first block's towers. The game's
 /// `landmarks::metropolis::SPAWN` is its twin.
-pub const SPAWN: [f64; 2] = [12.0, 8.2];
-/// The way the player faces at the spawn: east along the pavement.
-pub const SPAWN_FACING: [f64; 2] = [1.0, 0.0];
+pub const SPAWN: [f64; 2] = [12.0, 7.6];
+/// The way the player faces at the spawn: east along the pavement, turned a
+/// little to the road so the street and not the wall fills the first frame.
+pub const SPAWN_FACING: [f64; 2] = [0.995, -0.0998];
 
 /// The whole metropolis step under `content`'s root: every structure to
 /// [`structure_path`], the manifest, and the bound materials into each of

@@ -6,7 +6,7 @@ ashlar is not a content pack.
 It gives a game the tools to make its own content:
 a building is ordinary Rust data, a material is a graph, a person is a set of sliders,
 and a content step cooks whatever you describe into files a Bevy game loads.
-The hamlet, the station, the kits and the villagers on this page are demos made with those tools.
+The hamlet, the station, the city, the kits and the people on this page are demos made with those tools.
 Nothing in them is a model file or a painted texture, and none of it is a style you inherit.
 
 **[Live demo](https://jedimemo.github.io/ashlar/demo/)** ·
@@ -49,17 +49,17 @@ The pictures below come from the repository's examples. They are there to copy f
 | --- | --- |
 | ![Two villagers working the vegetable beds by a timber house](docs/images/people-street.jpg) | ![A human, an elf and an orc made in the same editor](docs/images/people-species.jpg) |
 | **The hamlet's villagers.** Their roles, clothes and daily schedule are tables in the template's content crate. A game writes its own tables, or skips the planner and drives people itself. | **Three species.** The elf and the orc are a data file in the template. The library ships the human alone, and a game brings whatever humanoids it has. |
-| ![A dark metropolis by night](docs/images/metropolis-night.jpg) | ![A kitchen with a laid table, a hearth and a hanging lamp](docs/images/kitchen.jpg) |
-| **A seeded city.** One of the showcase kits, beside a keep, a timber cottage and a sci-fi colony. Each is a few Rust files. | **A furnished house.** Rooms, storeys and portals belong to the building; the table is laid by rule. |
-| ![A wet street and a back alley by night](docs/images/street-night.jpg) | ![A cottage with smoking chimneys in a storm](docs/images/storm.jpg) |
-| **Materials.** Every surface here is a graph, wet because the weather says so. | **Weather and time.** A sky, a sun and a moon, clouds, rain, wind in the trees and the smoke. |
+| ![A city alley by night in the rain, with neon signs, wet paving and a lit shop window](docs/images/city-alley.jpg) | ![A kitchen with a laid table, a hearth and a hanging lamp](docs/images/kitchen.jpg) |
+| **A city to walk.** The third place in the template: a seeded district of the city kit, with shops and bars you can enter, residents with their own tables, and rain. | **A furnished house.** Rooms, storeys and portals belong to the building; the table is laid by rule. |
+| ![A bar with its keeper behind the counter, stools and pendant lamps](docs/images/city-bar.jpg) | ![A cottage with smoking chimneys in a storm](docs/images/storm.jpg) |
+| **Insides by rule.** The bar is furnished by the kit and kept by a resident on an evening shift. Every surface is a material graph. | **Weather and time.** A sky, a sun and a moon, clouds, rain, wind in the trees and the smoke. |
 | ![A space station of round modules and a truss above the Earth](docs/images/station-outside.jpg) | ![The station's crew in the mess](docs/images/station.jpg) |
 | **A station.** The second place in the template, made with the same recipe API from its floorplans, to show the tools are not about cottages. | **Its crew.** Uniforms cut by the same patterns, and a day planned from another set of tables. |
 
 ## Start from a game that runs
 
 The template is two crates to copy and then gut: a content step and a game.
-Cook once, then walk the demo hamlet or the demo station.
+Cook once, then walk the demo hamlet, the demo station or the demo city.
 The [live demo](https://jedimemo.github.io/ashlar/demo/) is this game built for the browser,
 and it needs a desktop browser with WebGPU.
 When you have seen how it fits together, replace the buildings, the tables and the look with your own.
@@ -73,6 +73,8 @@ cargo run --release -p integration-game                        # and walk it
 cargo run --release -p integration-game -- --look paint        # the same hamlet, painted
 cargo run --release -p integration-content -- --place station  # cook the station
 cargo run --release -p integration-game -- --place station     # and board it
+cargo run --release -p integration-content -- --place metropolis  # cook the city
+cargo run --release -p integration-game -- --place metropolis     # and walk it by night, in the rain
 ```
 
 `F4` steps through the looks while the game runs.
@@ -197,7 +199,7 @@ Twenty-six crates, and a game links only the ones marked *game* or *both*.
 | Where | What |
 | --- | --- |
 | `crates/` | The twenty-six crates, each with a README |
-| `examples/integration-content`, `examples/integration-game` | The template a game copies: a demo hamlet and a demo station, cooked and walked |
+| `examples/integration-content`, `examples/integration-game` | The template a game copies: a demo hamlet, a demo station and a demo city, cooked and walked |
 | `examples/people-studio` | The character editor |
 | `examples/showcase` | Demo kits and worlds: hero gallery, keep, cottage, river kingdom, corporate, dark city, sci-fi frontier |
 | `examples/web` | The gallery of single scenes and materials, and the scripts that build the site |

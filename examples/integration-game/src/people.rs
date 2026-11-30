@@ -394,7 +394,11 @@ fn call_people(
         }
         return;
     };
-    let life = match Life::new(cooked.0.clone()) {
+    let mut cooked_village = cooked.0.clone();
+    if *place == Place::Metropolis {
+        crate::city::second_wait_spots(&mut cooked_village);
+    }
+    let life = match Life::new(cooked_village) {
         Ok(life) => life,
         Err(error) => {
             warn!("people: none; {}: {error}", files.village);

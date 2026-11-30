@@ -67,7 +67,7 @@ It does still need a C++ compiler, because `ashlar` uses `meshopt`, which compil
 - [People](guide/people.md) is the path for characters, from the editor to a population.
 - [A look of your own](guide/looks.md) is how a game changes the style everything is drawn in.
 - [A tour of the kits](guide/kits.md) walks the showcase's buildings, which are examples to copy, not a style you are stuck with.
-- The [live demo](https://jedimemo.github.io/ashlar/demo/) is the template game in the browser: the hamlet and the station to walk through.
+- The [live demo](https://jedimemo.github.io/ashlar/demo/) is the template game in the browser: the hamlet, the station and the metropolis to walk through.
   Its [gallery](https://jedimemo.github.io/ashlar/demo/gallery/) shows the showcase's scenes one at a time,
   and the materials, whose parameters you can move and watch re-bake.
 

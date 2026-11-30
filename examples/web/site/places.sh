@@ -4,8 +4,8 @@
 # one run. The settlement's files are at the asset root and any other place's
 # are under a directory of its name.
 #
-# The metropolis is not in the list yet. On 2026-11-29 its block-compressed
-# files were 107 MB with the people's maps at half size (world 24, maps 19,
-# people 64), and the site without it was 802 MB, so with it the site is about
-# 910 MB of GitHub Pages' 1 GB.
-places="${ASHLAR_PLACES:-settlement,station}"
+# GitHub Pages holds a site to 1 GB, and the places are most of this one.
+# On 2026-11-30, block-compressed and with the people's maps at half size, the
+# settlement was 150 MB, the station 70 MB and the metropolis 121 MB (world 29,
+# maps 20, people 73), and the whole site 816 MB.
+places="${ASHLAR_PLACES:-settlement,station,metropolis}"

@@ -81,6 +81,11 @@ fi
 step "API docs"
 # The published crates, each with the features docs.rs documents it with.
 # `--no-deps` keeps Bevy's own documentation out of a site about ashlar.
+# rustdoc adds to target/doc and never takes away, so a tree that has
+# documented its examples and tools at some time would ship those too: 60 MB
+# of the template game, the showcase and the probes on a workstation. The
+# directory is emptied first, and the site has the crates named here alone.
+rm -rf "$root/target/doc"
 cargo doc -j "$jobs" --no-deps \
     -p ashlar -p ashlar-surface -p ashlar-manifold -p ashlar-material \
     -p ashlar-organic -p ashlar-terrain -p ashlar-world -p ashlar-impostor \

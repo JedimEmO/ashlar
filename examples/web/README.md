@@ -5,7 +5,7 @@ in a browser tab or a native window.
 It is one Bevy app, and the project site's `demo/gallery/`.
 
 The site's `demo/` itself is the template game, `examples/integration-game`:
-a hamlet and a station to walk through, with their people.
+a hamlet, a station and a city by night to walk through, with their people.
 This directory also holds the site's scripts, in `site/`, which build both.
 
 - **Scenes.** A baked `.ashlar` building and the file-backed material library it wears,
@@ -88,7 +88,7 @@ into `target/people/upstream/anny`, and runs `ashlar-people-packer pack-anny` ov
 The commit is pinned in the script, so every build packs the same bytes.
 
 `site/game.sh` then cooks the places and builds the game with trunk.
-`site/places.sh` names them, the settlement and the station, and a place is added to the site by adding its name there;
+`site/places.sh` names them, the settlement, the station and the metropolis, and a place is added to the site by adding its name there;
 `ASHLAR_PLACES` overrides the list for one run. `build.sh` copies only those places into the site.
 
 The site's build cooks the people's maps at half the side, `ASHLAR_PEOPLE_MAPS=half`, and ships only the block-compressed copies of every map.

@@ -235,6 +235,8 @@ which cooks the people's maps at half the side (`integration-content --people-ma
 The frame is the main thread's on that machine and not the GPU's: the time between frames is the time spent in the frame's callback.
 At 3840 by 2160 the hamlet took 9.7 ms in `soft` and 9.1 ms in `paint`.
 
+The metropolis, measured the same way on 2026-11-30, fetches 75 MB before the first walk and 60 MB of people after it, a wait of 23 s at 50 Mbit/s.
+
 With the people's maps at their full size the hamlet's people are 80 MB and the station's 44 MB.
 At half the side a person at arm's length in `soft` looks the same; a body's file goes from 4.2 MB to 2.3 MB, since about half of it is its mesh and its clips.
 The hamlet's wait is the place itself now, and the maps cannot be baked smaller without coarsening the material graphs, whose lattices are 512 cells.

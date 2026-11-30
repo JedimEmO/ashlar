@@ -129,8 +129,9 @@ fn panel(
                     ui.hyperlink_to("GitHub", REPOSITORY);
                     ui.hyperlink_to("API", API);
                     ui.hyperlink_to("Manual", MANUAL);
-                    ui.hyperlink_to("Game", GAME)
-                        .on_hover_text("The template game: a hamlet and a station to walk through");
+                    ui.hyperlink_to("Game", GAME).on_hover_text(
+                        "The template game: a hamlet, a station and a city to walk through",
+                    );
                 });
             });
             if *folded {

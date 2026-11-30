@@ -117,9 +117,10 @@ pub mod metropolis {
     pub const RISE: f32 = 0.5;
     /// World `[x, z]` where the player starts: on the pavement at the
     /// district's south-west corner, under the first block's towers.
-    pub const SPAWN: [f32; 2] = [12.0, 8.2];
-    /// Facing `+X`, east along the pavement.
-    pub const SPAWN_YAW: f32 = -std::f32::consts::FRAC_PI_2;
+    pub const SPAWN: [f32; 2] = [12.0, 7.6];
+    /// Facing east along the pavement, turned a little to the road so the
+    /// street and not the wall fills the first frame.
+    pub const SPAWN_YAW: f32 = -std::f32::consts::FRAC_PI_2 + 0.1;
     /// The hour the place is met at: night.
     pub const HOUR: f32 = 21.0;
 
@@ -135,7 +136,7 @@ pub mod metropolis {
         (
             "metropolis-spawn",
             SPAWN,
-            [60.0, 5.0, 7.0],
+            [60.0, 2.4, 2.8],
             HOUR,
             true,
             false,
