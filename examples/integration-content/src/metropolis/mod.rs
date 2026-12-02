@@ -180,6 +180,10 @@ pub fn manifest() -> WorldManifest {
                 translation: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 scale: 1.0,
+                wet: 0.0,
+                tint: [1.0; 3],
+                wear: 0.0,
+                room: None,
             };
             let mut structures = Vec::new();
             if east && north {
@@ -197,6 +201,8 @@ pub fn manifest() -> WorldManifest {
                 terrain_translation: [x, 0.0, z],
                 structures,
                 props: Vec::new(),
+                scatter_asset: None,
+                water_asset: None,
             });
         }
     }
@@ -207,6 +213,7 @@ pub fn manifest() -> WorldManifest {
         stream_load_distance: LOAD_DISTANCE,
         stream_unload_distance: UNLOAD_DISTANCE,
         chunks,
+        scatter_species: BTreeMap::new(),
     }
 }
 
@@ -270,6 +277,10 @@ pub fn cook(
         terrain_chunks: BTreeMap::new(),
         prop_catalog: BTreeMap::new(),
         chunk_specs: BTreeMap::new(),
+        scatter_strata: Vec::new(),
+        scatter: BTreeMap::new(),
+        plantings: Vec::new(),
+        water: BTreeMap::new(),
     };
     let manifest_path = format!("{WORLD_DIR}/{}", ashlar_content::WORLD_FILE);
     let text = world.manifest_ron()?;
@@ -297,6 +308,10 @@ pub fn cook(
             chunks_written: manifest.chunks.len(),
             props_written: 0,
             structures_written: written.len(),
+            scatter_written: 0,
+            water_written: 0,
+            water_bytes: 0,
+            scatter_bytes: 0,
             manifest,
             bytes,
         },

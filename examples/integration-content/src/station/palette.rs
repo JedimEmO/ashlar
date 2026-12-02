@@ -15,8 +15,9 @@ pub const PLAN_SLOTS: [(&str, &str); 1] = [("deck-cabin", "station:cabin-deck")]
 /// which hold the station kit's, and the cabin's composite deck.
 #[must_use]
 pub fn materials() -> (MaterialGraphLibrary, MaterialLibrary) {
-    let graphs = ashlar_showcase::materials::graphs();
+    let mut graphs = ashlar_showcase::materials::graphs();
     let mut definitions = ashlar_showcase::library::materials();
+    garden(&mut graphs, &mut definitions);
     // The cabin's deck is composite plates on the hull's own bond, seamed
     // and screwed down, a hatch or a grille here and there, and walked to
     // bare metal at the arrises: a moulded floor with no seam read as one
@@ -98,6 +99,74 @@ pub fn materials() -> (MaterialGraphLibrary, MaterialLibrary) {
     });
     definitions.materials.insert("station:case".into(), case);
     (graphs, definitions)
+}
+
+/// What the arboretum's garden wears beyond the showcase's: the grass's
+/// blades, the settlement's tuning of its plants, and the garden's water.
+fn garden(graphs: &mut MaterialGraphLibrary, definitions: &mut MaterialLibrary) {
+    graphs.insert(ashlar_material::foliage::grass_blade());
+    definitions
+        .materials
+        .extend(ashlar_material::foliage::grass_materials().materials);
+    crate::plants(definitions);
+    // The garden's water is the station's, filtered and run round: clearer
+    // than the settlement's river, over a pale bed, a little green with what
+    // grows in it, and still but for the fall.
+    if let Some(mut water) = definitions.materials.get("showcase:river-water").cloned() {
+        if let Some(profile) = &mut water.water {
+            profile.refraction = 1.0;
+            profile.deep_color = [0.03, 0.11, 0.085];
+            profile.clarity = 4.0;
+        }
+        definitions
+            .materials
+            .insert(super::garden::WATER.into(), water);
+    }
+    // The garden's flowering shrubs: the autumn card's graph, its leaf a
+    // pink in flower and a gold.
+    for (key, from, colour) in [
+        (
+            super::garden::BLOSSOM,
+            "foliage:autumn-amber",
+            [0.62, 0.16, 0.34],
+        ),
+        (
+            super::garden::GOLD,
+            "foliage:autumn-gold",
+            [0.70, 0.52, 0.06],
+        ),
+    ] {
+        if definitions.materials.contains_key(from) {
+            let flower = tuned(
+                definitions,
+                from,
+                &[("foliage", ashlar::ParamValue::Color(colour))],
+            );
+            definitions.materials.insert(key.into(), flower);
+        }
+    }
+    // The dome's far glow: a lit pane's material in the grow lamps' light
+    // through green.
+    if let Some(mut glow) = definitions.materials.get("station:window-lit").cloned() {
+        glow.emissive = [2.6, 4.2, 2.4];
+        definitions
+            .materials
+            .insert(super::arboretum::GARDEN_GLOW.into(), glow);
+    }
+    // The dome's glazing: the viewports' glass, washed. A pane 25 m across
+    // with a viewport's prints and streak on it was a quilt.
+    let mut glass = tuned(
+        definitions,
+        "library:viewport-glass",
+        &[
+            ("smudge", ashlar::ParamValue::Float(0.12)),
+            ("streak", ashlar::ParamValue::Float(0.0)),
+        ],
+    );
+    glass.emissive = [0.0; 3];
+    definitions
+        .materials
+        .insert("station:dome-glass".into(), glass);
 }
 
 /// A copy of `definitions`' `key` with each graph parameter of `params` set.

@@ -15,6 +15,8 @@
 //! | `tier` | `browser`, the default in a browser, or `desktop`; see [`crate::tier`] |
 //! | `panel` | `0` leaves the panel of [`crate::panel`] out |
 //! | `inside` | `0` starts the station in its docking collar, as the game does; a page starts past the airlock |
+//! | `scatter` | `0` draws the settlement without its grass and understory |
+//! | `water` | `0` draws water through the surface shader |
 //! | `shot` | Stand where a tour's still is taken, at its hour, the day held |
 //! | `at`, `yaw`, `pitch`, `hour`, `storm` | Or stand at `X,Z`, facing degrees, at an hour, in a storm (`1`) |
 //!
@@ -94,6 +96,8 @@ pub fn options(search: &str) -> Options {
             "tier" => options.tier = Tier::parse(&value).or(options.tier),
             "panel" => options.panel = value.trim() != "0",
             "inside" => options.inside = value.trim() != "0",
+            "scatter" => options.scatter = value.trim() != "0",
+            "water" => options.water = value.trim() != "0",
             "shot" => stand = Shot::named(&value).or(stand),
             "at" | "yaw" | "pitch" | "hour" | "storm" => {
                 let shot = stand.get_or_insert_with(|| Shot::spawn_in(options.place));
@@ -216,6 +220,8 @@ mod tests {
         assert_eq!(options.place, Place::from_build());
         assert!(options.look.is_none() && options.shot.is_none() && options.tier.is_none());
         assert!(options.panel && options.inside);
+        // The grass and the understory are drawn unless a link says not to.
+        assert!(options.scatter);
         assert!(!options.headless());
     }
 
@@ -227,6 +233,8 @@ mod tests {
         assert_eq!(options.tier, Some(Tier::Desktop));
         assert!(!options.panel);
         assert!(!super::options("?inside=0").inside);
+        assert!(!super::options("?scatter=0").scatter);
+        assert!(super::options("?scatter=1&look=paint").scatter);
     }
 
     #[test]

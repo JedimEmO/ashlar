@@ -1143,6 +1143,14 @@ pub(crate) struct CachedMaterial {
     splat: Option<AssetId<crate::anti_tiling::AntiTilingMaterial>>,
 }
 
+#[cfg(feature = "scatter")]
+impl CachedMaterial {
+    /// The material itself.
+    pub(crate) fn handle(&self) -> &crate::MaterialHandle {
+        &self.handle
+    }
+}
+
 /// The materials, impostors and resolved spawn templates shared across spawned
 /// [`AshlarBuilding`] entities.
 #[derive(Resource, Default)]
@@ -1741,7 +1749,7 @@ impl AshlarCache {
 
     /// An impostor level's quad and material, created once per cooked asset and
     /// level index.
-    fn impostor(
+    pub(crate) fn impostor(
         &mut self,
         building: AssetId<BakedBuildingAsset>,
         level: usize,

@@ -3,7 +3,8 @@
 //! `integration-content` cooks the settlement into `assets/`: fifteen chunks
 //! of river valley, a hamlet, a bridge and a keep. This crate draws it with
 //! one `AshlarWorld`, puts a first-person walker on the ground, and runs a day
-//! and a storm over it. It links `ashlar-bevy` with no features, `bevy`,
+//! and a storm over it. It links `ashlar-bevy` with its `scatter` and `water`
+//! features, `bevy`,
 //! `ashlar-people-bevy` for the people the content step cooked and
 //! `ashlar-people-life-bevy` for their days, and nothing else: no geometry
 //! kernel, no material graph engine, no physics engine and none of the crates
@@ -20,6 +21,7 @@
 //! - [`doors`]: the fallback, `E` on the nearest door when nothing else owns
 //!   `E`.
 //! - [`sky`]: the day, counted, and the storm.
+//! - [`scatter`]: the settlement's grass and understory, drawn as instances.
 //! - [`look`]: what the camera and the room lights do to the picture, three
 //!   looks that `F4` steps through.
 //! - [`lights`] and [`fixtures`]: the lamps, fires, candles and window light
@@ -62,6 +64,7 @@ use bevy::{
     prelude::*,
 };
 
+pub mod afloat;
 pub mod air;
 pub mod capture;
 pub mod city;
@@ -79,6 +82,7 @@ pub mod panel;
 pub mod people;
 pub mod place;
 pub mod play;
+pub mod scatter;
 pub mod scenes;
 pub mod sky;
 pub mod space;
@@ -125,6 +129,9 @@ pub struct Options {
     pub time: Option<PathBuf>,
     /// The air: haze, fire, smoke and motes. Off for an A/B of what they cost.
     pub air: bool,
+    /// How much of the weather's wind blows, as a part of it
+    /// ([`sky::Breeze`]): 1 as the weather has it, 0.15 a calm.
+    pub wind: f32,
     /// The sun's shadow cascades; [`Cascades::default`] when `None`.
     pub cascades: Option<Cascades>,
     /// The headless image's width and height; 1280 × 800 when `None`.
@@ -176,6 +183,16 @@ pub struct Options {
     /// ([`Place::inside`]), the station's airlock. A browser's page does
     /// unless its link says `?inside=0`.
     pub inside: bool,
+    /// Whether the grass and the understory are drawn ([`scatter`]);
+    /// `--no-scatter` and `?scatter=0` leave them out.
+    pub scatter: bool,
+    /// Whether water is drawn in `ashlar-bevy`'s water material
+    /// (`ashlar_bevy::water::WaterPlugin`); `--no-water` and `?water=0`
+    /// draw it through the surface shader, as a game without the plugin does.
+    pub water: bool,
+    /// `--fell SECONDS`: fell the tree ahead of the camera and hold it that
+    /// far into its fall, for a still.
+    pub fell: Option<f32>,
 }
 
 /// Which parts of the lens a run draws: `--lens all` (the default), `--lens
@@ -305,6 +322,7 @@ impl Default for Options {
             flicker_ceiling: None,
             time: None,
             air: true,
+            wind: 1.0,
             cascades: None,
             size: None,
             lens: LensParts::ALL,
@@ -322,6 +340,9 @@ impl Default for Options {
             tier: None,
             panel: true,
             inside: false,
+            scatter: true,
+            water: true,
+            fell: None,
         }
     }
 }
@@ -586,6 +607,7 @@ impl Plugin for SlicePlugin {
             hud::plugin(self.headless),
             lights::plugin,
             air::plugin,
+            afloat::plugin,
         ))
         .add_systems(Startup, start)
         .add_systems(Update, (spawn_world, report_failures));

@@ -226,13 +226,17 @@ fn the_engineers_cabin_is_as_full_as_a_bedroom() {
 }
 
 /// A structure's ceilings at level 0: triangles and file bytes.
-const BUDGETS: [(&str, usize, usize); 6] = [
+const BUDGETS: [(&str, usize, usize); 7] = [
     ("station-hab", 140_000, 3_300_000),
     ("station-works", 150_000, 3_500_000),
     ("station-dock", 100_000, 2_400_000),
     ("station-bridge", 90_000, 2_200_000),
     ("station-hull", 20_000, 500_000),
     ("station-exterior", 60_000, 1_600_000),
+    // The arboretum's lobby, drum, glazing, walkway, well and the cliff the
+    // cascade comes down, which is most of it; its garden's ground, loose
+    // rocks and plants are props of the chunk and not in it.
+    ("station-arboretum", 121_000, 2_460_000),
 ];
 /// A room's ceilings at level 0: triangles and merged batches.
 const ROOM: (usize, usize) = (48_000, 31);

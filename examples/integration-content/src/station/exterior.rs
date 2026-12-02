@@ -493,7 +493,8 @@ pub fn build(sections: &[Section]) -> Result<Option<Building>> {
     for instance in instances(&layout) {
         builder = builder.instance(instance);
     }
-    for section in sections {
+    // The arboretum is a round module of its own and wears its own skin.
+    for section in sections.iter().filter(|s| s.id != super::arboretum::ID) {
         let (part, placed) = super::skin::skin(section, sections)?;
         builder = builder.part(part);
         for instance in placed {

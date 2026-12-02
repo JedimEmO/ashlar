@@ -453,6 +453,7 @@ pub fn materials() -> MaterialLibrary {
                 wave_speed: 1.15,
                 flow_direction: [0.85, 0.52],
                 foam_strength: 0.72,
+                ..WaterProfile::default()
             }),
             ..MaterialDefinition::default()
         },

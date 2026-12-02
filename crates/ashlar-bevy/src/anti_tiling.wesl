@@ -105,6 +105,11 @@ struct AshlarAntiTiling {
     water_optics: vec4<f32>,
     // [flow_x, flow_z, wave_amplitude, foam_strength]
     water_waves: vec4<f32>,
+    // The water's travelling waves, each [k_x, k_z, omega, amplitude]
+    // (`ashlar::WaterWaves::terms`). All zero for still water.
+    water_swell: array<vec4<f32>, 4>,
+    // x: how much the square of the wind's strength raises the waves.
+    water_swell_gain: vec4<f32>,
     // [enabled, height_sharpness, triplanar_rock, lattice_cells]
     splat_control: vec4<f32>,
     // Per-layer linear RGB base-colour tint (.xyz) and roughness (.w)
@@ -739,6 +744,75 @@ fn ashlar_micro_grain(p: vec3<f32>) -> f32 {
         + ashlar_value_noise(p * 2.75 + vec3<f32>(13.7, 29.1, 7.3)) * 0.35;
 }
 
+// Fine ripples on water as a slope, d(height)/dx and d(height)/dz, and in `z`
+// how much of their slope's variance the pixel is too coarse to show.
+//
+// Three scales of noise, 1.1 m, 37 cm and 12 cm across, with no direction of
+// their own, each drifting its own way. A scale is faded out as a pixel
+// comes to cover one of its ripples (`foot` is metres a pixel), which is what
+// happens toward the horizon: there the ripples would otherwise alias into
+// streaks that point at the camera. What is faded is handed back as variance
+// and widens the highlight in its place, so far water glitters and does not
+// stripe.
+fn ashlar_water_ripples(xz: vec2<f32>, t: f32, foot: f32) -> vec3<f32> {
+    var slope = vec2<f32>(0.0);
+    var lost = 0.0;
+    var freq = 0.9;
+    var steep = 0.11;
+    var drift = vec2<f32>(0.21, 0.13);
+    for (var i = 0; i < 3; i++) {
+        let keep = 1.0 - smoothstep(0.22, 0.55, foot * freq);
+        if keep > 0.003 {
+            let q = vec3<f32>(xz * freq + drift * t, t * 0.31 + f32(i) * 5.7);
+            let e = 0.18;
+            let h = ashlar_value_noise(q);
+            let hx = ashlar_value_noise(q + vec3<f32>(e, 0.0, 0.0));
+            let hz = ashlar_value_noise(q + vec3<f32>(0.0, e, 0.0));
+            slope += vec2<f32>(hx - h, hz - h) * (steep / e * 3.2 * keep);
+        }
+        lost += steep * steep * (1.0 - keep * keep);
+        freq *= 3.0;
+        steep *= 0.8;
+        drift = vec2<f32>(-drift.y, drift.x) * 1.7;
+    }
+    return vec3<f32>(slope, lost);
+}
+
+// The water's travelling waves, as `ashlar::WaterWaves` has them on the CPU:
+// the same sum, so a thing floats on the surface that is drawn. The wind
+// that sways the trees raises them.
+fn ashlar_swell_raise() -> f32 {
+    let wind = max(ashlar_anti_tiling.wind.z, 0.0);
+    return 1.0 + ashlar_anti_tiling.water_swell_gain.x * wind * wind;
+}
+
+// Metres the surface stands over its level at world `xz`.
+fn ashlar_swell_height(xz: vec2<f32>, seconds: f32) -> f32 {
+    var lift = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let term = ashlar_anti_tiling.water_swell[i];
+        lift += term.w * sin(dot(term.xy, xz) - term.z * seconds);
+    }
+    return lift * ashlar_swell_raise();
+}
+
+// The surface's slope there, d(height)/dx and d(height)/dz.
+fn ashlar_swell_slope(xz: vec2<f32>, seconds: f32) -> vec2<f32> {
+    var slope = vec2<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let term = ashlar_anti_tiling.water_swell[i];
+        slope += term.xy * (term.w * cos(dot(term.xy, xz) - term.z * seconds));
+    }
+    return slope * ashlar_swell_raise();
+}
+
+// How much of the waves a water vertex of depth fraction `depth` takes: none
+// at the shore, where a wave would lift the water over its bank, all of them
+// from a third of the way down.
+fn ashlar_swell_damp(depth: f32) -> f32 {
+    return smoothstep(0.02, 0.34, depth);
+}
+
 // Multi-directional trochoidal river/water wave slopes, crest sharpness and shallow caustics.
 // Returns vec4(slope_x, slope_z, crest, caustic).
 fn ashlar_water_waves(
@@ -1182,7 +1256,41 @@ fn ashlar_interior_mapping(
     return vec3<f32>(0.0, 1.0, 0.0);
 }
 
-@if(ASHLAR_COMPACT_VERTEX) fn ashlar_vertex_wind(world: vec3<f32>, origin: vec3<f32>, weight: f32, seconds: f32) -> vec3<f32> {
+// How hard the wind blows over `place` at `seconds`, from 0 in a lull to 1 in
+// a gust. Two waves travel down the wind at about 2.8 m for each hertz of the
+// sway, 10 and 17 m long, and their fronts bow across it, so a gust comes over
+// a bank or a meadow as a patch and not as a ruled line. Everything that
+// sways reads this one field: a tree, a reed and a tuft by `ashlar_vertex_wind`,
+// a banner by `ashlar_sway_angle`, and the water's ripples by `water_gust` in
+// `water.wesl`, which is this function again and is held to it by a test.
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_gust(place: vec2<f32>, dir: vec2<f32>, hz: f32, seconds: f32) -> f32 {
+    let tau = 6.2831855;
+    let along = dot(place, dir);
+    let across = dot(place, vec2<f32>(-dir.y, dir.x));
+    let bow = 0.22 * sin(across * 0.21 + 0.4 * hz * seconds) + 0.13 * sin(across * 0.057 + 1.3);
+    let a = 0.5 + 0.5 * sin(tau * (0.27 * hz * seconds - along * 0.095 + bow));
+    let b = 0.5 + 0.5 * sin(tau * (0.16 * hz * seconds - along * 0.058 + 0.37 - 0.6 * bow));
+    // The two together seldom reach their ends, so the middle is drawn out:
+    // a lull is a lull and a gust a gust.
+    return smoothstep(0.2, 0.8, a * 0.62 + b * 0.38);
+}
+
+// A vertex of a plant in the wind. `origin` is the plant's foot, `weight` how
+// much of the wind the vertex takes, none at the foot and one at a free tip.
+// `kind.x` is how heavy the piece is: 0 for leaves and light wood, and up to
+// 1 for wood that stands free of its leaves and carries a weight, as a
+// cattail's stalk does, which answers the gust later, swings slower and less,
+// and does not flutter. `kind.y` is how far the plant goes for the wind it
+// is given, 1 for most; a tall soft plant goes further than a tree's twig.
+//
+// The plant leans down the wind by the gust over it and swings a little
+// about that lean at a pace of its own, so a bank of reeds goes over as the
+// gust crosses it and each clump comes back in its own time. A vertex higher
+// up answers a little later than one below it, which is the follow-through of
+// a blade. The vertex keeps its distance from the foot: what it moves along
+// the ground it gives up in height, so a blade bends and does not stretch.
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_vertex_wind(world: vec3<f32>, origin: vec3<f32>, weight: f32, seconds: f32, kind: vec2<f32>) -> vec3<f32> {
+    let heavy = kind.x;
     let amp = ashlar_anti_tiling.wind.z;
     if weight <= 0.0 || amp <= 0.0 {
         return world;
@@ -1197,36 +1305,46 @@ fn ashlar_interior_mapping(
     let hz = max(ashlar_anti_tiling.wind.w, 0.05);
     let tau = 6.2831855;
 
-    // Per-instance trunk phase + gentle spatial branch offset so each tree or reed
-    // clump moves cohesively without robotic synchronization across a grove.
+    // A phase for the plant from where it stands, and a gentle offset through
+    // it, so a tree or a clump moves as one thing and no two in step.
     let tree_phase = fract(dot(origin.xz, vec2<f32>(0.137, 0.271)) + origin.y * 0.073);
     let branch_phase = fract(tree_phase + dot(world.xz - origin.xz, vec2<f32>(0.19, -0.14)) + (world.y - origin.y) * 0.06);
+    // How stiff the plant is and how fast it swings, its own from the same
+    // number: 0.72 to 1.12 of the push, 0.86 to 1.14 of the pace.
+    let stiff = (0.72 + 0.40 * fract(tree_phase * 7.31 + 0.19)) * (1.0 - 0.30 * heavy);
+    let pace = (0.86 + 0.28 * fract(tree_phase * 3.17 + 0.61)) * (1.0 - 0.22 * heavy);
+    // The clock the vertex answers by: late by a third of a second for heavy
+    // wood, and by up to a seventh more toward a tip.
+    let t = seconds - 0.32 * heavy - 0.14 * weight;
 
-    // Travelling world-space gust front aligned with StrandWind's weather direction.
-    let gust_coord = dot(world.xz, dir) * 0.095;
-    let gust_a = 0.5 + 0.5 * sin(tau * (0.27 * hz * seconds - gust_coord));
-    let gust_b = 0.5 + 0.5 * sin(tau * (0.16 * hz * seconds - gust_coord * 0.58 + 0.37));
-    let gust_env = 0.38 + 0.62 * (gust_a * 0.65 + gust_b * 0.35);
-
+    let blow = 0.08 + 0.92 * ashlar_gust(world.xz, dir, hz, t);
     let lever = weight * (0.35 + 0.65 * weight);
-    let sway = sin(tau * (hz * seconds + branch_phase));
-    let eddy = sin(tau * (0.73 * hz * seconds + branch_phase * 1.61 + 0.21));
+    let sway = sin(tau * (hz * pace * t + branch_phase));
+    let slow = sin(tau * (0.41 * hz * pace * t + branch_phase * 2.3 + 0.17));
+    let eddy = sin(tau * (0.73 * hz * pace * t + branch_phase * 1.61 + 0.21));
 
-    // Downwind gust lean + cantilever oscillation + cross-wind Karman eddy.
-    let along_disp = amp * lever * (0.30 * gust_env + 0.70 * sway * gust_env);
-    let cross_disp = amp * lever * 0.24 * eddy * (0.45 + 0.55 * gust_env);
+    // The lean down the wind with the swing about it, and the eddy across.
+    let push = amp * lever * stiff * kind.y;
+    let along_disp = push * blow * (0.68 + 0.17 * sway + 0.10 * slow);
+    let cross_disp = push * 0.20 * eddy * (0.30 + 0.70 * blow);
 
-    // High-frequency outer leaf-cluster & reed-plume tip flutter.
-    let flutter_mask = smoothstep(0.32, 0.86, weight);
+    // The flutter of an outer leaf or a blade's tip.
+    let flutter_mask = smoothstep(0.32, 0.86, weight) * (1.0 - heavy);
     let leaf_phase = dot(world, vec3<f32>(1.37, 1.91, 1.13));
-    let flutter = amp * 0.13 * flutter_mask * sin(tau * (2.35 * hz * seconds) + leaf_phase) * gust_env;
+    let flutter = amp * kind.y * 0.09 * flutter_mask * sin(tau * (2.35 * hz * t) + leaf_phase) * blow;
 
     let dx = dir.x * (along_disp + flutter) + cross_dir.x * cross_disp;
     let dz = dir.y * (along_disp + flutter) + cross_dir.y * cross_disp;
-    let horiz2 = dx * dx + dz * dz;
-    let arc_drop = min(0.22 * horiz2 / max(amp * weight, 0.06), amp * weight * 0.28);
 
-    return vec3<f32>(world.x + dx, world.y - arc_drop, world.z + dz);
+    // The same distance from the foot as before. Only for what stands over
+    // its foot: a leaf far out to the side of it, as an ivy's on a wall, is
+    // not on a stem from there and keeps its height.
+    let r = world - origin;
+    let upright = smoothstep(0.2, 0.7, r.y * inverseSqrt(max(dot(r, r), 1e-6)));
+    let given = 2.0 * (r.x * dx + r.z * dz) + dx * dx + dz * dz;
+    let stood = sqrt(max(r.y * r.y - given, 0.25 * r.y * r.y));
+
+    return vec3<f32>(world.x + dx, world.y + upright * (stood - r.y), world.z + dz);
 }
 
 // A swing joint's pieces: a banner, a lantern. The piece's tag carries height
@@ -1266,10 +1384,7 @@ fn ashlar_interior_mapping(
     let tau = 6.2831855;
     let phase = fract(dot(pivot.xz, vec2<f32>(0.137, 0.271)) + pivot.y * 0.073);
     // The canopy's two travelling gust fronts, read at the pivot.
-    let gust_coord = dot(pivot.xz, dir) * 0.095;
-    let gust_a = 0.5 + 0.5 * sin(tau * (0.27 * hz * seconds - gust_coord));
-    let gust_b = 0.5 + 0.5 * sin(tau * (0.16 * hz * seconds - gust_coord * 0.58 + 0.37));
-    let gust_env = 0.38 + 0.62 * (gust_a * 0.65 + gust_b * 0.35);
+    let gust_env = 0.38 + 0.62 * ashlar_gust(pivot.xz, dir, hz, seconds);
     let swing = gust_env * (0.35 + 0.65 * sin(tau * (0.7 * hz * seconds + phase)));
     return -ASHLAR_SWAY_MAX * strength * drive * swing;
 }
@@ -1295,6 +1410,9 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
     let flags = u32(round(vertex.surface.w * 255.0));
     let wind_weight = f32(flags >> 2u) / 63.0;
+    // Water does not sway. A sheer fall's sheet carries how much water it
+    // has in the wind weight's bits, which is not a plant's weight.
+    let plant_weight = select(wind_weight, 0.0, ashlar_anti_tiling.water_optics.w > 0.0);
 
     var world = mesh_functions::mesh_position_local_to_world(
         mesh_world_from_local,
@@ -1310,7 +1428,7 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
         world = vec4<f32>(pivot + ashlar_rotate(world.xyz - pivot, sway_axis, sway), world.w);
     } else {
         world = vec4<f32>(
-            ashlar_vertex_wind(world.xyz, pivot, wind_weight, ashlar_globals.time),
+            ashlar_vertex_wind(world.xyz, pivot, plant_weight, ashlar_globals.time, vec2<f32>(0.0, 1.0)),
             world.w,
         );
     }
@@ -1361,7 +1479,7 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
         );
     } else {
         previous = vec4<f32>(
-            ashlar_vertex_wind(previous.xyz, previous_pivot, wind_weight, previous_seconds),
+            ashlar_vertex_wind(previous.xyz, previous_pivot, plant_weight, previous_seconds, vec2<f32>(0.0, 1.0)),
             previous.w,
         );
     }
@@ -1465,6 +1583,9 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     let is_cut = f32(flags & 1u);
     let tangent_w = select(1.0, -1.0, (flags & 2u) != 0u);
     let wind_weight = f32(flags >> 2u) / 63.0;
+    // Water does not sway. A sheer fall's sheet carries how much water it
+    // has in the wind weight's bits, which is not a plant's weight.
+    let plant_weight = select(wind_weight, 0.0, ashlar_anti_tiling.water_optics.w > 0.0);
 
     out.world_normal = mesh_functions::mesh_normal_local_to_world(local_n, vertex.instance_index);
     let world_mat3 = mat3x3<f32>(
@@ -1492,9 +1613,16 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
         out.world_tangent = vec4<f32>(ashlar_rotate(wt_dir, axis, angle), tangent_w);
     } else {
         world = vec4<f32>(
-            ashlar_vertex_wind(world.xyz, pivot, wind_weight, globals.time),
+            ashlar_vertex_wind(world.xyz, pivot, plant_weight, globals.time, vec2<f32>(0.0, 1.0)),
             world.w,
         );
+    }
+    // Level water is lifted by its waves. Its depth fraction is the third
+    // surface byte, and its normal is left as cooked: it carries the flow.
+    // A sheet's lip is level too and is not lifted, as in `water.wesl`: the
+    // rest of the sheet would not follow it.
+    if ashlar_anti_tiling.water_optics.w > 0.0 && out.world_normal.y > 0.7 && wind_weight <= 0.0 {
+        world.y += ashlar_swell_height(world.xz, globals.time) * ashlar_swell_damp(vertex.surface.z);
     }
     out.world_position = world;
     out.position = position_world_to_clip(world.xyz);
@@ -1504,7 +1632,14 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     @if(ASHLAR_SPLAT_WEIGHTS) out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, vertex.splat.y);
     @if(ASHLAR_SPLAT_WEIGHTS && VERTEX_UVS_B) out.uv_b = vertex.splat.zw;
     // Pack `[local_ao, sky_visibility, signed_curvature, cut_flag]` through `out.color`.
-    @if(!ASHLAR_SPLAT_WEIGHTS) out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, is_cut);
+    // Water has no cut faces: its fourth is a falling sheet's water, which
+    // its vertices carry in the wind weight's bits.
+    @if(!ASHLAR_SPLAT_WEIGHTS) out.color = vec4<f32>(
+        vertex.surface.x,
+        vertex.surface.y,
+        vertex.surface.z,
+        select(is_cut, wind_weight, ashlar_anti_tiling.water_optics.w > 0.0),
+    );
     out.instance_index = vertex.instance_index;
 
     @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
@@ -1652,6 +1787,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     );
     let cam_dist = distance(view.world_position, in.world_position.xyz);
     let is_water = ashlar_anti_tiling.water_optics.w > 0.0;
+    // A level water surface has nothing to say with its normal, so a cooked
+    // ribbon leans it along the flow by `speed / 8 m/s`
+    // (`ashlar_terrain::flow_normal`). The water is lit as level and its
+    // detail runs by what the lean says. A normal past 45 degrees from up is
+    // a shape's own.
+    var water_flow = vec2<f32>(0.0);
+    if is_water && pbr_input.world_normal.y > 0.7 {
+        water_flow = pbr_input.world_normal.xz / pbr_input.world_normal.y * 8.0;
+        pbr_input.world_normal = vec3<f32>(0.0, 1.0, 0.0);
+        pbr_input.N = vec3<f32>(0.0, 1.0, 0.0);
+    }
     @if(ASHLAR_TERRAIN_SPLAT) let is_splat = ashlar_anti_tiling.splat_control.x > 0.5 && !is_water;
     @if(!ASHLAR_TERRAIN_SPLAT) let is_splat = false;
     var splat_micro_detail = 0.0;
@@ -2265,9 +2411,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var water_shore_feather = 1.0;
     if is_water {
         let clarity = max(ashlar_anti_tiling.water_optics.w, 0.05);
-        let flow = ashlar_anti_tiling.water_waves.xy;
+        let flow_speed = length(water_flow);
+        let flowing = flow_speed > 0.02;
+        var flow = ashlar_anti_tiling.water_waves.xy;
+        if flowing {
+            flow = water_flow / flow_speed;
+        }
         let cross_f = vec2<f32>(-flow.y, flow.x);
-        let t_water = globals.time * ashlar_anti_tiling.smart_extra.w + 2.35;
+        // Running water carries its detail with it, so the detail's own
+        // motion is slowed and the flow moves it.
+        let t_water = globals.time * ashlar_anti_tiling.smart_extra.w * select(1.0, 0.4, flowing) + 2.35;
+        // The detail is read twice, each at a place carried upstream by the
+        // flow for half a period either way, half a period apart. One read is
+        // at full weight while the other jumps back, so the jump is not seen,
+        // and the moment of the jump differs from place to place.
+        let flow_period = 3.2;
+        let flow_phase = globals.time / flow_period
+            + ashlar_value_noise(vec3<f32>(in.world_position.xz * 0.13, 0.0)) * 2.0;
+        let phase_a = fract(flow_phase);
+        let phase_b = fract(flow_phase + 0.5);
+        let flow_w = select(1.0, 1.0 - abs(2.0 * phase_a - 1.0), flowing);
+        let flow_xz_a = in.world_position.xz - water_flow * ((phase_a - 0.5) * flow_period);
+        let flow_xz_b = in.world_position.xz - water_flow * ((phase_b - 0.5) * flow_period);
         @if(ASHLAR_COMPACT_VERTEX) let depth_frac = clamp(in.color.z, 0.0, 1.0);
         @if(!ASHLAR_COMPACT_VERTEX) let depth_frac = 0.65;
         let obstacle_prox = clamp((0.86 - local_ao) * 2.2, 0.0, 1.0);
@@ -2300,13 +2465,39 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             * (1.0 + 0.35 * obstacle_prox);
         let fine_fade = smoothstep(42.0, 8.0, cam_dist);
         let sky_open = smoothstep(0.12, 0.85, sky_vis);
-        let waves = ashlar_water_waves(in.world_position.xz, flow, t_water, wave_amp, fine_fade);
+        var waves = ashlar_water_waves(flow_xz_a, flow, t_water, wave_amp, fine_fade);
+        if flowing {
+            waves = mix(
+                ashlar_water_waves(flow_xz_b, flow, t_water, wave_amp, fine_fade),
+                waves,
+                flow_w,
+            );
+        }
         var rip_slope = vec2<f32>(0.0);
         if weather.y > 0.005 && rain_dist_fade > 0.005 && sky_open > 0.15 {
             rip_slope = ashlar_rain_ripples(in.world_position.xz, t_rain, weather.y * sky_open)
                 * (0.22 * rain_dist_fade);
         }
-        let wave_n = normalize(vec3<f32>(-(waves.x + rip_slope.x), 1.0, -(waves.y + rip_slope.y)));
+        let swell = ashlar_swell_slope(in.world_position.xz, globals.time) * ashlar_swell_damp(depth_frac);
+        // The long directional waves are a third of what they were: four
+        // sines fanned about one direction read as stripes. The ripples
+        // carry the surface's detail, each read at the flow's two places.
+        let ripple_foot = max(length(wp_dx.xz), length(wp_dy.xz));
+        let ripple_t = globals.time * ashlar_anti_tiling.smart_extra.w;
+        var ripples = ashlar_water_ripples(flow_xz_a, ripple_t, ripple_foot);
+        if flowing {
+            ripples = mix(ashlar_water_ripples(flow_xz_b, ripple_t, ripple_foot), ripples, flow_w);
+        }
+        let ripple_gain = wave_amp / max(ashlar_anti_tiling.water_waves.z, 0.05)
+            * (0.6 + 1.6 * ashlar_anti_tiling.water_waves.z)
+            * (1.0 + 2.5 * max(ashlar_anti_tiling.wind.z, 0.0));
+        waves = vec4<f32>(waves.xy * 0.33 + ripples.xy * ripple_gain, waves.zw);
+        let ripple_lost = ripples.z * ripple_gain * ripple_gain;
+        let wave_n = normalize(vec3<f32>(
+            -(waves.x + rip_slope.x + swell.x),
+            1.0,
+            -(waves.y + rip_slope.y + swell.y),
+        ));
         pbr_input.N = normalize(vec3<f32>(
             pbr_input.world_normal.x + wave_n.x,
             max(pbr_input.world_normal.y, 0.25) * wave_n.y,
@@ -2326,12 +2517,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             transmittance,
         );
 
-        let flow_uv = vec2<f32>(
-            dot(in.world_position.xz, flow) - t_water * 0.55,
-            dot(in.world_position.xz, cross_f),
-        );
-        let foam_tex = ashlar_value_noise(vec3<f32>(flow_uv * 3.8, t_water * 0.24)) * 0.56
+        // Still water's foam drifts along the material's own flow; a
+        // river's is carried by the vertex's.
+        let foam_drift = select(t_water * 0.55, 0.0, flowing);
+        let flow_uv = vec2<f32>(dot(flow_xz_a, flow) - foam_drift, dot(flow_xz_a, cross_f));
+        var foam_tex = ashlar_value_noise(vec3<f32>(flow_uv * 3.8, t_water * 0.24)) * 0.56
             + ashlar_value_noise(vec3<f32>(flow_uv * 9.8 + vec2<f32>(17.3, 9.1), -t_water * 0.34)) * 0.44;
+        if flowing {
+            let flow_uv_b = vec2<f32>(dot(flow_xz_b, flow), dot(flow_xz_b, cross_f));
+            foam_tex = mix(
+                ashlar_value_noise(vec3<f32>(flow_uv_b * 3.8, t_water * 0.24)) * 0.56
+                    + ashlar_value_noise(vec3<f32>(flow_uv_b * 9.8 + vec2<f32>(17.3, 9.1), -t_water * 0.34)) * 0.44,
+                foam_tex,
+                flow_w,
+            );
+        }
         water_shore_feather = select(
             smoothstep(0.0, 0.055, depth_frac),
             smoothstep(0.0, 0.085, optical_path) * smoothstep(0.0, 0.032, vert_depth_m),
@@ -2342,24 +2542,63 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 * smoothstep(0.55, 0.85, foam_tex)
                 * smoothstep(0.0, 0.025, depth_frac),
             smoothstep(0.005, 0.04, vert_depth_m)
-                * (1.0 - smoothstep(0.05, 0.22, vert_depth_m))
+                * (1.0 - smoothstep(0.03, 0.09, vert_depth_m))
                 * smoothstep(0.46, 0.80, foam_tex + 0.12 * sin(t_water * 2.2 - vert_depth_m * 26.0)),
             has_scene_depth,
         );
         let wake_foam = obstacle_prox * smoothstep(0.42, 0.78, foam_tex + obstacle_prox * 0.18);
+        // Lines of foam and bubbles drawn out along the current, which is how
+        // running water shows which way it runs: noise that is long down the
+        // flow and narrow across it, carried by it, and more of it the
+        // faster the water. Each of the flow's two places has its own.
+        var streak_foam = 0.0;
+        if flowing {
+            let lines_a = ashlar_value_noise(vec3<f32>(dot(flow_xz_a, cross_f) * 2.6, dot(flow_xz_a, flow) * 0.22, 3.1));
+            let lines_b = ashlar_value_noise(vec3<f32>(dot(flow_xz_b, cross_f) * 2.6, dot(flow_xz_b, flow) * 0.22, 9.4));
+            let lines = mix(lines_b, lines_a, flow_w);
+            streak_foam = smoothstep(0.60, 0.78, lines)
+                * smoothstep(0.35, 1.6, flow_speed)
+                * smoothstep(0.30, 0.75, foam_tex);
+        }
         let crest_foam = smoothstep(0.78, 0.97, waves.z)
             * smoothstep(0.48, 0.82, foam_tex)
             * ashlar_anti_tiling.water_waves.z;
-        let foam = clamp(
-            (bank_foam * 0.82 + wake_foam * 0.90 + crest_foam * 0.45)
+        var foam = clamp(
+            (bank_foam * 0.82 + wake_foam * 0.90 + crest_foam * 0.45 + streak_foam * 0.55)
                 * ashlar_anti_tiling.water_waves.w,
             0.0,
             0.88,
         );
+        // A sheer fall's sheet (`ashlar_terrain`): its vertices say how much
+        // water it has in the wind weight's bits, and how far down it is
+        // where level water has its depth. It is strands of white that
+        // thicken as it falls, with what is behind it seen between them,
+        // read in the river's own coordinates and carried down at
+        // `ashlar_terrain::SHEET_PACE`.
+        var sheet_cover = -1.0;
+        @if(ASHLAR_COMPACT_VERTEX && VERTEX_UVS_A && !ASHLAR_SPLAT_WEIGHTS) {
+            let pour = in.color.w;
+            if pour > 0.0 {
+                let fallen = clamp(in.color.z, 0.0, 1.0);
+                let down = in.uv.y - 3.0 * globals.time;
+                let streak = ashlar_value_noise(vec3<f32>(in.uv.x * 2.4, down * 0.42, 1.7));
+                let strand = ashlar_value_noise(vec3<f32>(in.uv.x * 6.5, down * 0.3, 5.3));
+                let water = pour * (1.25 - 0.4 * fallen);
+                sheet_cover = smoothstep(0.92 - water, 1.06 - water, strand * 0.6 + streak * 0.4 + 0.2)
+                    * smoothstep(0.06, 0.28, pour)
+                    * (1.0 - smoothstep(0.84, 1.0, fallen + (strand - 0.5) * 0.5));
+                let start = mix(0.7, 0.1, smoothstep(0.04, 0.62, fallen));
+                foam = sheet_cover * smoothstep(start, start + 0.3, streak + 0.15) * 0.95;
+                water_shore_feather = sheet_cover;
+            }
+        }
 
         smart_color = mix(water_rgb, vec3<f32>(0.76, 0.82, 0.86), foam);
+        // The ripples a pixel cannot show widen its highlight, so far water
+        // glitters where it would have striped.
+        let still_rough = clamp(pbr_input.material.perceptual_roughness, 0.045, 0.28);
         smart_rough = mix(
-            clamp(pbr_input.material.perceptual_roughness, 0.045, 0.28),
+            clamp(sqrt(still_rough * still_rough + ripple_lost * 5.0), 0.045, 0.62),
             0.74,
             foam,
         );
@@ -2375,6 +2614,48 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         );
         let min_shore_alpha = select(0.04, 0.0, has_scene_depth);
         pbr_input.material.base_color.a = mix(min_shore_alpha, raw_alpha, water_shore_feather);
+        // Water that refracts (`WaterProfile::refraction`) is not blended
+        // over the frame: Bevy's specular transmission reads the frame
+        // behind it, bent by this fragment's normal through the water's
+        // depth and absorbed along the way, so the bed is seen through the
+        // ripples and wobbles with them. How clear the fragment is falls with
+        // the path through the water and with foam, and at the shore, where
+        // there is no depth, it is all clear: the wet edge. What is not seen
+        // through is the water's own colour, lit.
+        if pbr_input.material.specular_transmission > 0.0 {
+            // A sheet is a hand of water: clear where it has none, and
+            // tinted a little where it has.
+            let clear = select(
+                mix(1.0, transmittance, water_shore_feather),
+                1.0 - 0.3 * sheet_cover,
+                sheet_cover >= 0.0,
+            );
+            // Bevy tints what comes through by the base colour and lights
+            // the share that does not come through as a surface of that
+            // same colour. Clear water needs a base near white, so the bed
+            // keeps its own colour, and a near-white base that is lit at all
+            // is a film of milk over the river. So the two are kept apart:
+            // where the base is pale all of the light comes through and
+            // none is left to light it, and only water deep enough to have
+            // its own scatter colour for a base holds any back, and is lit
+            // as the green-brown it is. How much comes through is the
+            // water's depth alone; the profile's `refraction` says how far
+            // it bends, which is the thickness below.
+            let passes = mix(0.5, 1.0, smoothstep(0.0, 0.55, clear));
+            pbr_input.material.specular_transmission = passes * (1.0 - foam);
+            pbr_input.material.thickness = select(
+                min(optical_path, clarity * 2.0) * 0.6,
+                0.05,
+                sheet_cover >= 0.0,
+            );
+            let scatter = min(ashlar_anti_tiling.water_optics.xyz * 1.15, vec3<f32>(1.0));
+            smart_color = mix(
+                mix(scatter, vec3<f32>(0.90, 0.97, 0.95), smoothstep(0.35, 1.0, clear)),
+                vec3<f32>(0.76, 0.82, 0.86),
+                foam,
+            );
+            pbr_input.material.base_color.a = 1.0;
+        }
         // Keep open river water un-darkened by short-range obstacle AO while dimming
         // sky specular reflections naturally underneath enclosed bridge vaults.
         pbr_input.diffuse_occlusion = vec3<f32>(mix(0.35, 1.0, sky_open));

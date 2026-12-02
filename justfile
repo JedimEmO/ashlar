@@ -71,6 +71,8 @@ configs:
     cargo check -p ashlar-world --all-targets
     cargo check -p ashlar-bevy --all-targets
     cargo check -p ashlar-bevy --features strands --all-targets
+    cargo check -p ashlar-bevy --features scatter --all-targets
+    cargo check -p ashlar-bevy --features water --all-targets
     cargo check -p ashlar-material --all-targets
     cargo check -p ashlar-content --all-targets
     cargo check -p ashlar-content --features bc --all-targets
@@ -290,6 +292,7 @@ draw *args:
 webgpu *args: && words
     cargo test -p ashlar-bevy --test webgpu_limits -- --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test webgpu_limits -- --test-threads 1 {{args}}
+    cargo test -p ashlar-bevy --features strands,scatter,water --test webgpu_limits -- --test-threads 1 {{args}}
     cargo test -p ashlar-people-bevy --test webgpu_limits -- --test-threads 1 {{args}}
 
 # No mention of the old GL path is left outside the changelog, the roadmap's
@@ -302,15 +305,15 @@ words:
     git grep --untracked -n -i 'web[g]l' -- ':!CHANGELOG.md' ':!ROADMAP.md' ':!docs/adr/00[0-9][0-9]-*'; test $? -eq 1
 
 # The browser builds in headless Chrome on this machine's GPU: every ashlar
-# shader stage compiled by the browser's own compiler, Bevy's haze and the
-# particle compute shader among them, then the template game with its haze
+# shader stage compiled by the browser's own compiler, the scatter and water
+# stages, Bevy's haze and the particle compute shader among them, then the template game with its haze
 # and particles drawn, and three demo scenes, the timber cottage's smoke on
 # both tiers. It needs `npm install` in tools/web-probe once,
 # and `just slice-web` and `just site` first. Minutes of CPU and the GPU, so
 # neither CI nor the gate runs it.
 [doc('Headless Chrome on the GPU: every ashlar shader compiled by the browser, then the slice and the demo drawn.')]
 browser-check:
-    ASHLAR_WGSL_DUMP=target/webgpu/wgsl cargo test -p ashlar-bevy --features strands --test webgpu_limits -- --test-threads 1 every_ashlar_pipeline_validates_and_writes_wgsl
+    ASHLAR_WGSL_DUMP=target/webgpu/wgsl cargo test -p ashlar-bevy --features strands,scatter,water --test webgpu_limits -- --test-threads 1 every_ashlar_pipeline_validates_and_writes_wgsl
     node tools/web-probe/shaders.mjs target/webgpu/wgsl
     node tools/web-probe/smoke.mjs --app slice --dist target/slice/dist --angle vulkan
     node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle vulkan --scenes stone-bridge,interior:phone,timber-cottage,timber-cottage:phone

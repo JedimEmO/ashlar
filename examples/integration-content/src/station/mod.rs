@@ -24,10 +24,12 @@ use ashlar_things::{Disposition, Placement};
 
 use crate::{Cooked, CookedOnly, Flattened, bound_materials, flatten};
 
+pub mod arboretum;
 pub mod bridge;
 pub mod crew;
 pub mod dock;
 pub mod exterior;
+pub mod garden;
 pub mod hab;
 pub mod hull;
 pub mod palette;
@@ -150,6 +152,11 @@ pub fn sections() -> Result<Vec<Section>> {
     if let Some(section) = bridge::build()? {
         out.push(section);
     }
+    // The arboretum stands off the hab's mess, across the spine; its lobby's
+    // tube is cut back from every other section's rooms.
+    if let Some(section) = arboretum::build(&out)? {
+        out.push(section);
+    }
     // The crew's tools lie where their work is done, which the crew's village says.
     let mut places = village::places(&out)?;
     village::tool_spots(&mut places)?;
@@ -196,6 +203,9 @@ pub fn structure_keys() -> Vec<String> {
         .filter(|key| built.contains(*key))
         .map(|key| (*key).to_owned())
         .collect();
+    if arboretum::BUILT {
+        keys.push(arboretum::ID.to_owned());
+    }
     keys.push(HULL.to_owned());
     if exterior::BUILT {
         keys.push(EXTERIOR.to_owned());
@@ -268,13 +278,26 @@ pub fn cook(
     written_things.retain(|thing| files.insert(thing.path.clone()));
     let written = write(content, &structures, jobs)?;
     files.extend(written.iter().map(|(path, _)| path.clone()));
-    let manifest = manifest(&structures);
+    // The arboretum's garden: a world of its own set down in the dome.
+    let garden = if arboretum::BUILT {
+        let world = garden::generate()?;
+        let cooked = garden::cook(content, &world, CHUNK_SIZE)?;
+        files.extend(cooked.files.iter().cloned());
+        cooked
+    } else {
+        garden::Written::default()
+    };
+    let manifest = manifest(&structures, &garden);
     manifest.validate()?;
     let world = ashlar_world::GeneratedWorld {
         manifest: manifest.clone(),
         terrain_chunks: BTreeMap::new(),
         prop_catalog: BTreeMap::new(),
         chunk_specs: BTreeMap::new(),
+        scatter_strata: Vec::new(),
+        scatter: BTreeMap::new(),
+        plantings: Vec::new(),
+        water: BTreeMap::new(),
     };
     let manifest_path = format!("{WORLD_DIR}/{}", ashlar_content::WORLD_FILE);
     let text = world.manifest_ron()?;
@@ -296,13 +319,18 @@ pub fn cook(
     let materials = content
         .write_materials_as(&graphs, &subset, outputs)
         .context("baking the station's materials")?;
-    let bytes: usize = written.iter().map(|(_, bytes)| bytes).sum::<usize>() + text.len();
+    let bytes: usize =
+        written.iter().map(|(_, bytes)| bytes).sum::<usize>() + text.len() + garden.bytes;
     Ok(Cooked {
         world: ashlar_content::WorldWritten {
             manifest_path,
             chunks_written: 1,
-            props_written: 0,
+            props_written: garden.files.len().saturating_sub(1),
             structures_written: written.len(),
+            scatter_written: usize::from(garden.scatter.is_some()),
+            water_written: usize::from(garden.water.is_some()),
+            water_bytes: garden.water_bytes,
+            scatter_bytes: garden.scatter_bytes,
             manifest,
             bytes,
         },
@@ -321,10 +349,17 @@ pub fn cook(
     })
 }
 
+/// The side of the station's one chunk, metres.
+pub const CHUNK_SIZE: f64 = 128.0;
+
 /// The station's manifest: one chunk at the origin whose ground is the
-/// hull, every other structure placed at the identity.
+/// hull, every other structure placed at the identity, and the garden's
+/// ground, rocks, trees, plants and water as [`garden::cook`] wrote them.
 #[must_use]
-pub fn manifest(structures: &BTreeMap<String, Building>) -> WorldManifest {
+pub fn manifest(
+    structures: &BTreeMap<String, Building>,
+    garden: &garden::Written,
+) -> WorldManifest {
     let placed = structures
         .keys()
         .filter(|key| key.as_str() != HULL)
@@ -334,12 +369,16 @@ pub fn manifest(structures: &BTreeMap<String, Building>) -> WorldManifest {
             translation: [0.0; 3],
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: 1.0,
+            wet: 0.0,
+            tint: [1.0; 3],
+            wear: 0.0,
+            room: None,
         })
         .collect();
     WorldManifest {
         version: WORLD_MANIFEST_VERSION,
         id: "integration:station".into(),
-        chunk_size: 128.0,
+        chunk_size: CHUNK_SIZE,
         stream_load_distance: 100.0,
         stream_unload_distance: 122.0,
         chunks: vec![ChunkManifest {
@@ -348,8 +387,11 @@ pub fn manifest(structures: &BTreeMap<String, Building>) -> WorldManifest {
             terrain_asset: structure_path(HULL),
             terrain_translation: [0.0; 3],
             structures: placed,
-            props: Vec::new(),
+            props: garden.placed.clone(),
+            scatter_asset: garden.scatter.clone(),
+            water_asset: garden.water.clone(),
         }],
+        scatter_species: garden.species.clone(),
     }
 }
 

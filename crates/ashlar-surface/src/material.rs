@@ -926,6 +926,187 @@ pub struct WaterProfile {
     pub flow_direction: [f32; 2],
     /// Shoreline, rapid and obstacle foam intensity in `0..=1`.
     pub foam_strength: f32,
+    /// How much of the frame behind the water is seen through it, bent by
+    /// its ripples and absorbed with depth, in `0..=1`. Zero, the default,
+    /// blends the water over the frame as before and is not written. Above
+    /// zero a renderer draws the water after the opaque scene and reads the
+    /// scene's colour behind it, which the camera has to keep a copy of.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub refraction: f32,
+    /// The waves that lift the surface. Still by default, and then not
+    /// written.
+    #[serde(skip_serializing_if = "WaterWaves::is_still")]
+    pub swell: WaterWaves,
+}
+
+/// One travelling wave of a [`WaterWaves`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaterWave {
+    /// The way it travels, world `[x, z]`. Its length does not matter.
+    pub direction: [f32; 2],
+    /// Crest to crest, in metres (`> 0`).
+    pub length: f32,
+    /// Half the height from trough to crest in calm air, in metres (`>= 0`).
+    pub amplitude: f32,
+}
+
+/// The waves on a body of water: a short sum of travelling waves.
+///
+/// It is one description for the renderer and for the game. A shader lifts
+/// the surface and leans its normal by [`Self::terms`]; [`Self::height`] and
+/// [`Self::normal`] answer the same surface on the CPU, at a point and a
+/// time, so a thing floats on what is drawn with nothing read back.
+///
+/// The surface is `sum(amplitude * sin(k . xz - omega * t))`, each wave with
+/// the deep-water speed of its length, `omega = sqrt(9.81 * |k|)`. A point
+/// moves up and down only, so the height at `xz` is exact. The wind raises
+/// every amplitude by [`Self::raise`].
+///
+/// A renderer may damp the waves toward a shore, where the CPU's answer is
+/// then the larger. In open water the two agree.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WaterWaves {
+    /// The waves. One with no amplitude is none.
+    pub waves: [WaterWave; 4],
+    /// How much the wind adds to every amplitude: the square of its strength
+    /// in metres times this, as a multiple of the calm amplitude (`>= 0`).
+    /// The wind strength is what sways the trees, `AshlarWind::strength` in
+    /// `ashlar-bevy`. It is squared so a gale half as strong again as a
+    /// breeze makes waves that are plainly bigger.
+    pub wind_gain: f32,
+}
+
+impl Default for WaterWaves {
+    fn default() -> Self {
+        Self::still()
+    }
+}
+
+/// Gravity, metres a second squared, for a wave's speed.
+const GRAVITY: f32 = 9.81;
+
+impl WaterWaves {
+    /// No waves.
+    #[must_use]
+    pub const fn still() -> Self {
+        let none = WaterWave {
+            direction: [1.0, 0.0],
+            length: 1.0,
+            amplitude: 0.0,
+        };
+        Self {
+            waves: [none; 4],
+            wind_gain: 0.0,
+        }
+    }
+
+    /// A pond's or a small lake's: four waves from 5.5 m down to 1.3 m long,
+    /// 2 cm to 0.4 cm in calm air, fanned about `wind`, the way the wind
+    /// blows. A wind of 0.17 m, the trees' usual breeze, makes them 2.7
+    /// times that and a gale's 0.25 m 4.8 times.
+    #[must_use]
+    pub fn pond(wind: [f32; 2]) -> Self {
+        let turn = wind[1].atan2(wind[0]);
+        let wave = |by: f32, length: f32, amplitude: f32| WaterWave {
+            direction: [(turn + by).cos(), (turn + by).sin()],
+            length,
+            amplitude,
+        };
+        Self {
+            waves: [
+                wave(0.10, 5.5, 0.020),
+                wave(-0.42, 3.4, 0.013),
+                wave(0.63, 2.1, 0.007),
+                wave(-0.95, 1.3, 0.004),
+            ],
+            wind_gain: 60.0,
+        }
+    }
+
+    /// Whether no wave has any amplitude.
+    #[must_use]
+    pub fn is_still(&self) -> bool {
+        self.waves.iter().all(|wave| wave.amplitude <= 0.0)
+    }
+
+    /// What every amplitude is multiplied by in a wind of `wind_strength`
+    /// metres.
+    #[must_use]
+    pub fn raise(&self, wind_strength: f32) -> f32 {
+        let wind = wind_strength.max(0.0);
+        1.0 + self.wind_gain * wind * wind
+    }
+
+    /// Each wave as a shader takes it: `[k_x, k_z, omega, amplitude]`, the
+    /// wave vector in radians a metre, the angular speed in radians a
+    /// second, and the calm amplitude in metres.
+    #[must_use]
+    pub fn terms(&self) -> [[f32; 4]; 4] {
+        self.waves.map(|wave| {
+            let [x, z] = wave.direction;
+            let along = x.hypot(z);
+            if wave.amplitude <= 0.0 || along <= 1e-6 || wave.length <= 1e-6 {
+                return [0.0; 4];
+            }
+            let k = std::f32::consts::TAU / wave.length;
+            [
+                x / along * k,
+                z / along * k,
+                (GRAVITY * k).sqrt(),
+                wave.amplitude,
+            ]
+        })
+    }
+
+    /// The surface's height over its level at world `xz`, `seconds` on the
+    /// renderer's clock, in a wind of `wind_strength` metres.
+    #[must_use]
+    pub fn height(&self, xz: [f32; 2], seconds: f32, wind_strength: f32) -> f32 {
+        let lift: f32 = self
+            .terms()
+            .iter()
+            .map(|[kx, kz, omega, amplitude]| {
+                amplitude * (kx * xz[0] + kz * xz[1] - omega * seconds).sin()
+            })
+            .sum();
+        lift * self.raise(wind_strength)
+    }
+
+    /// The surface's unit normal at world `xz`, by the same sum.
+    #[must_use]
+    pub fn normal(&self, xz: [f32; 2], seconds: f32, wind_strength: f32) -> [f32; 3] {
+        let (mut dx, mut dz) = (0.0_f32, 0.0_f32);
+        for [kx, kz, omega, amplitude] in self.terms() {
+            let slope = amplitude * (kx * xz[0] + kz * xz[1] - omega * seconds).cos();
+            dx += slope * kx;
+            dz += slope * kz;
+        }
+        let raise = self.raise(wind_strength);
+        let (dx, dz) = (dx * raise, dz * raise);
+        let length = (dx * dx + 1.0 + dz * dz).sqrt();
+        [-dx / length, 1.0 / length, -dz / length]
+    }
+
+    /// Check the waves' lengths, amplitudes and the wind's gain.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        for (index, wave) in self.waves.iter().enumerate() {
+            require(
+                wave.direction.iter().all(|v| v.is_finite())
+                    && wave.length.is_finite()
+                    && wave.length > 0.0
+                    && wave.amplitude.is_finite()
+                    && (0.0..=2.0).contains(&wave.amplitude),
+                &format!("{path}.waves[{index}]"),
+                "a wave has a finite direction, a length > 0 and an amplitude in 0..=2 m",
+            )?;
+        }
+        require(
+            self.wind_gain.is_finite() && (0.0..=1000.0).contains(&self.wind_gain),
+            &format!("{path}.wind_gain"),
+            "wind_gain must be finite in 0..=1000",
+        )
+    }
 }
 
 impl Default for WaterProfile {
@@ -937,11 +1118,40 @@ impl Default for WaterProfile {
             wave_speed: 1.1,
             flow_direction: [0.8, 0.6],
             foam_strength: 0.68,
+            refraction: 0.0,
+            swell: WaterWaves::still(),
         }
     }
 }
 
 impl WaterProfile {
+    /// How fast the water takes each colour out of light passing through it,
+    /// linear RGB per metre: `exp(-absorption * metres)` is what is left.
+    ///
+    /// It follows from the two things the profile says. The colour that goes
+    /// first is the one [`Self::deep_color`] has least of, so water with a
+    /// green-blue depth takes red out within a metre and blue last. And
+    /// [`Self::clarity`] sets the scale: at about twice its depth a pale bed
+    /// is a twentieth as bright as at the shore.
+    #[must_use]
+    pub fn absorption(&self) -> [f32; 3] {
+        let strongest = self
+            .deep_color
+            .iter()
+            .fold(1e-4_f32, |most, channel| most.max(*channel));
+        self.deep_color.map(|channel| {
+            let share = (channel / strongest).clamp(0.02, 1.0);
+            (0.14 - 0.5 * share.ln()) * 4.2 / self.clarity.max(0.05)
+        })
+    }
+
+    /// What the depth of the water sends back of white light falling on it,
+    /// linear RGB: the colour of water too deep to see the bed through.
+    #[must_use]
+    pub fn scatter(&self) -> [f32; 3] {
+        self.deep_color.map(|channel| channel * 0.3)
+    }
+
     /// Check optical absorption, wave parameters and flow vector.
     pub fn check(&self, path: &str) -> Result<(), ValidationError> {
         require(
@@ -976,7 +1186,13 @@ impl WaterProfile {
             self.foam_strength.is_finite() && (0.0..=1.0).contains(&self.foam_strength),
             &format!("{path}.foam_strength"),
             "foam_strength must be finite in 0..=1",
-        )
+        )?;
+        require(
+            self.refraction.is_finite() && (0.0..=1.0).contains(&self.refraction),
+            &format!("{path}.refraction"),
+            "refraction must be finite in 0..=1",
+        )?;
+        self.swell.check(&format!("{path}.swell"))
     }
 }
 
@@ -2090,6 +2306,67 @@ impl MaterialLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The waves' normal is the slope of their height, a wind raises both,
+    /// each wave travels its own way at its deep-water speed, and still
+    /// water is level and is not written.
+    #[test]
+    fn the_waves_answer_one_surface_for_height_and_normal() {
+        let waves = WaterWaves::pond([1.0, 0.35]);
+        assert!(!waves.is_still() && WaterWaves::still().is_still());
+        for (at, seconds, wind) in [
+            ([0.0_f32, 0.0], 0.0_f32, 0.0_f32),
+            ([3.7, -12.2], 4.25, 0.17),
+            ([184.0, 118.0], 61.5, 0.5),
+        ] {
+            let h = |x: f32, z: f32| f64::from(waves.height([x, z], seconds, wind));
+            let step = 0.01_f32;
+            let dx = (h(at[0] + step, at[1]) - h(at[0] - step, at[1])) / 0.02;
+            let dz = (h(at[0], at[1] + step) - h(at[0], at[1] - step)) / 0.02;
+            let length = (dx * dx + 1.0 + dz * dz).sqrt();
+            let normal = waves.normal(at, seconds, wind).map(f64::from);
+            assert!((normal[0] + dx / length).abs() < 2e-3, "{normal:?} {dx}");
+            assert!((normal[1] - 1.0 / length).abs() < 2e-3);
+            assert!((normal[2] + dz / length).abs() < 2e-3, "{normal:?} {dz}");
+            // The wind multiplies the height and nothing else.
+            let calm = waves.height(at, seconds, 0.0);
+            assert!((waves.height(at, seconds, wind) - calm * waves.raise(wind)).abs() < 1e-6);
+        }
+        assert!((waves.raise(0.25) - 4.75).abs() < 1e-5);
+        assert!(waves.raise(0.25) > 1.7 * waves.raise(0.168));
+        // The first wave: 5.5 m long, so it travels `sqrt(g * 5.5 / tau)` m/s.
+        let [kx, kz, omega, amplitude] = waves.terms()[0];
+        let k = kx.hypot(kz);
+        assert!((k - std::f32::consts::TAU / 5.5).abs() < 1e-5);
+        assert!((omega / k - (9.81 * 5.5 / std::f32::consts::TAU).sqrt()).abs() < 1e-3);
+        assert!((amplitude - 0.020).abs() < 1e-7);
+        // The sum never exceeds its amplitudes.
+        let most: f32 = waves.waves.iter().map(|wave| wave.amplitude).sum();
+        for step in 0..500_u16 {
+            let t = f32::from(step) * 0.07;
+            assert!(waves.height([t * 1.3, -t], t, 0.0).abs() <= most + 1e-6);
+        }
+
+        let still = WaterWaves::still();
+        assert!(still.height([5.0, 5.0], 3.0, 0.5).abs() < f32::EPSILON);
+        assert_eq!(still.normal([5.0, 5.0], 3.0, 0.5), [0.0, 1.0, 0.0]);
+        let water = WaterProfile::default();
+        let written = ron::to_string(&water).expect("it serialises");
+        assert!(!written.contains("swell"), "{written}");
+        let lifted = WaterProfile {
+            swell: waves,
+            ..water
+        };
+        let back: WaterProfile =
+            ron::from_str(&ron::to_string(&lifted).expect("it serialises")).expect("it parses");
+        assert_eq!(back, lifted);
+        let mut bad = lifted;
+        bad.swell.waves[2].length = 0.0;
+        assert_eq!(
+            bad.check("water").expect_err("no length").path,
+            "water.swell.waves[2]"
+        );
+    }
 
     #[test]
     fn smart_profile_interior_mapping_and_water_validate_ranges() {

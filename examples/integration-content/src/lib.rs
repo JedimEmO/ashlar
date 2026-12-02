@@ -76,8 +76,9 @@ pub const IMPOSTOR_TREES: [&str; 2] = ["oak", "birch"];
 /// Where a tree's last mesh level ends and its impostor takes over, in
 /// metres.
 pub const TREE_REACH: f32 = 150.0;
-/// The small props, by archetype key: drawn to [`SMALL_REACH`] and no
-/// further.
+/// The small plants, by archetype key: drawn to [`SMALL_REACH`] and no
+/// further. They are the species of the settlement's understory
+/// ([`settlement::understory`]).
 pub const SMALL_PROPS: [&str; 4] = ["shrub", "fern", "reeds-a", "reeds-b"];
 /// How far a shrub, a fern or a clump of reeds is drawn. Under the far ring's
 /// filter of 80 m, so a far chunk spawns none of them.
@@ -218,8 +219,10 @@ pub fn structure_props(houses: &[houses::House]) -> Result<BTreeMap<String, Vec<
 pub type Placed = (ashlar::prop::Prop, ashlar::Pose, f64);
 
 /// The graphs and definitions the settlement wears: the showcase's library,
-/// with the game's tuning of two of its materials and, last, its own palette
-/// ([`palette::tune`]).
+/// the two grass blades its ground cover is made of
+/// ([`ashlar_material::foliage::grass_materials`]), which that library does
+/// not hold, the game's tuning of two of its materials and, last, its own
+/// palette ([`palette::tune`]).
 ///
 /// Earth plaster has no structure at the scale of a repeat, which is what
 /// the anti-tiling lattice suits, so the adobe reads its maps through it.
@@ -228,8 +231,12 @@ pub type Placed = (ashlar::prop::Prop, ashlar::Pose, f64);
 /// both off.
 #[must_use]
 pub fn materials() -> (MaterialGraphLibrary, MaterialLibrary) {
-    let graphs = ashlar_showcase::materials::graphs();
+    let mut graphs = ashlar_showcase::materials::graphs();
+    graphs.insert(ashlar_material::foliage::grass_blade());
     let mut definitions = ashlar_showcase::library::materials();
+    definitions
+        .materials
+        .extend(ashlar_material::foliage::grass_materials().materials);
     if let Some(adobe) = definitions.materials.get_mut("library:adobe") {
         adobe.anti_tiling = Some(AntiTiling::default());
     }
@@ -237,7 +244,93 @@ pub fn materials() -> (MaterialGraphLibrary, MaterialLibrary) {
         tiles.parallax_depth = 0.024;
     }
     palette::tune(&mut definitions);
+    plants(&mut definitions);
+    // The settlement's water refracts: the bed is seen through it.
+    // The river: clear over its gravel and a dark green-blue by its middle,
+    // seen through and bent by its ripples.
+    if let Some(water) = definitions
+        .materials
+        .get_mut("showcase:river-water")
+        .and_then(|river| river.water.as_mut())
+    {
+        water.refraction = 1.0;
+        water.deep_color = [0.010, 0.046, 0.033];
+        water.clarity = 1.7;
+    }
+    // The pond's water: stiller, greener and less clear than the river's,
+    // lifted by a pond's waves.
+    if let Some(mut pond) = definitions.materials.get("showcase:river-water").cloned() {
+        if let Some(water) = &mut pond.water {
+            water.swell = pond_waves();
+            water.deep_color = [0.012, 0.040, 0.020];
+            water.clarity = 1.25;
+            water.wave_amplitude = 0.30;
+        }
+        definitions.materials.insert(POND_WATER.into(), pond);
+    }
     (graphs, definitions)
+}
+
+/// The material key of the pond's water.
+pub const POND_WATER: &str = "settlement:pond-water";
+
+/// The pond's waves, fanned about the way the settlement's wind blows. The
+/// game floats a log on the same description.
+#[must_use]
+pub fn pond_waves() -> ashlar::WaterWaves {
+    // A pond 22 m across in a light wind lifts by millimetres: an eighth of
+    // a small lake's waves, so its mirror holds still under its ripples.
+    let mut waves = ashlar::WaterWaves::pond([1.0, 0.35]);
+    for wave in &mut waves.waves {
+        wave.amplitude *= 0.125;
+    }
+    waves
+}
+
+/// The settlement's tuning of what grows on its turf.
+///
+/// The grass blades' roots are lightened toward the turf under them: at the
+/// library's root a tuft is a dark spot on the ground, and the gaps between
+/// tufts show. The fern, the shrub and the reeds are tinted toward the turf's
+/// yellower green and a little darker. As the library has them they are the
+/// oak's green or paler, which suits a crown against the sky and stands out
+/// of a meadow.
+pub(crate) fn plants(definitions: &mut MaterialLibrary) {
+    use ashlar::{ParamValue, Surface};
+    for (key, root) in [
+        ("foliage:grass-blade", [0.070, 0.095, 0.018]),
+        ("foliage:dry-grass-blade", [0.090, 0.100, 0.030]),
+    ] {
+        if let Some(Surface::Graph(bake)) = definitions
+            .materials
+            .get_mut(key)
+            .map(|definition| &mut definition.surface)
+        {
+            bake.params.insert("root".into(), ParamValue::Color(root));
+        }
+    }
+    // The turf under the grass: fewer pale blade tips, less thatch and no
+    // wear on its high points, which at the library's values speckle the
+    // ground lighter than the blades standing on it.
+    if let Some(turf) = definitions.materials.get_mut("showcase:alpine-turf") {
+        if let Surface::Graph(bake) = &mut turf.surface {
+            bake.params
+                .insert("tip_brightness".into(), ParamValue::Float(0.2));
+            bake.params.insert("dryness".into(), ParamValue::Float(0.1));
+        }
+        if let Some(smart) = &mut turf.smart {
+            smart.edge_wear = 0.0;
+        }
+    }
+    for (key, tint) in [
+        ("foliage:fern-frond", [0.85, 0.68, 0.52]),
+        ("foliage:shrub-sprig", [0.88, 0.82, 0.60]),
+        ("foliage:reed-blades", [0.84, 0.80, 0.58]),
+    ] {
+        if let Some(definition) = definitions.materials.get_mut(key) {
+            definition.base_color = tint;
+        }
+    }
 }
 
 /// The last level of `prop` that draws meshes rather than an impostor.
@@ -431,10 +524,12 @@ pub fn flatten(
     })
 }
 
-/// Every file the manifest names, terrain, structures and props, once each.
+/// Every cooked building file the manifest names, terrain, structures, props
+/// and the species of its strata, once each. A species is placed by no chunk,
+/// so the manifest lists it apart.
 #[must_use]
 pub fn manifest_files(world: &WorldWritten) -> BTreeSet<String> {
-    let mut files = BTreeSet::new();
+    let mut files: BTreeSet<String> = world.manifest.scatter_species.values().cloned().collect();
     for chunk in &world.manifest.chunks {
         files.insert(chunk.terrain_asset.clone());
         for placed in chunk.structures.iter().chain(&chunk.props) {

@@ -3456,6 +3456,7 @@ fn write_phase_a_studio_assets(root: &std::path::Path) -> std::path::PathBuf {
         wave_speed: 1.1,
         flow_direction: [0.8, 0.6],
         foam_strength: 0.7,
+        ..ashlar::WaterProfile::default()
     });
     std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
     std::fs::write(&library_path, ron::to_string(&lib).unwrap()).unwrap();

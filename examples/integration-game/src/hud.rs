@@ -3,7 +3,10 @@
 //! The slice preloads. Every structure and prop file is held from the start,
 //! and the loading screen stays up until the settlement is in: every held
 //! file loaded, every chunk within the far ring of the player spawned and
-//! revealed, every root spawned, and every map a material wears loaded. So an
+//! revealed, every root spawned, every chunk's grass and understory built,
+//! and every map a material wears loaded. The screen itself also stays up
+//! until the render world has no pipeline left to create, since a piece is
+//! not drawn before its pipeline is. So an
 //! asset's first spawn, which costs a frame of its own, happens before the
 //! player can move. [`Loading`] says how far it has got, and the capture waits
 //! on the same test.
@@ -20,7 +23,7 @@
 //! `P` turns portal culling off and on, so the two can be compared; `F3`
 //! shows and hides the line. When `F4` steps the look, its name shows in the
 //! middle of the screen for two seconds.
-use std::{collections::HashSet, fmt::Write};
+use std::{collections::HashSet, fmt::Write, sync::atomic::Ordering};
 
 use ashlar_bevy::{
     anti_tiling::TerrainSplatMaterial,
@@ -30,6 +33,7 @@ use ashlar_bevy::{
         AshlarPiece, AshlarSpawned, AshlarWorld, AshlarWorldAssets, ImpostorMaterial,
         NoPortalCulling, WorldManifestAsset,
     },
+    scatter::{ScatterChunk, ScatterChunkBuilt},
 };
 use bevy::{ecs::system::SystemParam, prelude::*};
 
@@ -82,6 +86,9 @@ pub struct LoadingParams<'w, 's> {
     terrains: Option<Res<'w, Assets<TerrainSplatMaterial>>>,
     impostors: Option<Res<'w, Assets<ImpostorMaterial>>>,
     standards: Option<Res<'w, Assets<StandardMaterial>>>,
+    /// Each chunk's scatter, and whether its tiles are built. None without
+    /// the scatter plugin, or in a place with no strata.
+    scatter: Query<'w, 's, Has<ScatterChunkBuilt>, With<ScatterChunk>>,
 }
 
 impl LoadingParams<'_, '_> {
@@ -202,6 +209,8 @@ impl LoadingParams<'_, '_> {
             count(&root.building, &mut loaded);
             ready &= spawned || failed;
         }
+        // A chunk's grass arrives after its ground, a chunk a frame.
+        ready &= self.scatter.iter().all(|built| built);
         let files = files.len();
         ready &= loaded == files && self.maps_ready();
         Loading {
@@ -234,6 +243,12 @@ pub fn check_loading(params: LoadingParams, mut loading: ResMut<Loading>) {
 #[derive(Component)]
 pub struct LoadingScreen;
 
+/// In the app when the loading screen stays up until the render world has no
+/// pipeline left to create, and the flag that world writes: put there with a
+/// render world, which is what says so, and not without one.
+#[derive(Resource, Clone)]
+pub struct HoldForPipelines(pub crate::capture::PipelinesReady);
+
 /// The HUD's text.
 #[derive(Component)]
 pub struct HudLine;
@@ -245,6 +260,11 @@ pub fn plugin(headless: bool) -> impl Fn(&mut App) {
         app.init_resource::<Loading>()
             .add_systems(Update, check_loading);
         if !headless {
+            // The screen holds for the pipelines too, where a render world
+            // is there to say when they are made; a still has its own wait.
+            if let Some(ready) = crate::capture::watch_pipelines(app) {
+                app.insert_resource(HoldForPipelines(ready));
+            }
             app.add_systems(Startup, spawn)
                 .add_systems(Update, (loading_screen, keys, write_line, toast_look));
         }
@@ -356,10 +376,16 @@ fn loading_screen(
     mut texts: Query<&mut Text, Without<HudLine>>,
     mut players: Query<&mut Player>,
     place: Option<Res<Place>>,
+    hold: Option<Res<HoldForPipelines>>,
 ) {
     let place = place.map_or(Place::Settlement, |place| *place);
+    // A piece whose pipeline is still being created is not drawn. With a
+    // warm shader cache the last is created about as the last file loads;
+    // with a cold one the grass's and the understory's took seconds longer,
+    // and the place would have been walked before its grass came in.
+    let compiled = hold.is_none_or(|hold| hold.0.0.load(Ordering::Relaxed));
     for (screen, children) in &screens {
-        if loading.ready {
+        if loading.ready && compiled {
             // One line a probe can time a visit's wait by.
             info!(
                 "loading: the {} is in, {} files",
@@ -374,12 +400,16 @@ fn loading_screen(
         }
         for &child in children {
             if let Ok(mut text) = texts.get_mut(child) {
-                let line = format!(
-                    "Loading the {}: {} of {} files",
-                    place.name(),
-                    loading.loaded,
-                    loading.files
-                );
+                let line = if loading.ready {
+                    format!("Loading the {}: its shaders", place.name())
+                } else {
+                    format!(
+                        "Loading the {}: {} of {} files",
+                        place.name(),
+                        loading.loaded,
+                        loading.files
+                    )
+                };
                 if text.0 != line {
                     text.0 = line;
                 }

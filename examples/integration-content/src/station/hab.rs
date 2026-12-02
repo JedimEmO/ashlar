@@ -109,7 +109,7 @@ const ROOMS: [Plan; 7] = [
 /// The head is 2.25 m across, too narrow for a 1 m leaf to slide clear of a
 /// 1 m doorway, so its door is 0.8 m and stands west of the middle, its leaf
 /// sliding east into a housing inside the room.
-pub const DOORS: [(&str, [f64; 2], f64, f64); 8] = [
+pub const DOORS: [(&str, [f64; 2], f64, f64); 9] = [
     ("bulkhead-west", [0.0, 0.0], 1.6, 2.2),
     ("bulkhead-east", [14.0, 0.0], 1.6, 2.2),
     ("cabin-1-door", [1.2, 1.2], 1.0, 2.1),
@@ -118,6 +118,9 @@ pub const DOORS: [(&str, [f64; 2], f64, f64); 8] = [
     ("stores-door", [10.8, 1.2], 1.2, 2.1),
     ("mess-arch", [3.6, -1.2], 1.8, 2.2),
     ("galley-door", [10.8, -1.2], 1.0, 2.1),
+    // The way to the arboretum, between the mess's tables; the arboretum's
+    // lobby owns the bulkhead.
+    ("arboretum-door", [super::arboretum::DOOR_X, -7.2], 1.6, 2.2),
 ];
 
 /// The serving hatch from the galley to the mess: id, centre, width, height
@@ -460,6 +463,13 @@ fn door_kit(kit: &mut Kit, west_built: bool, east_built: bool) -> Result<()> {
         let pose = Pose::at([at[0], 0.0, at[1]]).rotated(yaw(if turned { PI } else { 0.0 }));
         kit.add(format!("door-{id}"), part, pose);
     }
+    // The back frame of the junction with the arboretum, in the mess's south
+    // wall between its tables.
+    kit.add(
+        "back-arboretum-door",
+        doors::bulkhead_back("station:bulkhead-back")?,
+        Pose::at([super::arboretum::DOOR_X, 0.0, -7.2]),
+    );
     kit.add(
         "arch-mess-arch",
         doors::arch_frame("station:arch-frame", 1.8, 2.2, half)?,
@@ -746,9 +756,10 @@ fn galley_kit(kit: &mut Kit) -> Result<()> {
 }
 
 /// The mess's tables, against the south wall.
-pub const MESS_TABLES: [[f64; 2]; 2] = [[2.0, -6.29], [5.6, -6.29]];
+pub const MESS_TABLES: [[f64; 2]; 2] = [[1.85, -6.29], [5.75, -6.29]];
 
-/// The mess: two tables against the south wall, a sideboard under lockers
+/// The mess: two tables against the south wall either side of the doorway
+/// to the arboretum, a sideboard under lockers
 /// on the north wall east of the arch with a strip under them, and a
 /// counter on the west wall under the wall screen that shows the planet.
 fn mess_kit(kit: &mut Kit) -> Result<()> {
@@ -786,12 +797,9 @@ fn mess_kit(kit: &mut Kit) -> Result<()> {
     );
     kit.add(
         "light-guide-mess-2",
-        guide.clone(),
+        guide,
         Pose::at([8.4 - PARTITION * 0.5, 0.16, -5.1]).rotated(yaw(-FRAC_PI_2)),
     );
-    // And on the south wall between the tables, which the way in from the
-    // arch looks at.
-    kit.add("light-guide-mess-3", guide, Pose::at([3.8, 0.16, -7.2]));
     let west = Pose::at([0.0, 0.0, -4.4]).rotated(yaw(FRAC_PI_2));
     kit.add(
         "counter-mess-2",

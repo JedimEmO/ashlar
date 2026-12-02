@@ -85,7 +85,18 @@ fn fibonacci(count: usize) -> Vec<Vec3> {
 /// Whether a ray from `hub` at 1.5 m along `dir` leaves `room` through one
 /// of its viewports: it crosses the wall's face inside the opening.
 fn through_a_viewport(room: &ashlar::furnish::FurnishRoom, hub: DVec2, dir: Vec3) -> bool {
-    room.openings.iter().filter(|o| !o.door).any(|o| {
+    through(room, hub, dir, |o| !o.door)
+}
+
+/// Whether a ray from `hub` at 1.5 m along `dir` leaves `room` through one
+/// of its openings that `which` takes.
+fn through(
+    room: &ashlar::furnish::FurnishRoom,
+    hub: DVec2,
+    dir: Vec3,
+    which: impl Fn(&ashlar::furnish::RoomOpening) -> bool,
+) -> bool {
+    room.openings.iter().filter(|o| which(o)).any(|o| {
         let normal = DVec2::from_array(o.inward);
         let flat = DVec2::new(f64::from(dir.x), f64::from(dir.z));
         let toward = flat.dot(normal);
@@ -99,6 +110,29 @@ fn through_a_viewport(room: &ashlar::furnish::FurnishRoom, hub: DVec2, dir: Vec3
         let along = (crossing - at).dot(normal.perp()).abs();
         along <= o.width * 0.5 + 0.02 && up >= o.sill - 0.02 && up <= o.head + 0.02
     })
+}
+
+/// Whether a ray from `origin` along `dir` leaves the arboretum's dome
+/// through its glazing: where it last crosses the glazing's sphere, it is
+/// over the drum's top. A ray that never meets the sphere, or leaves it
+/// lower, where the drum, the well and the belly are, does not.
+fn through_the_glazing(origin: Vec3, dir: Vec3) -> bool {
+    let (radius, middle) = station::arboretum::sphere();
+    let [cx, cz] = station::arboretum::CENTRE;
+    let from = DVec3::new(
+        f64::from(origin.x) - cx,
+        f64::from(origin.y) - middle,
+        f64::from(origin.z) - cz,
+    );
+    let dir = DVec3::new(f64::from(dir.x), f64::from(dir.y), f64::from(dir.z)).normalize();
+    let b = from.dot(dir);
+    let c = from.length_squared() - radius * radius;
+    let disc = b * b - c;
+    if disc <= 0.0 {
+        return false;
+    }
+    let leaves = -b + disc.sqrt();
+    leaves > 0.0 && from.y + dir.y * leaves + middle >= station::arboretum::DRUM_TOP
 }
 
 #[test]
@@ -125,10 +159,26 @@ fn every_room_is_sealed_with_every_built_section_round_it() {
             rooms += 1;
             let hub = DVec2::from_array(ashlar::furnish::hub(&room.ring));
             let origin = Vec3::new(hub.x as f32, (room.floor + 1.5) as f32, hub.y as f32);
+            // The arboretum's lobby opens onto the dome. A ray out through
+            // that doorway is in the dome, and is excused only where it then
+            // leaves through the glazing, which no occluder stands for: one
+            // that leaves under the drum's top has found a hole in the drum,
+            // the well or the belly.
+            let onto_the_dome = |o: &ashlar::furnish::RoomOpening| {
+                section.id == station::arboretum::ID
+                    && o.door
+                    && (DVec2::from_array(o.at) - DVec2::from_array(station::arboretum::DOORS[1].1))
+                        .length()
+                        < 0.1
+            };
             let escaped = rays
                 .iter()
                 .filter(|dir| !bvhs.iter().any(|bvh| bvh.any_hit(origin, **dir, 40.0)))
                 .filter(|dir| !through_a_viewport(room, hub, **dir))
+                .filter(|dir| {
+                    !(through(room, hub, **dir, onto_the_dome)
+                        && through_the_glazing(origin, **dir))
+                })
                 .count();
             if escaped > 0 {
                 leaks.push(format!(
@@ -138,6 +188,42 @@ fn every_room_is_sealed_with_every_built_section_round_it() {
                     rays.len()
                 ));
             }
+        }
+    }
+    // The dome is no planned room, so nothing above starts in it. From the
+    // walkway on four sides, from the garden's floor in the middle of the
+    // well and from under the cliff, a ray leaves only through the glazing.
+    let [cx, cz] = station::arboretum::CENTRE;
+    let walk = f64::midpoint(station::arboretum::RING, station::arboretum::R_IN);
+    let floor = station::garden::OFFSET[1] + 0.6;
+    let stands = [
+        ("walkway east", [walk, 0.0], 0.0),
+        ("walkway south", [0.0, -walk], 0.0),
+        ("walkway west", [-walk, 0.0], 0.0),
+        ("walkway north-east", [walk * 0.7, walk * 0.7], 0.0),
+        ("the well", [0.0, 3.0], floor),
+        ("the well's west", [-7.0, 0.5], floor),
+    ];
+    for (name, [x, z], deck) in stands {
+        let origin = Vec3::new((cx + x) as f32, (deck + 1.5) as f32, (cz + z) as f32);
+        assert!(
+            !through_the_glazing(origin, Vec3::NEG_Y) && through_the_glazing(origin, Vec3::Y),
+            "{name} is not under the dome"
+        );
+        let escaped: Vec<Vec3> = rays
+            .iter()
+            .filter(|dir| !bvhs.iter().any(|bvh| bvh.any_hit(origin, **dir, 40.0)))
+            .filter(|dir| !through_the_glazing(origin, **dir))
+            .copied()
+            .collect();
+        if !escaped.is_empty() {
+            leaks.push(format!(
+                "{}/{name}: {} of {} rays escape under the glazing, the first along {:.3}",
+                station::arboretum::ID,
+                escaped.len(),
+                rays.len(),
+                escaped[0]
+            ));
         }
     }
     assert!(rooms >= 11, "{rooms} rooms");
@@ -224,7 +310,13 @@ fn no_ceiling_and_no_viewport_lets_a_walker_out() {
 #[test]
 fn no_seal_is_left_between_two_built_sections() {
     let built = sections();
-    let keys: BTreeSet<&str> = built.iter().map(|section| section.id).collect();
+    // The spine's sections; the arboretum, across it, owns the bulkhead of
+    // its junction with the mess and needs no seal.
+    let keys: BTreeSet<&str> = built
+        .iter()
+        .map(|section| section.id)
+        .filter(|id| station::SECTIONS.contains(id))
+        .collect();
     let seals = |section: &Section| -> Vec<String> {
         section
             .building
@@ -244,7 +336,7 @@ fn no_seal_is_left_between_two_built_sections() {
     // Until every section is built, a seal stands only where a neighbour is
     // missing: on a section's west doorway where the section to its west is
     // not built, and on its east doorway likewise.
-    for section in &built {
+    for section in built.iter().filter(|s| keys.contains(s.id)) {
         let at = station::SECTIONS
             .iter()
             .position(|key| *key == section.id)

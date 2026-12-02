@@ -79,6 +79,9 @@ pub enum EffectKind {
     Steam,
     /// Mist from a hydroponics mister, falling slow and spreading low.
     Mist,
+    /// Spray at the foot of a waterfall: thrown up, lit by the sun, carried
+    /// off by the wind.
+    Spray,
     /// Dust and pollen in a grow room, lit by its grow lights and not by
     /// the sun.
     GrowMotes,
@@ -715,6 +718,30 @@ pub fn preset(kind: EffectKind, extent: Vec3) -> AshlarEffect {
             bounds: 1.2,
             ..AshlarEffect::DEFAULT
         },
+        EffectKind::Spray => {
+            let mist = preset(EffectKind::Mist, extent);
+            AshlarEffect {
+                rate: 110.0,
+                lifetime: [1.0, 2.8],
+                prewarm: 2.8,
+                direction: Vec3::Y,
+                spread: 1.1,
+                speed: [0.3, 1.5],
+                acceleration: Vec3::new(0.0, -0.3, 0.0),
+                wind: 0.6,
+                size: [0.45, 1.5],
+                colour: [colour(MIST, 1.0, 0.16), colour(MIST, 1.0, 0.0)],
+                // It comes out of the water and not out of a box: a puff
+                // is a third of its life becoming visible.
+                fade: [0.35, 0.5],
+                soft: 0.6,
+                light: ParticleLight {
+                    sun: 1.0,
+                    ..mist.light
+                },
+                ..mist
+            }
+        }
         EffectKind::Mist => AshlarEffect {
             rate: 40.0,
             lifetime: [4.0, 7.0],
@@ -822,6 +849,13 @@ pub fn emitter(effect: &Effect, look: &AirLook, night: f32, storm: f32) -> Ashla
             // A gale tears a plume thin; more puffs keep it a plume.
             made.rate = SMOKE_RATE * (1.0 + storm.clamp(0.0, 1.0));
             (300.0, 320.0)
+        }
+        EffectKind::Spray => {
+            // Spray is lit by the sky as smoke is, so under a storm's
+            // cloud or at dusk it is no darker than the water it rose from.
+            let fill = 0.8 * smoke_fill(night, storm);
+            made.light.ambient = LinearRgba::rgb(fill, fill, fill);
+            (60.0, 70.0)
         }
         EffectKind::Motes | EffectKind::GrowMotes => {
             // A large room holds fewer a cubic metre: one emitter's ring is
@@ -1244,6 +1278,24 @@ pub fn place_motes(
     }
 }
 
+/// The fill a fall's spray takes under a roof, cd/m²: a station room's
+/// bounce. Out of doors the sky fills it; under the arboretum's dome there
+/// is no sky's fill, and at the sky's it stood as a white cloud over the
+/// pool.
+pub const ROOFED_SPRAY_FILL: f32 = 6.0;
+/// How much of the lamps' light a fall's spray takes under a roof: the grow
+/// lamp over the arboretum's pool lit it as the sun lights a fall at noon.
+pub const ROOFED_SPRAY_LAMPS: f32 = 0.8;
+
+/// `emitter`, a fall's spray, under a roof: the fill a room has and not
+/// the sky's, and most of the lamps' light.
+pub fn under_roof(emitter: &mut AshlarEmitter) {
+    let fill = ROOFED_SPRAY_FILL;
+    emitter.effect.light.ambient = LinearRgba::rgb(fill, fill, fill);
+    emitter.effect.light.lamps = ROOFED_SPRAY_LAMPS;
+    emitter.rate = 1.0;
+}
+
 /// Each effect's emitter for the look, the hour and the storm, and hidden
 /// in a room the portals hide.
 #[allow(clippy::type_complexity, reason = "a Bevy query")]
@@ -1260,8 +1312,12 @@ pub fn drive_effects(
     // In 32nds, so a turning day does not rewrite the emitters every frame.
     let dark = (dark * 32.0).round() / 32.0;
     let storm = (storm * 32.0).round() / 32.0;
+    let roofed = place.as_deref() == Some(&Place::Station);
     for (air, mut emitting, mut visibility) in &mut effects {
-        let wanted = emitter(&air.effect, &look, dark, storm);
+        let mut wanted = emitter(&air.effect, &look, dark, storm);
+        if roofed && air.effect.kind == EffectKind::Spray {
+            under_roof(&mut wanted);
+        }
         if *emitting != wanted {
             *emitting = wanted;
         }

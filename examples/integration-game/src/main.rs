@@ -12,6 +12,7 @@
 //! | `Space` | Jump |
 //! | Mouse | Look; a click captures it, `Esc` frees it; `-` and `=` change its speed |
 //! | `E` | Use what the crosshair is on: open, close, search, read, unlock |
+//! | `X`, `V` | Fell the tree the crosshair is on; grow the last one back |
 //! | Left click | Strike what the crosshair is on (a crate, the loose wall) |
 //! | `Tab` | What you carry |
 //! | `Z` (hold) | Rest; the day runs on an hour a second |
@@ -32,14 +33,17 @@
 //! `--place station`, and `--tour` then takes the station's stills; a
 //! browser page takes its place, its look and the rest from its query
 //! string (`integration_game::page`). `--tier browser` draws what a browser
-//! build draws, `--no-panel` opens the window without the panel, and
+//! build draws, `--no-panel` opens the window without the panel,
+//! `--no-scatter` draws the settlement without its grass and understory,
+//! `--no-water` draws water through the surface shader, and
 //! `--inside` starts the station past its airlock. A shot
 //! named or placed without `--screenshot` opens the window standing there.
 //! `--tour <dir>` takes its 50 stills
 //! headless and exits, and `--shots a,b` takes only those of them; `--shot
 //! <name> --screenshot <path>` takes one, and `--screenshot <path>` with `--at
 //! X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M` (the camera above the eye),
-//! `--hour H`, `--storm 0|1` and `--doors open|shut` takes any. `--eye
+//! `--hour H`, `--storm 0|1` and `--doors open|shut` takes any. `--wind S`
+//! blows that share of the weather's wind, `--wind 0.15` for a calm. `--eye
 //! X,Y,Z` flies the camera free of the walker to that world point, and
 //! `--look-at X,Y,Z` aims it; with `--shot` either changes a named shot.
 //! `--looks
@@ -87,7 +91,7 @@
 //! `tests/play.rs` and `tests/hud.rs`, and what is left is the bare slice.
 use ashlar_bevy::prelude::{AshlarPlugin, SurfaceQuality};
 use bevy::{asset::AssetMetaCheck, prelude::*};
-use integration_game::{ASSETS, Options, SlicePlugin, capture, look};
+use integration_game::{ASSETS, Options, SlicePlugin, capture, look, scatter};
 
 /// The options from the command line. An argument it does not know is
 /// ignored with a warning.
@@ -129,7 +133,8 @@ fn options() -> Options {
             "--film" => options.film = arguments.next().map(PathBuf::from),
             "--log" => options.log = arguments.next().map(PathBuf::from),
             "--film-for" | "--film-every" | "--film-step" | "--film-follow" | "--film-storm"
-            | "--film-dolly" | "--film-player" | "--film-feet" | "--film-before" => {
+            | "--film-dolly" | "--film-player" | "--film-feet" | "--film-before"
+            | "--film-walk" => {
                 let film = film.get_or_insert_with(integration_game::film::Film::default);
                 let value = arguments.next();
                 match argument.as_str() {
@@ -137,6 +142,16 @@ fn options() -> Options {
                     "--film-step" => film.step = number(value).unwrap_or(film.step),
                     "--film-storm" => film.storm = Some(value.as_deref() == Some("1")),
                     "--film-feet" => film.free_feet = value.as_deref() == Some("free"),
+                    "--film-walk" => {
+                        let v: Vec<f32> = value
+                            .unwrap_or_default()
+                            .split(',')
+                            .filter_map(|v| v.trim().parse().ok())
+                            .collect();
+                        if let [x, z] = v.as_slice() {
+                            film.walk = Some([*x, *z]);
+                        }
+                    }
                     "--film-dolly" | "--film-player" => {
                         let v: Vec<f32> = value
                             .unwrap_or_default()
@@ -197,6 +212,7 @@ fn options() -> Options {
                 };
             }
             "--air" => options.air = arguments.next().as_deref() != Some("off"),
+            "--wind" => options.wind = number(arguments.next()).unwrap_or(options.wind),
             "--cascades" => options.cascades = cascades(arguments.next()).or(options.cascades),
             "--size" => options.size = size(arguments.next()).or(options.size),
             "--play-tour" => options.play_tour = arguments.next().map(PathBuf::from),
@@ -223,6 +239,9 @@ fn options() -> Options {
                 }
             }
             "--no-panel" => options.panel = false,
+            "--no-scatter" => options.scatter = false,
+            "--no-water" => options.water = false,
+            "--fell" => options.fell = arguments.next().and_then(|age| age.parse().ok()),
             "--inside" => options.inside = true,
             "--looks" | "--shots" => {
                 let names: Vec<String> = arguments
@@ -763,8 +782,10 @@ fn main() -> AppExit {
             headless,
             place: options.place,
         },
-    ))
-    .insert_resource(integration_game::air::AirOn(options.air));
+    ));
+    add_weather(&mut app, &options);
+    // After `AshlarPlugin`, whose cache and materials scatter draws with.
+    add_scatter_and_water(&mut app, &options);
     if options.time.is_some() {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin)
             .init_resource::<integration_game::people::PeopleDrawn>();
@@ -810,6 +831,7 @@ fn main() -> AppExit {
     if !headless || options.play_tour.is_some() {
         app.add_plugins(integration_game::play::PlayPlugin { hud: true });
     }
+    app.add_plugins(integration_game::play::felling::ahead(options.fell));
     let captures = match &options.play_tour {
         Some(directory) => {
             app.add_plugins(integration_game::play::stills::plugin);
@@ -826,4 +848,27 @@ fn main() -> AppExit {
         return AppExit::error();
     }
     app.run()
+}
+
+/// Whether the air is drawn, and how much of the weather's wind blows.
+fn add_weather(app: &mut App, options: &Options) {
+    app.insert_resource(integration_game::air::AirOn(options.air))
+        .insert_resource(integration_game::sky::Breeze(options.wind));
+}
+
+/// The settlement's grass and understory as instances, and water in
+/// `ashlar-bevy`'s water material, each unless the options leave it out. The
+/// desktop walks a mirrored ray through the frame for the far bank's
+/// reflection; the handheld tier mirrors the sky alone and takes the smaller
+/// detail.
+fn add_scatter_and_water(app: &mut App, options: &Options) {
+    app.add_plugins(scatter::plugin(options.scatter, options.handheld));
+    if options.water {
+        app.add_plugins(ashlar_bevy::water::WaterPlugin)
+            .insert_resource(ashlar_bevy::water::WaterSettings {
+                detail_side: if options.handheld { 128 } else { 256 },
+                scene_reflections: if options.handheld { 0 } else { 12 },
+                ..default()
+            });
+    }
 }

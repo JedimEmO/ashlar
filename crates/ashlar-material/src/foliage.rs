@@ -1295,6 +1295,129 @@ pub fn reed_blades() -> MaterialGraph {
     .into_graph()
 }
 
+/// One strip of grass blade a column (`"foliage:grass-blade"`), opaque: `v`
+/// runs from the ground at 0 to the tip at 1, and the tint drifts along `u`.
+///
+/// A tuft of [`ashlar_organic`](https://docs.rs/ashlar-organic)'s grass gives
+/// each blade a narrow strip of `u`, so the blades of a tuft differ a little,
+/// and a renderer that slides a tuft's `u` by its seed gives each tuft its own
+/// tint. The blade is its own geometry, so the graph has no opacity.
+#[must_use]
+pub fn grass_blade() -> MaterialGraph {
+    use MathOp::Mul;
+    MaterialGraph::builder("foliage:grass-blade")
+        .param(Param::color("root", [0.020, 0.032, 0.006]))
+        .param(Param::color("tip", [0.160, 0.210, 0.028]))
+        .param(Param::float("dryness", 0.12).range(0.0, 1.0))
+        .node("raw_v", Decompose::new(Uv::new(), Channel::G))
+        .node("drift", Noise::value().period(4).octaves(1).seed(3301))
+        .node("streak", Noise::value().period(64).octaves(2).seed(3319))
+        .node(
+            "green",
+            Mix::new(
+                Input::param("root"),
+                Input::param("tip"),
+                Levels::new("raw_v").in_range(0.05, 0.9),
+            ),
+        )
+        .node(
+            "tinted",
+            Blend::new(
+                BlendMode::Multiply,
+                "green",
+                Colorize::new(Levels::new("drift").in_range(0.22, 0.78)).gradient([
+                    (0.0, [0.66, 0.84, 0.76]),
+                    (0.5, [1.00, 1.00, 1.00]),
+                    (1.0, [1.34, 1.14, 0.70]),
+                ]),
+            ),
+        )
+        .node(
+            "dry",
+            Clamp::new(m(
+                Mul,
+                m(
+                    Mul,
+                    Levels::new("raw_v").in_range(0.35, 1.0),
+                    Levels::new("streak").in_range(0.2, 0.8).out_range(0.5, 1.5),
+                ),
+                Input::param("dryness"),
+            ))
+            .range(0.0, 1.0),
+        )
+        .node("base_color", Mix::new("tinted", [0.42, 0.34, 0.14], "dry"))
+        .node("roughness", Levels::new("streak").out_range(0.52, 0.70))
+        .tile_metres([1.0, 1.0])
+        .output(
+            PbrOutput::new()
+                .base_color("base_color")
+                .roughness("roughness")
+                .metallic(0.0),
+        )
+        .into_graph()
+}
+
+/// The graph of the grass blades, [`grass_blade`], as a library.
+///
+/// It is not in [`graphs`], so a library made from that list bakes what it
+/// did before grass. Insert it beside [`grass_materials`].
+#[must_use]
+pub fn grass_graphs() -> MaterialGraphLibrary {
+    let mut library = MaterialGraphLibrary::default();
+    library.insert(grass_blade());
+    library
+}
+
+/// Definitions for grass blades: `foliage:grass-blade`, a meadow green, and
+/// `foliage:dry-grass-blade`, the same blade gone to straw from the middle up.
+///
+/// Both are opaque and one-sided, because a tuft's blades are real geometry
+/// with a sheet facing each way. Both pass a third of the light that reaches
+/// them, so a blade against the sun glows. The colours are set by eye against
+/// the library's turf and not measured from a sample.
+#[must_use]
+pub fn grass_materials() -> MaterialLibrary {
+    let blade = |params: &[(&str, ParamValue)]| MaterialDefinition {
+        base_color: [1.0, 1.0, 1.0],
+        roughness: 1.0,
+        metallic: 1.0,
+        tile_metres: [1.0, 1.0],
+        diffuse_transmission: 0.3,
+        anti_tiling: Some(AntiTiling::macro_only()),
+        smart: Some(SmartProfile {
+            edge_wear: 0.0,
+            cavity_grime: 0.0,
+            moss: 0.0,
+            rising_damp: 0.0,
+            tint_variation: 0.18,
+            micro_detail: 0.0,
+        }),
+        surface: Surface::Graph(Bake {
+            graph: "foliage:grass-blade".into(),
+            params: params.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+            resolution: 256,
+        }),
+        ..MaterialDefinition::default()
+    };
+    let materials = [
+        ("foliage:grass-blade", blade(&[])),
+        (
+            "foliage:dry-grass-blade",
+            blade(&[
+                ("root", ParamValue::Color([0.034, 0.042, 0.012])),
+                ("tip", ParamValue::Color([0.250, 0.250, 0.070])),
+                ("dryness", ParamValue::Float(0.75)),
+            ]),
+        ),
+    ];
+    MaterialLibrary {
+        materials: materials
+            .into_iter()
+            .map(|(key, definition)| (key.to_owned(), definition))
+            .collect(),
+    }
+}
+
 /// All alpha-cutout botanical foliage graphs (`foliage:broadleaf-sprig`,
 /// `foliage:pine-bough`, `foliage:fern-frond`, `foliage:reed-blades`).
 #[must_use]

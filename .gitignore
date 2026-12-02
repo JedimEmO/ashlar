@@ -17,3 +17,7 @@
 # and the clone it is built from.
 /assets/people/*.bodypack
 /assets/people/upstream/
+
+# Working reports, stills and research notes of a session; what is kept goes to docs/.
+/reports/
+/research_notes/

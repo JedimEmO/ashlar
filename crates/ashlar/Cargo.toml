@@ -12,6 +12,12 @@ readme = "README.md"
 keywords = ["procedural", "architecture", "geometry", "gamedev"]
 categories = ["game-development", "graphics"]
 
+[features]
+# Zstandard compression for the `.scatter` writer. Off by default so a game
+# never compiles the C encoder; `ruzstd` decodes in pure Rust unconditionally,
+# as it does for `.strands` in `ashlar-strands`.
+zstd = ["dep:zstd"]
+
 [dependencies]
 # The material vocabulary: definitions, surfaces, bindings. Re-exported whole,
 # so a caller of this crate names `ashlar::MaterialLibrary` as it always did.
@@ -22,8 +28,11 @@ meshopt.workspace = true
 # The baked building file's manifest: the recipe and each level's structure,
 # readable and diffable, beside a binary table of meshes.
 ron.workspace = true
+# The cooked scatter file's decoder: pure Rust, and the copy Bevy already carries.
+ruzstd.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

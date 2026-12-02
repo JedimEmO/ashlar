@@ -516,6 +516,18 @@ impl PortalGraph {
         });
     }
 
+    /// Whether none of `eyes`, in the building's frame, stands in a room, by
+    /// the margin [`Self::mark_visible`] places a camera with. A camera in a
+    /// doorway between two rooms is within that margin of one of them, so
+    /// walking through a door is not a step out of doors and back.
+    fn outdoors(&self, mut eyes: impl Iterator<Item = Vec3>) -> bool {
+        !eyes.any(|eye| {
+            self.rooms_containing(eye, CAMERA_ROOM_MARGIN)
+                .next()
+                .is_some()
+        })
+    }
+
     fn rooms_containing(&self, p: Vec3, margin: f32) -> impl Iterator<Item = usize> + '_ {
         debug_assert!(
             margin < LEVEL_SLACK * 0.5,
@@ -774,6 +786,14 @@ struct RoomCulling {
     /// The shut portals `hidden` was worked out for; a door that opens or
     /// shuts walks the graph again too.
     shut: Vec<bool>,
+    /// Whether a root that stands in a room ([`AshlarRoomOf`]) hangs under
+    /// the building. Only then is it asked each frame where the cameras
+    /// stand: a building with none, which is every building of an app with
+    /// no such root, is filed as it always was.
+    roomed: bool,
+    /// Whether those roots were left unfiled, because no camera stood in a
+    /// room of this building.
+    outdoors: bool,
 }
 
 /// A filed piece, and what it hangs under if it does not hang under the root:
@@ -797,6 +817,8 @@ impl RoomCulling {
             hidden: vec![false; spaces.rooms.len()],
             views: Vec::new(),
             shut: Vec::new(),
+            roomed: false,
+            outdoors: false,
         }
     }
 
@@ -808,12 +830,21 @@ impl RoomCulling {
     /// whatever zone its file gave its pieces: its root's pieces and those of
     /// its joints. A thing with no room, or with one the spaces do not
     /// declare, is filed nowhere and never culled.
+    ///
+    /// A root that stands in a room ([`AshlarRoomOf`]) is filed the same way
+    /// while one of `eyes`, the cameras in the building's frame, stands in a
+    /// room of this building, and is left unfiled, and so drawn, while none
+    /// does.
     fn file(
         &mut self,
         spaces: &AshlarSpaces,
         children: Option<&Children>,
         (filing, nodes, things): (&Query<&AshlarPiece, Allow<Disabled>>, &Nodes, &Things),
+        eyes: &[(Vec3, Mat4)],
     ) {
+        let outdoors = self.graph.outdoors(eyes.iter().map(|(eye, _)| *eye));
+        self.outdoors = outdoors;
+        self.roomed = false;
         let by_id: BTreeMap<&str, usize> = spaces
             .rooms
             .iter()
@@ -845,10 +876,22 @@ impl RoomCulling {
             }
         }
         for &child in children.into_iter().flatten() {
-            let Ok((thing, below)) = things.get(child) else {
+            let Ok((thing, roomed, below)) = things.get(child) else {
                 continue;
             };
-            let Some(&room) = thing.room.as_deref().and_then(|room| by_id.get(room)) else {
+            // From outside the building a room is seen through glass the
+            // portals do not know of, a dome's, and what stands in it is
+            // drawn.
+            if thing.is_none() {
+                self.roomed = true;
+                if outdoors {
+                    continue;
+                }
+            }
+            let named = thing
+                .and_then(|thing| thing.room.as_deref())
+                .or_else(|| roomed.map(|roomed| roomed.0.as_str()));
+            let Some(&room) = named.and_then(|room| by_id.get(room)) else {
                 continue;
             };
             for &piece in below.into_iter().flatten() {
@@ -959,18 +1002,42 @@ type Nodes<'w, 's> = Query<
 type Parents<'w, 's> =
     Query<'w, 's, &'static InheritedVisibility, (Without<AshlarPiece>, Allow<Disabled>)>;
 
-/// The loose things under a building root, with their children.
+/// On a root under a building root that is not a loose thing of it: the
+/// room of that building it stands in, by id. The culler hides its pieces
+/// with the room, as it does a loose thing's, while a camera stands in a room
+/// of that building. While none does, out of doors or in a room of another
+/// building, it draws them, since the room may be seen through glass no
+/// portal stands for. A room id the building does not declare is never
+/// culled. A world's prop placed in a
+/// structure's room ([`ashlar::world::PlacedWorldAsset::room`]) gets one:
+/// a garden's ground and trees under a dome a portal looks into.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct AshlarRoomOf(pub String);
+
+/// The loose things under a building root, and the roots standing in one of
+/// its rooms, with their children.
 type Things<'w, 's> = Query<
     'w,
     's,
-    (&'static AshlarThing, Option<&'static Children>),
-    (Without<AshlarPiece>, Allow<Disabled>),
+    (
+        Option<&'static AshlarThing>,
+        Option<&'static AshlarRoomOf>,
+        Option<&'static Children>,
+    ),
+    (
+        Or<(With<AshlarThing>, With<AshlarRoomOf>)>,
+        Without<AshlarPiece>,
+        Allow<Disabled>,
+    ),
 >;
 
 /// Set each piece's [`InheritedVisibility`] to what Bevy's propagation would:
 /// its own [`Visibility`], or its parent's where it inherits. A piece hangs
 /// under the root, under a joint or shard entity, under a loose thing's root
-/// or under a joint of one, and has no children of its own.
+/// or under a joint of one. Nothing under a piece is set: the one child a
+/// piece may have, a water piece's motion mesh (`water::AshlarWaterMotion`),
+/// keeps what propagation gave it and is hidden by the depth it is tested
+/// against.
 fn restore(
     entities: &[Filed],
     (root, parents): (InheritedVisibility, &Parents),
@@ -1018,8 +1085,12 @@ fn cull_building_portals(
     moved: Query<
         &ChildOf,
         (
-            With<AshlarThing>,
-            Or<(Changed<Children>, Changed<AshlarThing>)>,
+            Or<(With<AshlarThing>, With<AshlarRoomOf>)>,
+            Or<(
+                Changed<Children>,
+                Changed<AshlarThing>,
+                Changed<AshlarRoomOf>,
+            )>,
         ),
     >,
     mut pieces: Pieces,
@@ -1058,39 +1129,62 @@ fn cull_building_portals(
             continue;
         }
         let shut = shut.map_or(&[][..], |shut| shut.0.as_slice());
+        // The cameras in the building's frame. Union visible rooms across all
+        // active 3D cameras (e.g. main camera + minimap).
+        let world_from_local = b_tf.to_matrix();
+        let local_from_world = world_from_local.inverse();
+        let views: Vec<(Vec3, Mat4)> = active_cams
+            .iter()
+            .map(|(eye, clip_from_world)| {
+                (
+                    local_from_world.transform_point3(*eye),
+                    *clip_from_world * world_from_local,
+                )
+            })
+            .collect();
         let mut fresh = None;
         let state = if let Some(state) = state {
             let state = state.into_inner();
             if spaces.is_changed() {
                 state.show_all(*root_visibility, &mut pieces, &parents);
                 *state = RoomCulling::new(&spaces);
-                state.file(&spaces, children.as_deref(), (&filing, &nodes, &things));
-            } else if children.as_ref().is_some_and(Ref::is_changed) || refile.contains(&root) {
+                state.file(
+                    &spaces,
+                    children.as_deref(),
+                    (&filing, &nodes, &things),
+                    &views,
+                );
+            } else if children.as_ref().is_some_and(Ref::is_changed)
+                || refile.contains(&root)
+                // A camera came into the building's rooms or left them, and
+                // a root stands in one: only such a building asks.
+                || (state.roomed
+                    && state.outdoors
+                        != state.graph.outdoors(views.iter().map(|(eye, _)| *eye)))
+            {
                 state.show_all(*root_visibility, &mut pieces, &parents);
-                state.file(&spaces, children.as_deref(), (&filing, &nodes, &things));
+                state.file(
+                    &spaces,
+                    children.as_deref(),
+                    (&filing, &nodes, &things),
+                    &views,
+                );
             }
             state
         } else {
             let mut state = RoomCulling::new(&spaces);
-            state.file(&spaces, children.as_deref(), (&filing, &nodes, &things));
+            state.file(
+                &spaces,
+                children.as_deref(),
+                (&filing, &nodes, &things),
+                &views,
+            );
             fresh.insert(state)
         };
 
         if any_uncullable_cam || building_opt_out {
             state.show_all(*root_visibility, &mut pieces, &parents);
         } else {
-            let world_from_local = b_tf.to_matrix();
-            let local_from_world = world_from_local.inverse();
-            // Union visible rooms across all active 3D cameras (e.g. main camera + minimap).
-            let views = active_cams
-                .iter()
-                .map(|(eye, clip_from_world)| {
-                    (
-                        local_from_world.transform_point3(*eye),
-                        *clip_from_world * world_from_local,
-                    )
-                })
-                .collect();
             state.cull((views, shut), (*root_visibility, &parents), &mut pieces);
         }
         if let Some(state) = fresh {
@@ -1557,5 +1651,157 @@ mod tests {
             .expect("straddling portal still projects its front half");
         assert!(rect.area() > 0.05);
         assert!(rect.min.x >= -1.0 && rect.max.x <= 1.0);
+    }
+
+    /// A spawned building of `spaces` at `x` metres along `X`.
+    fn standing(world: &mut World, spaces: AshlarSpaces, x: f32) -> Entity {
+        world
+            .spawn((
+                AshlarBuilding {
+                    building: Handle::default(),
+                    materials: Handle::default(),
+                },
+                AshlarSpawned,
+                spaces,
+                GlobalTransform::from(Transform::from_xyz(x, 0.0, 0.0)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id()
+    }
+
+    /// A piece of `zone` under `parent`, as propagation would leave it.
+    fn piece_under(world: &mut World, parent: Entity, zone: ZoneId) -> Entity {
+        world
+            .spawn((
+                AshlarPiece {
+                    level: 0,
+                    label: "piece".to_owned(),
+                    storey: None,
+                    side: ashlar::Side::Interior,
+                    zone,
+                    binding: ashlar::Binding::new("test:piece"),
+                },
+                Visibility::Inherited,
+                InheritedVisibility::VISIBLE,
+                ChildOf(parent),
+            ))
+            .id()
+    }
+
+    /// A prop's root under `building`, standing in its room `room`, with one
+    /// piece, which is returned.
+    fn roomed_prop(world: &mut World, building: Entity, room: &str) -> Entity {
+        let prop = world
+            .spawn((
+                AshlarBuilding {
+                    building: Handle::default(),
+                    materials: Handle::default(),
+                },
+                AshlarRoomOf(room.to_owned()),
+                InheritedVisibility::VISIBLE,
+                ChildOf(building),
+            ))
+            .id();
+        piece_under(world, prop, ZoneId::Exterior)
+    }
+
+    /// A root that stands in a room is hidden with the room while a camera
+    /// stands in a room of its building, and drawn while none does: out of
+    /// doors, and in a room of another building, from where the room may be
+    /// seen through glass no portal stands for. One in a room the building
+    /// does not declare is never hidden.
+    #[test]
+    fn a_root_in_a_room_is_hidden_with_it_only_from_inside_its_own_building() {
+        let mut world = World::new();
+        let dome = standing(&mut world, three_room_suite(), 0.0);
+        let other = standing(&mut world, three_room_suite(), 100.0);
+        let fern = roomed_prop(&mut world, dome, "r_side");
+        let stray = roomed_prop(&mut world, dome, "no such room");
+        // A piece of the room itself, filed as it always was.
+        let wall = piece_under(&mut world, dome, ZoneId::Room("r_side".into()));
+
+        let mut lens = Camera::default();
+        lens.computed.clip_from_view = bevy::math::proj::perspective_infinite_reverse(
+            std::f32::consts::FRAC_PI_3,
+            16.0 / 9.0,
+            0.1,
+        );
+        let camera = world
+            .spawn((Camera3d::default(), lens, GlobalTransform::IDENTITY))
+            .id();
+        let cull = world.register_system(cull_building_portals);
+        let look = |world: &mut World, eye: Vec3, target: Vec3| {
+            *world
+                .get_mut::<GlobalTransform>(camera)
+                .expect("the camera") =
+                GlobalTransform::from(Transform::from_translation(eye).looking_at(target, Vec3::Y));
+            world.run_system(cull).expect("the culler runs");
+        };
+        let shown = |world: &World, piece: Entity| {
+            world
+                .get::<InheritedVisibility>(piece)
+                .expect("a piece")
+                .get()
+        };
+
+        // In `r0`, looking along the row of doors: `r_side` is out of view.
+        look(
+            &mut world,
+            Vec3::new(1.5, 1.6, 2.0),
+            Vec3::new(12.0, 1.6, 2.0),
+        );
+        assert!(!shown(&world, wall), "the room is out of view");
+        assert!(!shown(&world, fern), "and what stands in it goes with it");
+        assert!(shown(&world, stray), "an undeclared room is never culled");
+        let state = world.get::<RoomCulling>(dome).expect("the dome is filed");
+        assert!(state.roomed && !state.outdoors);
+        let state = world.get::<RoomCulling>(other).expect("the other is filed");
+        assert!(!state.roomed, "a building with no such root does not ask");
+
+        // In `r1`, looking through `d_side`: the room is seen, and the fern.
+        look(
+            &mut world,
+            Vec3::new(6.0, 1.6, 2.0),
+            Vec3::new(6.0, 1.6, 8.0),
+        );
+        assert!(shown(&world, wall) && shown(&world, fern));
+
+        // In the doorway between `r0` and `r1`, which is in neither room's
+        // box, looking back the way it came: still indoors, so nothing is
+        // filed again for the step through.
+        look(
+            &mut world,
+            Vec3::new(4.1, 1.6, 2.0),
+            Vec3::new(-5.0, 1.6, 2.0),
+        );
+        assert!(!world.get::<RoomCulling>(dome).expect("filed").outdoors);
+        assert!(!shown(&world, fern));
+
+        // Behind the building, out of doors: no room is seen through a
+        // portal, and the fern is drawn all the same.
+        look(
+            &mut world,
+            Vec3::new(16.0, 1.6, 2.0),
+            Vec3::new(6.0, 1.6, 2.0),
+        );
+        assert!(!shown(&world, wall), "no portal looks into the room");
+        assert!(shown(&world, fern), "from out of doors it is drawn");
+        assert!(world.get::<RoomCulling>(dome).expect("filed").outdoors);
+
+        // Back inside and out of view, then into a room of the other
+        // building: the fern's own building has no camera in it.
+        look(
+            &mut world,
+            Vec3::new(1.5, 1.6, 2.0),
+            Vec3::new(12.0, 1.6, 2.0),
+        );
+        assert!(!shown(&world, fern));
+        look(
+            &mut world,
+            Vec3::new(101.5, 1.6, 2.0),
+            Vec3::new(112.0, 1.6, 2.0),
+        );
+        assert!(shown(&world, fern), "seen from another building's room");
+        assert!(shown(&world, stray));
     }
 }

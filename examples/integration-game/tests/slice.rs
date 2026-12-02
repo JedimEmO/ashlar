@@ -1509,3 +1509,107 @@ fn the_capture_rewinds_the_frame_count_when_a_shot_is_ready() {
             .reset
     );
 }
+
+/// A scattered tree has no entity and no `AshlarColliders`: its trunk comes
+/// into the collision world from `ScatterIndex`. The walker runs straight at
+/// one and never gets inside it; with the tree's id in `ScatterHidden`, as a
+/// felled tree's is, the same run goes through where it stood.
+#[test]
+fn the_walker_is_stopped_by_a_scattered_trunk_and_not_by_a_hidden_one() {
+    use ashlar_bevy::{
+        ashlar::scatter::{
+            ScatterCollider, ScatterFile, ScatterFileLayer, ScatterFileStratum, ScatterInstance,
+        },
+        scatter::{ScatterHidden, ScatterIndex},
+    };
+    use integration_game::colliders::ScatterTrunks;
+
+    let file = ScatterFile {
+        coords: [0, 0],
+        chunk_size: 64.0,
+        strata: vec![ScatterFileStratum {
+            id: "trees".into(),
+            footprint: 0.5,
+        }],
+        layers: vec![ScatterFileLayer {
+            stratum: 0,
+            id: "oak".into(),
+            species: "oak".into(),
+            scale_range: [1.0, 1.0],
+            points: vec![ScatterInstance {
+                position: [0.25, 0.5, -6.25],
+                scale: 1.0,
+                ..ScatterInstance::default()
+            }],
+        }],
+    };
+    let id = file.id(0, 0).expect("the oak");
+    let trunk = ScatterCollider::Cylinder {
+        base: DVec3::ZERO,
+        radius: 0.3,
+        height: 4.0,
+    };
+    let axis = Vec2::new(0.25, -6.25);
+    // The nearest the walker's axis comes to the trunk's over a four second run.
+    let nearest = |felled: bool| -> (f32, f32) {
+        let mut app = walking();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        let mut index = ScatterIndex::default();
+        index.plant(&file, &[("oak".to_owned(), trunk)].into());
+        let mut hidden = ScatterHidden::default();
+        if felled {
+            hidden.0.insert(id);
+        }
+        app.insert_resource(index).insert_resource(hidden);
+        app.world_mut().spawn((
+            Transform::default(),
+            AshlarColliders {
+                parts: Arc::from(Vec::new()),
+                root: Arc::from(vec![ground(0.5)]),
+            },
+            AshlarSpawned,
+        ));
+        let player = app
+            .world_mut()
+            .spawn((Player::at([0.25, 0.0], 0.0), Transform::default()))
+            .id();
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<ScatterTrunks>().len(),
+            usize::from(!felled)
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyW);
+        let mut least = f32::INFINITY;
+        for _ in 0..240 {
+            app.update();
+            let feet = app
+                .world()
+                .get::<Player>(player)
+                .expect("the player")
+                .walker
+                .feet;
+            least = least.min(Vec2::new(feet.x, feet.z).distance(axis));
+        }
+        let radius = app
+            .world()
+            .get::<Player>(player)
+            .expect("the player")
+            .settings
+            .radius;
+        (least, radius)
+    };
+    let (stopped, radius) = nearest(false);
+    assert!(
+        stopped > 0.3 + radius - 0.02 && stopped < 0.3 + radius + 0.25,
+        "the walker came {stopped} m from the trunk's axis"
+    );
+    let (through, _) = nearest(true);
+    assert!(
+        through < 0.1,
+        "a felled tree's place is {through} m off the run"
+    );
+}

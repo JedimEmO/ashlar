@@ -59,6 +59,15 @@ use crate::{
 
 /// The airlock's cycle panel: a placement, and its element `panel`.
 pub const AIRLOCK_PANEL: &str = "airlock-panel";
+
+/// Whether the placement `id` is one of the airlock's cycle panels:
+/// [`AIRLOCK_PANEL`] by the inner door, or another named from it, as
+/// `airlock-panel-outer` by the outer.
+#[must_use]
+pub fn is_airlock_panel(id: &str) -> bool {
+    id.strip_prefix(AIRLOCK_PANEL)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
 /// The airlock's doors, inner (onto the dock) then outer (onto the collar).
 pub const AIRLOCK_DOORS: [&str; 2] = ["door-airlock-inner", "door-airlock-outer"];
 /// The amber beacon under the airlock's ceiling.
@@ -176,7 +185,7 @@ pub fn station_thing(thing: &Thing) -> Option<StationThing> {
         return None;
     }
     let instance = thing.key.instance.as_str();
-    if instance == AIRLOCK_PANEL {
+    if is_airlock_panel(instance) {
         Some(StationThing::Panel)
     } else if AIRLOCK_DOORS.contains(&instance) {
         Some(StationThing::AirlockDoor)
@@ -242,8 +251,8 @@ pub fn pulse(elapsed: f32) -> f32 {
 /// its cooked placements.
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 pub struct Devices {
-    /// The cycle panel's button.
-    pub panel: Option<Vec3>,
+    /// The cycle panels' buttons, one by each door.
+    pub panels: Vec<Vec3>,
     /// The beacon's lens.
     pub beacon: Option<Vec3>,
     /// The vents: id and where each stands, facing its `+Z`.
@@ -262,8 +271,8 @@ impl Devices {
                 pose.transform_point(Vec3::from_array(offset).as_dvec3())
                     .as_vec3()
             };
-            if id == AIRLOCK_PANEL {
-                devices.panel = Some(at(BUTTON));
+            if is_airlock_panel(id) {
+                devices.panels.push(at(BUTTON));
             } else if id == AIRLOCK_BEACON {
                 devices.beacon = Some(at([0.0; 3]));
             } else if id.starts_with(AIRLOCK_VENT) {
@@ -403,14 +412,18 @@ pub fn aim_panel(
         .map_or(f32::INFINITY, |aimed| aimed.distance);
     let mut best: Option<(f32, Entity, Vec3)> = None;
     for (root, at, devices) in &roots {
-        let Some(button) = devices.panel.map(|local| at.transform_point(local)) else {
-            continue;
-        };
-        let along = (button - from).dot(ahead);
-        let off = (button - from - ahead * along).length();
-        let in_front = along > 0.0 && along <= USE_REACH && along <= stop && along < nearer + 0.1;
-        if in_front && off <= BUTTON_REACH && best.is_none_or(|(d, ..)| along < d) {
-            best = Some((along, root, button));
+        for button in devices
+            .panels
+            .iter()
+            .map(|local| at.transform_point(*local))
+        {
+            let along = (button - from).dot(ahead);
+            let off = (button - from - ahead * along).length();
+            let in_front =
+                along > 0.0 && along <= USE_REACH && along <= stop && along < nearer + 0.1;
+            if in_front && off <= BUTTON_REACH && best.is_none_or(|(d, ..)| along < d) {
+                best = Some((along, root, button));
+            }
         }
     }
     let Some((distance, root, point)) = best else {

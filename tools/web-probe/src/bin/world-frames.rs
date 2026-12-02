@@ -2,7 +2,8 @@
 //! timed along a fixed camera path.
 //!
 //! `world-frames --scene NAME [--segments near,mid,far,fly] [--frames N]
-//!  [--fly-frames N] [--size WxH] [--only-terrain] [--still] [--chunks-per-frame N]
+//!  [--fly-frames N] [--size WxH] [--only-terrain] [--no-far-ring] [--no-scatter] [--no-water] [--handheld-scatter]
+//!  [--still] [--chunks-per-frame N]
 //!  [--label TEXT] [--recook] [--cook-only] [--out FILE] [--shots DIR]
 //!  [--frames-log FILE]`
 //!
@@ -43,7 +44,10 @@
 //!   looking along the route, and waits for nothing. For
 //!   `integration-station` the walk is the station's `WALK`, from the spawn
 //!   in the docking collar east through the airlock, the dock, the hab and
-//!   the works to the bridge, the eye 1.65 m over the deck.
+//!   the works to the bridge, the eye 1.65 m over the deck; with
+//!   `--route arboretum` it goes from the hab's corridor through the mess
+//!   and the lobby onto the arboretum's walkway and round its east side, the
+//!   garden in view across the ring.
 //!
 //! One JSON line per segment is appended to `--out`. Frame time is wall time
 //! between successive ends of the `Last` schedule. With pipelined rendering
@@ -74,7 +78,21 @@
 //! impostors, sharing the template's own cache under
 //! `target/integration-content/cache`. It streams as the template game
 //! streams it: every file held and a far ring to 300 m. Its ground is read
-//! from the terrain files' height fields.
+//! from the terrain files' height fields. Its grass and understory are drawn
+//! through `ScatterPlugin` with the game's settings
+//! (`ashlar_web_probe::scatter_census::settlement_scatter`), or with
+//! `--handheld-scatter` its handheld tier's; `--no-scatter` leaves the plugin
+//! out, which is the comparison. A chunk's scatter counts as an asset: the
+//! view is not settled until every chunk's tiles are built, and a frame that
+//! builds one opens a hitch window. The line carries the tiles and plants of
+//! each stratum at the segment's last frame, the draws scatter queued in the
+//! main pass, the prepass and the shadow passes on that frame, the most it
+//! queued on any frame, and the worst frame on or after a scatter build, once
+//! for the measured frames and once for the frames the view settled over.
+//! The settlement's far ring holds every chunk from the spawn, so all fifteen
+//! are built while the first view settles and none during its walk. This
+//! camera has no prepass, where the game's has a depth and a normal one for
+//! its ambient occlusion, so a frame here leaves out one pass of every plant.
 //!
 //! `integration-station` is the template's station, cooked by
 //! `integration_content::station::cook` into the same cache, its raw maps
@@ -85,12 +103,19 @@
 //! and its haze are not drawn, as the settlement's lamps are not; the frame
 //! is the cooked files' cost and the sun's.
 //!
+//! A scene whose material library has a water material draws its water
+//! through `WaterPlugin`, as the template game does; `--no-water` leaves it
+//! to the surface shader. A scene with no water runs without the plugin, and
+//! the line's `water_on` says which it was.
+//!
 //! A held view does not start until every terrain's splat layers are
 //! assembled; one that stays unassembled once everything else has arrived
 //! fails the run, because that terrain draws white.
 //!
 //! `--frames-log` appends every frame as a tab-separated line (label, scene,
-//! segment, frame, frame/main/render/GPU ms, chunks and assets spawned, busy),
+//! segment, frame, frame/main/render/GPU ms, chunks and assets spawned, busy,
+//! then the scatter chunks whose tiles were built on the frame and the
+//! pipelines still being created),
 //! the settling frames before a held view under `settle-<segment>`, for
 //! finding which frame a hitch was and what loading cost.
 //!
@@ -135,6 +160,7 @@ use ashlar_bevy::{
 };
 use ashlar_content::{Content, LIBRARY_FILE, MaterialOutput, TextureEncoding, flatten_overrides};
 use ashlar_showcase::{self as showcase, Scene};
+use ashlar_web_probe::scatter_census;
 use bevy::{
     app::ScheduleRunnerPlugin,
     camera::RenderTarget,
@@ -699,6 +725,18 @@ fn cook_station(dir: &Path) -> Result<Cooked> {
     })
 }
 
+/// Whether the scene's material library has a water material, the one thing
+/// `WaterPlugin` dresses. Only the bound materials are baked into a scene's
+/// library, so a library with water is a scene with water.
+fn has_water(dir: &Path, cooked: &Cooked) -> Result<bool> {
+    let file = dir.join(&cooked.materials);
+    let text =
+        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let library: MaterialLibrary =
+        ron::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
+    Ok(library.materials.values().any(|d| d.water.is_some()))
+}
+
 fn cooked(scene: &str, recook: bool) -> Result<(PathBuf, Cooked)> {
     let dir = root().join("world").join(scene);
     let record = dir.join("cooked.ron");
@@ -777,7 +815,7 @@ struct CameraPath {
 
 impl CameraPath {
     #[expect(clippy::cast_possible_truncation, reason = "renderer coordinates")]
-    fn of(cooked: &Cooked) -> Self {
+    fn of(cooked: &Cooked, arboretum: bool) -> Self {
         let [min, max] = cooked.bounds;
         let (x, z) = (
             f64::midpoint(min[0], max[0]) as f32,
@@ -788,6 +826,7 @@ impl CameraPath {
         let radius = ((max[0] - min[0]).hypot(max[2] - min[2]) * 0.5) as f32;
         let walk = match cooked.scene.as_str() {
             SETTLEMENT => settlement_walk(&ground),
+            STATION if arboretum => arboretum_walk(),
             STATION => station_walk(),
             _ => Vec::new(),
         };
@@ -950,6 +989,47 @@ fn station_walk() -> Vec<Vec3> {
         .collect()
 }
 
+/// The walk through the station's arboretum at eye height over the deck:
+/// from the hab's corridor at the mess's arch, through the mess and the
+/// lobby onto the dome's walkway, and round its east side to the south,
+/// with the garden in view across the ring.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a walk of a few dozen metres, in renderer coordinates and steps"
+)]
+fn arboretum_walk() -> Vec<Vec3> {
+    use integration_content::station::{DECK, arboretum};
+    let [cx, cz] = arboretum::CENTRE;
+    let x = arboretum::DOOR_X;
+    let mut corners: Vec<Vec2> = [[3.6, -0.5], [3.6, -3.0], [x, -6.6], [x, cz + 12.0]]
+        .iter()
+        .map(|&[x, z]| Vec2::new(x as f32, z as f32))
+        .collect();
+    // Round the walkway's middle, from north through east to south.
+    let r = f64::midpoint(arboretum::RING + arboretum::PLANTER[0], arboretum::R_IN);
+    for k in 0..=12 {
+        let a = std::f64::consts::FRAC_PI_2 - f64::from(k) * std::f64::consts::PI / 12.0;
+        corners.push(Vec2::new(
+            (cx + r * a.cos() * 0.98) as f32,
+            (cz + r * a.sin() * 0.98) as f32,
+        ));
+    }
+    let mut points = Vec::new();
+    for pair in corners.windows(2) {
+        let steps = pair[0].distance(pair[1]).ceil().max(1.0);
+        for step in 0..steps as u32 {
+            #[expect(clippy::cast_precision_loss, reason = "a step count under a thousand")]
+            points.push(pair[0].lerp(pair[1], step as f32 / steps));
+        }
+    }
+    points.extend(corners.last());
+    points
+        .into_iter()
+        .map(|at| Vec3::new(at.x, DECK as f32 + WALK_EYE, at.y))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // The run
 
@@ -964,6 +1044,14 @@ struct Args {
     fly_frames: usize,
     size: UVec2,
     only_terrain: bool,
+    /// Streams the template's places with no far ring, to tell what the ring costs.
+    no_far_ring: bool,
+    /// Draws the settlement and the station without `ScatterPlugin`.
+    no_scatter: bool,
+    /// Draws water through the surface shader, without `WaterPlugin`.
+    no_water: bool,
+    /// Draws the settlement's scatter with the game's handheld settings.
+    handheld_scatter: bool,
     still: bool,
     chunks_per_frame: Option<usize>,
     /// `None` takes the scene's own.
@@ -975,6 +1063,9 @@ struct Args {
     shots: PathBuf,
     /// Where to write every measured frame as a tab-separated line.
     frames_log: Option<PathBuf>,
+    /// The station's walk goes through the arboretum in place of along the
+    /// spine: `--route arboretum`.
+    arboretum: bool,
 }
 
 fn parse() -> Result<Args> {
@@ -985,6 +1076,10 @@ fn parse() -> Result<Args> {
         fly_frames: 600,
         size: UVec2::new(1280, 800),
         only_terrain: false,
+        no_far_ring: false,
+        no_scatter: false,
+        no_water: false,
+        handheld_scatter: false,
         still: false,
         chunks_per_frame: None,
         retention: None,
@@ -994,6 +1089,7 @@ fn parse() -> Result<Args> {
         out: root().join("native/world-frames.jsonl"),
         shots: root().join("native/world-shots"),
         frames_log: None,
+        arboretum: false,
     };
     let mut all = std::env::args().skip(1);
     while let Some(flag) = all.next() {
@@ -1014,6 +1110,10 @@ fn parse() -> Result<Args> {
                 args.size = UVec2::new(w.parse()?, h.parse()?);
             }
             "--only-terrain" => args.only_terrain = true,
+            "--no-far-ring" => args.no_far_ring = true,
+            "--no-scatter" => args.no_scatter = true,
+            "--no-water" => args.no_water = true,
+            "--handheld-scatter" => args.handheld_scatter = true,
             "--still" => args.still = true,
             "--chunks-per-frame" => args.chunks_per_frame = Some(value()?.parse()?),
             "--retention" => {
@@ -1030,6 +1130,11 @@ fn parse() -> Result<Args> {
             "--out" => args.out = PathBuf::from(value()?),
             "--shots" => args.shots = PathBuf::from(value()?),
             "--frames-log" => args.frames_log = Some(PathBuf::from(value()?)),
+            "--route" => match value()?.as_str() {
+                "spine" => args.arboretum = false,
+                "arboretum" => args.arboretum = true,
+                other => bail!("--route wants spine or arboretum, not {other}"),
+            },
             other => bail!("unknown option {other}"),
         }
     }
@@ -1041,6 +1146,10 @@ fn parse() -> Result<Args> {
     ensure!(
         args.frames > 0 && args.fly_frames > 1,
         "frames must be positive"
+    );
+    ensure!(
+        !args.arboretum || args.scene == STATION,
+        "--route arboretum is the {STATION} scene's"
     );
     ensure!(
         [SETTLEMENT, STATION].contains(&args.scene.as_str())
@@ -1065,6 +1174,12 @@ struct Sample {
     gpu_ms: f64,
     chunks: usize,
     assets: usize,
+    /// Scatter chunks whose tiles were built on this frame.
+    scatter_built: usize,
+    /// Draws scatter queued on the frame rendered before this one, every pass.
+    scatter_draws: usize,
+    /// Pipelines the render world was still creating as of its last frame.
+    compiling: usize,
     /// A file the world holds finished loading on this frame.
     landed: bool,
     /// Something was still arriving on this frame.
@@ -1103,6 +1218,8 @@ struct Harness {
     reshoot: bool,
     loaded_s: Option<f64>,
     started: Instant,
+    /// `WaterPlugin` dresses the scene's water.
+    water_on: bool,
 }
 
 /// Counted once, so a chunk or an asset is a spawn on one frame only.
@@ -1143,7 +1260,7 @@ fn run() -> Result<()> {
     if args.cook_only {
         return Ok(());
     }
-    let path = CameraPath::of(&cooked);
+    let path = CameraPath::of(&cooked, args.arboretum);
     let size = args.size;
     let mut app = App::new();
     app.add_plugins(
@@ -1184,6 +1301,22 @@ fn run() -> Result<()> {
         brightness: 400.0,
         ..default()
     });
+    // The settlement's strata and the station's garden, drawn as the
+    // template game draws them.
+    if [SETTLEMENT, STATION].contains(&args.scene.as_str()) && !args.no_scatter {
+        app.add_plugins(ashlar_bevy::scatter::ScatterPlugin)
+            .insert_resource(scatter_census::settlement_scatter(args.handheld_scatter));
+        scatter_census::count_scatter_draws(&mut app);
+    }
+    // Water in its own material, as the template game draws it, unless
+    // `--no-water` leaves it to the surface shader. A scene with no water
+    // material runs without the plugin, as it did before the plugin was added,
+    // so its frame times stay comparable with older runs. This camera keeps no
+    // copy of the frame, so the water is blended and nothing refracts.
+    let water_on = !args.no_water && has_water(&dir, &cooked)?;
+    if water_on {
+        app.add_plugins(ashlar_bevy::water::WaterPlugin);
+    }
     if let Some(chunks) = args.chunks_per_frame {
         app.insert_resource(WorldStreamingBudget {
             chunks_per_frame: chunks,
@@ -1222,7 +1355,8 @@ fn run() -> Result<()> {
         WorldAssetRetention::default()
     });
     args.retention = Some(retention);
-    let far = settlement.then(|| WorldFarRing::new(integration_content::settlement::FAR_DISTANCE));
+    let far = (settlement && !args.no_far_ring)
+        .then(|| WorldFarRing::new(integration_content::settlement::FAR_DISTANCE));
     spawn_scene(
         app.world_mut(),
         &dir,
@@ -1254,6 +1388,7 @@ fn run() -> Result<()> {
         reshoot: false,
         loaded_s: None,
         started: Instant::now(),
+        water_on,
     })
     .add_systems(First, begin_frame)
     .add_systems(Last, step);
@@ -1465,7 +1600,7 @@ fn begin_frame(mut harness: ResMut<Harness>) {
 
 /// Newly spawned chunks and assets, each counted once, and assets still
 /// waiting for their files; an asset that failed ends the run.
-fn census_spawns(world: &mut World) -> Result<(usize, usize, usize)> {
+fn census_spawns(world: &mut World) -> Result<(usize, usize, usize, usize)> {
     let chunks: Vec<Entity> = world
         .query_filtered::<Entity, (With<AshlarWorldChunk>, Without<Counted>)>()
         .iter(world)
@@ -1492,10 +1627,22 @@ fn census_spawns(world: &mut World) -> Result<(usize, usize, usize)> {
     {
         bail!("an asset failed: {}", failed.0);
     }
-    for &entity in chunks.iter().chain(&assets) {
+    // A chunk's scatter arrives as an asset does: it waits for its files, and
+    // the frame its tiles are built on is a spawn.
+    let (scatter_built, scatter_waiting) = scatter_census::scatter_chunks(world);
+    let scatter: Vec<Entity> = scatter_built
+        .into_iter()
+        .filter(|entity| !world.entity(*entity).contains::<Counted>())
+        .collect();
+    for &entity in chunks.iter().chain(&assets).chain(&scatter) {
         world.entity_mut(entity).insert(Counted);
     }
-    Ok((chunks.len(), assets.len(), waiting))
+    Ok((
+        chunks.len(),
+        assets.len() + scatter.len(),
+        waiting + scatter_waiting,
+        scatter.len(),
+    ))
 }
 
 /// Terrain materials in use whose splat layers are not assembled yet.
@@ -1603,7 +1750,10 @@ fn step(world: &mut World) {
 )]
 fn try_step(world: &mut World) -> Result<()> {
     let now = Instant::now();
-    let (chunks, assets, waiting) = census_spawns(world)?;
+    let (chunks, assets, waiting, scatter_built) = census_spawns(world)?;
+    let scatter_draws = world
+        .get_resource::<scatter_census::ScatterDraws>()
+        .map_or(0, |draws| draws.last().iter().sum());
     let (held, held_loaded) = held_files(world)?;
     let splats = pending_splats(world);
     let images = world.resource::<Assets<Image>>().len();
@@ -1640,6 +1790,9 @@ fn try_step(world: &mut World) -> Result<()> {
         gpu_ms: 0.0,
         chunks,
         assets,
+        scatter_built,
+        scatter_draws,
+        compiling,
         landed,
         busy: !quiet_now,
     };
@@ -1852,6 +2005,12 @@ fn stats(values: impl Iterator<Item = f64>) -> String {
 /// What this view draws: entities, pieces by level, distinct meshes and
 /// materials, and the GPU's triangle counts.
 fn census(world: &mut World) -> String {
+    let eye = world
+        .query_filtered::<&GlobalTransform, With<Camera3d>>()
+        .iter(world)
+        .next()
+        .map_or(Vec3::ZERO, GlobalTransform::translation);
+    let scatter = scatter_census::census(world, eye);
     let entities = world.query::<()>().iter(world).count();
     let mut levels: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut meshes = HashSet::new();
@@ -1908,7 +2067,7 @@ fn census(world: &mut World) -> String {
         "\"entities\":{entities},\"chunks\":{chunks},\"pieces\":{levels_json},\
          \"visible_mesh_entities\":{visible_meshes},\"visible_distinct_meshes\":{},\
          \"visible_distinct_materials\":{},\"main_pass_triangles\":{:.0},\
-         \"prepass_triangles\":{:.0}",
+         \"prepass_triangles\":{:.0},{scatter}",
         meshes.len(),
         materials.len(),
         triangles("main_opaque_pass_3d"),
@@ -1946,6 +2105,21 @@ fn worst_hitch(samples: &[Sample]) -> (Option<(f64, usize)>, usize) {
     (hitch, spawn_frames)
 }
 
+/// The worst frame on which a scatter chunk's tiles were built, or the frame
+/// after it, where the render world uploads them; `None` when none was built.
+fn scatter_build_worst(samples: &[Sample]) -> Option<f64> {
+    samples
+        .iter()
+        .enumerate()
+        .filter(|(_, sample)| sample.scatter_built > 0)
+        .map(|(index, sample)| {
+            samples
+                .get(index + 1)
+                .map_or(sample.frame_ms, |next| sample.frame_ms.max(next.frame_ms))
+        })
+        .reduce(f64::max)
+}
+
 fn report(world: &mut World) -> Result<()> {
     let census = census(world);
     let splats_at_end = pending_splats(world);
@@ -1972,7 +2146,10 @@ fn report(world: &mut World) -> Result<()> {
          \"chunk_spawns\":{},\"max_chunk_spawns_in_a_frame\":{},\"asset_spawns\":{},\
          \"spawn_frames\":{spawn_frames},\"worst_hitch_ms\":{},\"worst_hitch_frame\":{},\
          \"max_frame_ms\":{:.3},\"p95_ms\":{:.3},\"max_ms\":{:.3},\"settle_frames\":{},\"settle_max_ms\":{:.3},\
-         \"retention\":\"{:?}\",\"pending_splat_at_end\":{splats_at_end},{census}}}\n",
+         \"retention\":\"{:?}\",\"pending_splat_at_end\":{splats_at_end},\
+         \"scatter_on\":{},\"scatter_builds\":{},\"scatter_build_worst_ms\":{},\
+         \"scatter_settle_builds\":{},\"scatter_settle_build_worst_ms\":{},\
+         \"scatter_draws_max\":{},\"water_on\":{},{census}}}\n",
         harness.args.label,
         harness.args.scene,
         segment.name(),
@@ -2005,6 +2182,18 @@ fn report(world: &mut World) -> Result<()> {
             .map(|s| s.frame_ms)
             .fold(0.0, f64::max),
         harness.args.retention.unwrap_or_default(),
+        [SETTLEMENT, STATION].contains(&harness.args.scene.as_str()) && !harness.args.no_scatter,
+        samples.iter().map(|s| s.scatter_built).sum::<usize>(),
+        scatter_build_worst(samples).map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}")),
+        harness
+            .settle
+            .iter()
+            .map(|s| s.scatter_built)
+            .sum::<usize>(),
+        scatter_build_worst(&harness.settle)
+            .map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}")),
+        samples.iter().map(|s| s.scatter_draws).max().unwrap_or(0),
+        harness.water_on,
     );
     print!("{line}");
     if let Some(path) = &harness.args.frames_log {
@@ -2040,7 +2229,7 @@ fn write_frames_log(path: &Path, harness: &Harness, segment: Segment) -> Result<
     for (name, index, sample) in frames {
         let _ = writeln!(
             text,
-            "{}\t{}\t{name}\t{index}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}",
+            "{}\t{}\t{name}\t{index}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
             harness.args.label,
             harness.args.scene,
             sample.frame_ms,
@@ -2049,7 +2238,9 @@ fn write_frames_log(path: &Path, harness: &Harness, segment: Segment) -> Result<
             sample.gpu_ms,
             sample.chunks,
             sample.assets,
-            u8::from(sample.busy)
+            u8::from(sample.busy),
+            sample.scatter_built,
+            sample.compiling
         );
     }
     std::fs::OpenOptions::new()

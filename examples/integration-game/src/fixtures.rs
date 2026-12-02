@@ -20,10 +20,12 @@
 //! room's centre line; `light-panel-` a ceiling panel pointing down;
 //! `light-glow-` a screen's or a console's glow out of the part's `+Z`,
 //! but `light-glow-hydro-` a grow light over a rack ([`FixtureKind::Grow`]);
-//! `light-guide-` a floor guide; and `light-lamp-` a cabin's warm reading
+//! `light-guide-` a floor guide; `light-canopy-` a grow lamp high under a
+//! garden's dome, pointing down ([`FixtureKind::Canopy`]); and
+//! `light-lamp-` a cabin's warm reading
 //! lamp on a wall, a [`FixtureKind::Lamp`] lit under its lens
 //! ([`LAMP_LENS`]) and tipped [`LAMP_TIP`] down from the part's `+Z`. A room
-//! with a strip or a panel gets no lamp of its own.
+//! with a strip, a panel or a canopy lamp gets no lamp of its own.
 //!
 //! A strip casts no shadow unless it is one of the few nearest the camera,
 //! so its reach ends [`STRIP_SPARE`] past where its cone leaves its room
@@ -130,6 +132,9 @@ pub const STRIP_GAIN: f32 = 1.5;
 pub const GROW_ROOM_PANELS: f32 = 0.3;
 /// The id a hydroponics grow light starts with, a glow part over a rack.
 pub const GROW_PREFIX: &str = "light-glow-hydro-";
+/// The id a garden's grow lamp starts with: a lamp part hung under a dome,
+/// lit at its origin and pointing down its `-Y`.
+pub const CANOPY_PREFIX: &str = "light-canopy-";
 /// How far out of its lens a strip's or a panel's light stands, metres.
 pub const LENS_CLEAR: f32 = 0.06;
 /// How far in front of its part's face a glow stands, metres.
@@ -229,7 +234,10 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
             fixture.room == index
                 && matches!(
                     fixture.kind,
-                    FixtureKind::Pendant | FixtureKind::Strip | FixtureKind::Panel
+                    FixtureKind::Pendant
+                        | FixtureKind::Strip
+                        | FixtureKind::Panel
+                        | FixtureKind::Canopy
                 )
         });
         if !lit {
@@ -261,6 +269,7 @@ fn station_fixture(instance: &CookedInstance, rooms: &[Room]) -> Option<Fixture>
         ("light-strip-", FixtureKind::Strip),
         ("light-panel-", FixtureKind::Panel),
         (GROW_PREFIX, FixtureKind::Grow),
+        (CANOPY_PREFIX, FixtureKind::Canopy),
         ("light-glow-", FixtureKind::Glow),
         ("light-guide-", FixtureKind::Guide),
         ("light-lamp-", FixtureKind::Lamp),
@@ -284,6 +293,12 @@ fn station_fixture(instance: &CookedInstance, rooms: &[Room]) -> Option<Fixture>
         FixtureKind::Grow => (
             ahead.normalize_or(Vec3::Z),
             crate::lights::station::GROW_RANGE,
+        ),
+        FixtureKind::Canopy => (
+            (pose.rotation * DVec3::NEG_Y)
+                .as_vec3()
+                .normalize_or(Vec3::NEG_Y),
+            crate::lights::station::CANOPY_RANGE,
         ),
         FixtureKind::Panel => (Vec3::NEG_Y, pendant_range(rooms, room, at).min(STRIP_RANGE)),
         FixtureKind::Glow => (

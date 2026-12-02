@@ -105,6 +105,8 @@ baked files; a tool is what wrote them.
 | feature | kind | implies | what it adds | who turns it on |
 | --- | --- | --- | --- | --- |
 | `strands` | **game** | — | `strands`, `cards`, `wind`: grow geometry from a baked strand set, with the rank-cut levels of detail, the card impostors past them and the wind that moves both. Pulls `ashlar-strands` and nothing else | a game with grass, moss, fur or carpet in it |
+| `scatter` | **game** | — | `scatter`: `ScatterPlugin` draws a streamed world's cooked `.scatter` files as instances with no entity a plant, and `ScatterIndex` answers which plants are near a point or along a ray. Pulls no crate, and `AshlarPlugin` does not add the plugin | a game with grass, an understory or a forest |
+| `water` | **game** | — | `water`: `WaterPlugin` draws every water piece in a material of its own, with the `.ashwater` flow fields of a streamed world, `WaterRings` and `water_at`. Pulls no crate; without the plugin the surface shader draws water | a game with a river, a lake or a fall |
 | `runtime-bake` | tool | — | `runtime_bake`: bake a `Surface::Graph` into `Image` assets when the material is created, the `BakeCache` that shares them, and `read_library_with_graphs`, the preflight that lowers every graph a library names | a preview, a content step, a test |
 | `gpu-bake` | tool | `runtime-bake` | `gpu`: the same bake as compute dispatches on the render device, and `Baker::Gpu` | anything with a device and an author waiting on it |
 | `shader` | tool | `runtime-bake` | `shader`: partition a `Surface::Shader`, bake its static half and draw the rest as a generated fragment; `ProceduralMaterialPlugin` | a preview whose parameter panel moves a wall between frames |

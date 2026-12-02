@@ -7,16 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-# The game half. `ashlar-bevy` with no features: no geometry kernel, no
-# material graph engine, no C++ toolchain. `cargo tree -e normal -p
-# integration-game` has neither `ashlar-manifold` nor `ashlar-material` in it.
+# The game half. `ashlar-bevy` with `scatter` and `water` and no tool feature: no
+# geometry kernel, no material graph engine, no C++ toolchain. `cargo tree -e
+# normal -p integration-game` has neither `ashlar-manifold` nor
+# `ashlar-material` in it.
 # A library beside the binary, so the walker and the slice's systems can be
 # tested and driven over cooked files without opening a window.
 [lib]
 path = "src/lib.rs"
 
 [dependencies]
-ashlar-bevy.workspace = true
+# `scatter` draws the settlement's grass, understory and trees as instances,
+# and `water` draws its river, pond and falls in a material of their own.
+# Neither pulls a crate.
+ashlar-bevy = { workspace = true, features = ["scatter", "water"] }
 # Loads, draws and animates the people the content step cooked. It links none
 # of the crates that make them.
 ashlar-people-bevy.workspace = true

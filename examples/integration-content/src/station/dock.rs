@@ -211,6 +211,13 @@ impl Shell {
         self.builder = builder.instance(Instance::new(id, key).placed(pose).group(STOREY));
     }
 
+    /// Declare a room the plan does not have: one the kit builds round
+    /// itself, as the arboretum's dome.
+    pub(super) fn room(&mut self, room: ashlar::Room) {
+        let builder = std::mem::replace(&mut self.builder, Building::builder("swap"));
+        self.builder = builder.room(room);
+    }
+
     /// The shell, merged, with the palette and then `slots` bound.
     pub(super) fn build(self, slots: &[(&str, &str)]) -> Result<Building> {
         let mut builder = self.builder;
@@ -276,8 +283,8 @@ fn collar_kit(shell: &mut Shell) -> Result<()> {
 }
 
 /// The airlock's two heavy doors, each facing into it with its dressing, the
-/// back frame on the dock's side, its ribs, chamfers and grating, the cycle
-/// panel by the inner door, the vents, the beacon and the ceiling panel.
+/// back frame on the dock's side, its ribs, chamfers and grating, a cycle
+/// panel by each door, the vents, the beacon and the ceiling panel.
 fn airlock_kit(shell: &mut Shell) -> Result<()> {
     let (outer, inner) = (-14.0 + PARTITION * 0.5, -10.5 - PARTITION * 0.5);
     let dressing = kit::airlock_dressing("station:airlock-dressing")?;
@@ -336,16 +343,24 @@ fn airlock_kit(shell: &mut Shell) -> Result<()> {
         structure::grating("station-dock:grating-airlock", 2.9)?,
         Pose::at([-12.25, 0.0, 0.0]),
     );
-    shell.add(
-        "airlock-panel",
-        kit::cycle_panel("station:cycle-panel")?,
-        on_wall(-11.1, half, true).compose(Pose::at([0.0, 1.3, 0.0])),
-    );
-    shell.add(
-        "light-glow-airlock-1",
-        structure::light_glow("station:light-glow")?,
-        on_wall(-11.1, half, true).compose(Pose::at([0.0, 1.4, 0.035])),
-    );
+    // A cycle panel by each door, on the north wall: by the inner door,
+    // and by the outer one, west of the suit lockers, which hid the inner
+    // door's panel from anyone coming in from the collar.
+    for (id, glow, x) in [
+        ("airlock-panel", "light-glow-airlock-1", -11.1),
+        ("airlock-panel-outer", "light-glow-airlock-2", -13.35),
+    ] {
+        shell.add(
+            id,
+            kit::cycle_panel("station:cycle-panel")?,
+            on_wall(x, half, true).compose(Pose::at([0.0, 1.3, 0.0])),
+        );
+        shell.add(
+            glow,
+            structure::light_glow("station:light-glow")?,
+            on_wall(x, half, true).compose(Pose::at([0.0, 1.4, 0.035])),
+        );
+    }
     let vent = structure::vent("station:vent")?;
     for (k, north) in [true, false].into_iter().enumerate() {
         let z = if north { half } else { -half };

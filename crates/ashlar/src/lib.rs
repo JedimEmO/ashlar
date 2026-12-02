@@ -117,11 +117,13 @@ pub mod prop;
 mod recipe;
 mod retriangulate;
 pub mod roof;
+pub mod scatter;
 pub mod sdf;
 pub mod skeleton;
 pub mod spine;
 pub mod sweep;
 pub mod thing;
+pub mod water;
 pub mod world;
 
 pub use arch::{Railing, Roof, RoofStyle, Stair, StairShape};
@@ -129,7 +131,7 @@ pub use ashlar_surface::{
     Alpha, AnisotropyProfile, AntiTiling, Bake, Binding, BoundSlots, ClearcoatProfile,
     GlazingProfile, InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile,
     SmartProfile, StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat,
-    ValidationError, WaterProfile, WindowLights,
+    ValidationError, WaterProfile, WaterWave, WaterWaves, WindowLights,
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};

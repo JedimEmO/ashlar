@@ -401,9 +401,15 @@ fn the_hull_covers_every_room_meets_at_each_junction_and_rings_only_outer_viewpo
         }
         rings += hull::openings(section).len();
     }
-    // Back to back, two sections' roofs meet on the line between their
-    // walls, and neither runs on over the other.
-    for pair in built.windows(2) {
+    // Back to back, two sections of the spine's roofs meet on the line
+    // between their walls, and neither runs on over the other. The
+    // arboretum stands off the spine, across it.
+    let spine: Vec<Section> = built
+        .iter()
+        .filter(|section| station::SECTIONS.contains(&section.id))
+        .cloned()
+        .collect();
+    for pair in spine.windows(2) {
         let east = hull::covers(&pair[0], &built)
             .iter()
             .map(|cover| cover.max[0])
@@ -557,6 +563,33 @@ fn every_room_and_its_hull_plates_stand_inside_a_tube() {
     for section in &built {
         let h = skin::heights(section).expect("heights");
         let grow = hull::OVERHANG;
+        if section.id == station::arboretum::ID {
+            // The arboretum's lobby runs across the spine and is wrapped by a
+            // tube of its own, an ellipse about the lobby's axis: its room's
+            // box, out to the plates' overhang either side, stands inside it
+            // along the whole of the room. Its dome is wrapped by the drum.
+            let tube = station::arboretum::lobby_tube_frame();
+            let rects = skin::rects(section);
+            assert_eq!(rects.len(), 1, "the lobby is the arboretum's one room");
+            for [lo, hi] in rects {
+                assert!(
+                    tube.z[0] <= lo[1] && hi[1] <= tube.z[1],
+                    "the lobby runs from {} to {} and its tube from {} to {}",
+                    lo[1],
+                    hi[1],
+                    tube.z[0],
+                    tube.z[1]
+                );
+                for x in [lo[0] - grow, hi[0] + grow] {
+                    for y in [h.belly, h.roof] {
+                        if !tube.holds([x, y]) {
+                            out.push(format!("{} [{x:.2}, {y:.2}]", section.id));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for [lo, hi] in skin::rects(section) {
             for k in 0..=20 {
                 let x = lo[0] + (hi[0] - lo[0]) * f64::from(k) / 20.0;
@@ -655,7 +688,13 @@ fn the_skin_follows_a_section_moved_in_its_plan() {
     // The works meets the bridge, and the wall the bridge uncovers is the
     // works' to dress now; the sections away from it keep theirs.
     for section in &built {
-        if [station::bridge::ID, station::works::ID].contains(&section.id) {
+        if [
+            station::bridge::ID,
+            station::works::ID,
+            station::arboretum::ID,
+        ]
+        .contains(&section.id)
+        {
             continue;
         }
         let id = format!("skin-{}", section.id);

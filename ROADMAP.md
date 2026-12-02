@@ -117,6 +117,7 @@ This section points at them, then lists the work that is still draft and the gap
 | The lens | [ADR 0018](docs/adr/0018-a-lens.md), [The lens and soft shadows](docs/guide/bevy-adapter.md#the-lens-and-soft-shadows) |
 | Populate | [ADR 0019](docs/adr/0019-populate.md), [Populating a place](docs/guide/props.md#populating-a-place) |
 | The station | [ADR 0020](docs/adr/0020-a-station.md), [A second place: the station](docs/guide/integration.md#a-second-place-the-station), [A world whose ground is a hull](docs/guide/worlds.md#a-world-whose-ground-is-a-hull), [The station kit](docs/guide/kits.md#the-station-kit), [The station's tests](docs/guide/testing.md#the-station) |
+| Scatter, water and wind | [ADR 0037](docs/adr/0037-a-landscape.md), [Grass and understory](docs/guide/worlds.md#grass-and-understory), [Water](docs/guide/worlds.md#water), [Scatter and water](docs/guide/bevy-adapter.md#scatter-and-water) |
 | Budgets and CI | [Testing and CI](docs/guide/testing.md) |
 
 ### Draft
@@ -136,7 +137,9 @@ for directional, point and spot lights and the environment.
 and is not drawn on leaves.
 A surface piece whose material transmits diffusely, such as a leaf, gets a `TransmittedShadowReceiver`,
 so the light through it is shadowed.
-`WaterProfile` is an alpha-blended tint over the bed.
+`WaterProfile` drawn by the surface shader is an alpha-blended tint over the bed, with ripples, flow and foam worked out in the fragment stage.
+With the `water` feature and `WaterPlugin` it is a material of its own, which refracts the bed, absorbs with depth and runs with a cooked flow field (ADR 0037).
+Neither was run in a browser or on the handheld tier.
 The tests that run this shader are GPU draw tests.
 Most check that a frame arrives and a few patches are lit the right way round;
 the lobe cases in `crates/ashlar-bevy/tests/draw.rs` measure one patch against another.
@@ -883,6 +886,25 @@ A second pass would hold:
 - The cooked-station light tests cooking into their own directory, and a way to hold an airlock across a load.
 - A window to the west for the shuttle, a medbay of its own families, and a module grammar if a second station is wanted.
 - Instanced merged clutter, which would let the station and the houses both come under their ceilings.
+
+The landscape ([ADR 0037](docs/adr/0037-a-landscape.md), and the arboretum in [ADR 0020](docs/adr/0020-a-station.md)):
+
+Built from 2026-11-30 to 2026-12-02: instanced scatter behind `ashlar-bevy`'s `scatter` feature, with grass, an understory, reeds and trees a game can query, hide and fell;
+water in a material of its own behind `water`, with a cooked flow field, sheer falls with their rock, rapids, lakes, brooks, waves, rings and wakes;
+one gust for every plant and the water; and the station's arboretum, a garden generated as a world and set down in the hull's chunk.
+Not built: the far tier of merged chunks, since the settlement's far ring costs about what two runs differ by.
+A next pass would hold:
+
+- A run of scatter and water in a browser and on the handheld tier. Nothing of either was run in one; the template thins scatter and takes no scene reflections there, and neither was measured.
+- The far tier, with a piece per material, when a place measures a need: the metropolis's far chunks are five times heavier than the settlement's, and only the settlement's far ring was measured.
+- The fall's sheet: each tongue has strands to its foot and is still close to one white, and the pool's foam softens for a few frames each time one read of the flow hands over to the other.
+- A stronger wake. It is two crests to an arm, fades in about three metres and is faint from above, and a wader has no splash.
+- The surface shader's water, which is dark teal and not a river's green-brown, for a game without the `water` feature.
+- A wet band on rock above the water, more than one family of rock at a fall, and a reed clump that is not one model repeated.
+- Scatter's size and density: 3.95 MB for the settlement's fifteen chunks of grass, turf showing between tufts from above, and a larger world not sized.
+- A game's own material on the instance path. It keeps its fragment code and loses a vertex stage of its own, and no game outside the workspace has tried it.
+- The arboretum: its dome does not glow from near outside by day or by night, the crew have no ways into the garden or along its walkway, its scatter is not culled with its room, and no plants grow on the cliff.
+- Two questions about timing: why the walk's 95th percentile measures up to a millisecond higher after the near and mid views than alone, and whether the timing recipes should carry a shader cache of their own.
 
 ---
 

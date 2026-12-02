@@ -160,6 +160,8 @@ node tools/web-probe/shaders.mjs target/webgpu/wgsl
 
 `slice-stats <dir>` cooks it and counts, headless, what each file spawns near and far:
 pieces, joints, roots, distinct materials and bytes, and the worst chunk of each.
+A chunk's grass and understory are no pieces: it counts the points of the chunk's scatter file and the file's bytes,
+and counts the prop of each species among the chunk's files.
 It writes `<dir>/chunks.ron`, which `budgets --chunks` holds to the `chunk_spawns` section.
 CI runs it, because the counts are the same on every machine.
 
@@ -167,7 +169,12 @@ CI runs it, because the counts are the same on every machine.
 sharing the template's own cache, and streams it as the game does, with every file held and a far ring to 300 m.
 Its `walk` segment starts at the spawn, waits as a held view does, and then walks the route to the keep gate at 5 m/s,
 looking along it.
-`just spikes` runs that three times into `target/budgets/native.jsonl` and holds the median worst hitch and 95th-percentile frame to the `native` section.
+It draws the settlement's grass and understory through `ScatterPlugin` with the game's settings;
+`--no-scatter` leaves them out, and `--handheld-scatter` draws them as the game's handheld tier does.
+A line then carries, for each stratum, its tiles, the tiles in view, its plants, those handed to the GPU and those shown at the last frame,
+the draws scatter queued in the main pass, the prepass and the shadow passes, and the most it queued on any frame.
+
+`just spikes` runs that walk three times into `target/budgets/native.jsonl` and holds the median worst hitch and 95th-percentile frame to the `native` section.
 Those are milliseconds on one machine, and CI never runs them.
 
 `tests/slice_walk.rs` steps the game's `Walker` over the cooked files with no renderer:
@@ -191,6 +198,12 @@ and the materials, with how many of them switch on the surface extension, the st
 Texture bytes are read from the web build's KTX2 headers where the material was exported for the web,
 and estimated from its bake resolution where it was not; a column says which.
 With no scene named it does the web demo's twelve, the villa and the four world scenes and `metropolis-large`.
+
+`scatter-spike` is the measurement behind [ADR 0037](../../docs/adr/0037-a-landscape.md)'s scatter tables,
+kept so they can be taken again when the scatter runtime changes.
+It draws one oak a thousand to a hundred thousand times as props, as plain entities and as instances.
+With `--mode world` it cooks a valley of nine chunks and draws its strata through `ScatterPlugin`, or as props with `--baseline`.
+It writes a line a run to `target/landscape/scatter-spike.jsonl`. No recipe and no budget runs it.
 
 ## World scenes
 

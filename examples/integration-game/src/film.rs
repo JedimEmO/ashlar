@@ -20,6 +20,9 @@
 //! `--film-player T,X,Z` puts the player at world `[X, Z]` `T` seconds into the film,
 //! to stand in a walker's way and then step out of it.
 //!
+//! `--film-walk VX,VZ` walks the player at that speed, world metres a second, from
+//! where the shot put it, for as long as the film runs: a wake behind somebody wading.
+//!
 //! `--film-feet free` leaves everybody's feet where their clips have them, unheld, to
 //! set a film beside the same one with them held.
 //!
@@ -75,6 +78,8 @@ pub struct Film {
     pub dolly: Option<Vec3>,
     /// Seconds into the film the player steps to world `[x, z]`, out of a walker's way.
     pub player: Option<(f32, [f32; 2])>,
+    /// How fast the player walks while the film runs, world `[x, z]` metres a second.
+    pub walk: Option<[f32; 2]>,
     /// Whether the feet are left where the clips have them, for a film to set beside one
     /// with them held.
     pub free_feet: bool,
@@ -94,6 +99,7 @@ impl Default for Film {
             storm: None,
             dolly: None,
             player: None,
+            walk: None,
             free_feet: false,
             dir: None,
             before: 0,
@@ -184,6 +190,16 @@ fn step_aside(
     let (Some(film), Some(frame)) = (film, filming.frame) else {
         return;
     };
+    if let Some([vx, vz]) = film.walk {
+        // A walk: the feet go on by a step's worth each frame and say how
+        // fast they go, so what watches the walker sees it walking.
+        for mut player in &mut players {
+            player.walker.feet.x += vx * film.step;
+            player.walker.feet.z += vz * film.step;
+            player.walker.velocity.x = vx;
+            player.walker.velocity.z = vz;
+        }
+    }
     let Some((at, [x, z])) = film.player else {
         return;
     };

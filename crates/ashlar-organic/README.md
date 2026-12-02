@@ -1,6 +1,6 @@
 # ashlar-organic
 
-Seeded rocks, cliffs, trees, shrubs, deadwood and ivy for the [`ashlar`](https://github.com/JedimEmO/ashlar) content step.
+Seeded rocks, cliffs, trees, shrubs, deadwood, grass tufts and ivy for the [`ashlar`](https://github.com/JedimEmO/ashlar) content step.
 Each generator is a pure function from a spec (and, for ivy, the building it grows on) to an `ashlar::prop::Prop`,
 which the content step cooks and `ashlar-bevy` draws like any other prop.
 It links no Bevy, does no file IO and links no solid kernel.
@@ -104,6 +104,52 @@ and each of its pieces reaches the ground.
 Where the simplifier pinches two close walls together, a level can keep a few edges that four triangles share;
 over 196 preset rocks surveyed the most any level kept was five, and an 80 m crag keeps about a dozen.
 
+## Grass tufts
+
+A field of grass is one tuft drawn many thousands of times, so the tuft is small and its levels fall fast.
+`generate_grass` makes it: a clump of blades as real geometry, with no texture cut-out to fill.
+
+```rust
+use ashlar_organic::{GrassSpec, generate_grass};
+
+let tuft = generate_grass(&GrassSpec::meadow("env:meadow-tuft", 7))?;
+assert_eq!(tuft.levels.len(), 3);
+# Ok::<(), ashlar::ValidationError>(())
+```
+
+`GrassSpec` has three presets: `meadow` (16 blades to 0.36 m), `lawn` (14 blades to 0.11 m)
+and `dry_tall` (10 narrow blades to 0.55 m that arch over).
+The blades root inside `clump_radius` and lean outward, the ones at the rim more than the ones in the middle.
+Each is a tapered ribbon along a quadratic Bézier, as a strand layer's blade is,
+and starts `root_depth` below `Y = 0`, so a tuft on a slope or a bump shows no base.
+`camber` splays a blade's shading normals across its width. At the default, 0.3, a blade seen close shades as a flat ribbon;
+from about 0.8 its two edges take the light differently and it reads as folded along its middle, for no more triangles.
+
+A blade has two sheets, one facing each way, and its material is one-sided.
+The normals are bent toward straight up, so a field shades as one soft surface;
+a double-sided material would turn them over on a back face and darken half the blades.
+`u` picks a narrow strip of the texture for each blade and `v` runs from the ground to the tip.
+`ashlar:wind_weight` is zero at the ground and `sway` at the tallest tip.
+The surface shader moves a weight of one about 0.17 m in the default wind whatever the plant's size,
+so the meadow's 0.5 sways its tallest tips half as far.
+`ashlar:ao_sky` darkens the base, and the middle of the clump more than its rim.
+A tuft has no collider.
+
+Level 0 draws every blade with three segments, level 1 half of them with two,
+and level 2 three or four as single triangles.
+Each coarser level's blades are wider by `1 / sqrt(share kept)`, so the tuft covers about the same ground.
+A blade of `n` segments is `2 * (2 n - 1)` triangles for its two sheets.
+
+| Preset | LOD0 | LOD1 | LOD2 | LOD0 vertices | LOD1 vertices | LOD2 vertices |
+| --- | --- | --- | --- | --- | --- | --- |
+| meadow | 160 | 48 | 8 | 224 | 80 | 24 |
+| lawn | 140 | 42 | 6 | 196 | 70 | 18 |
+| dry tall | 100 | 30 | 6 | 140 | 50 | 18 |
+
+The presets name `foliage:grass-blade` and `foliage:dry-grass-blade`,
+which `ashlar_material::foliage::grass_materials` defines over the graph `grass_blade`.
+The default library does not hold them; a game inserts both beside its own.
+
 ## Ivy grown over a building
 
 Ivy is the one generator that needs something to grow on.
@@ -161,7 +207,7 @@ and a host with many turns keeps more: on the stone keep's walls level 1 is 0.41
 
 ```text
 ashlar                 the domain: recipes, meshes, props, cooked files.
-  <- ashlar-organic    <- you are here. Rocks, cliffs, trees, deadwood and ivy.
+  <- ashlar-organic    <- you are here. Rocks, cliffs, trees, deadwood, grass and ivy.
   <- ashlar-content    cooks props, buildings and worlds to .ashlar files.
   <- ashlar-bevy       loads and draws cooked files in Bevy.
 ```

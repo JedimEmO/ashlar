@@ -26,7 +26,7 @@ use ashlar_things::{
     LotDoor, Opening, Placement, RunSpec, ThingClass, ThingRequest, Value, Way, YardAnchor,
     YardRule, YardZone, apply_with, boundary_run, build_run, by_hand, dress_lot, lay_run, overlaps,
 };
-use ashlar_world::{GeneratedWorld, WorldStructure};
+use ashlar_world::{GeneratedWorld, ScatterClearing, WorldStructure};
 
 use crate::houses::{self, FLOOR_ABOVE_PAD, House, THINGS_DIR};
 use crate::settlement::{self, COTTAGE_DOOR, COTTAGE_DOORSTEP, COTTAGE_PLOT, Plot};
@@ -75,7 +75,7 @@ pub const LOTS: [LotPlan; 5] = [
     LotPlan {
         house: "house-stone",
         id: "house-stone-yard",
-        reach: [2.0, 7.0, 3.5, 3.5],
+        reach: [2.0, 5.0, 3.5, 3.5],
         fences: [PICKET, DRYSTONE, DRYSTONE, WATTLE],
         household: ("weaver", 0.55, 0.5),
     },
@@ -602,6 +602,45 @@ pub fn ground_of(world: &GeneratedWorld, pose: Pose) -> impl Fn(f64, f64) -> f64
     }
 }
 
+/// How far past a lot's line the grass thins before it is whole, metres:
+/// far enough that no blade leans in through the rails, and no further.
+/// Nobody mows under a fence, and at 0.8 m the fence stood on a strip of bare
+/// turf.
+pub const VERGE: f64 = 0.3;
+
+/// The ground each lot keeps clear of grass and understory: its parcel as
+/// [`LOTS`] reaches, turned with its house, and [`VERGE`] of thinning round
+/// it.
+///
+/// The fence is laid after the world is generated and is drawn in from this
+/// line where a trunk stands on it ([`lot`]), so the clearing is the parcel
+/// at its widest and needs no world.
+///
+/// # Errors
+///
+/// A lot whose house is not one of the settlement's.
+pub fn clearings() -> Result<Vec<ScatterClearing>> {
+    LOTS.iter()
+        .map(|plan| {
+            let plot = plot_of(plan)?;
+            let [lo, hi] = if plan.house == "timber-cottage" {
+                TIMBER_COTTAGE
+            } else {
+                let [min, max] = houses::spec_of(plan.house)?.footprint.bounds();
+                [min.to_array(), max.to_array()]
+            };
+            let [front, back, west, east] = plan.reach;
+            let (x0, x1, z0, z1) = (lo[0] - west, hi[0] + east, lo[1] - front, hi[1] + back);
+            Ok(ScatterClearing::new(
+                plot.plan_point(f64::midpoint(x0, x1), f64::midpoint(z0, z1)),
+                [0.5 * (x1 - x0), 0.5 * (z1 - z0)],
+            )
+            .with_yaw(plot.yaw)
+            .with_margin(VERGE))
+        })
+        .collect()
+}
+
 /// A quad `width` wide round the segment `a` to `b`, reaching `width / 2`
 /// past each end.
 fn band(a: DVec2, b: DVec2, width: f64) -> Option<Vec<[f64; 2]>> {
@@ -628,20 +667,30 @@ fn disc(at: [f64; 2], half: f64) -> Vec<[f64; 2]> {
 }
 
 /// What the scatter put on the ground that a yard keeps clear of: trees,
-/// shrubs, rocks and logs, by archetype.
-pub const SCATTERED: [&str; 6] = ["oak", "birch", "shrub", "boulder", "log", "bluff"];
+/// rocks and logs, by archetype. Shrubs, ferns and reeds are a stratum's, and
+/// [`clearings`] keeps them out of a yard.
+pub const SCATTERED: [&str; 5] = ["oak", "birch", "boulder", "log", "bluff"];
 
 /// The world `[x, z]` of every scattered trunk, rock and log of `world`.
 #[must_use]
 pub fn trunks(world: &GeneratedWorld) -> Vec<[f64; 2]> {
-    world
+    // The trees are a stratum's points, chunk-local; the rocks and logs are props.
+    let trees = world.scatter.iter().flat_map(|(coords, layers)| {
+        let centre = coords.map(|c| f64::from(c) * world.manifest.chunk_size);
+        layers
+            .iter()
+            .filter(|layer| layer.stratum == crate::settlement::TREES)
+            .flat_map(|layer| &layer.points)
+            .map(move |point| [point.position[0] + centre[0], point.position[2] + centre[1]])
+    });
+    let props = world
         .manifest
         .chunks
         .iter()
         .flat_map(|chunk| &chunk.props)
         .filter(|prop| SCATTERED.contains(&prop.asset.as_str()))
-        .map(|prop| [prop.translation[0], prop.translation[2]])
-        .collect()
+        .map(|prop| [prop.translation[0], prop.translation[2]]);
+    trees.chain(props).collect()
 }
 
 /// The house's outline, eaves and doors in its plan, for a lot.

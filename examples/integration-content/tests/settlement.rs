@@ -538,6 +538,50 @@ fn scratch_root() -> std::path::PathBuf {
     root
 }
 
+/// Every chunk has a scatter file that reads back as that chunk's, each of
+/// the six species has a cooked prop, and the grass blades' two materials are
+/// bound, so the step bakes them with the rest.
+fn every_chunk_has_its_scatter(root: &std::path::Path, cooked: &integration_content::Cooked) {
+    let manifest = &cooked.world.manifest;
+    assert_eq!(cooked.world.scatter_written, 15);
+    // The river crosses three chunks and the pond lies in a fourth: each has
+    // its water field, and no other chunk has one.
+    // The river's three chunks, the pond's, and the overflow's last one.
+    assert_eq!(cooked.world.water_written, 5);
+    assert!(
+        cooked.world.water_bytes < 64 * 1024,
+        "{}",
+        cooked.world.water_bytes
+    );
+    let mut scattered = 0;
+    for chunk in &manifest.chunks {
+        let path = chunk
+            .scatter_asset
+            .as_ref()
+            .expect("a scatter file a chunk");
+        let bytes = std::fs::read(root.join(path)).expect("the scatter file is written");
+        let file = ashlar::scatter::ScatterFile::decode(&bytes).expect("it decodes");
+        assert_eq!(file.coords, chunk.coords);
+        scattered += file.layers.iter().map(|l| l.points.len()).sum::<usize>();
+    }
+    // 274,556 as the settlement stands: its grass, and some 1,900 shrubs,
+    // ferns and reeds.
+    assert!(
+        (250_000..300_000).contains(&scattered),
+        "{scattered} scattered points"
+    );
+    assert_eq!(manifest.scatter_species.len(), 8);
+    for (species, path) in &manifest.scatter_species {
+        assert!(
+            root.join(path).is_file(),
+            "{species}'s prop {path} is missing"
+        );
+    }
+    for key in ["foliage:grass-blade", "foliage:dry-grass-blade"] {
+        assert!(cooked.bound.contains(key), "{key} is not bound");
+    }
+}
+
 /// Every loose thing a structure of `cooked` names is a thing file the step
 /// wrote under `root`, binding only baked materials, and the houses name some.
 fn every_named_thing_is_written(root: &std::path::Path, cooked: &integration_content::Cooked) {
@@ -614,6 +658,8 @@ fn the_content_step_writes_a_world_the_game_can_read() {
     assert_eq!(manifest, cooked.world.manifest);
     assert_eq!(manifest.chunks.len(), 15);
     assert_eq!(manifest.id, settlement::WORLD_ID);
+
+    every_chunk_has_its_scatter(&root, &cooked);
     for file in manifest_files(&cooked.world) {
         assert!(
             root.join(&file).is_file(),
@@ -686,6 +732,251 @@ fn the_content_step_writes_a_world_the_game_can_read() {
         );
     }
     std::fs::remove_dir_all(&root).expect("clearing the scratch root");
+}
+
+/// Every point of the stratum `stratum` in the world, as world `[x, z]` and
+/// the layer that placed it.
+fn scattered(world: &GeneratedWorld, stratum: &str) -> Vec<([f64; 2], String)> {
+    world
+        .scatter
+        .iter()
+        .flat_map(|(coords, layers)| {
+            let origin = [
+                f64::from(coords[0]) * CHUNK_SIZE,
+                f64::from(coords[1]) * CHUNK_SIZE,
+            ];
+            layers
+                .iter()
+                .filter(move |layer| layer.stratum == stratum)
+                .flat_map(move |layer| {
+                    layer.points.iter().map(move |p| {
+                        (
+                            [p.position[0] + origin[0], p.position[2] + origin[1]],
+                            layer.layer.clone(),
+                        )
+                    })
+                })
+        })
+        .collect()
+}
+
+/// The grass grows where the settlement leaves turf: off every pad's flat,
+/// every road and spur, the river, the bridge, every yard to its lot line,
+/// the common's well, stall and stones, and the field.
+#[test]
+fn the_grass_keeps_off_what_the_settlement_lays_on_the_ground() {
+    let world = world();
+    let spec = spec();
+    let grass = scattered(world, settlement::GROUND_COVER);
+    // About 20,000 a chunk where a chunk is open turf.
+    assert!(
+        (150_000..330_000).contains(&grass.len()),
+        "{} tufts",
+        grass.len()
+    );
+    let clearings: Vec<_> = integration_content::yards::clearings()
+        .expect("every lot is a house's")
+        .into_iter()
+        .chain(integration_content::streets::clearings())
+        .collect();
+    assert_eq!(clearings.len(), 10);
+    let roads: Vec<(Vec<DVec2>, f64)> = spec
+        .roads
+        .iter()
+        .map(|road| {
+            (
+                ashlar_terrain::spline_centreline(&road.points),
+                0.5 * road.width,
+            )
+        })
+        .collect();
+    // The pads as the world resolved them are on every chunk's terrain.
+    let pads = &world.chunk_specs[&[0, 0]].pads;
+    assert!(pads.len() >= 9, "{} pads", pads.len());
+    let mut verge = 0;
+    for ([x, z], _) in &grass {
+        let q = DVec2::new(*x, *z);
+        for clearing in &clearings {
+            let share = clearing.share_at(*x, *z);
+            assert!(share > 0.0, "grass in a yard or on the common at {x}, {z}");
+            verge += usize::from(share < 1.0);
+        }
+        for pad in pads {
+            assert!(
+                pad.weight_at(*x, *z) < 1.0,
+                "grass on the flat of a pad at {x}, {z}"
+            );
+        }
+        for (line, half) in &roads {
+            let off = ashlar_terrain::closest_on_centreline(line, q).distance;
+            assert!(off >= half + 0.4, "grass {off} m from a road's middle");
+        }
+        // The water's edge is where the terrain carved it, which wanders
+        // about the river's ruled width.
+        assert!(
+            world.chunk_specs[&[0, 0]].shore_distance(*x, *z) >= 0.75 - 0.02,
+            "grass in the river"
+        );
+        assert!(
+            (x - BRIDGE[0]).abs() > BRIDGE_END + 2.5 || (z - BRIDGE[1]).abs() > 4.5,
+            "grass under the bridge at {x}, {z}"
+        );
+        assert!(paved(world, [*x, *z]) < 0.6, "grass on paving at {x}, {z}");
+    }
+    // The verges are not bare: the field thins across them. The lots' are
+    // 0.3 m wide round some 350 m of fence line, which a whole field would
+    // give about 700 tufts and a smoothstep leaves half of.
+    assert!(verge > 200, "{verge} tufts on the verges");
+    // A doorstep is paved or on its pad, so none of this grows through one.
+    for door in HOUSE_DOORS
+        .iter()
+        .chain([&COTTAGE_DOOR, &GREEN_DOOR, &KEEP_GATE])
+    {
+        let near = grass
+            .iter()
+            .filter(|([x, z], _)| (x - door[0]).hypot(z - door[1]) < 0.9)
+            .count();
+        assert_eq!(near, 0, "grass on the doorstep at {door:?}");
+    }
+}
+
+/// The shrubs, ferns and reeds are strata's and no longer a prop each, the
+/// reeds stand in the river's shallows and on its wet margin, and the trees,
+/// the boulders and the logs are props still.
+#[test]
+fn the_understory_is_a_stratum_and_the_trees_and_rocks_are_props() {
+    let world = world();
+    let props: BTreeSet<&str> = world
+        .manifest
+        .chunks
+        .iter()
+        .flat_map(|chunk| chunk.props.iter().map(|prop| prop.asset.as_str()))
+        .collect();
+    assert_eq!(
+        props,
+        // The five `fall-` archetypes are the rock `ashlar-world` stands
+        // round the waterfall.
+        BTreeSet::from([
+            "bluff",
+            "boulder",
+            "fall-block",
+            "fall-crag",
+            "fall-ledge",
+            "fall-outcrop",
+            "fall-scree",
+            "log",
+            "river-stone"
+        ])
+    );
+    let species: Vec<&str> = world
+        .manifest
+        .scatter_species
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        species,
+        [
+            "birch",
+            "dry-tuft",
+            "fern",
+            "meadow-tuft",
+            "oak",
+            "reeds-a",
+            "reeds-b",
+            "shrub"
+        ]
+    );
+    assert!(
+        world
+            .manifest
+            .chunks
+            .iter()
+            .all(|chunk| chunk.scatter_asset.is_some())
+    );
+
+    let understory = scattered(world, settlement::UNDERSTORY);
+    let count = |layer: &str| understory.iter().filter(|(_, l)| l == layer).count();
+    let (shrubs, ferns) = (count("shrub"), count("fern"));
+    let reed_beds = scattered(world, settlement::REEDS);
+    let reeds = reed_beds.len();
+    // The rules these replace were capped at 16 reeds and 12 shrubs and ferns
+    // a chunk: 80 and 180 over the settlement at the very most.
+    assert!(reeds > 600, "{reeds} reeds");
+    assert!(
+        shrubs > 150 && ferns > 600,
+        "{shrubs} shrubs, {ferns} ferns"
+    );
+    // Metres from the water's edge, negative over the water: the river's
+    // wandering edge or the pond's.
+    let from_edge = |x: f64, z: f64| world.chunk_specs[&[0, 0]].shore_distance(x, z);
+    let mut wading = 0;
+    for ([x, z], _) in &reed_beds {
+        let bank = from_edge(*x, *z);
+        assert!(
+            (-0.7..=1.6).contains(&bank),
+            "a reed {bank} m from the water's edge at {x}, {z}"
+        );
+        wading += usize::from(bank < 0.0);
+    }
+    assert!(wading * 4 > reeds, "{wading} of {reeds} reeds in the water");
+    // Nothing else grows in the river's corridor.
+    for ([x, z], layer) in understory
+        .iter()
+        .chain(&scattered(world, settlement::GROUND_COVER))
+    {
+        assert!(from_edge(*x, *z) >= 0.75, "a {layer} at the water's edge");
+    }
+    // The yards hold none of it.
+    for clearing in integration_content::yards::clearings().expect("every lot is a house's") {
+        for ([x, z], layer) in &understory {
+            assert!(clearing.share_at(*x, *z) > 0.0, "a {layer} in a yard");
+        }
+    }
+}
+
+/// The oaks and birches are the tree stratum's: each stands within 5 cm an
+/// axis of where the canopy rule places it as a prop, none shares a cell, and
+/// the boulders and logs stand where they stood beside them.
+#[test]
+fn the_trees_are_a_stratum_and_stand_where_the_rule_puts_them() {
+    let world = world();
+    let planting = &world.plantings[0];
+    assert_eq!(planting.stratum, settlement::TREES);
+    assert_eq!(planting.dropped, 0);
+    assert!(planting.planted > 100, "{} trees", planting.planted);
+    assert!(planting.furthest <= 0.05 * std::f64::consts::SQRT_2 + 1e-9);
+    println!(
+        "{} trees, {} moved, the furthest {:.3} m",
+        planting.planted, planting.moved, planting.furthest
+    );
+
+    let mut as_props = spec();
+    as_props.scatter_rules[0].stratum = None;
+    let before = ashlar_world::generate_world(&as_props).expect("the settlement generates");
+    let placed = |world: &GeneratedWorld, assets: &[&str]| -> Vec<[f64; 2]> {
+        world
+            .manifest
+            .chunks
+            .iter()
+            .flat_map(|chunk| &chunk.props)
+            .filter(|prop| assets.contains(&prop.asset.as_str()))
+            .map(|prop| [prop.translation[0], prop.translation[2]])
+            .collect()
+    };
+    let stood = placed(&before, &["oak", "birch"]);
+    let trees = scattered(world, settlement::TREES);
+    assert_eq!(trees.len(), stood.len());
+    for ([x, z], layer) in &trees {
+        assert!(
+            stood
+                .iter()
+                .any(|at| (at[0] - x).abs() <= 0.051 && (at[1] - z).abs() <= 0.051),
+            "no {layer} stood at {x}, {z}"
+        );
+    }
+    let rocks = ["boulder", "log", "bluff"];
+    assert_eq!(placed(world, &rocks), placed(&before, &rocks));
 }
 
 /// No house's ground floor lies in the plane of the ground graded under it,
@@ -796,4 +1087,126 @@ fn every_structure_the_spec_names_is_built() {
         }
     }
     assert!(have.len() >= 8 + 5 + 1 + 2, "{have:?}");
+}
+
+/// The pond lies in the meadow east of the river: filled to its level, its
+/// bed carved, clear of every building, yard, road and the river, with reeds
+/// round it and no tree, rock or tuft in it. The river narrows above the
+/// bridge and runs faster there.
+#[test]
+fn the_pond_is_dug_clear_of_the_settlement_and_the_river_narrows() {
+    let world = world();
+    let pond = settlement::pond();
+    let [px, pz] = settlement::POND;
+    assert!((world.sample_height(px, pz) - (settlement::POND_LEVEL - 1.4)).abs() < 1e-6);
+    let shore = |x: f64, z: f64| pond.shore_distance(DVec2::new(x, z));
+    for chunk in &world.manifest.chunks {
+        for placed in chunk.structures.iter().chain(&chunk.props) {
+            let at = shore(placed.translation[0], placed.translation[2]);
+            assert!(at > 1.2, "{} stands {at} m from the pond", placed.id);
+            if !chunk.props.iter().any(|prop| prop.id == placed.id) {
+                assert!(at > 25.0, "{} is {at} m from the pond", placed.id);
+            }
+        }
+    }
+    let reeds = scattered(world, settlement::REEDS);
+    let at_pond = reeds
+        .iter()
+        .filter(|([x, z], _)| shore(*x, *z) < 1.7)
+        .count();
+    assert!(at_pond > 80, "{at_pond} reeds at the pond");
+    for stratum in [
+        settlement::GROUND_COVER,
+        settlement::UNDERSTORY,
+        settlement::TREES,
+    ] {
+        for ([x, z], layer) in scattered(world, stratum) {
+            assert!(
+                shore(x, z) >= 0.75,
+                "a {layer} {} m from the pond",
+                shore(x, z)
+            );
+        }
+    }
+
+    let river = &spec().rivers[0];
+    let wide = river.speed_at(0.6, 0.0);
+    assert!((wide - 0.9).abs() < 1e-9);
+    assert!(river.speed_at(settlement::NARROWS_ALONG, 0.0) > 1.7 * wide);
+    // The narrows ends well above the bridge, whose piers stand in the full width.
+    assert!((river.width_at(0.47) - 7.6).abs() < 1e-9);
+}
+
+/// No rock in or by the river hangs in the air: the underside of a stone
+/// in the water is under the water out to 85 % of its footprint, and that
+/// of a loose rock at the fall is in what it lies on out to 60 %. A fall's faces are built down to their foot and
+/// are not measured.
+#[test]
+fn no_river_rock_floats() {
+    let world = world();
+    let bed = |at: DVec2| world.sample_height(at.x, at.y);
+    let wet = |at: DVec2| {
+        let (coords, [x, z]) = chunk_of(world, at.to_array());
+        world.chunk_specs[&coords]
+            .water_height(x, z)
+            .map_or_else(|| bed(at), |water| water.max(bed(at)))
+    };
+    let fall_rocks = spec().rivers[0].fall_rocks();
+    let mut measured = 0;
+    for placed in world.manifest.chunks.iter().flat_map(|chunk| &chunk.props) {
+        let stone = placed.id.starts_with("river-stone-") || placed.id.starts_with("brook-stone-");
+        let loose = placed.id.starts_with("fall-rock-")
+            && [
+                ashlar_world::falls::FALL_BLOCK,
+                ashlar_world::falls::FALL_SCREE,
+                ashlar_world::falls::FALL_OUTCROP,
+            ]
+            .contains(&placed.asset.as_str());
+        if !stone && !loose {
+            continue;
+        }
+        let prop = &world.prop_catalog[&placed.asset];
+        let pose = placed.pose();
+        // A stone in the fall's lip stands in the sill's water as a river
+        // stone does, and overhangs the brink on its far side.
+        let lip = placed
+            .id
+            .strip_prefix("fall-rock-0-")
+            .and_then(|k| k.parse::<usize>().ok())
+            .and_then(|k| fall_rocks.get(k))
+            .filter(|rock| rock.kind == ashlar_terrain::FallRockKind::Lip);
+        let hang = if stone {
+            ashlar_world::falls::hang(prop, &pose, placed.scale, 0.85, wet)
+        } else if let Some(rock) = lip {
+            let level = wet(DVec2::from(rock.xz));
+            ashlar_world::falls::hang(prop, &pose, placed.scale, 0.85, |_| level)
+        } else {
+            // What is under the rock's own middle, as it was placed by.
+            let (low, high) = (prop.bounds[0], prop.bounds[1]);
+            let middle = pose.rotation * ((low + high) * 0.5 * placed.scale) + pose.translation;
+            let floor = wet(DVec2::new(middle.x, middle.z));
+            ashlar_world::falls::hang(
+                prop,
+                &pose,
+                placed.scale,
+                0.6,
+                ashlar_world::falls::stood_on(floor, wet),
+            )
+        };
+        // How far the rock stands out of what is round it, at its best.
+        let out = prop.levels[0]
+            .pieces
+            .iter()
+            .flat_map(|piece| piece.mesh.positions.iter())
+            .map(|at| pose.rotation * (*at * placed.scale) + pose.translation)
+            .map(|at| at.y - wet(DVec2::new(at.x, at.z)))
+            .fold(f64::MIN, f64::max);
+        println!(
+            "{:<16} {:<13} hang {hang:+.2}  stands out {out:+.2}",
+            placed.id, placed.asset,
+        );
+        assert!(hang < 0.02, "{} hangs {hang:.2} m in the air", placed.id);
+        measured += 1;
+    }
+    assert!(measured > 50, "{measured} rocks measured");
 }

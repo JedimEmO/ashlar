@@ -28,6 +28,12 @@
 //! the building's dependencies all the same, so the thing bytes are the same
 //! near and far.
 //!
+//! A chunk of a world with strata has a scatter file as well. Its points are
+//! counted from the file and its bytes are the file's, the same near and
+//! far, since both selves of a chunk draw the one file. The prop of each
+//! species the file places counts among the chunk's files, and its materials
+//! among the chunk's, though it is spawned as no root.
+//!
 //! `<dir>/chunks.ron` holds the worst of each figure over the chunks, which
 //! `budgets check --chunks` holds to `chunk_spawns` in `budgets.ron`. Every
 //! figure counts what the files say and the plugin spawns, so a ceiling over
@@ -396,7 +402,7 @@ fn run() -> Result<()> {
     let mut worst_far = ChunkWork::default();
     eprintln!(
         "chunk\tnear roots\tnear pieces\tfar pieces\tjoints\tmaterials\tterrain bytes\tfile bytes\
-         \tthings\tthing bytes"
+         \tthings\tthing bytes\tscatter points\tscatter bytes"
     );
     for chunk in &cooked.world.manifest.chunks {
         let terrain = &files[&chunk.terrain_asset];
@@ -406,7 +412,12 @@ fn run() -> Result<()> {
             .chain(&chunk.props)
             .map(|placed| &placed.asset)
             .collect();
-        let distinct: BTreeSet<&String> = placed.iter().copied().collect();
+        // The chunk's scatter file, and the cooked prop of each species it
+        // places a point of.
+        let (scatter_points, scatter_bytes, species) =
+            scatter_of(&assets, chunk, &cooked.world.manifest.scatter_species)?;
+        let mut distinct: BTreeSet<&String> = placed.iter().copied().collect();
+        distinct.extend(species.iter().copied());
         let mut keys = terrain.keys.clone();
         for path in &distinct {
             keys.extend(files[*path].keys.iter().cloned());
@@ -438,12 +449,14 @@ fn run() -> Result<()> {
                 file_bytes,
                 things: sum.things,
                 thing_bytes: thing_file_bytes,
+                scatter_points,
+                scatter_bytes,
             }
         };
         let near = work(|file| file.near);
         let far = work(|file| file.far);
         eprintln!(
-            "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             chunk.coords,
             near.roots,
             near.pieces,
@@ -453,7 +466,9 @@ fn run() -> Result<()> {
             near.terrain_bytes,
             near.file_bytes,
             near.things,
-            near.thing_bytes
+            near.thing_bytes,
+            near.scatter_points,
+            near.scatter_bytes
         );
         worst_near = worst_near.max(near);
         worst_far = worst_far.max(far);
@@ -473,6 +488,45 @@ fn run() -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// The points of `chunk`'s scatter file, the file's bytes, and the cooked
+/// prop of each species it places a point of; nothing for a chunk without
+/// one.
+fn scatter_of<'a>(
+    assets: &Path,
+    chunk: &ashlar::world::ChunkManifest,
+    species: &'a BTreeMap<String, String>,
+) -> Result<(u64, u64, Vec<&'a String>)> {
+    let Some(path) = &chunk.scatter_asset else {
+        return Ok((0, 0, Vec::new()));
+    };
+    let bytes = std::fs::read(assets.join(path)).with_context(|| format!("reading {path}"))?;
+    let file =
+        ashlar::scatter::ScatterFile::decode(&bytes).with_context(|| format!("reading {path}"))?;
+    let points = file
+        .layers
+        .iter()
+        .map(|layer| layer.points.len() as u64)
+        .sum();
+    let placed = file
+        .layers
+        .iter()
+        .filter(|layer| !layer.points.is_empty())
+        .filter_map(|layer| species.get(&layer.species))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    eprintln!(
+        "{path}\t{}\t{}",
+        bytes.len(),
+        file.layers
+            .iter()
+            .map(|layer| format!("{} {}", layer.id, layer.points.len()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok((points, bytes.len() as u64, placed))
 }
 
 fn main() -> std::process::ExitCode {

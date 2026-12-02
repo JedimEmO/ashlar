@@ -64,6 +64,16 @@ strands = ["dep:ashlar-strands"]
 # scatter answers the sets the game half then grows — and it is what the content
 # step that *writes* the files compiles.
 strand-scatter = ["strands", "runtime-bake"]
+# **A game feature.** Draw a streamed world's cooked scatter files as
+# instances: `scatter`, its `ScatterPlugin` and the pipeline behind it. It pulls
+# no crate. `AshlarPlugin` does not add the plugin, so a game that names the
+# feature and not the plugin still runs none of it.
+scatter = []
+# **A game feature.** Draw water in a material of its own: `water`, its
+# `WaterPlugin` and the `.ashwater` flow fields of a streamed world. It pulls
+# no crate. `AshlarPlugin` does not add the plugin, and without it water is
+# drawn through the surface shader as before.
+water = []
 
 [dependencies]
 ashlar.workspace = true

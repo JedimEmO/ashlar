@@ -246,6 +246,11 @@ impl Shell {
 ///
 /// A section with no rooms.
 pub fn shells(section: &Section) -> Result<Vec<Shell>> {
+    // The arboretum is a round module across the spine, not a span of it:
+    // its drum and dome and the tube to it are its own.
+    if section.id == super::arboretum::ID {
+        return Ok(Vec::new());
+    }
     let h = heights(section)?;
     let rects = rects(section);
     let mut xs: Vec<f64> = rects.iter().flat_map(|[lo, hi]| [lo[0], hi[0]]).collect();
@@ -506,7 +511,7 @@ fn boxed(min: [f64; 3], max: [f64; 3]) -> Geometry {
 /// What every piece of the skin is cut back to: the rooms, walls and hull
 /// plates of every built section, from under the belly's ribs to over the
 /// roof's.
-fn rooms_of(sections: &[Section]) -> Result<Geometry> {
+pub(super) fn rooms_of(sections: &[Section]) -> Result<Geometry> {
     let mut boxes = Vec::new();
     for section in sections {
         let h = heights(section)?;

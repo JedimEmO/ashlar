@@ -10,9 +10,14 @@ publish = false
 
 [dependencies]
 ashlar.workspace = true
-ashlar-bevy.workspace = true
+# `scatter-spike --mode world` draws a cooked world's scatter files.
+ashlar-bevy = { workspace = true, features = ["scatter", "water"] }
 ashlar-content.workspace = true
 ashlar-manifold.workspace = true
+# `scatter-spike --mode world` adds the grass blade's graph to the showcase library.
+ashlar-material.workspace = true
+# `scatter-spike` generates the one tree it draws.
+ashlar-organic.workspace = true
 ashlar-showcase.workspace = true
 ashlar-web = { path = "../../examples/web" }
 # `world-frames` cooks the river kingdom's generated world.
@@ -37,6 +42,10 @@ path = "src/bin/scene-stats.rs"
 [[bin]]
 name = "world-frames"
 path = "src/bin/world-frames.rs"
+
+[[bin]]
+name = "scatter-spike"
+path = "src/bin/scatter-spike.rs"
 
 [[bin]]
 name = "budgets"

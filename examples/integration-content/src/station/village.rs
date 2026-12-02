@@ -298,8 +298,8 @@ pub fn places(sections: &[Section]) -> Result<Vec<Place>> {
     for table in ["table-mess-1", "table-mess-2"] {
         let (at, _) = placed(sections, table)?;
         // The table's length runs north and south from where it stands.
-        // Three stand round each table's north end; the benches run down its sides, and the
-        // planter stands at its south end.
+        // Three stand round each table's north end; the benches run down its sides, and its
+        // south end is against the wall.
         let end = at + DVec2::new(0.0, 0.8 + 0.35);
         for side in [-1.0, 0.0, 1.0] {
             let feet = end + DVec2::new(side * 0.5, 0.25 * (1.0 - side * side));

@@ -319,8 +319,10 @@ dependencies = [
  "meshopt",
  "proptest",
  "ron",
+ "ruzstd",
  "serde",
  "thiserror 2.0.20",
+ "zstd",
 ]
 
 [[package]]
@@ -719,6 +721,8 @@ dependencies = [
  "ashlar-bevy",
  "ashlar-content",
  "ashlar-manifold",
+ "ashlar-material",
+ "ashlar-organic",
  "ashlar-people-life",
  "ashlar-people-nav",
  "ashlar-showcase",

@@ -5,7 +5,8 @@
 
 use ashlar::prop::Prop;
 use ashlar_organic::{
-    DeadwoodSpec, RockSpec, TreeSpec, generate_deadwood, generate_rock, generate_tree,
+    DeadwoodSpec, GrassSpec, RockSpec, TreeSpec, generate_deadwood, generate_grass, generate_rock,
+    generate_tree,
 };
 
 fn row(prop: &Prop) {
@@ -69,6 +70,13 @@ fn main() -> Result<(), ashlar::ValidationError> {
         DeadwoodSpec::stump("stump", 151),
     ] {
         row(&generate_deadwood(&spec)?);
+    }
+    for spec in [
+        GrassSpec::meadow("meadow-tuft", 21),
+        GrassSpec::lawn("lawn-tuft", 22),
+        GrassSpec::dry_tall("dry-tuft", 23),
+    ] {
+        row(&generate_grass(&spec)?);
     }
     Ok(())
 }

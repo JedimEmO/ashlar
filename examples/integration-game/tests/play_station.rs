@@ -6,7 +6,7 @@
 use std::{sync::Arc, time::Duration};
 
 use ashlar_bevy::{
-    ashlar::{Axis, CookedInstance, JointKind, Pose, prop::PropCollider},
+    ashlar::{Axis, CookedBuilding, CookedInstance, JointKind, Pose, prop::PropCollider},
     prelude::{
         AshlarBroken, AshlarCollider, AshlarColliders, AshlarJoint, AshlarJointColliders,
         AshlarSpawned, AshlarThing,
@@ -251,6 +251,11 @@ fn airlock(app: &mut App) -> (Entity, [[Entity; 2]; 2]) {
         .rotated(bevy::math::DQuat::from_rotation_y(std::f64::consts::PI));
     app.world_mut().entity_mut(dock).insert(RoomFurniture(vec![
         placed(station::AIRLOCK_PANEL, south),
+        placed(
+            "airlock-panel-outer",
+            Pose::at([-13.35, 1.3, 1.8])
+                .rotated(bevy::math::DQuat::from_rotation_y(std::f64::consts::PI)),
+        ),
         placed("vent-airlock-1", Pose::at([-13.35, 2.2, 1.8])),
         placed("vent-airlock-2", Pose::at([-13.35, 2.2, -1.8])),
         placed(station::AIRLOCK_BEACON, Pose::at([-12.25, 2.7, -0.6])),
@@ -809,4 +814,75 @@ fn the_play_tour_takes_the_stations_own_stills_in_the_station() {
     let cycle = airlock.cycle.expect("held cycling");
     assert!((cycle.elapsed - 1.0).abs() < 1e-3, "{cycle:?}");
     assert!(!open(&app, &inner) && !open(&app, &outer));
+}
+
+/// The cooked dock as the content step left it on disk: its placements.
+fn cooked_dock() -> Vec<CookedInstance> {
+    let path = std::path::Path::new(integration_game::ASSETS)
+        .join("station/world/structures/station-dock.ashlar");
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "no cooked dock at {} ({error}): run the content step with --place station",
+            path.display()
+        )
+    });
+    CookedBuilding::read(&bytes)
+        .expect("the cooked dock decodes")
+        .instances
+}
+
+#[test]
+fn the_cooked_dock_has_a_cycle_panel_by_each_airlock_door_and_the_game_finds_both() {
+    // Read from the cook on disk, so a panel the content step stops placing,
+    // or one the game stops reading, fails here and not in a player's hands.
+    let instances = cooked_dock();
+    for id in [station::AIRLOCK_PANEL, "airlock-panel-outer"] {
+        assert!(
+            instances.iter().any(|instance| instance.id == id),
+            "the cooked dock has no {id}"
+        );
+    }
+    let devices = station::Devices::of(&instances);
+    assert_eq!(devices.panels.len(), 2, "{:?}", devices.panels);
+    // Both on the airlock's north wall, at hand height, one by each door.
+    let mut xs: Vec<f32> = devices.panels.iter().map(|button| button.x).collect();
+    xs.sort_by(f32::total_cmp);
+    for button in &devices.panels {
+        assert!(
+            (button.z - 1.75).abs() < 0.05 && (1.2..1.6).contains(&button.y),
+            "{button}"
+        );
+    }
+    assert!(
+        (xs[0] + 13.35).abs() < 0.05 && (xs[1] + 11.1).abs() < 0.05,
+        "{xs:?}"
+    );
+    assert!(station::is_airlock_panel("airlock-panel-outer"));
+    assert!(!station::is_airlock_panel("airlock-panels"));
+}
+
+#[test]
+fn a_player_in_the_collar_finds_the_outer_door_open_and_a_panel_by_it() {
+    // The player starts in the docking collar, outside the outer door: the
+    // lock stands open to them, and inside it, by that door, is a panel of
+    // its own, where the suit lockers hid the inner door's from them.
+    let mut app = app();
+    let (dock, [inner, outer]) = airlock(&mut app);
+    player(&mut app, [-15.6, 0.0], facing(1.0, 0.0), 0.0);
+    run(&mut app, 3);
+    assert!(open(&app, &outer), "it stands open to the collar");
+    assert!(!open(&app, &inner));
+    // Inside, by the outer door, the crosshair finds its own panel.
+    player(
+        &mut app,
+        [-13.35, 0.6],
+        facing(0.0, 1.0),
+        (-0.25f32).atan2(1.15),
+    );
+    run(&mut app, 3);
+    assert_eq!(
+        aimed(&app),
+        Some((dock, "Cycle panel".to_owned(), None)),
+        "the crosshair is on the outer panel's button"
+    );
 }

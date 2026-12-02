@@ -105,3 +105,52 @@ fn a_pine_bough_is_narrow_needle_sprays() {
     println!("pine bough covers {cover}");
     assert!((0.25..0.5).contains(&cover), "pine bough covers {cover}");
 }
+
+/// A grass blade's strip is dark at the ground and light at the tip, and
+/// opaque: the blade is geometry.
+#[test]
+fn a_grass_blade_is_dark_at_the_root_and_opaque() {
+    let graphs = foliage::grass_graphs();
+    let definitions = foliage::grass_materials();
+    for key in ["foliage:grass-blade", "foliage:dry-grass-blade"] {
+        let definition = &definitions.materials[key];
+        assert!(
+            !definition.double_sided,
+            "{key} would turn a back face's normal over"
+        );
+        assert_eq!(definition.alpha, ashlar_surface::Alpha::Opaque, "{key}");
+        let graph = graphs.get(definition.surface.graph().unwrap()).unwrap();
+        let params: BTreeMap<String, ParamValue> = definition.surface.params().unwrap().clone();
+        let (planes, _) = rasterise(&BakeRequest {
+            graph,
+            library: &graphs,
+            params: &params,
+            resolution: 256,
+            mips: false,
+            threads: NonZeroUsize::new(3),
+        })
+        .unwrap();
+        assert!(planes.opacity.is_none(), "{key} bakes an opacity plane");
+        // The mean of the sixteen rows at either end of `v`.
+        let rows = |from: usize| -> [f32; 3] {
+            let texels = &planes.base_color[from * 256..(from + 16) * 256];
+            std::array::from_fn(|c| texels.iter().map(|t| t[c]).sum::<f32>() / texels.len() as f32)
+        };
+        let (first, last) = (rows(0), rows(240));
+        let (root, tip) = if first[1] < last[1] {
+            (first, last)
+        } else {
+            (last, first)
+        };
+        println!("{key}: root {root:?}, tip {tip:?}");
+        assert!(tip[1] > root[1] * 3.0, "{key}: {root:?} to {tip:?}");
+        assert!(root[1] > root[0] && root[1] > root[2], "{key}: {root:?}");
+        // The meadow's tip is green; the dry one's has gone to straw.
+        assert!(tip[1] > tip[2] * 2.0, "{key}: {tip:?}");
+        assert_eq!(
+            tip[1] > tip[0],
+            key == "foliage:grass-blade",
+            "{key}: {tip:?}"
+        );
+    }
+}

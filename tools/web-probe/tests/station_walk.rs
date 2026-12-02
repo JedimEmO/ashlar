@@ -255,14 +255,45 @@ fn the_game_and_the_content_agree_on_the_station() {
     close(x, bulkhead.x, "HAB_BULKHEAD");
     close(z, bulkhead.z, "HAB_BULKHEAD");
 
-    // Every tour shot's feet stand in a room of a built section.
+    // Every tour shot's feet stand in a room of a built section, or under
+    // the arboretum's dome, which is no planned room;
+    // `every_still_under_the_dome_stands_clear_of_the_drum` holds those.
     let lost: Vec<&str> = game::SHOTS
         .iter()
         .chain(&game::CREW_SHOTS)
-        .filter(|shot| room_at(shot.1.into()).is_none())
+        .filter(|shot| room_at(shot.1.into()).is_none() && !under_the_dome(shot.1))
         .map(|shot| shot.0)
         .collect();
     assert_eq!(lost, Vec::<&str>::new(), "shots standing in no room");
+}
+
+/// Whether world `[x, z]` is inside the arboretum's drum.
+fn under_the_dome(feet: [f32; 2]) -> bool {
+    use integration_content::station::arboretum;
+    f64::from(Vec2::from(feet).distance(flat(arboretum::CENTRE))) <= arboretum::R_IN
+}
+
+/// A still under the dome stands where the walker could: its feet at least
+/// the walker's radius in from the drum's inner face.
+#[test]
+fn every_still_under_the_dome_stands_clear_of_the_drum() {
+    use integration_content::station::arboretum;
+    let radius = f64::from(WalkerSettings::default().radius);
+    let axis = flat(arboretum::CENTRE);
+    let mut under = 0;
+    for (name, feet, ..) in game::SHOTS.iter().chain(&game::CREW_SHOTS) {
+        if !under_the_dome(*feet) {
+            continue;
+        }
+        under += 1;
+        let from_axis = f64::from(Vec2::from(*feet).distance(axis));
+        assert!(
+            from_axis <= arboretum::R_IN - radius,
+            "{name}: the feet {from_axis:.2} m from the dome's axis, the drum's face at {} m",
+            arboretum::R_IN
+        );
+    }
+    assert!(under >= 3, "only {under} stills under the dome");
 }
 
 /// Whatever one of the crew does, it is in the station's table, and the last clip the

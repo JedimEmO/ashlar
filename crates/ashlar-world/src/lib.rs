@@ -6,11 +6,13 @@
 //! - Author a [`WorldSpec`] declaring a grid (or arbitrary set) of chunk coordinates,
 //!   continuous world-space [`RiverSpline`]s and [`PathSpline`]s, [`WorldStructure`]s
 //!   with automatic cross-chunk [`BuildingPad`] grading, [`WorldPropArchetype`]s, and
-//!   seeded [`BiomeScatterRule`]s.
+//!   seeded [`BiomeScatterRule`]s, and [`ScatterStratum`]s for plants too many to be
+//!   a placement each.
 //! - Call [`generate_world`] to synthesize stitched per-chunk [`Prop`] terrains
 //!   (with interior borders automatically suppressing cliff skirts and sharing exact
 //!   world-space heights, normals, UVs, AO, and 4-layer splat weights), deduplicated
-//!   organic/geological [`Prop`] catalogs, and a serializable [`WorldManifest`].
+//!   organic/geological [`Prop`] catalogs, each chunk's density-driven scatter points,
+//!   and a serializable [`WorldManifest`].
 //! - Cook the result to disk via `ashlar-content::Content::write_world` for
 //!   distance-streamed playback in `ashlar-bevy`, or compose it directly in memory via
 //!   [`GeneratedWorld::compose_scene`].
@@ -20,15 +22,25 @@ use std::ops::RangeInclusive;
 
 use ashlar::glam::{DQuat, DVec2, DVec3};
 use ashlar::prop::Prop;
+use ashlar::scatter::ScatterFile;
+use ashlar::water::WaterField;
 use ashlar::{Building, BuildingRecipe, Pose, Room, ValidationError};
 use ashlar_organic::{
-    DeadwoodSpec, RockSpec, TreeSpec, generate_deadwood, generate_rock, generate_tree,
+    DeadwoodSpec, GrassSpec, RockSpec, TreeSpec, generate_deadwood, generate_grass, generate_rock,
+    generate_tree,
 };
 use ashlar_terrain::{
-    BuildingPad, PathSpline, RiverSpline, TerrainSpec, closest_on_centreline, generate_terrain,
-    spline_centreline, thin_to_cap,
+    BuildingPad, PathSpline, RiverCourse, RiverSpline, TerrainSpec, closest_on_centreline,
+    generate_terrain, spline_centreline, thin_to_cap,
 };
 use serde::{Deserialize, Serialize};
+
+pub mod falls;
+
+pub use ashlar_terrain::{
+    Lake, PlacedLayer, RiverNarrows, ScatterClearing, ScatterDensity, ScatterLayer, ScatterPatch,
+    ScatterPoint, ScatterStratum,
+};
 
 pub use ashlar::world::{
     ChunkManifest, MIN_STREAM_HYSTERESIS, PlacedWorldAsset, WORLD_MANIFEST_EXTENSION,
@@ -179,7 +191,8 @@ pub struct WorldStructure {
     pub yaw: f64,
     /// Local recipe offset (for example `[-4.0, 0.0, -3.0]` when a recipe is authored from its corner).
     pub local_origin_offset: [f64; 3],
-    /// Oriented half-extents `[hx, hz]` around `(world_xz, yaw)` kept clear of biome scatter.
+    /// Oriented half-extents `[hx, hz]` around `(world_xz, yaw)` kept clear of biome scatter
+    /// and of every [`ScatterStratum`].
     #[serde(default)]
     pub scatter_exclusion_xz: [f64; 2],
     /// Optional primary foundation pad graded into all overlapping chunks.
@@ -233,7 +246,9 @@ impl WorldStructure {
         self
     }
 
-    /// Keep biome scatter props clear of an oriented `[half_x, half_z]` box around `(world_xz, yaw)`.
+    /// Keep biome scatter props and the strata clear of an oriented `[half_x, half_z]` box
+    /// around `(world_xz, yaw)`. A [`WorldSpec::with_scatter_clearing`] says the same of
+    /// ground that is not centred on a structure, with a margin the strata thin across.
     #[must_use]
     pub const fn with_scatter_exclusion(mut self, half_extents_xz: [f64; 2]) -> Self {
         self.scatter_exclusion_xz = half_extents_xz;
@@ -264,6 +279,8 @@ pub enum WorldPropSource {
     Rock(RockSpec),
     /// Fallen trunk or weathered stump via [`ashlar_organic::generate_deadwood`].
     Deadwood(DeadwoodSpec),
+    /// Grass tuft via [`ashlar_organic::generate_grass`].
+    Grass(GrassSpec),
     /// Pre-built custom [`Prop`].
     Custom(Prop),
 }
@@ -274,6 +291,7 @@ impl WorldPropSource {
             Self::Tree(spec) => generate_tree(spec),
             Self::Rock(spec) => generate_rock(spec),
             Self::Deadwood(spec) => generate_deadwood(spec),
+            Self::Grass(spec) => generate_grass(spec),
             Self::Custom(prop) => {
                 prop.check()?;
                 Ok(prop.clone())
@@ -297,6 +315,13 @@ pub struct WorldPropArchetype {
     pub slope_align: f64,
     /// When `true`, seats at the nearest river's water elevation (for littoral reeds).
     pub seat_at_water_surface: bool,
+    /// `[radius, margin]` in metres at scale 1 of the ground every placement of the
+    /// archetype keeps clear of the strata: bare within the radius, and thinning over
+    /// the margin past it. `None` clears nothing, which is the default.
+    pub ground_clearing: Option<[f64; 2]>,
+    /// Whether a hero placement is seated by its own mesh and the water it
+    /// stands in ([`Self::settled`]). `false` by default.
+    pub settle: bool,
 }
 
 impl WorldPropArchetype {
@@ -310,6 +335,8 @@ impl WorldPropArchetype {
             sink: 0.06,
             slope_align: 0.05,
             seat_at_water_surface: false,
+            ground_clearing: None,
+            settle: false,
         }
     }
 
@@ -323,6 +350,8 @@ impl WorldPropArchetype {
             sink: water_submerge,
             slope_align: 0.02,
             seat_at_water_surface: true,
+            ground_clearing: None,
+            settle: false,
         }
     }
 
@@ -340,6 +369,8 @@ impl WorldPropArchetype {
             sink,
             slope_align: 0.32,
             seat_at_water_surface: false,
+            ground_clearing: None,
+            settle: false,
         }
     }
 
@@ -353,6 +384,28 @@ impl WorldPropArchetype {
             sink: 0.08,
             slope_align: 0.24,
             seat_at_water_surface: false,
+            ground_clearing: None,
+            settle: false,
+        }
+    }
+
+    /// Register a grass tuft, the species of a ground-cover [`ScatterStratum`].
+    ///
+    /// The seating is for a tuft placed by a [`BiomeScatterRule`]. A stratum
+    /// puts a point on the surface and tilts nothing, and the tuft's own
+    /// roots start below `Y = 0` ([`GrassSpec::root_depth`]).
+    #[must_use]
+    pub fn grass(key: impl Into<String>, spec: GrassSpec) -> Self {
+        let radius = spec.clump_radius;
+        Self {
+            key: key.into(),
+            source: WorldPropSource::Grass(spec),
+            footprint_radius: radius,
+            sink: 0.0,
+            slope_align: 1.0,
+            seat_at_water_surface: false,
+            ground_clearing: None,
+            settle: false,
         }
     }
 
@@ -367,6 +420,34 @@ impl WorldPropArchetype {
         self.footprint_radius = footprint_radius;
         self.sink = sink;
         self.slope_align = slope_align;
+        self
+    }
+
+    /// Seat every hero placement by its own mesh and by the water it is in.
+    ///
+    /// Seating goes by the ground at a ring of eight points, which a stone
+    /// in a river does not survive: the bed is far under the surface, and a
+    /// stone seated on it shows a flat cap or nothing. A settled placement
+    /// that stands in water is raised or lowered until its underside is
+    /// under the surface out to 85 % of its footprint, so the water closes
+    /// round it; where the bed is deeper than the stone it goes
+    /// down by no more than a third of what stands out. On dry ground it is
+    /// lowered until the underside within six tenths of its footprint is in
+    /// the ground. Scattered placements are seated as before.
+    #[must_use]
+    pub const fn settled(mut self) -> Self {
+        self.settle = true;
+        self
+    }
+
+    /// Keep the strata off the ground at the foot of every placement: bare within
+    /// `radius` metres and thinning over `margin` metres past it, both at scale 1.
+    ///
+    /// Grass does not grow under a boulder, and it thins in the shade at the foot
+    /// of a trunk.
+    #[must_use]
+    pub const fn with_ground_clearing(mut self, radius: f64, margin: f64) -> Self {
+        self.ground_clearing = Some([radius, margin]);
         self
     }
 }
@@ -435,6 +516,40 @@ pub struct BiomeScatterRule {
     pub scale_range: [f64; 2],
     /// Cap on instances emitted per chunk by this rule.
     pub max_per_chunk: usize,
+    /// The rule's stream of random numbers. `None` takes the rule's place among the
+    /// world's rules, so removing a rule moves what every later rule places.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<u64>,
+    /// Plant the rule's placements as a stratum of the chunks' scatter files
+    /// and not as props. See [`Self::as_stratum`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stratum: Option<RuleStratum>,
+}
+
+/// The stratum a [`BiomeScatterRule`] plants its placements in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RuleStratum {
+    /// The stratum's id, which no other stratum of the world has.
+    pub id: String,
+    /// Side of a cell of the stratum's lattice in metres. It names a plant and
+    /// bounds how far one is moved: a tenth of it along each axis at most.
+    pub footprint: f64,
+}
+
+/// What became of the placements of one rule planted as a stratum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RulePlanting {
+    /// The stratum's id.
+    pub stratum: String,
+    /// Plants in the scatter files.
+    pub planted: usize,
+    /// How many of them stand elsewhere than the rule placed them.
+    pub moved: usize,
+    /// The furthest any was moved, metres.
+    pub furthest: f64,
+    /// Placements left out: an earlier one held their cell, or a chunk's
+    /// border left the chunk only the outer tenth of the cell.
+    pub dropped: usize,
 }
 
 impl BiomeScatterRule {
@@ -459,7 +574,44 @@ impl BiomeScatterRule {
             shoreline_band: None,
             scale_range: [0.85, 1.18],
             max_per_chunk,
+            stream: None,
+            stratum: None,
         }
+    }
+
+    /// Plant what the rule places as scatter: a stratum called `id` with a
+    /// layer for each of the rule's archetypes, in the chunks' scatter files,
+    /// and no prop.
+    ///
+    /// The rule places as it does for props, so a tree stands where it stood
+    /// as one, turned and scaled the same, and keeps what it clears of the
+    /// other strata. A plant is named by its cell of a lattice `footprint`
+    /// metres a side and has to stand in the middle 80 % of that cell, so one
+    /// in the outer tenth is moved in, by at most a tenth of the footprint
+    /// along each axis. Of two placements in one cell the second is left out;
+    /// a footprint well under the rule's spacing has none. A plant is never
+    /// moved out of its chunk: where a chunk's border leaves the chunk only
+    /// the outer tenth of a cell, a placement there is left out too, which a
+    /// footprint that divides half the chunk's size never does.
+    /// [`GeneratedWorld::plantings`] says how many were moved and left out.
+    ///
+    /// A plant's normal is its prop's own up, so a renderer that leans a
+    /// plant all the way to its normal stands it as the prop stood.
+    #[must_use]
+    pub fn as_stratum(mut self, id: impl Into<String>, footprint: f64) -> Self {
+        self.stratum = Some(RuleStratum {
+            id: id.into(),
+            footprint,
+        });
+        self
+    }
+
+    /// Draw the rule's placements from stream `stream` whatever its place among the
+    /// world's rules, so a rule keeps its placements when one before it is removed.
+    #[must_use]
+    pub const fn with_stream(mut self, stream: u64) -> Self {
+        self.stream = Some(stream);
+        self
     }
 
     /// Restrict placements to a littoral shoreline band `[min_edge_offset, max_edge_offset]` around rivers.
@@ -514,6 +666,8 @@ pub struct WorldSpec {
     pub terrain: WorldTerrainConfig,
     /// Continuous world-space river splines carved across all intersected chunks.
     pub rivers: Vec<RiverSpline>,
+    /// Lakes and ponds in world XZ, carved into every chunk they reach.
+    pub lakes: Vec<Lake>,
     /// Continuous world-space path/road splines graded & splatted across chunks.
     pub roads: Vec<PathSpline>,
     /// Standalone world-space grading pads.
@@ -526,12 +680,23 @@ pub struct WorldSpec {
     pub hero_props: Vec<WorldHeroProp>,
     /// Seeded biome scatter rules evaluated per chunk.
     pub scatter_rules: Vec<BiomeScatterRule>,
+    /// Density-driven scatter placed per chunk with [`Self::seed`]. Every layer's
+    /// `species` is the key of one of [`Self::archetypes`].
+    pub strata: Vec<ScatterStratum>,
+    /// Ground the strata keep clear beside pads, roads, rivers and the structures'
+    /// own exclusions.
+    pub scatter_clearings: Vec<ScatterClearing>,
     /// Default runtime streaming load distance in metres, from the origin to the
     /// nearest point of a chunk's square.
     pub stream_load_distance: f32,
     /// Default runtime streaming unload distance in metres, measured the same way
     /// (`>= load * 1.12`).
     pub stream_unload_distance: f32,
+    /// Metres between the samples of each chunk's water field
+    /// ([`GeneratedWorld::water`]), which divides [`Self::chunk_size`]. Half
+    /// a metre resolves the water parting round a rock a metre across; a
+    /// world of wide slow rivers takes a metre and a quarter of the bytes.
+    pub water_cell: f64,
 }
 
 impl WorldSpec {
@@ -552,14 +717,18 @@ impl WorldSpec {
             biome,
             terrain: WorldTerrainConfig::default(),
             rivers: Vec::new(),
+            lakes: Vec::new(),
             roads: Vec::new(),
             extra_pads: Vec::new(),
             structures: Vec::new(),
             archetypes: Vec::new(),
             hero_props: Vec::new(),
             scatter_rules: Vec::new(),
+            strata: Vec::new(),
+            scatter_clearings: Vec::new(),
             stream_load_distance: load,
             stream_unload_distance: unload,
+            water_cell: 0.5,
         }
     }
 
@@ -600,10 +769,27 @@ impl WorldSpec {
         self
     }
 
+    /// Add a [`Lake`]: every chunk it reaches is carved for it and draws its
+    /// share of the surface, strata treat its shore as a river's, and no rule
+    /// places a prop in it.
+    #[must_use]
+    pub fn with_lake(mut self, lake: Lake) -> Self {
+        self.lakes.push(lake);
+        self
+    }
+
     /// Add a continuous world-space [`RiverSpline`].
     #[must_use]
     pub fn with_river(mut self, river: RiverSpline) -> Self {
         self.rivers.push(river);
+        self
+    }
+
+    /// Sample each chunk's water field every `cell` metres; see
+    /// [`Self::water_cell`].
+    #[must_use]
+    pub const fn with_water_cell(mut self, cell: f64) -> Self {
+        self.water_cell = cell;
         self
     }
 
@@ -648,6 +834,31 @@ impl WorldSpec {
         self.scatter_rules.push(rule);
         self
     }
+
+    /// Add a [`ScatterStratum`], whose points go to each chunk's scatter file and
+    /// not to [`ChunkManifest::props`].
+    ///
+    /// A [`BiomeScatterRule`] makes a placement a plant, which suits a few dozen
+    /// a chunk. A stratum suits a forest floor: its layers follow the ground by
+    /// density, and a point costs 16 bytes in the cooked file. Each layer's
+    /// `species` names a [`WorldPropArchetype`] by its key.
+    #[must_use]
+    pub fn with_stratum(mut self, stratum: ScatterStratum) -> Self {
+        self.strata.push(stratum);
+        self
+    }
+
+    /// Keep the strata off a box of ground in world XZ.
+    ///
+    /// A pad, a road and a river are clear already, and so is a structure's
+    /// [`WorldStructure::with_scatter_exclusion`]. This is for ground a structure
+    /// stands on without grading it: a fenced yard, a market's trodden earth. The
+    /// seeded [`BiomeScatterRule`]s do not read it.
+    #[must_use]
+    pub fn with_scatter_clearing(mut self, clearing: ScatterClearing) -> Self {
+        self.scatter_clearings.push(clearing);
+        self
+    }
 }
 
 /// Generated multi-chunk world ready for offline cooking (`ashlar-content`) or direct composition.
@@ -661,6 +872,19 @@ pub struct GeneratedWorld {
     pub prop_catalog: BTreeMap<String, Prop>,
     /// Resolved [`TerrainSpec`] per chunk for exact height/normal queries.
     pub chunk_specs: BTreeMap<[i32; 2], TerrainSpec>,
+    /// The strata of the [`WorldSpec`], which [`Self::scatter`] was placed from.
+    pub scatter_strata: Vec<ScatterStratum>,
+    /// What [`TerrainSpec::place_scatter`] placed on each chunk with the world's
+    /// seed: one [`PlacedLayer`] for each layer of [`Self::scatter_strata`], in
+    /// order. Empty for a world without strata.
+    pub scatter: BTreeMap<[i32; 2], Vec<PlacedLayer>>,
+    /// One entry for each rule planted with [`BiomeScatterRule::as_stratum`],
+    /// in rule order. Their strata follow the spec's in [`Self::scatter_strata`].
+    pub plantings: Vec<RulePlanting>,
+    /// The water field of each chunk a river or a lake crosses: which way
+    /// its water runs, where it breaks white and where its edge is. A chunk
+    /// with no water has none, and a world with no water has an empty map.
+    pub water: BTreeMap<[i32; 2], WaterField>,
 }
 
 impl GeneratedWorld {
@@ -685,6 +909,25 @@ impl GeneratedWorld {
         } else {
             0.0
         }
+    }
+
+    /// The cooked scatter file of chunk `coords`, or `None` for a chunk that is
+    /// not in the world or a world without strata.
+    ///
+    /// The chunks of a world tile: a point is in exactly one chunk's file, and
+    /// [`ScatterFile::id`] names it the same whichever chunk that is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorldError::Validation`] when [`Self::scatter`] does not hold the
+    /// layers of [`Self::scatter_strata`], which only a world edited after
+    /// [`generate_world`] does.
+    pub fn scatter_file(&self, coords: [i32; 2]) -> Result<Option<ScatterFile>, WorldError> {
+        let (Some(placed), Some(spec)) = (self.scatter.get(&coords), self.chunk_specs.get(&coords))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(spec.scatter_file(&self.scatter_strata, placed)?))
     }
 
     fn manifest_coords(&self) -> BTreeSet<[i32; 2]> {
@@ -770,10 +1013,27 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
         .into());
     }
 
+    let water_side = spec.chunk_size / spec.water_cell;
+    if !(spec.water_cell.is_finite()
+        && spec.water_cell > 0.0
+        && water_side <= f64::from(ashlar::water::MAX_SIDE - 1))
+    {
+        return Err(ValidationError {
+            path: "world.water_cell".into(),
+            reason: format!(
+                "must be finite, > 0 and at least 1 / {} of the chunk size",
+                ashlar::water::MAX_SIDE - 1
+            ),
+        }
+        .into());
+    }
+
     // 1. Build deduplicated archetype catalog first so invalid specs fail early.
     let mut archetype_defs: BTreeMap<String, &WorldPropArchetype> = BTreeMap::new();
     let mut prop_catalog: BTreeMap<String, Prop> = BTreeMap::new();
-    for arch in &spec.archetypes {
+    // A river's sheer falls bring their rock with them.
+    let fall_archetypes = falls::archetypes(spec);
+    for arch in spec.archetypes.iter().chain(&fall_archetypes) {
         if archetype_defs.insert(arch.key.clone(), arch).is_some() {
             return Err(ValidationError {
                 path: format!("world.archetypes({})", arch.key),
@@ -782,13 +1042,55 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
             .into());
         }
         prop_catalog.insert(arch.key.clone(), arch.source.build()?);
+        if let Some([radius, margin]) = arch.ground_clearing
+            && !(radius.is_finite() && radius >= 0.0 && margin.is_finite() && margin >= 0.0)
+        {
+            return Err(ValidationError {
+                path: format!("world.archetypes({}).ground_clearing", arch.key),
+                reason: "radius and margin must be finite and >= 0".into(),
+            }
+            .into());
+        }
+    }
+    // The strata see these among clearings of the world's own making, and
+    // each chunk only those that reach it: check the author's here, under
+    // the author's index.
+    for (c, clearing) in spec.scatter_clearings.iter().enumerate() {
+        clearing.validate(&format!("world.scatter_clearings[{c}]"))?;
     }
     for hero in &spec.hero_props {
         if !archetype_defs.contains_key(&hero.archetype_key) {
             return Err(WorldError::UnknownArchetype(hero.archetype_key.clone()));
         }
     }
-    for rule in &spec.scatter_rules {
+    for (at, rule) in spec.scatter_rules.iter().enumerate() {
+        if let Some(stratum) = &rule.stratum {
+            let path = format!("world.scatter_rules({}).stratum", rule.id_prefix);
+            let fail = |reason: &str| ValidationError {
+                path: path.clone(),
+                reason: reason.into(),
+            };
+            if stratum.id.is_empty() || !(stratum.footprint.is_finite() && stratum.footprint > 0.0)
+            {
+                return Err(fail("needs an id and a finite, positive footprint").into());
+            }
+            let shared = spec.strata.iter().any(|other| other.id == stratum.id)
+                || spec.scatter_rules[..at]
+                    .iter()
+                    .any(|other| other.stratum.as_ref().is_some_and(|s| s.id == stratum.id));
+            if shared {
+                return Err(fail("has the id of another stratum of the world").into());
+            }
+            // A scatter file holds a scale as a share of this range.
+            let [small, large] = rule.scale_range;
+            if !(small.is_finite() && large.is_finite() && small > 0.0 && small <= large) {
+                return Err(ValidationError {
+                    path: format!("world.scatter_rules({}).scale_range", rule.id_prefix),
+                    reason: "a rule planted as a stratum needs a scale range that is finite, > 0 and not reversed".into(),
+                }
+                .into());
+            }
+        }
         if rule.archetypes.is_empty() {
             return Err(ValidationError {
                 path: format!("world.scatter_rules({})", rule.id_prefix),
@@ -799,6 +1101,19 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
         for key in &rule.archetypes {
             if !archetype_defs.contains_key(key) {
                 return Err(WorldError::UnknownArchetype(key.clone()));
+            }
+        }
+    }
+
+    // A stratum's species is cooked as a prop, so it has to be one the catalog holds.
+    for (s, stratum) in spec.strata.iter().enumerate() {
+        for (l, layer) in stratum.layers.iter().enumerate() {
+            if !archetype_defs.contains_key(&layer.species) {
+                return Err(ValidationError {
+                    path: format!("world.strata[{s}].layers[{l}].species"),
+                    reason: format!("unknown world prop archetype key {:?}", layer.species),
+                }
+                .into());
             }
         }
     }
@@ -839,7 +1154,9 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
     // Skirt edge convention in `ashlar-terrain`: `[-Z (south), +Z (north), -X (west), +X (east)]`.
     let mut chunk_specs: BTreeMap<[i32; 2], TerrainSpec> = BTreeMap::new();
     let mut world_min_h = f64::INFINITY;
-    let mut max_skirt_depth = 3.0_f64;
+    // At least 3 m unless the world says how deep its skirts go: a world
+    // set inside a building, a garden in a hull, keeps them shallow.
+    let mut max_skirt_depth = spec.terrain.skirt_depth.unwrap_or(3.0);
     let half = spec.chunk_size * 0.5;
     for &[cx, cz] in &spec.chunks {
         let skirt_edges = [
@@ -874,11 +1191,11 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
     }
 
     // Pre-resample rivers and roads in world XZ for fast, exact scatter clearance & shoreline seating.
-    let prepared_rivers: Vec<PreparedCorridor> = spec
+    let prepared_rivers: Vec<RiverCourse<'_>> = spec
         .rivers
         .iter()
         .filter(|r| r.points.len() >= 2)
-        .map(PreparedCorridor::from_river)
+        .map(RiverCourse::new)
         .collect();
     let prepared_roads: Vec<PreparedCorridor> = spec
         .roads
@@ -936,7 +1253,7 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
             hero.world_xz[1],
         );
         let arch = archetype_defs[&hero.archetype_key];
-        let pose = seat_world_prop(
+        let mut pose = seat_world_prop(
             &chunk_specs[&coords],
             coords,
             spec.chunk_size,
@@ -946,6 +1263,34 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
             arch,
             &prepared_rivers,
         );
+        if arch.settle
+            && let Some(prop) = prop_catalog.get(&hero.archetype_key)
+        {
+            let bed = |at: DVec2| {
+                let coords = owning_chunk(&spec.chunks, spec.chunk_size, at.x, at.y);
+                chunk_specs.get(&coords).map_or(f64::MAX, |chunk| {
+                    chunk.sample_height(
+                        at.x - f64::from(coords[0]) * spec.chunk_size,
+                        at.y - f64::from(coords[1]) * spec.chunk_size,
+                    )
+                })
+            };
+            let water = chunk_specs[&coords].water_height(
+                hero.world_xz[0] - f64::from(coords[0]) * spec.chunk_size,
+                hero.world_xz[1] - f64::from(coords[1]) * spec.chunk_size,
+            );
+            if let Some(water) = water {
+                // In water it is raised or lowered until the water closes
+                // round it, and goes down toward a deeper bed by no more
+                // than a third of what then stands out.
+                pose.translation.y -= falls::hang(prop, &pose, hero.scale, 0.85, |_| water);
+                let top = pose.translation.y + prop.bounds[1].y * hero.scale;
+                let over = falls::hang(prop, &pose, hero.scale, 0.6, bed);
+                pose.translation.y -= over.clamp(0.0, (top - water).max(0.0) / 3.0);
+            } else {
+                pose.translation.y -= falls::hang(prop, &pose, hero.scale, 0.6, bed).max(0.0);
+            }
+        }
         props_by_chunk
             .entry(coords)
             .or_default()
@@ -957,7 +1302,34 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
             ));
     }
 
+    // The rock round each sheer fall, posed by the fall and not seated by
+    // the ground's slope, which at a cliff's edge would tip it over.
+    let ground = |at: DVec2| {
+        let coords = owning_chunk(&spec.chunks, spec.chunk_size, at.x, at.y);
+        chunk_specs[&coords].sample_height(
+            at.x - f64::from(coords[0]) * spec.chunk_size,
+            at.y - f64::from(coords[1]) * spec.chunk_size,
+        )
+    };
+    // What a rock at a fall may hang over: the ground, or the water on it.
+    let wet = |at: DVec2| {
+        let coords = owning_chunk(&spec.chunks, spec.chunk_size, at.x, at.y);
+        let bed = ground(at);
+        chunk_specs[&coords]
+            .water_height(
+                at.x - f64::from(coords[0]) * spec.chunk_size,
+                at.y - f64::from(coords[1]) * spec.chunk_size,
+            )
+            .map_or(bed, |water| water.max(bed))
+    };
+    for (xz, rock) in falls::placements(spec, |key| prop_catalog.get(key), ground, wet) {
+        let coords = owning_chunk(&spec.chunks, spec.chunk_size, xz[0], xz[1]);
+        props_by_chunk.entry(coords).or_default().push(rock);
+    }
+
     // 6. Evaluate seeded BiomeScatterRules per chunk.
+    // What each rule planted as a stratum placed on each chunk.
+    let mut planted: BTreeMap<(usize, [i32; 2]), Vec<PlacedWorldAsset>> = BTreeMap::new();
     for (&coords, c_spec) in &chunk_specs {
         let out_props = props_by_chunk.entry(coords).or_default();
         for (rule_idx, rule) in spec.scatter_rules.iter().enumerate() {
@@ -966,13 +1338,90 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
                 c_spec,
                 coords,
                 rule,
-                rule_idx as u64,
+                rule.stream.unwrap_or(rule_idx as u64),
                 &archetype_defs,
                 &world_pads,
                 &prepared_roads,
                 &prepared_rivers,
             );
-            out_props.extend(scattered);
+            if rule.stratum.is_some() {
+                planted.insert((rule_idx, coords), scattered);
+            } else {
+                out_props.extend(scattered);
+            }
+        }
+    }
+
+    // Place the strata on each chunk with the world's seed, so the chunks tile.
+    let mut scatter: BTreeMap<[i32; 2], Vec<PlacedLayer>> = BTreeMap::new();
+    let mut scatter_species: BTreeMap<String, String> = BTreeMap::new();
+    let mut scatter_strata = spec.strata.clone();
+    let mut plantings = Vec::new();
+    if !spec.strata.is_empty() || !planted.is_empty() {
+        let feet = props_by_chunk.values().chain(planted.values()).flatten();
+        let clearings = strata_clearings(spec, &archetype_defs, feet);
+        let half = 0.5 * spec.chunk_size;
+        for (&coords, c_spec) in &mut chunk_specs {
+            // A chunk keeps the clearings that reach its square, and no others:
+            // a world of forests has a clearing a tree.
+            let centre = [
+                f64::from(coords[0]) * spec.chunk_size,
+                f64::from(coords[1]) * spec.chunk_size,
+            ];
+            c_spec.scatter_clearings = clearings
+                .iter()
+                .filter(|clearing| {
+                    let dx = ((clearing.center_xz[0] - centre[0]).abs() - half).max(0.0);
+                    let dz = ((clearing.center_xz[1] - centre[1]).abs() - half).max(0.0);
+                    dx.hypot(dz) < clearing.reach()
+                })
+                .copied()
+                .collect();
+            let placed = c_spec
+                .place_scatter(&spec.strata, spec.seed)
+                .map_err(|err| ValidationError {
+                    path: format!("world.{}", err.path),
+                    reason: err.reason,
+                })?;
+            scatter.insert(coords, placed);
+        }
+        for (rule_idx, rule) in spec.scatter_rules.iter().enumerate() {
+            let Some(stratum) = &rule.stratum else {
+                continue;
+            };
+            let mut planting = RulePlanting {
+                stratum: stratum.id.clone(),
+                planted: 0,
+                moved: 0,
+                furthest: 0.0,
+                dropped: 0,
+            };
+            // The cells the rule has planted, over every chunk: a cell names
+            // one plant, whichever chunks it lies across.
+            let mut taken = BTreeSet::new();
+            for (&coords, layers) in &mut scatter {
+                let placed = planted.remove(&(rule_idx, coords)).unwrap_or_default();
+                layers.extend(plant_rule(
+                    rule,
+                    stratum,
+                    (coords, spec.chunk_size),
+                    &placed,
+                    &mut taken,
+                    &mut planting,
+                ));
+            }
+            let mut planted_as = ScatterStratum::new(stratum.id.clone(), stratum.footprint);
+            for key in &rule.archetypes {
+                planted_as = planted_as.with_layer(
+                    ScatterLayer::new(key.clone(), key.clone(), ScatterDensity::new(0.0))
+                        .with_scale_range(rule.scale_range),
+                );
+            }
+            scatter_strata.push(planted_as);
+            plantings.push(planting);
+        }
+        for layer in scatter_strata.iter().flat_map(|stratum| &stratum.layers) {
+            scatter_species.insert(layer.species.clone(), layer.species.clone());
         }
     }
 
@@ -984,6 +1433,11 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
             .max(load * MIN_STREAM_HYSTERESIS);
         (load, unload)
     };
+
+    let water: BTreeMap<[i32; 2], WaterField> = chunk_specs
+        .iter()
+        .filter_map(|(&coords, c_spec)| Some((coords, c_spec.water_field(spec.water_cell)?)))
+        .collect();
 
     let mut chunks_manifest = Vec::with_capacity(spec.chunks.len());
     for &[cx, cz] in &spec.chunks {
@@ -998,6 +1452,12 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
             terrain_translation: [center_xz[0], 0.0, center_xz[1]],
             structures: structures_by_chunk.remove(&[cx, cz]).unwrap_or_default(),
             props: props_by_chunk.remove(&[cx, cz]).unwrap_or_default(),
+            scatter_asset: scatter
+                .contains_key(&[cx, cz])
+                .then(|| format!("scatter_{cx}_{cz}")),
+            water_asset: water
+                .contains_key(&[cx, cz])
+                .then(|| format!("water_{cx}_{cz}")),
         });
     }
 
@@ -1008,6 +1468,7 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
         stream_load_distance: eff_load,
         stream_unload_distance: eff_unload,
         chunks: chunks_manifest,
+        scatter_species,
     };
     manifest.validate()?;
 
@@ -1016,7 +1477,139 @@ pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
         terrain_chunks,
         prop_catalog,
         chunk_specs,
+        scatter_strata,
+        scatter,
+        plantings,
+        water,
     })
+}
+
+/// The layers of one chunk for a rule planted as a stratum: a layer for each
+/// of the rule's archetypes, holding the rule's placements on the chunk as
+/// points, each in the middle 80 % of its cell and in rank order.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "a lattice cell of a finite world position, and 32 bits of a hash"
+)]
+fn plant_rule(
+    rule: &BiomeScatterRule,
+    stratum: &RuleStratum,
+    (coords, chunk_size): ([i32; 2], f64),
+    placed: &[PlacedWorldAsset],
+    taken: &mut BTreeSet<[i64; 2]>,
+    planting: &mut RulePlanting,
+) -> Vec<PlacedLayer> {
+    let footprint = stratum.footprint;
+    let centre = DVec2::new(
+        f64::from(coords[0]) * chunk_size,
+        f64::from(coords[1]) * chunk_size,
+    );
+    // The chunk's own square, by the two numbers `place_scatter` takes it from.
+    let low = (DVec2::new(f64::from(coords[0]), f64::from(coords[1])) - 0.5) * chunk_size;
+    let high = (DVec2::new(f64::from(coords[0]), f64::from(coords[1])) + 0.5) * chunk_size;
+    let name = ashlar::scatter::stratum_hash(&stratum.id);
+    let mut layers: Vec<PlacedLayer> = rule
+        .archetypes
+        .iter()
+        .map(|key| PlacedLayer {
+            stratum: stratum.id.clone(),
+            layer: key.clone(),
+            species: key.clone(),
+            points: Vec::new(),
+        })
+        .collect();
+    for prop in placed {
+        let Some(layer) = layers.iter_mut().find(|layer| layer.species == prop.asset) else {
+            continue;
+        };
+        let at = DVec2::new(prop.translation[0], prop.translation[2]);
+        let cell = (at / footprint).floor();
+        let key = [cell.x as i64, cell.y as i64];
+        // A plant stands in the middle 80 % of its cell and in its own chunk.
+        // Where a border cuts a cell so that the chunk has only the cell's
+        // outer tenth, the chunk has no room in it; and a cell two chunks
+        // share holds one plant, the first chunk's.
+        let room = (
+            ((cell + 0.1) * footprint).max(low),
+            ((cell + 0.9) * footprint).min(high),
+        );
+        if room.0.cmpgt(room.1).any() || !taken.insert(key) {
+            planting.dropped += 1;
+            continue;
+        }
+        let held = at.clamp(room.0, room.1);
+        let moved = held.distance(at);
+        if moved > 0.0 {
+            planting.moved += 1;
+            planting.furthest = planting.furthest.max(moved);
+        }
+        planting.planted += 1;
+        let rotation = DQuat::from_array(prop.rotation).normalize();
+        let ahead = rotation * DVec3::X;
+        // Two draws from the cell and the stratum, the same on every run.
+        let draw = |salt: u64| {
+            let mut h = name
+                ^ key[0].cast_unsigned().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ key[1].cast_unsigned().wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ salt;
+            h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            h ^ (h >> 31)
+        };
+        let local = held - centre;
+        layer.points.push(ScatterPoint {
+            position: [local.x, prop.translation[1], local.y],
+            yaw: (-ahead.z).atan2(ahead.x).rem_euclid(std::f64::consts::TAU),
+            scale: prop.scale.clamp(rule.scale_range[0], rule.scale_range[1]),
+            rank: (draw(1) >> 11) as f64 / (1_u64 << 53) as f64,
+            seed: (draw(2) >> 32) as u32,
+            cell: key,
+            normal: (rotation * DVec3::Y).to_array(),
+        });
+    }
+    for layer in &mut layers {
+        layer
+            .points
+            .sort_by(|a, b| a.rank.total_cmp(&b.rank).then(a.cell.cmp(&b.cell)));
+    }
+    layers
+}
+
+/// Everything the strata keep clear of besides pads, roads and rivers: the
+/// world's own clearings, each structure's scatter exclusion, and the foot of
+/// every placed prop whose archetype asks for one.
+fn strata_clearings<'a>(
+    spec: &WorldSpec,
+    archetypes: &BTreeMap<String, &WorldPropArchetype>,
+    props: impl Iterator<Item = &'a PlacedWorldAsset>,
+) -> Vec<ScatterClearing> {
+    let mut clearings = spec.scatter_clearings.clone();
+    for st in &spec.structures {
+        let [hx, hz] = st.scatter_exclusion_xz;
+        if hx > 0.0 && hz > 0.0 {
+            clearings.push(ScatterClearing::new(st.world_xz, [hx, hz]).with_yaw(st.yaw));
+        }
+    }
+    for prop in props {
+        let Some([radius, margin]) = archetypes
+            .get(&prop.asset)
+            .and_then(|arch| arch.ground_clearing)
+        else {
+            continue;
+        };
+        clearings.push(
+            ScatterClearing::round(
+                [prop.translation[0], prop.translation[2]],
+                radius * prop.scale,
+            )
+            .with_margin(margin * prop.scale)
+            // Half the margin, so the patch is no compass's circle and grass
+            // comes back in lobes toward the foot.
+            .with_ragged(0.5 * margin * prop.scale),
+        );
+    }
+    clearings
 }
 
 fn configure_chunk_spec(
@@ -1054,6 +1647,7 @@ fn configure_chunk_spec(
     spec.pads = pads.to_vec();
     spec.paths.clone_from(&world.roads);
     spec.rivers.clone_from(&world.rivers);
+    spec.lakes.clone_from(&world.lakes);
     spec
 }
 
@@ -1080,38 +1674,42 @@ fn owning_chunk(chunks: &BTreeSet<[i32; 2]>, chunk_size: f64, wx: f64, wz: f64) 
         .unwrap_or([0, 0])
 }
 
-/// A road or river centreline resampled once, measured with the same functions
-/// `ashlar-terrain` carves with, so scatter clearance, shoreline bands and water
-/// seating see the river that was cut into the ground.
+/// A road's centreline resampled once, measured with the same functions
+/// `ashlar-terrain` grades with, so scatter clearance sees the road that was
+/// laid. A river is measured by a [`RiverCourse`], which knows its narrows,
+/// its banks and its falls.
 struct PreparedCorridor {
     centreline: Vec<DVec2>,
     half_width: f64,
-    water_elev: [f64; 2],
 }
 
 impl PreparedCorridor {
-    fn from_river(river: &RiverSpline) -> Self {
-        Self {
-            centreline: spline_centreline(&river.points),
-            half_width: river.width.max(0.4) * 0.5,
-            water_elev: river.water_elevation,
-        }
-    }
-
     fn from_road(road: &PathSpline) -> Self {
         Self {
             centreline: spline_centreline(&road.points),
             half_width: road.width.max(0.2) * 0.5,
-            water_elev: [0.0, 0.0],
         }
     }
 
-    /// Returns `(distance_to_centerline, interpolated_water_elevation)`.
-    fn closest(&self, wx: f64, wz: f64) -> (f64, f64) {
-        let hit = closest_on_centreline(&self.centreline, DVec2::new(wx, wz));
-        let water_y = self.water_elev[0] + (self.water_elev[1] - self.water_elev[0]) * hit.along;
-        (hit.distance, water_y)
+    /// Metres from world `(wx, wz)` to the centreline.
+    fn distance(&self, wx: f64, wz: f64) -> f64 {
+        closest_on_centreline(&self.centreline, DVec2::new(wx, wz)).distance
     }
+}
+
+/// The level of the water nearest world `xz`, a river's or a lake's, by the
+/// distance to its edge: `None` for a world with neither.
+fn nearest_water_level(rivers: &[RiverCourse<'_>], lakes: &[Lake], xz: [f64; 2]) -> Option<f64> {
+    let rivers = rivers
+        .iter()
+        .map(|river| (river.shore_distance(xz), river.water_level(xz)));
+    let lakes = lakes
+        .iter()
+        .map(|lake| (lake.shore_distance(DVec2::from(xz)), lake.level));
+    rivers
+        .chain(lakes)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, level)| level)
 }
 
 #[expect(
@@ -1126,7 +1724,7 @@ fn seat_world_prop(
     yaw: f64,
     scale: f64,
     arch: &WorldPropArchetype,
-    rivers: &[PreparedCorridor],
+    rivers: &[RiverCourse<'_>],
 ) -> Pose {
     let offset_x = f64::from(coords[0]) * chunk_size;
     let offset_z = f64::from(coords[1]) * chunk_size;
@@ -1142,10 +1740,7 @@ fn seat_world_prop(
         arch.slope_align,
     );
     if arch.seat_at_water_surface
-        && let Some((_, water_y)) = rivers
-            .iter()
-            .map(|r| r.closest(world_xz[0], world_xz[1]))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+        && let Some(water_y) = nearest_water_level(rivers, &chunk_spec.lakes, world_xz)
     {
         let ground_y = chunk_spec.sample_height(lx, lz);
         local_pose.translation.y = ground_y.max(water_y - arch.sink * scale);
@@ -1174,7 +1769,7 @@ fn sample_chunk_biome_scatter(
     archetypes: &BTreeMap<String, &WorldPropArchetype>,
     pads: &[BuildingPad],
     roads: &[PreparedCorridor],
-    rivers: &[PreparedCorridor],
+    rivers: &[RiverCourse<'_>],
 ) -> Vec<PlacedWorldAsset> {
     let spacing = rule.spacing.max(0.75);
     let half = world.chunk_size * 0.5 - spacing * 0.35;
@@ -1245,10 +1840,10 @@ fn sample_chunk_biome_scatter(
             }
 
             // Road clearance check in world space.
-            if roads.iter().any(|r| {
-                let (dist, _) = r.closest(wx, wz);
-                dist < r.half_width + rule.road_clearance.max(0.0)
-            }) {
+            if roads
+                .iter()
+                .any(|r| r.distance(wx, wz) < r.half_width + rule.road_clearance.max(0.0))
+            {
                 continue;
             }
 
@@ -1257,18 +1852,28 @@ fn sample_chunk_biome_scatter(
                 if rivers.is_empty() {
                     continue;
                 }
+                // From the edge the terrain carved: a narrows, a wandering
+                // bank and a rock's bay all move it.
                 let in_band = rivers.iter().any(|r| {
-                    let (dist, _) = r.closest(wx, wz);
-                    let edge_offset = dist - r.half_width;
+                    let edge_offset = r.shore_distance([wx, wz]);
                     edge_offset >= band_min && edge_offset <= band_max
                 });
                 if !in_band {
                     continue;
                 }
-            } else if rivers.iter().any(|r| {
-                let (dist, _) = r.closest(wx, wz);
-                dist < r.half_width + rule.river_clearance.max(0.0)
-            }) {
+            } else if rivers
+                .iter()
+                .any(|r| r.shore_distance([wx, wz]) < rule.river_clearance.max(0.0))
+            {
+                continue;
+            }
+            // A lake keeps a rule's props off as a river does. A shoreline
+            // band is a river's alone.
+            if chunk_spec
+                .lakes
+                .iter()
+                .any(|lake| lake.shore_distance(DVec2::new(wx, wz)) < rule.river_clearance.max(0.0))
+            {
                 continue;
             }
 
@@ -1884,7 +2489,7 @@ mod tests {
     #[test]
     fn scatter_and_seating_measure_the_river_the_terrain_carved() {
         // A tight bend makes the end spans depend on how the curve's ends are closed.
-        let river = RiverSpline::new(
+        let plain = RiverSpline::new(
             vec![[-20.0, -16.0], [0.0, 10.0], [20.0, -16.0]],
             4.0,
             1.0,
@@ -1893,25 +2498,33 @@ mod tests {
             "showcase:riverbed",
             "showcase:river-water",
         );
-        let terrain = TerrainSpec::river_valley("test:carve", 3).with_river(river.clone());
-        let corridor = PreparedCorridor::from_river(&river);
-        let mut disagreements = 0;
-        for iz in -48..=48 {
-            for ix in -48..=48 {
-                let (x, z) = (f64::from(ix) * 0.5, f64::from(iz) * 0.5);
-                let carved = terrain.water_height(x, z);
-                let (dist, water_y) = corridor.closest(x, z);
-                let in_channel = dist <= corridor.half_width;
-                let same_level = carved.is_none_or(|wy| (wy - water_y).abs() < 1e-9);
-                if carved.is_some() != in_channel || !same_level {
-                    disagreements += 1;
+        // And the same river with every way a channel leaves its ruled line.
+        let worked = plain
+            .clone()
+            .with_narrows(0.6, 0.2, 8.0)
+            .with_banks(0.5, 9.0, 0.4, 3)
+            .with_fall(0.4, 0.04, 2.0, 5.0);
+        for river in [plain, worked] {
+            let terrain = TerrainSpec::river_valley("test:carve", 3).with_river(river.clone());
+            let course = RiverCourse::new(&river);
+            let mut disagreements = 0;
+            for iz in -48..=48 {
+                for ix in -48..=48 {
+                    let (x, z) = (f64::from(ix) * 0.5, f64::from(iz) * 0.5);
+                    let carved = terrain.water_height(x, z);
+                    let in_channel = course.shore_distance([x, z]) <= 0.0;
+                    let same_level =
+                        carved.is_none_or(|wy| (wy - course.water_level([x, z])).abs() < 1e-9);
+                    if carved.is_some() != in_channel || !same_level {
+                        disagreements += 1;
+                    }
                 }
             }
+            assert_eq!(
+                disagreements, 0,
+                "the scatter's river and the carved river disagree at {disagreements} points"
+            );
         }
-        assert_eq!(
-            disagreements, 0,
-            "the scatter's river and the carved river disagree at {disagreements} points"
-        );
     }
 
     #[test]

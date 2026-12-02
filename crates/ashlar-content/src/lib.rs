@@ -124,6 +124,19 @@ pub const GRAPHS_FILE: &str = "graphs.ron";
 /// directory; its `.world.ron` two-part extension matches `ashlar-bevy`'s loader.
 pub const WORLD_FILE: &str = "manifest.world.ron";
 
+/// A chunk coordinate as it appears in a file name, `m3` for `-3`.
+fn coord_tag(v: i32) -> String {
+    if v < 0 {
+        format!("m{}", i64::from(v).abs())
+    } else {
+        v.to_string()
+    }
+}
+
+/// The Zstandard level a chunk's `.scatter` file is compressed at, which is the
+/// level a strand set and a KTX2 level are written at.
+const SCATTER_ZSTD_LEVEL: i32 = 19;
+
 /// Why the content step failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ContentError {
@@ -148,6 +161,12 @@ pub enum ContentError {
     /// A multi-chunk world failed validation or was missing a structure recipe.
     #[error(transparent)]
     World(#[from] ashlar_world::WorldError),
+    /// A chunk's scatter points did not encode as a `.scatter` file.
+    #[error(transparent)]
+    Scatter(#[from] ashlar::scatter::ScatterFileError),
+    /// A chunk's water field did not encode as a `.ashwater` file.
+    #[error(transparent)]
+    Water(#[from] ashlar::water::WaterFieldError),
     /// An impostor atlas would not bake.
     #[error(transparent)]
     Impostor(#[from] ImpostorError),
@@ -353,6 +372,15 @@ pub struct WorldWritten {
     pub props_written: usize,
     /// Number of deduplicated architectural structure `.ashlar` files written.
     pub structures_written: usize,
+    /// Number of chunk `.scatter` files written, zero for a world without strata.
+    pub scatter_written: usize,
+    /// Bytes of those `.scatter` files, which [`Self::bytes`] also counts.
+    pub scatter_bytes: usize,
+    /// Number of chunk `.ashwater` files written, zero for a world with no
+    /// river and no lake.
+    pub water_written: usize,
+    /// Bytes of those `.ashwater` files, which [`Self::bytes`] also counts.
+    pub water_bytes: usize,
     /// Total cooked + manifest bytes written across the world directory.
     pub bytes: usize,
 }
@@ -1362,7 +1390,10 @@ impl Content {
     /// Cook an entire stitched [`ashlar_world::GeneratedWorld`] under `directory`
     /// (relative to the asset root):
     /// - per-chunk terrain props to `<directory>/chunks/terrain_<cx>_<cz>.ashlar`;
-    /// - deduplicated organic/geological props to `<directory>/props/<slug>.ashlar`;
+    /// - deduplicated organic/geological props to `<directory>/props/<slug>.ashlar`,
+    ///   the species of the world's strata among them;
+    /// - for a world with strata, each chunk's points to
+    ///   `<directory>/chunks/scatter_<cx>_<cz>.scatter`, Zstandard-compressed;
     /// - deduplicated architectural buildings in `structures` to `<directory>/structures/<slug>.ashlar`
     ///   (with sibling `.collision` proxies);
     /// - rewritten [`WORLD_FILE`] (`manifest.world.ron`) referencing those cooked paths.
@@ -1425,13 +1456,6 @@ impl Content {
                 })
                 .collect()
         };
-        let coord_tag = |v: i32| -> String {
-            if v < 0 {
-                format!("m{}", i64::from(v).abs())
-            } else {
-                v.to_string()
-            }
-        };
 
         let mut bytes = 0_usize;
 
@@ -1469,7 +1493,7 @@ impl Content {
             structure_paths.insert(key.clone(), rel_path);
         }
 
-        // 3. Cook per-chunk terrain props and rewrite manifest asset paths.
+        // 3. Cook per-chunk terrain props and scatter files, and rewrite manifest asset paths.
         let mut manifest = world.manifest.clone();
         for chunk in &mut manifest.chunks {
             let terrain_prop = world.terrain_chunks.get(&chunk.coords).ok_or_else(|| {
@@ -1499,6 +1523,11 @@ impl Content {
                 p.asset.clone_from(cooked_path);
             }
         }
+        let (scatter_written, scatter_bytes) =
+            self.write_world_scatter(dir, world, &mut manifest, &prop_paths)?;
+        bytes += scatter_bytes;
+        let (water_written, water_bytes) = self.write_world_water(dir, world, &mut manifest)?;
+        bytes += water_bytes;
 
         manifest.validate()?;
         let manifest_path = format!("{dir}/{WORLD_FILE}");
@@ -1511,9 +1540,92 @@ impl Content {
             chunks_written: manifest.chunks.len(),
             props_written: prop_paths.len(),
             structures_written: structure_paths.len(),
+            scatter_written,
+            scatter_bytes,
+            water_written,
+            water_bytes,
             manifest,
             bytes,
         })
+    }
+
+    /// Write the `.ashwater` file of every chunk of `manifest` that names one
+    /// and point the chunk at it. Answers the number of files and their
+    /// bytes, both zero for a world with no water.
+    fn write_world_water(
+        &self,
+        dir: &str,
+        world: &ashlar_world::GeneratedWorld,
+        manifest: &mut ashlar::world::WorldManifest,
+    ) -> Result<(usize, usize), ContentError> {
+        let mut written = 0_usize;
+        let mut bytes = 0_usize;
+        for chunk in &mut manifest.chunks {
+            if chunk.water_asset.is_none() {
+                continue;
+            }
+            let Some(field) = world.water.get(&chunk.coords) else {
+                return Err(ContentError::Binding(ValidationError {
+                    path: format!("world.chunks[{}, {}]", chunk.coords[0], chunk.coords[1]),
+                    reason: "missing generated water field".into(),
+                }));
+            };
+            let path = format!(
+                "{dir}/chunks/water_{}_{}.{}",
+                coord_tag(chunk.coords[0]),
+                coord_tag(chunk.coords[1]),
+                ashlar::water::EXTENSION,
+            );
+            let data = field.encode_zstd(SCATTER_ZSTD_LEVEL)?;
+            self.write_file(&path, &data)?;
+            written += 1;
+            bytes += data.len();
+            chunk.water_asset = Some(path);
+        }
+        Ok((written, bytes))
+    }
+
+    /// Write the `.scatter` file of every chunk of `manifest` that names one, and
+    /// point the chunk and each scattered species at what was cooked. Answers the
+    /// number of files and their bytes, both zero for a world without strata.
+    fn write_world_scatter(
+        &self,
+        dir: &str,
+        world: &ashlar_world::GeneratedWorld,
+        manifest: &mut ashlar::world::WorldManifest,
+        prop_paths: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(usize, usize), ContentError> {
+        let mut written = 0_usize;
+        let mut bytes = 0_usize;
+        for chunk in &mut manifest.chunks {
+            if chunk.scatter_asset.is_none() {
+                continue;
+            }
+            let Some(file) = world.scatter_file(chunk.coords)? else {
+                return Err(ContentError::Binding(ValidationError {
+                    path: format!("world.chunks[{}, {}]", chunk.coords[0], chunk.coords[1]),
+                    reason: "missing generated scatter points".into(),
+                }));
+            };
+            let path = format!(
+                "{dir}/chunks/scatter_{}_{}.{}",
+                coord_tag(chunk.coords[0]),
+                coord_tag(chunk.coords[1]),
+                ashlar::scatter::EXTENSION,
+            );
+            let data = file.encode_zstd(SCATTER_ZSTD_LEVEL)?;
+            self.write_file(&path, &data)?;
+            written += 1;
+            bytes += data.len();
+            chunk.scatter_asset = Some(path);
+        }
+        for (species, asset) in &mut manifest.scatter_species {
+            let cooked_path = prop_paths.get(species).ok_or_else(|| {
+                ContentError::World(ashlar_world::WorldError::UnknownArchetype(species.clone()))
+            })?;
+            asset.clone_from(cooked_path);
+        }
+        Ok((written, bytes))
     }
 
     /// Bake `prop`'s nearest level into an impostor atlas and write its two

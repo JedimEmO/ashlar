@@ -180,9 +180,11 @@ fn every_station_room_has_its_own_strip_or_panel_and_no_fallback_lamp() {
         for (index, room) in cooked.spaces.rooms.iter().enumerate() {
             let own: Vec<&Fixture> = lit.iter().filter(|f| f.room == index).collect();
             assert!(
-                own.iter()
-                    .any(|f| matches!(f.kind, FixtureKind::Strip | FixtureKind::Panel)),
-                "{} {} has no strip or panel: {own:?}",
+                own.iter().any(|f| matches!(
+                    f.kind,
+                    FixtureKind::Strip | FixtureKind::Panel | FixtureKind::Canopy
+                )),
+                "{} {} has no strip, panel or canopy lamp: {own:?}",
                 cooked.key,
                 room.id
             );
@@ -318,11 +320,18 @@ fn from_every_room_the_station_draws_its_budget_and_lights_the_room() {
                         FixtureKind::Glow | FixtureKind::Grow => 1,
                         FixtureKind::Guide => 2,
                         FixtureKind::Window => 3,
+                        FixtureKind::Canopy => 4,
                         other => panic!("{} {}: a {other:?} in the station", c.key, room.id),
                     };
                     *kinds.entry(group).or_default() += 1;
                 }
-                let caps = [budget.lamps, budget.glows, budget.guides, budget.windows];
+                let caps = [
+                    budget.lamps,
+                    budget.glows,
+                    budget.guides,
+                    budget.windows,
+                    budget.canopies,
+                ];
                 for (group, count) in kinds {
                     assert!(
                         count <= caps[group],
@@ -338,7 +347,10 @@ fn from_every_room_the_station_draws_its_budget_and_lights_the_room() {
                         && light.lumens > 1.0
                         && matches!(
                             light.kind,
-                            FixtureKind::Strip | FixtureKind::Panel | FixtureKind::Lamp
+                            FixtureKind::Strip
+                                | FixtureKind::Panel
+                                | FixtureKind::Lamp
+                                | FixtureKind::Canopy
                         )),
                     "{} {} at {hour}: no light of its own is drawn",
                     c.key,
@@ -422,6 +434,150 @@ fn cabin_and_hydro() -> (Vec<CookedInstance>, AshlarSpaces) {
         ),
     ];
     (instances, spaces)
+}
+
+/// A garden 28 m across under eleven canopy lamps, two rings of five and
+/// one over the middle, with four strips on its north wall: the arboretum's
+/// count, in one room so no portal decides what is seen.
+fn garden() -> (Vec<CookedInstance>, AshlarSpaces) {
+    let spaces = AshlarSpaces {
+        rooms: vec![Room::new("garden", [28.0, 12.0, 28.0])],
+        portals: Vec::new(),
+    };
+    let mut instances = Vec::new();
+    for (ring, (radius, height, turn)) in [(5.2, 8.0, 18.0_f64), (10.4, 6.6, 54.0)]
+        .into_iter()
+        .enumerate()
+    {
+        for k in 0..5_u8 {
+            let a = (turn + 72.0 * f64::from(k)).to_radians();
+            instances.push(kit(
+                &format!("light-canopy-{}", ring * 5 + usize::from(k) + 1),
+                "station-arboretum:lamp",
+                [14.0 + radius * a.cos(), height, 14.0 - radius * a.sin()],
+                0.0,
+            ));
+        }
+    }
+    instances.push(kit(
+        "light-canopy-11",
+        "station-arboretum:lamp",
+        [14.0, 9.4, 15.6],
+        0.0,
+    ));
+    for k in 0..4 {
+        instances.push(kit(
+            &format!("light-strip-garden-{}", k + 1),
+            "station:light-strip",
+            [11.0 + 2.0 * f64::from(k), 2.7, 27.9],
+            0.0,
+        ));
+    }
+    (instances, spaces)
+}
+
+/// The lights of [`garden`] that are drawn, from under its east side: each
+/// one's kind, where it is and its intensity.
+fn garden_drawn(handheld: bool) -> Vec<(FixtureKind, Vec3, f32)> {
+    let (instances, spaces) = garden();
+    let cooked = [Cooked {
+        key: "station-arboretum".into(),
+        instances,
+        spaces,
+    }];
+    let (mut app, _) = station_lights(&cooked, 10.0);
+    app.insert_resource(RoomLights::station(handheld));
+    app.world_mut().spawn((
+        SliceCamera,
+        Transform::from_xyz(24.0, 1.6, 14.0).looking_to(Vec3::NEG_X, Vec3::Y),
+    ));
+    for _ in 0..4 {
+        app.update();
+    }
+    app.world_mut()
+        .query::<(&RoomLight, &Visibility, Option<&SpotLight>)>()
+        .iter(app.world())
+        .filter(|(_, visibility, _)| **visibility != Visibility::Hidden)
+        .map(|(light, _, spot)| {
+            (
+                light.fixture.kind,
+                light.fixture.at,
+                spot.map_or(0.0, |spot| spot.intensity),
+            )
+        })
+        .collect()
+}
+
+/// A garden's canopy lamps are a kind of their own. On the desktop all
+/// eleven are lit and the room's four strips with them, where one cap for
+/// both lit twelve of the fifteen. On the handheld tier two canopies are lit
+/// out of its five lamps, chosen to stand apart and not for being near, and
+/// turned up for the nine left off.
+#[test]
+fn a_garden_s_canopy_lamps_leave_the_strips_their_slots() {
+    let of = |lights: &[(FixtureKind, Vec3, f32)], kind: FixtureKind| -> Vec<(Vec3, f32)> {
+        lights
+            .iter()
+            .filter(|(k, ..)| *k == kind)
+            .map(|&(_, at, lumens)| (at, lumens))
+            .collect()
+    };
+    let desktop = garden_drawn(false);
+    assert_eq!(of(&desktop, FixtureKind::Canopy).len(), station::CANOPIES);
+    assert_eq!(of(&desktop, FixtureKind::Strip).len(), 4);
+    assert!(desktop.len() <= RoomLights::station(false).max);
+
+    let budget = RoomLights::station(true);
+    let handheld = garden_drawn(true);
+    let canopies = of(&handheld, FixtureKind::Canopy);
+    let strips = of(&handheld, FixtureKind::Strip);
+    assert_eq!(canopies.len(), budget.canopies);
+    assert_eq!(canopies.len() + strips.len(), budget.lamp_pool);
+    assert!(handheld.len() <= budget.max);
+    // The two stand across the garden from each other; the two nearest the
+    // camera, on the east of the outer ring, are 12 m apart.
+    let apart = canopies[0].0.distance(canopies[1].0);
+    assert!(apart > 14.0, "the two lit canopies are {apart} m apart");
+    // And each carries what the cap allows of the nine left off.
+    let whole = of(&desktop, FixtureKind::Canopy)[0].1;
+    for (at, lumens) in &canopies {
+        let gain = lumens / whole;
+        assert!(
+            (gain - lights::CANOPY_MAKE_UP).abs() < 0.01,
+            "the canopy at {at} is turned up {gain} times"
+        );
+    }
+
+    // The choice is the lamps' own: plumb first, then the farthest away.
+    let hung: Vec<(Vec3, Vec3)> = [[0.0, 8.0, 0.0], [9.0, 6.0, 0.0], [-4.0, 8.0, 0.0]]
+        .into_iter()
+        .map(|at| (Vec3::from_array(at), Vec3::NEG_Y))
+        .chain([(
+            Vec3::new(-9.0, 6.0, 0.0),
+            Vec3::new(0.5, -1.0, 0.0).normalize(),
+        )])
+        .collect();
+    assert_eq!(lights::spread(&hung, 2), vec![2, 1]);
+    assert_eq!(lights::spread(&hung, 9).len(), 4);
+    assert_eq!(lights::spread(&hung, 0), Vec::<usize>::new());
+    assert!((lights::canopy_make_up(11, 11) - 1.0).abs() < 1e-6);
+    assert!((lights::canopy_make_up(4, 2) - 2.0).abs() < 1e-6);
+    assert!((lights::canopy_make_up(11, 2) - lights::CANOPY_MAKE_UP).abs() < 1e-6);
+    assert!((lights::canopy_make_up(3, 0) - 1.0).abs() < 1e-6);
+}
+
+/// A room lit only by canopy lamps gets no fallback lamp of its own: the
+/// arboretum's garden had a cabin's warm lamp hung in the middle of its dome.
+#[test]
+fn a_room_under_canopy_lamps_gets_no_lamp_of_its_own() {
+    let (mut instances, spaces) = garden();
+    instances.retain(|instance| instance.id.contains("light-canopy-"));
+    let lit = fixtures(&instances, &spaces);
+    assert_eq!(
+        lit.iter().filter(|f| f.kind == FixtureKind::Canopy).count(),
+        station::CANOPIES
+    );
+    assert!(lit.iter().all(|f| f.kind == FixtureKind::Canopy), "{lit:?}");
 }
 
 /// A spot is cut short of a seen room only where its cone meets the room:

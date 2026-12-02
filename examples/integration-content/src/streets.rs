@@ -20,7 +20,7 @@ use ashlar_things::{
     ApplyOptions, Exposure, Household, Kit, Placement, ThingClass, ThingRequest, Value, along,
     apply_with, by_hand, dress_contents, overlaps,
 };
-use ashlar_world::{GeneratedWorld, WorldStructure};
+use ashlar_world::{GeneratedWorld, ScatterClearing, WorldStructure};
 
 use crate::houses::{self, THINGS_DIR};
 use crate::settlement::{self, GREEN};
@@ -296,6 +296,50 @@ pub const FIELD_ROWS: [f64; 3] = [72.1, 74.5, 76.9];
 pub const FIELD_BEDS: [f64; 3] = [70.4, 73.0, 75.6];
 /// A bed of the field: its length along the row and its width, metres.
 pub const FIELD_BED: [f64; 2] = [2.4, 1.0];
+
+/// The ground the common and the field keep clear of grass and understory:
+/// round the well and its bucket, under the stall and the broom behind it,
+/// along the stepping stones from the green's spur to the well, at the foot
+/// of the notice board, and the field with the rake beside it.
+///
+/// Each thins over 0.6 m past its box. The lamp posts, the signposts and
+/// what the households keep on the verge stand in the grass.
+#[must_use]
+pub fn clearings() -> Vec<ScatterClearing> {
+    let margin = 0.6;
+    let boxed =
+        |centre: [f64; 2], half: [f64; 2]| ScatterClearing::new(centre, half).with_margin(margin);
+    // The stones run from the spur's edge to 1.3 m before the well.
+    let to = DVec2::new(WELL[0], WELL[1] - 1.3);
+    let from = DVec2::from_array(nearest_on(&settlement::green_spur().points, to.to_array()));
+    let along = to - from;
+    let field_x = [TOOLS[0].3[0] - 0.8, FIELD_BEDS[2] + 2.6 + 0.6];
+    let field_z = [
+        FIELD_ROWS[0] - 0.5 * FIELD_BED[1] - 0.3,
+        FIELD_ROWS[2] + 0.5 * FIELD_BED[1] + 0.3,
+    ];
+    vec![
+        boxed([WELL[0] + 0.4, WELL[1] + 0.2], [1.9, 1.6]),
+        boxed([STALL[0] + 0.4, STALL[1] + 0.3], [2.4, 1.8]),
+        boxed(NOTICE_BOARD, [0.9, 0.4]),
+        ScatterClearing::new(
+            (from + 0.5 * along).to_array(),
+            [0.5 * along.length(), 0.45],
+        )
+        .with_yaw(-along.y.atan2(along.x))
+        .with_margin(0.4),
+        boxed(
+            [
+                f64::midpoint(field_x[0], field_x[1]),
+                f64::midpoint(field_z[0], field_z[1]),
+            ],
+            [
+                0.5 * (field_x[1] - field_x[0]),
+                0.5 * (field_z[1] - field_z[0]),
+            ],
+        ),
+    ]
+}
 
 /// What the common and the streets are, as the content step cooks them.
 #[derive(Clone, Debug)]

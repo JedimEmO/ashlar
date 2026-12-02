@@ -9,7 +9,8 @@
 //!
 //! The step itself is the library's [`cook`]; this binary picks its outputs
 //! and says what it wrote. The world goes to `world/`: a manifest, one
-//! terrain file per chunk, one file per building and prop, and the two trees'
+//! terrain file per chunk and one scatter file beside it for the chunk's
+//! grass and understory, one file per building and prop, and the two trees'
 //! impostor atlases. The first run bakes everything, which took 76 s on three
 //! threads of a desktop with `--features bc`; later runs replay the cache
 //! under `target/integration-content/cache` and take about 7 s, most of it
@@ -618,6 +619,11 @@ fn main() -> Result<()> {
         world.props_written,
         world.manifest_path,
         megabytes(world.bytes)
+    );
+    println!(
+        "{} scatter files beside the terrain, the grass and the understory, {:.1} MB",
+        world.scatter_written,
+        megabytes(world.scatter_bytes)
     );
     println!(
         "{} loose thing files under {}, {:.1} MB",

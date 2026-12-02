@@ -297,6 +297,44 @@ A streamed world puts it on every root of a far chunk, at its load distance less
 ([the worlds guide](worlds.md#the-far-ring)).
 The spawn reads the cached template by reference and clones only what it spawns, so a far root, which spawns less, clones less.
 
+## Scatter and water
+
+Two game features draw what a world's content step cooked beside its chunks, and each is a plugin of its own.
+`AshlarPlugin` adds neither, so a game that names a feature and not its plugin runs none of it, and a game that names neither links no code for it.
+Neither feature pulls a crate.
+
+```toml
+ashlar-bevy = { git = "https://github.com/JedimEmO/ashlar", features = ["scatter", "water"] }
+```
+
+```rust
+use ashlar_bevy::{scatter::ScatterPlugin, water::WaterPlugin};
+
+app.add_plugins((AshlarPlugin::default(), ScatterPlugin, WaterPlugin));
+```
+
+`scatter` turns on the module `ashlar_bevy::scatter`.
+`ScatterPlugin` loads the `.scatter` file each chunk of an `AshlarWorld` names and draws its points as instances:
+one entity for a species in a tile, in the material a prop of that species wears, with a vertex stage of ashlar's own.
+`ScatterSettings` says how each stratum and species thins, ends and casts shadows.
+`ScatterIndex` answers which plants are near a point, along a ray or in the way of a sweep,
+each world's apart from another's,
+and `ScatterHidden` takes a plant out by its `ScatterId`.
+[Grass and understory](worlds.md#grass-and-understory) has the settings and the questions.
+
+`water` turns on the module `ashlar_bevy::water`.
+`WaterPlugin` draws every piece whose material has a `WaterProfile` in `WaterMaterial`,
+binds the `.ashwater` flow field of the chunk the piece stands in, and writes the water's motion vectors in the prepass.
+`WaterSettings::scene_reflections` is how far a mirrored ray is marched, `WaterRings` takes rings and wakes from the game,
+and `water_at` reads the loaded fields on the CPU and `water_surface_at` the height of the water.
+Without the plugin the surface material draws water, with the same ripples and flow and no refraction of the frame behind it.
+[Water](worlds.md#water) says what the material asks of a camera.
+
+A building's props can also be hidden with a room.
+A world prop placed with `PlacedWorldAsset::in_room` spawns under its structure with `AshlarRoomOf`,
+and the portal culler hides it when that room is not seen from inside the same building.
+That needs no feature.
+
 ## Loose things
 
 A content step can leave a book, a cup or a chest out of a building's merged pieces and list it in the cooked file as an `ashlar::ThingRef`:

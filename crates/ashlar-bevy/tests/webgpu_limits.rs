@@ -36,8 +36,8 @@
 //! every camera of both devices, then writes each of ashlar's stages the way
 //! that backend does. With `ASHLAR_WGSL_DUMP=<dir>` it leaves each stage there,
 //! for the browser's own compiler to read; a relative `<dir>` is taken from
-//! the workspace root. `just webgpu` runs the file with and
-//! without the strand wind shaders.
+//! the workspace root. `just webgpu` runs the file with no feature, with
+//! the strand wind shaders, and with those, scatter and water.
 //!
 //! The air is held there too. The slice's camera carries `AshlarHaze`, so
 //! Bevy's volumetric fog pipeline is made on the browser floor, and its stages
@@ -210,9 +210,12 @@ fn cameras() -> [BrowserCamera; 6] {
     [
         BrowserCamera {
             name: "the slice",
+            // With the copy of the frame its panes and its water read, which
+            // the game's camera carries (`ScreenSpaceTransmission`).
             key: full
                 | MeshPipelineViewLayoutKey::MOTION_VECTOR_PREPASS
-                | MeshPipelineViewLayoutKey::DISTANCE_FOG,
+                | MeshPipelineViewLayoutKey::DISTANCE_FOG
+                | MeshPipelineViewLayoutKey::VIEW_TRANSMISSION_TEXTURE,
             extra_samplers: 0,
             storage: 6,
             floor: BROWSER_LIMITS,
@@ -240,7 +243,9 @@ fn cameras() -> [BrowserCamera; 6] {
         },
         BrowserCamera {
             name: "the slice without a temporal filter, handheld",
-            key: full | MeshPipelineViewLayoutKey::DISTANCE_FOG,
+            key: full
+                | MeshPipelineViewLayoutKey::DISTANCE_FOG
+                | MeshPipelineViewLayoutKey::VIEW_TRANSMISSION_TEXTURE,
             extra_samplers: 0,
             storage: 6,
             floor: BROWSER_LIMITS,
@@ -521,11 +526,11 @@ fn browser_device(
 /// from the device at run time, so it lays the view out as it does in a
 /// browser. `quality` is inserted before the plugins finish, which is when the
 /// surface shader is registered.
-fn browser_app(
+fn browser_app<M>(
     limits: WgpuLimits,
     features: WgpuFeatures,
     quality: SurfaceQuality,
-    ashlar: impl Plugin,
+    ashlar: impl bevy::app::Plugins<M>,
 ) -> App {
     let mut app = App::new();
     // The phone frame's particle pool, as the web demo inserts it beside the
@@ -846,6 +851,9 @@ fn browser_cameras(world: &mut World) {
             },
         ))
         .insert((
+            // The copy of the frame a pane and the water read; the slice's
+            // camera has carried it since Bevy 0.20 made a camera ask.
+            bevy::pbr::ScreenSpaceTransmission::default(),
             generated.clone(),
             ashlar_bevy::environment::atmosphere_distance_fog(&atmosphere, None),
             Bloom::NATURAL,
@@ -1197,6 +1205,264 @@ fn browser_surfaces(world: &mut World) {
     world.spawn((Mesh3d(meshes[2].clone()), MeshMaterial3d(space)));
     #[cfg(feature = "strands")]
     strand_surfaces(world);
+    #[cfg(feature = "scatter")]
+    scatter_surfaces(world, &meshes[0]);
+    #[cfg(feature = "water")]
+    water_surfaces(world, &meshes[0]);
+}
+
+/// A water surface in the cooked layout, in `WaterMaterial` with its detail
+/// and a field bound and scene reflections on, so every camera draws the
+/// water shader with what that camera gives it. The same mesh once more in
+/// `WaterMotionMaterial`, as `WaterPlugin` hangs it under a water piece, so
+/// the prepass of every camera draws the motion shader.
+#[cfg(feature = "water")]
+fn water_surfaces(world: &mut World, compact: &Handle<Mesh>) {
+    use ashlar_bevy::water::{
+        WaterMaterial, WaterMotionMaterial, WaterMotionUniform, WaterUniform,
+    };
+
+    let texel = |world: &mut World| {
+        world.resource_mut::<Assets<Image>>().add(Image::new_fill(
+            bevy::render::render_resource::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            &[128, 128, 0, 255],
+            bevy::render::render_resource::TextureFormat::Rgba8Unorm,
+            bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        ))
+    };
+    let (detail, field) = (texel(world), texel(world));
+    let mut uniform = WaterUniform::of(&ashlar_bevy::ashlar::WaterProfile::default(), 0.06);
+    uniform.optics.w = 12.0;
+    uniform.field.w = 1.0;
+    let material = world
+        .resource_mut::<Assets<WaterMaterial>>()
+        .add(WaterMaterial {
+            uniform,
+            detail,
+            field: field.clone(),
+        });
+    world.spawn((Mesh3d(compact.clone()), MeshMaterial3d(material)));
+    let motion = world
+        .resource_mut::<Assets<WaterMotionMaterial>>()
+        .add(WaterMotionMaterial {
+            uniform: WaterMotionUniform {
+                field: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                field_size: Vec4::ONE,
+            },
+            field,
+        });
+    world.spawn((Mesh3d(compact.clone()), MeshMaterial3d(motion)));
+}
+
+/// The water material's own layout on every camera: what it adds to the
+/// view's textures and samplers, against the floor.
+#[cfg(feature = "water")]
+#[test]
+fn the_water_layout_fits_a_browser_device() {
+    use ashlar_bevy::water::WaterMaterial;
+    use bevy::render::render_resource::AsBindGroup;
+
+    for (device_name, limits) in [
+        ("the browser floor", BROWSER_LIMITS),
+        ("WebGPU's guaranteed limits", HANDHELD_LIMITS),
+    ] {
+        let mut app = browser_app(
+            limits.clone(),
+            browser_features(),
+            SurfaceQuality::default(),
+            (
+                ashlar_bevy::anti_tiling::AntiTilingPlugin,
+                ashlar_bevy::water::WaterPlugin,
+            ),
+        );
+        let (device, views) = {
+            let world = app.sub_app(RenderApp).world();
+            (
+                world.resource::<RenderDevice>().clone(),
+                world.resource::<MeshPipelineViewLayouts>().clone(),
+            )
+        };
+        let material = WaterMaterial::bind_group_layout_entries(&device, true);
+        assert_eq!(
+            (fragment_textures(&material), fragment_samplers(&material)),
+            (2, 2),
+            "water binds its detail and its field and nothing else"
+        );
+        let declared =
+            u32::try_from(declared_textures(ashlar_bevy::water::WESL, &[]).len()).unwrap();
+        assert_eq!(
+            declared, 2,
+            "the shader declares other textures than the layout holds"
+        );
+        let mut over = Vec::new();
+        for camera in cameras()
+            .into_iter()
+            .filter(|camera| limits == BROWSER_LIMITS || camera.floor == limits)
+        {
+            // Water reads the camera's copy of the frame, so each camera is
+            // counted with it.
+            let view = views
+                .get_view_layout(camera.key | MeshPipelineViewLayoutKey::VIEW_TRANSMISSION_TEXTURE);
+            let textures = fragment_textures(&view.main_layout.entries)
+                + fragment_textures(&view.binding_array_layout.entries)
+                + fragment_textures(&material);
+            let samplers = fragment_samplers(&view.main_layout.entries)
+                + fragment_samplers(&view.binding_array_layout.entries)
+                + camera.extra_samplers
+                + fragment_samplers(&material);
+            println!(
+                "{device_name:<28} {:<24} {:<42} textures {textures} samplers {samplers}",
+                "water", camera.name,
+            );
+            if textures > limits.max_sampled_textures_per_shader_stage
+                || samplers > limits.max_samplers_per_shader_stage
+            {
+                over.push(format!(
+                    "water on {}: {textures} textures, {samplers} samplers",
+                    camera.name
+                ));
+            }
+            let groups = [
+                device.create_bind_group_layout("view", &view.main_layout.entries),
+                device.create_bind_group_layout("view arrays", &view.binding_array_layout.entries),
+                device.create_bind_group_layout("mesh", &[]),
+                device.create_bind_group_layout("material", &material),
+            ];
+            let _layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("webgpu_limits water"),
+                bind_group_layouts: &[
+                    Some(&groups[0]),
+                    Some(&groups[1]),
+                    Some(&groups[2]),
+                    Some(&groups[3]),
+                ],
+                immediate_size: 0,
+            });
+            app.update();
+        }
+        let refused = &app.world().resource::<Refused>().0;
+        assert!(
+            refused.is_empty() && over.is_empty(),
+            "on {device_name}, over the floor:\n{}\nwgpu refused:\n{}",
+            over.join("\n"),
+            refused.join("\n")
+        );
+    }
+}
+
+/// Scatter tiles of two plants whose mesh level is a solid piece, a cut-out
+/// piece and a leaf that passes light, so every camera and every light draws
+/// the scatter vertex stage in each of its passes.
+///
+/// One tile has that level alone. Four more end it at 1 m, 8 m, 64 m and
+/// 512 m and draw an impostor from there, with a handover as wide as it can
+/// be, so wherever a camera stands some tile lies across its boundary and
+/// draws both sides of it with the dither, one is all mesh and one is all
+/// impostor.
+#[cfg(feature = "scatter")]
+fn scatter_surfaces(world: &mut World, compact: &Handle<Mesh>) {
+    use ashlar::scatter::{ScatterId, ScatterInstance};
+    use ashlar_bevy::scatter::{
+        Handover, ScatterHidden, ScatterImpostor, ScatterLadder, ScatterLayerSettings,
+        ScatterLevel, ScatterPiece, ScatterSettings, ScatterTile,
+    };
+
+    world.resource_mut::<ScatterSettings>().handover = Handover {
+        band: 1.0,
+        dissolve: 1.0,
+    };
+    let layout = ashlar::impostor::ImpostorLayout {
+        frames: 4,
+        frame_px: 4,
+        radius: 1.0,
+        centre: [0.0, 0.5, 0.0],
+        hemispherical: true,
+    };
+    let quad = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(ashlar_bevy::impostor::impostor_quad(&layout));
+    let atlas = world.resource_mut::<Assets<Image>>().add(Image::default());
+    let far = world.resource_mut::<Assets<ImpostorMaterial>>().add(
+        ashlar_bevy::impostor::impostor_material(&layout, atlas.clone(), atlas),
+    );
+
+    let settings = ashlar::AntiTiling::default();
+    let pieces = [
+        StandardMaterial::default(),
+        StandardMaterial {
+            alpha_mode: AlphaMode::Mask(0.5),
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        },
+        StandardMaterial {
+            alpha_mode: AlphaMode::Mask(0.5),
+            diffuse_transmission: 0.5,
+            ..default()
+        },
+    ]
+    .into_iter()
+    .map(|base| {
+        let transmits = base.diffuse_transmission > 0.0;
+        let material = world
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(ashlar_bevy::anti_tiling::anti_tile(base, &settings));
+        ScatterPiece {
+            mesh: compact.clone(),
+            material,
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            casts_shadows: true,
+            transmits,
+        }
+    })
+    .collect::<Vec<ScatterPiece>>();
+    let points = || {
+        [0_i16, 1]
+            .into_iter()
+            .map(|cell| {
+                (
+                    ScatterId::new("test", [i64::from(cell), 0]),
+                    ScatterInstance {
+                        position: [f32::from(cell), 0.0, 0.0],
+                        scale: 1.0,
+                        ..default()
+                    },
+                )
+            })
+            .collect()
+    };
+    for until in [None, Some(1.0), Some(8.0), Some(64.0), Some(512.0)] {
+        let tile = ScatterTile::from_points(
+            "test",
+            "test",
+            points(),
+            ScatterLadder {
+                levels: vec![ScatterLevel {
+                    until,
+                    pieces: pieces.clone(),
+                }],
+                impostor: until.map(|_| ScatterImpostor {
+                    until: None,
+                    quad: quad.clone(),
+                    material: far.clone(),
+                }),
+                bounds: [Vec3::ZERO, Vec3::ONE],
+            },
+            ScatterLayerSettings {
+                follow_slope: 1.0,
+                ..ScatterLayerSettings::PLANTS
+            },
+            &ScatterHidden::default(),
+        );
+        let aabb = tile.aabb();
+        world.spawn((tile, aabb, bevy::camera::visibility::NoFrustumCulling));
+    }
 }
 
 /// One stage of one pipeline: the shader, its entry point and the defs it is
@@ -1221,7 +1487,9 @@ struct Written {
 }
 
 /// The defs whose presence says which camera or pass a stage was drawn for.
-const MARKERS: [&str; 20] = [
+const MARKERS: [&str; 23] = [
+    "WATER_COMPACT_VERTEX",
+    "VIEW_TRANSMISSION_TEXTURE",
     "ASHLAR_RESOLVED",
     "PARTICLE_LIT",
     "PARTICLE_ALPHA",
@@ -1242,6 +1510,7 @@ const MARKERS: [&str; 20] = [
     "TONEMAP_METHOD_TONY_MC_MAPFACE",
     "TONEMAP_METHOD_AGX",
     "ENVIRONMENT_MAP",
+    "VISIBILITY_RANGE_DITHER",
 ];
 
 /// Every stage of `app`'s pipelines that runs one of ashlar's shaders,
@@ -1490,18 +1759,18 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
     }
 }
 
-/// [`browser_app`] with ashlar's plugin, and with `strands` the strand wind's.
+/// [`browser_app`] with ashlar's plugin, with `strands` the strand wind's and
+/// with `scatter` the scatter plugin.
 fn floor_app(limits: WgpuLimits, features: WgpuFeatures, quality: SurfaceQuality) -> App {
     #[cfg(not(feature = "strands"))]
-    let app = browser_app(
-        limits,
-        features,
-        quality,
-        ashlar_bevy::baked::AshlarPlugin::default(),
-    );
+    let ashlar = ashlar_bevy::baked::AshlarPlugin::default();
     #[cfg(feature = "strands")]
-    let app = browser_app(limits, features, quality, WithStrandWind);
-    app
+    let ashlar = WithStrandWind;
+    #[cfg(feature = "scatter")]
+    let ashlar = (ashlar, ashlar_bevy::scatter::ScatterPlugin);
+    #[cfg(feature = "water")]
+    let ashlar = (ashlar, ashlar_bevy::water::WaterPlugin);
+    browser_app(limits, features, quality, ashlar)
 }
 
 /// What a tier's frame must still draw once the device has had its say.
@@ -1822,6 +2091,41 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
     println!("{} stages composed and written as WGSL", written.stages);
     for line in &written.seen {
         println!("  {line}");
+    }
+    #[cfg(feature = "scatter")]
+    for wanted in [
+        "ashlar/scatter.wesl vertex",
+        "ashlar/scatter.wesl vertex PREPASS_PIPELINE",
+        "ashlar/scatter.wesl vertex MOTION_VECTOR_PREPASS",
+        "ashlar/scatter.wesl vertex NORMAL_PREPASS",
+        "ashlar/scatter.wesl vertex MULTISAMPLED",
+        "ashlar/scatter.wesl vertex VISIBILITY_RANGE_DITHER",
+        "ashlar/scatter_impostor.wesl vertex",
+        "ashlar/scatter_impostor.wesl vertex PREPASS_PIPELINE",
+        "ashlar/scatter_impostor.wesl vertex MOTION_VECTOR_PREPASS",
+        "ashlar/scatter_impostor.wesl vertex MULTISAMPLED",
+        "ashlar/scatter_impostor.wesl vertex VISIBILITY_RANGE_DITHER",
+    ] {
+        assert!(
+            written.seen.contains(wanted),
+            "no pipeline drew {wanted}, so the test checked less than it says"
+        );
+    }
+    #[cfg(feature = "water")]
+    for wanted in [
+        "ashlar/water.wesl vertex WATER_COMPACT_VERTEX",
+        "ashlar/water.wesl fragment",
+        "ashlar/water.wesl fragment DEPTH_PREPASS",
+        "ashlar/water.wesl fragment DISTANCE_FOG",
+        "ashlar/water.wesl fragment VIEW_TRANSMISSION_TEXTURE",
+        "ashlar/water_motion.wesl vertex WATER_COMPACT_VERTEX",
+        "ashlar/water_motion.wesl vertex PREPASS_PIPELINE",
+        "ashlar/water_motion.wesl fragment MOTION_VECTOR_PREPASS",
+    ] {
+        assert!(
+            written.seen.contains(wanted),
+            "no pipeline drew {wanted}, so the test checked less than it says"
+        );
     }
     #[cfg(feature = "strands")]
     for wanted in [

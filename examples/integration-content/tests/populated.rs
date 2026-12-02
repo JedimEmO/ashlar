@@ -306,7 +306,7 @@ const fn station_corridor(
 /// collar and the works' corridor hold no things by design, a ring and a
 /// passage lined by the kit's ribs; their floor of 0.0 holds nothing and is
 /// listed only so that no room of the station goes unmeasured.
-const STATION_FLOORS: [StationFloor; 14] = [
+const STATION_FLOORS: [StationFloor; 15] = [
     // 0 things on 5.9 m².
     station_corridor("station-dock", "collar", 0.0),
     // 0.164, 70.7 %, none, 0.56 m.
@@ -335,6 +335,8 @@ const STATION_FLOORS: [StationFloor; 14] = [
     station_floor(("station-works", "engineering"), 0.25, 0.56, 0.9, 3.3),
     // 0.075, 58.2 %, 6 of 7, 1.25 m.
     station_floor(("station-bridge", "bridge"), 0.06, 0.53, 0.75, 1.8),
+    // 0 things on 17.3 m²: a passage from the mess to the dome's walkway.
+    station_corridor("station-arboretum", "lobby", 0.0),
 ];
 
 /// Every room of every built section of the station, measured.

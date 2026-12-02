@@ -1763,6 +1763,8 @@ mod tests {
             file_bytes: 2_800_000,
             things: 120,
             thing_bytes: 400_000,
+            scatter_points: 21_000,
+            scatter_bytes: 300_000,
         };
         ChunkSpawns {
             near,
@@ -1814,6 +1816,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!((old.things, old.thing_bytes), (0, 0));
+        assert_eq!((old.scatter_points, old.scatter_bytes), (0, 0));
+
+        // A chunk's scatter is held too: its points, and the bytes of its file.
+        for grow in [
+            |work: &mut chunk_work::ChunkWork| work.scatter_points += 1,
+            |work: &mut chunk_work::ChunkWork| work.scatter_bytes += 1,
+        ] {
+            let mut grown = measured.clone();
+            grow(&mut grown.chunk_spawns.get_mut("settlement").unwrap().far);
+            let (out, passed) = report(&compare(&grown, &ceilings), false, 0.25);
+            assert!(!passed && out.contains("far chunk scatter"), "{out}");
+        }
 
         // A world whose chunks stopped spawning joints, and one not measured
         // at all, fail; a run with no chunk file checks none of them.

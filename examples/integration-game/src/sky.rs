@@ -136,6 +136,24 @@ impl Weather {
     }
 }
 
+/// How much of the weather's wind blows, as a part of it: 1 by default, and
+/// `--wind 0.15` for a calm, where reeds and grass should barely stir. The
+/// storm still brings its rain and its sky; only the wind's strength is
+/// scaled.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct Breeze(pub f32);
+
+impl Default for Breeze {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
+/// The share of the weather's wind the station's air moves at: its fans,
+/// enough to stir a garden's leaves and grass and wrinkle its pool, not a
+/// breeze. `--wind S` scales it as it scales the weather's.
+pub const STATION_AIR: f32 = 0.3;
+
 /// How fast the storm comes in or goes, of a whole storm a second.
 pub const STORM_RATE: f32 = 1.0 / 20.0;
 
@@ -271,6 +289,8 @@ fn advance_weather(
     mut weather: ResMut<Weather>,
     mut wetness: ResMut<AshlarWetness>,
     mut wind: ResMut<AshlarWind>,
+    breeze: Option<Res<Breeze>>,
+    place: Option<Res<crate::place::Place>>,
 ) {
     let seconds = time.delta_secs();
     let target = if weather.storm { 1.0 } else { 0.0 };
@@ -294,7 +314,14 @@ fn advance_weather(
     weather.since = 0.0;
     let t = f32::from(wanted) / f32::from(STORM_STEPS);
     wetness.set_if_neq(wetness_at(t));
-    wind.set_if_neq(wind_at(t));
+    let mut blowing = wind_at(t);
+    blowing.strength *= breeze.map_or(1.0, |breeze| breeze.0.max(0.0));
+    // A station has no weather: what moves its air is its fans, a fraction
+    // of a breeze, which stirs the arboretum's plants and its pool.
+    if place.is_some_and(|place| *place == crate::place::Place::Station) {
+        blowing.strength *= STATION_AIR;
+    }
+    wind.set_if_neq(blowing);
 }
 
 /// The atmosphere for this hour and this much storm, its mist thickened by

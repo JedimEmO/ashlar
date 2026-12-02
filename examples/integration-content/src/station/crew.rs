@@ -540,8 +540,7 @@ fn galley_table() -> Vec<Put> {
     ]
 }
 
-/// The mess: a bench either side of each table, a planter between the
-/// tables, lockers on the north wall west of the arch, on the west wall and
+/// The mess: a bench either side of each table, lockers on the north wall west of the arch, on the west wall and
 /// on the east wall by the pass, crates and cases in the south-east corner
 /// and a service panel under the pass.
 fn mess_table() -> Vec<Put> {
@@ -591,8 +590,6 @@ fn mess_table() -> Vec<Put> {
         Put::new("mess/locker-3", "locker", "mess", [0.0, 0.0, -2.35], 90.0)
             .params(TWO_BAYS)
             .states(SHUT),
-        // Salad greens between the tables, under the panel's light.
-        Put::new("mess/planter", "hydro-tray", "mess", [3.8, 0.0, -7.18], 0.0),
         Put::new(
             "mess/crate-1",
             "crate",

@@ -23,7 +23,8 @@ bc = ["ashlar-material/bc", "ashlar-impostor/bc"]
 astc = ["ashlar-material/astc"]
 
 [dependencies]
-ashlar.workspace = true
+# `zstd` for the scatter files a world's chunks are written with.
+ashlar = { workspace = true, features = ["zstd"] }
 ashlar-manifold.workspace = true
 ashlar-world.workspace = true
 # The content step writes supercompressed KTX2, so it is where the encoder is.

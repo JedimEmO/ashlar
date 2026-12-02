@@ -111,6 +111,15 @@
 //! drawn black, as specks wherever the frame behind it holds a zero. The
 //! plugin says so once in the log when it sees a pane and such a camera.
 //!
+//! # Water's normal
+//!
+//! A water surface whose normal is within 45 degrees of straight up is lit as
+//! level, and the lean of its normal is read as the way it runs, 8 m/s for a
+//! lean of one in one. `ashlar-terrain` cooks every river and lake so
+//! (`flow_normal`), which is why the surface shader reads it whether or not
+//! the `water` feature's `WaterPlugin` draws the water. A game's own water
+//! mesh should have its level faces point straight up, or they run.
+//!
 //! # Glazing
 //!
 //! A window pane in a building with rooms should show the room. Stained
@@ -347,6 +356,12 @@ pub struct AntiTilingUniform {
     /// Physical water flow, wave steepness and foam strength:
     /// `[flow_x, flow_z, wave_amplitude, foam_strength]`.
     pub water_waves: Vec4,
+    /// The water's travelling waves, [`WaterWaves::terms`](ashlar::WaterWaves::terms):
+    /// each `[k_x, k_z, omega, amplitude]`. All zero for still water.
+    pub water_swell: [Vec4; 4],
+    /// `x`: how much the square of the wind's strength raises the waves,
+    /// [`WaterWaves::wind_gain`](ashlar::WaterWaves). The rest is spare.
+    pub water_swell_gain: Vec4,
     /// Four-layer height-modulated terrain splat control:
     /// `[enabled, height_sharpness, triplanar_rock, lattice_cells]`.
     pub splat_control: Vec4,
@@ -442,6 +457,8 @@ impl Default for AntiTilingUniform {
             interior_emission: Vec4::ZERO,
             water_optics: Vec4::ZERO,
             water_waves: Vec4::ZERO,
+            water_swell: [Vec4::ZERO; 4],
+            water_swell_gain: Vec4::ZERO,
             splat_control: Vec4::ZERO,
             splat_tint: [Vec4::ONE; 4],
             splat_uv: [Vec4::new(1.0, 1.0, 0.0, 0.0); 4],
@@ -1065,6 +1082,23 @@ pub fn ashlar_surface_with_height(
         built.extension.uniform.water_waves =
             Vec4::new(flow.x, flow.y, water.wave_amplitude, water.foam_strength);
         built.extension.uniform.smart_extra.w = water.wave_speed;
+        if water.refraction > 0.0 {
+            // Bevy's specular transmission: drawn after the opaque scene, not
+            // in the prepass, reading the camera's copy of the frame. The
+            // shader sets the share and the thickness a fragment at a time.
+            built.base.alpha_mode = AlphaMode::Opaque;
+            built.base.specular_transmission = water.refraction.clamp(0.0, 1.0);
+            built.base.ior = 1.33;
+            built.base.attenuation_distance = water.clarity.max(0.05);
+            // What a metre or two of water leaves of white light: its deep
+            // colour's hue, light.
+            let deep = Vec3::from_array(water.deep_color);
+            let hue = deep / deep.max_element().max(1e-4);
+            let tint = hue.lerp(Vec3::ONE, 0.35);
+            built.base.attenuation_color = Color::linear_rgb(tint.x, tint.y, tint.z);
+        }
+        built.extension.uniform.water_swell = water.swell.terms().map(Vec4::from_array);
+        built.extension.uniform.water_swell_gain.x = water.swell.wind_gain;
     }
     let is_water = definition.water.is_some();
     if let Some(clearcoat) = definition.clearcoat.as_ref().filter(|_| !is_water) {
@@ -3615,6 +3649,7 @@ mod tests {
                 wave_speed: 1.25,
                 flow_direction: [3.0, 4.0],
                 foam_strength: 0.75,
+                ..ashlar::WaterProfile::default()
             }),
             ..ashlar::MaterialDefinition::default()
         };
@@ -4540,6 +4575,114 @@ mod tests {
         assert!(
             !prepass.contains("previous_world_position = world"),
             "no cooked piece reports itself as still"
+        );
+    }
+
+    /// The shader's waves are `ashlar::WaterWaves`': the uniform holds its
+    /// terms, the WESL sums them as written here, and that sum is what the
+    /// CPU answers at every sample. The source lines are held too, so the
+    /// shader cannot change its formula and leave this test passing.
+    #[test]
+    fn the_shader_s_waves_are_the_cpu_s() {
+        let waves = ashlar::WaterWaves::pond([1.0, 0.35]);
+        let definition = ashlar::MaterialDefinition {
+            water: Some(ashlar::WaterProfile {
+                swell: waves,
+                ..ashlar::WaterProfile::default()
+            }),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let uniform = ashlar_surface_for(StandardMaterial::default(), &definition)
+            .extension
+            .uniform;
+        assert_eq!(
+            uniform.water_swell.map(|term| term.to_array()),
+            waves.terms()
+        );
+        assert!((uniform.water_swell_gain.x - waves.wind_gain).abs() < f32::EPSILON);
+
+        for line in [
+            "let wind = max(ashlar_anti_tiling.wind.z, 0.0);",
+            "return 1.0 + ashlar_anti_tiling.water_swell_gain.x * wind * wind;",
+            "lift += term.w * sin(dot(term.xy, xz) - term.z * seconds);",
+            "return lift * ashlar_swell_raise();",
+            "slope += term.xy * (term.w * cos(dot(term.xy, xz) - term.z * seconds));",
+            "return slope * ashlar_swell_raise();",
+            "world.y += ashlar_swell_height(world.xz, globals.time) * ashlar_swell_damp(vertex.surface.z);",
+        ] {
+            assert!(WGSL.contains(line), "the shader no longer has: {line}");
+        }
+        // Those lines, in Rust, over the uniform.
+        let raise = |wind: f32| {
+            let wind = wind.max(0.0);
+            1.0 + uniform.water_swell_gain.x * wind * wind
+        };
+        let height = |xz: Vec2, seconds: f32, wind: f32| {
+            let mut lift = 0.0;
+            for term in uniform.water_swell {
+                lift += term.w * (term.xy().dot(xz) - term.z * seconds).sin();
+            }
+            lift * raise(wind)
+        };
+        let slope = |xz: Vec2, seconds: f32, wind: f32| {
+            let mut slope = Vec2::ZERO;
+            for term in uniform.water_swell {
+                slope += term.xy() * (term.w * (term.xy().dot(xz) - term.z * seconds).cos());
+            }
+            slope * raise(wind)
+        };
+        for sample in 0..400_u16 {
+            let k = f32::from(sample);
+            let xz = Vec2::new(160.0 + (k * 0.37) % 40.0, 100.0 + (k * 0.91) % 40.0);
+            let (seconds, wind) = (k * 0.173, (k % 7.0) * 0.08);
+            let cpu = waves.height(xz.to_array(), seconds, wind);
+            assert!(
+                (height(xz, seconds, wind) - cpu).abs() < 1e-5,
+                "sample {sample}"
+            );
+            let s = slope(xz, seconds, wind);
+            let normal = Vec3::new(-s.x, 1.0, -s.y).normalize();
+            let cpu = Vec3::from(waves.normal(xz.to_array(), seconds, wind));
+            assert!((normal - cpu).length() < 1e-5, "sample {sample}");
+        }
+        // Still water lifts nothing.
+        let still = ashlar_surface_for(
+            StandardMaterial::default(),
+            &ashlar::MaterialDefinition {
+                water: Some(ashlar::WaterProfile::default()),
+                ..ashlar::MaterialDefinition::default()
+            },
+        );
+        assert_eq!(still.extension.uniform.water_swell, [Vec4::ZERO; 4]);
+    }
+
+    /// A sheer fall's sheet carries its water where a plant carries its wind
+    /// weight. The surface shader, which draws water where there is no
+    /// `WaterPlugin`, sways no water by it and lifts no sheet's lip: the lines
+    /// that say so are held as text.
+    #[test]
+    fn the_surface_shader_sways_no_water() {
+        for line in [
+            "let plant_weight = select(wind_weight, 0.0, ashlar_anti_tiling.water_optics.w > 0.0);",
+            "if ashlar_anti_tiling.water_optics.w > 0.0 && out.world_normal.y > 0.7 && wind_weight <= 0.0 {",
+        ] {
+            assert!(WGSL.contains(line), "the shader no longer has: {line}");
+        }
+        // Each vertex stage has the weight, and no call of the wind is handed
+        // the raw bits.
+        assert_eq!(WGSL.matches("let plant_weight = ").count(), 2);
+        let calls: Vec<&str> = WGSL
+            .lines()
+            .filter(|line| line.trim_start().starts_with("ashlar_vertex_wind("))
+            .collect();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(
+            calls.iter().all(|call| call.contains(", plant_weight, ")),
+            "{calls:?}"
+        );
+        // The fragment stage still reads the bits as the sheet's water.
+        assert!(
+            WGSL.contains("select(is_cut, wind_weight, ashlar_anti_tiling.water_optics.w > 0.0),")
         );
     }
 }

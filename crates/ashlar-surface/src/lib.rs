@@ -20,7 +20,7 @@ pub use material::{
     Alpha, AnisotropyProfile, AntiTiling, Bake, Binding, BoundSlots, ClearcoatProfile,
     GlazingProfile, InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile,
     SmartProfile, StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat,
-    WaterProfile, WindowLights,
+    WaterProfile, WaterWave, WaterWaves, WindowLights,
 };
 
 /// A validation error with a path suitable for an editor or command-line diagnostic.

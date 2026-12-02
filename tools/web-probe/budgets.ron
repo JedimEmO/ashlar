@@ -30,18 +30,18 @@
             maps_bc: (disk: 10953280, gpu: 21630136),
             maps_astc: (disk: 11326003, gpu: 29030980),
             levels: [
-                (pieces: 4875, batches: 597, materials: 55, meshes: 522, triangles: 450303),
+                (pieces: 4875, batches: 597, materials: 55, meshes: 522, triangles: 433186),
                 (pieces: 1441, batches: 290, materials: 36, meshes: 220, triangles: 115005),
-                (pieces: 156, batches: 50, materials: 30, meshes: 47, triangles: 13728),
+                (pieces: 150, batches: 50, materials: 30, meshes: 47, triangles: 13634),
             ],
         ),
         "city-landmark": (
-            cooked: (raw: 1088027, gzip: 531402),
+            cooked: (raw: 1052325, gzip: 506769),
             maps_raw: (disk: 8019521, gpu: 49213054),
             maps_bc: (disk: 5507160, gpu: 11728658),
             maps_astc: (disk: 5769951, gpu: 15765482),
             levels: [
-                (pieces: 2491, batches: 293, materials: 36, meshes: 260, triangles: 318292),
+                (pieces: 2491, batches: 293, materials: 36, meshes: 260, triangles: 281286),
                 (pieces: 908, batches: 129, materials: 18, meshes: 101, triangles: 126131),
                 (pieces: 15, batches: 11, materials: 10, meshes: 11, triangles: 1349),
             ],
@@ -96,7 +96,7 @@
             maps_bc: (disk: 11731887, gpu: 23841295),
             maps_astc: (disk: 12117585, gpu: 31914943),
             levels: [
-                (pieces: 47329, batches: 1242, materials: 66, meshes: 984, triangles: 4670279),
+                (pieces: 47329, batches: 1242, materials: 66, meshes: 984, triangles: 4585430),
                 (pieces: 13992, batches: 729, materials: 54, meshes: 466, triangles: 1172354),
                 (pieces: 1751, batches: 295, materials: 47, meshes: 264, triangles: 147352),
             ],
@@ -162,21 +162,21 @@
         "metropolis-large": (
             cooked: (raw: 18560395, gzip: 4187594),
             levels: [
-                (pieces: 202640, batches: 1337, materials: 66, meshes: 995, triangles: 19963603),
+                (pieces: 202640, batches: 1337, materials: 66, meshes: 995, triangles: 19393679),
                 (pieces: 59408, batches: 829, materials: 54, meshes: 477, triangles: 4993301),
-                (pieces: 7174, batches: 920, materials: 47, meshes: 890, triangles: 618170),
+                (pieces: 7143, batches: 920, materials: 47, meshes: 890, triangles: 618170),
             ],
         ),
         "river-hamlet": (
             cooked: (raw: 12375513, gzip: 7986351),
             levels: [
-                (pieces: 1352, batches: 1225, materials: 69, meshes: 1225, triangles: 432248),
+                (pieces: 1352, batches: 1225, materials: 69, meshes: 1225, triangles: 432107),
             ],
         ),
         "river-kingdom": (
             cooked: (raw: 22548110, gzip: 14454577),
             levels: [
-                (pieces: 2021, batches: 1748, materials: 80, meshes: 1747, triangles: 676195),
+                (pieces: 2021, batches: 1748, materials: 80, meshes: 1747, triangles: 676052),
             ],
         ),
         "things-scifi": (
@@ -207,17 +207,17 @@
     // What the worst near and far chunk of each streamed world spawn, from
     // `slice-stats`: counts and bytes, as tight as the cooked figures.
     chunk_spawns: {
+        "integration-metropolis": (
+            near: (roots: 3, pieces: 5409, joints: 420, materials: 70, terrain_bytes: 18755, file_bytes: 12904850, things: 0, thing_bytes: 0, scatter_points: 0, scatter_bytes: 0),
+            far: (roots: 3, pieces: 1441, joints: 420, materials: 70, terrain_bytes: 18755, file_bytes: 12904850, things: 0, thing_bytes: 0, scatter_points: 0, scatter_bytes: 0),
+        ),
         "integration-settlement": (
-            near: (roots: 43, pieces: 1235, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 72, thing_bytes: 815721),
-            far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 0, thing_bytes: 815721),
+            near: (roots: 43, pieces: 1148, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 72, thing_bytes: 815721, scatter_points: 23339, scatter_bytes: 332919),
+            far: (roots: 43, pieces: 193, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 0, thing_bytes: 815721, scatter_points: 23339, scatter_bytes: 332919),
         ),
         "integration-station": (
-            near: (roots: 7, pieces: 3179, joints: 92, materials: 85, terrain_bytes: 33088, file_bytes: 6498679, things: 275, thing_bytes: 2843850),
-            far: (roots: 7, pieces: 136, joints: 25, materials: 85, terrain_bytes: 33088, file_bytes: 6498679, things: 0, thing_bytes: 2843850),
-        ),
-        "integration-metropolis": (
-            near: (roots: 3, pieces: 5528, joints: 420, materials: 70, terrain_bytes: 18755, file_bytes: 12904850, things: 0, thing_bytes: 0),
-            far: (roots: 3, pieces: 1441, joints: 420, materials: 70, terrain_bytes: 18755, file_bytes: 12904850, things: 0, thing_bytes: 0),
+            near: (roots: 29, pieces: 3179, joints: 92, materials: 113, terrain_bytes: 36792, file_bytes: 13045929, things: 275, thing_bytes: 2843850, scatter_points: 2867, scatter_bytes: 43028),
+            far: (roots: 29, pieces: 223, joints: 25, materials: 113, terrain_bytes: 36792, file_bytes: 13045929, things: 0, thing_bytes: 2843850, scatter_points: 2867, scatter_bytes: 43028),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

@@ -48,6 +48,7 @@ use crate::{colliders::WalkerGate, doors::UseKeyTaken};
 pub mod breaking;
 pub mod devices;
 pub mod fatigue;
+pub mod felling;
 pub mod items;
 pub mod rest;
 pub mod station;
@@ -95,6 +96,7 @@ impl Plugin for PlayPlugin {
                 taking::plugin,
                 devices::plugin,
                 station::plugin,
+                felling::plugin,
             ));
         if self.hud {
             app.add_plugins(ui::plugin);

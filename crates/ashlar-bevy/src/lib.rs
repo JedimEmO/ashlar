@@ -258,7 +258,7 @@ pub mod prelude {
         AshlarParticlesPlugin, MAX_EMITTER_CAPACITY, ParticleBlend, ParticleLight, ParticleSprite,
         SpawnShape,
     };
-    pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
+    pub use crate::portals::{AshlarRoomOf, NoPortalCulling, PortalCullingPlugin};
     pub use crate::space::{
         AshlarPlanet, AshlarSpace, AshlarSpaceDome, AshlarSpacePlugin, AshlarSpaceSkyMaterial,
         AshlarSpaceUniform, space_dome_bundle, space_environment_cubemap, space_environment_light,
@@ -290,10 +290,14 @@ pub use ashlar;
 pub mod gpu;
 #[cfg(feature = "runtime-bake")]
 pub mod runtime_bake;
+#[cfg(feature = "scatter")]
+pub mod scatter;
 #[cfg(feature = "shader")]
 pub mod shader;
 #[cfg(feature = "strands")]
 pub mod strands;
+#[cfg(feature = "water")]
+pub mod water;
 #[cfg(feature = "strands")]
 pub mod wind;
 

@@ -320,7 +320,7 @@ pub mod station {
     /// the day shift and 23 the night shift. The first eight are the hab
     /// corridor and the engineer's cabin, the rest stand in rooms and
     /// sections later waves build.
-    pub const SHOTS: [Shot; 26] = [
+    pub const SHOTS: [Shot; 30] = [
         (
             "station-corridor",
             [0.9, 0.0],
@@ -508,7 +508,46 @@ pub mod station {
             10.0,
             Doors::Open,
         ),
+        // The arboretum: from its lobby through the doorway onto the walkway
+        // and the garden; on the garden's path at the pool, the fall at the
+        // back of it; across the dome from the walkway's east side; and the
+        // path again on the night shift, under the grow lamps' blue.
+        (
+            "station-arboretum-lobby",
+            [3.8, -8.3],
+            [3.4, -0.4, -22.0],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-arboretum-fall",
+            [2.45, -20.4],
+            [2.5, 0.4, -31.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        // 13.2 m from the dome's axis on the same bearing as before: 0.6 m
+        // from the drum's inner face (13.8 m), clear of the walker's 0.3 m.
+        (
+            "station-arboretum-dome",
+            [13.23, -18.86],
+            [0.0, 0.8, -31.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-arboretum-night",
+            [2.45, -20.4],
+            [2.5, 0.4, -31.0],
+            23.0,
+            Doors::Recipe,
+        ),
     ];
+
+    /// The foot of the arboretum's waterfall, where its mist rises: the
+    /// content step's `station::garden::FALL_FOOT` in the station's frame, at
+    /// the pool's level.
+    pub const ARBORETUM_FALL_FOOT: [f32; 3] = [2.6, -2.4, -29.4];
 
     /// The station's stills with its crew in them, on the first day, at hours the crew's
     /// plan has them there: the mess at lunch, the watch handing over on the bridge, the
@@ -580,7 +619,7 @@ pub mod station {
     /// with the watch inside, by day and on the night shift, and a three
     /// quarter view from below the sunlit side. `--film-dolly` moves any of
     /// them; `station-outside-hull` with `--film-dolly 4,0,0` is the pass.
-    pub const OUTSIDE_SHOTS: [Outside; 7] = [
+    pub const OUTSIDE_SHOTS: [Outside; 8] = [
         (
             "station-outside-wide",
             [-25.0, 25.0, -45.0],
@@ -621,6 +660,14 @@ pub mod station {
             "station-outside-below",
             [-6.0, -16.0, -28.0],
             [14.0, 1.0, 0.0],
+            10.0,
+        ),
+        // The arboretum's dome from the south-west, its garden lit under the
+        // glass and the hab's tubes behind it.
+        (
+            "station-outside-arboretum",
+            [-22.0, 10.0, -50.0],
+            [2.4, 2.0, -26.4],
             10.0,
         ),
     ];

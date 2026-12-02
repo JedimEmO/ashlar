@@ -19,9 +19,18 @@
 //! cursor is captured, and [`Walker::events`](crate::walk::Walker::events)
 //! says what the last step did. Once the world's manifest has loaded,
 //! [`fence`] keeps the feet inside the squares its chunks cover.
-use ashlar_bevy::prelude::{
-    AshlarBroken, AshlarColliders, AshlarJoint, AshlarJointColliders, AshlarSpawnBeyond,
-    AshlarSpawned, AshlarWorld, WorldManifestAsset,
+use std::collections::{HashMap, HashSet};
+
+use ashlar_bevy::{
+    ashlar::{
+        prop::PropCollider,
+        scatter::{ScatterId, ScatterSolid},
+    },
+    prelude::{
+        AshlarBroken, AshlarColliders, AshlarJoint, AshlarJointColliders, AshlarSpawnBeyond,
+        AshlarSpawned, AshlarWorld, WorldManifestAsset,
+    },
+    scatter::{ScatterHidden, ScatterIndex},
 };
 use bevy::{
     input::mouse::AccumulatedMouseMotion,
@@ -178,12 +187,134 @@ pub fn plugin(app: &mut App) {
         .init_resource::<MouseLook>()
         .init_resource::<Gait>()
         .add_systems(Update, (fence, drive_walker).chain())
+        .init_resource::<ScatterTrunks>()
         .add_systems(
             PostUpdate,
-            (collect_roots, collect_joints)
+            (collect_roots, collect_scatter, collect_joints)
                 .chain()
                 .after(TransformSystems::Propagate),
         );
+}
+
+/// On a root that collides with nothing: [`collect_roots`] passes it by. A
+/// felled tree carries it while it falls and lies.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct NoCollision;
+
+/// How far from the walker a scattered plant's solid is put in the
+/// collision world, metres. The people who collide are within this.
+pub const TRUNK_REACH: f32 = 96.0;
+
+/// How far the walker moves before the plants in reach are asked for again,
+/// metres. A plant is in the collision world this much before it is needed.
+pub const TRUNK_STRIDE: f32 = 8.0;
+
+/// The scattered plants whose solids are in the collision world.
+///
+/// A scattered tree has no entity, so its trunk is filed under an owner made
+/// from its [`ScatterId`], and a ray's hit is turned back into the id here.
+#[derive(Resource, Debug, Default)]
+pub struct ScatterTrunks {
+    /// The plant each owner stands for.
+    owners: HashMap<Owner, ScatterId>,
+    /// Where the walker stood, and the index's revision, when the plants in
+    /// reach were last asked for.
+    asked: Option<(Vec3, u64)>,
+}
+
+impl ScatterTrunks {
+    /// The owner the plant `id` names is filed under: the top bit, which an
+    /// entity's bits do not have set, over a hash of the id.
+    #[must_use]
+    pub fn owner(id: ScatterId) -> Owner {
+        let mut h = id.stratum;
+        for cell in id.cell {
+            h = (h ^ cell.cast_unsigned()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 29;
+        }
+        h | (1 << 63)
+    }
+
+    /// The scattered plant a ray's hit is on, if it is on one.
+    #[must_use]
+    pub fn plant(&self, owner: Owner) -> Option<ScatterId> {
+        self.owners.get(&owner).copied()
+    }
+
+    /// How many plants have a solid in the collision world.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.owners.len()
+    }
+
+    /// Whether no plant has.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.owners.is_empty()
+    }
+}
+
+/// Keep the solid of every scattered plant within [`TRUNK_REACH`] of the
+/// walker in the collision world, and of no other and no hidden one.
+///
+/// It asks [`ScatterIndex::near`] when a chunk's plants came or went, when
+/// [`ScatterHidden`] changed, and each time the walker has moved
+/// [`TRUNK_STRIDE`], and not on the frames between. A game with a physics
+/// engine does the same with the engine's colliders.
+pub fn collect_scatter(
+    mut collisions: ResMut<Collisions>,
+    mut trunks: ResMut<ScatterTrunks>,
+    index: Option<Res<ScatterIndex>>,
+    hidden: Option<Res<ScatterHidden>>,
+    players: Query<&Player>,
+) {
+    let (Some(index), Some(hidden)) = (index, hidden) else {
+        return;
+    };
+    let Some(player) = players.iter().next() else {
+        return;
+    };
+    let at = player.walker.feet;
+    let fresh = trunks.asked.is_some_and(|(asked, revision)| {
+        revision == index.revision() && asked.distance(at) < TRUNK_STRIDE
+    });
+    if fresh && !hidden.is_changed() {
+        return;
+    }
+    trunks.asked = Some((at, index.revision()));
+    let soft = player.settings.soft_sphere;
+    let world = &mut collisions.0;
+    let near = index.near(at, TRUNK_REACH + TRUNK_STRIDE, &hidden);
+    let wanted: HashSet<Owner> = near
+        .iter()
+        .map(|plant| ScatterTrunks::owner(plant.id))
+        .collect();
+    trunks.owners.retain(|owner, _| {
+        let keep = wanted.contains(owner);
+        if !keep {
+            world.remove(*owner);
+        }
+        keep
+    });
+    for plant in near {
+        let owner = ScatterTrunks::owner(plant.id);
+        if trunks.owners.insert(owner, plant.id).is_some() {
+            continue;
+        }
+        let collider = match plant.solid() {
+            ScatterSolid::Cylinder {
+                base,
+                radius,
+                height,
+            } => PropCollider::Cylinder {
+                base,
+                height,
+                radius,
+            },
+            ScatterSolid::Sphere { center, radius } => PropCollider::Sphere { center, radius },
+        };
+        world.add_prop_collider(owner, &collider, bevy::math::Affine3A::IDENTITY, soft);
+    }
 }
 
 /// The owner a root's shapes are filed under.
@@ -198,7 +329,11 @@ pub fn collect_roots(
     mut collisions: ResMut<Collisions>,
     spawned: Query<
         (Entity, &GlobalTransform, &AshlarColliders),
-        (Added<AshlarSpawned>, Without<AshlarSpawnBeyond>),
+        (
+            Added<AshlarSpawned>,
+            Without<AshlarSpawnBeyond>,
+            Without<NoCollision>,
+        ),
     >,
     mut gone: RemovedComponents<AshlarSpawned>,
     mut broken: MessageReader<AshlarBroken>,

@@ -31,8 +31,7 @@ use super::{
     Act, Containers, Inventory, ItemId, Locks, Stock, TextId, Thing, ThingKey,
     breaking::STRIKES_DEFAULT,
     station::{
-        self, AIRLOCK_PANEL, BREAKER, BREAKER_JOINT, HAND_HEIGHT, KEYCARD, LOCKER, console_text,
-        in_station,
+        self, BREAKER, BREAKER_JOINT, HAND_HEIGHT, KEYCARD, LOCKER, console_text, in_station,
     },
     taking::{taken_key, takes},
 };
@@ -560,7 +559,7 @@ impl Resolver<'_, '_> {
         if !in_station(&placement.structure) {
             return None;
         }
-        if instance == AIRLOCK_PANEL {
+        if station::is_airlock_panel(instance) {
             return Some((station::panel_thing(&placement), root));
         }
         let joint = if instance == BREAKER {

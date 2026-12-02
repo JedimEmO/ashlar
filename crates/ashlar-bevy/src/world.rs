@@ -867,21 +867,39 @@ fn spawn_chunk_hierarchy(
     if beyond.is_some() {
         commands.entity(chunk_entity).insert(AshlarFarChunk);
     }
-    let mut root = |asset: &str, transform: Transform| {
-        let mut root = commands.spawn((
-            AshlarBuilding {
-                building: server.load(asset.to_owned()),
-                materials: materials.clone(),
-            },
-            transform,
-            Visibility::default(),
-            ChildOf(chunk_entity),
-        ));
-        if let Some(beyond) = beyond {
-            root.insert(AshlarSpawnBeyond(beyond));
-        }
-        root.id()
-    };
+    let mut root =
+        |asset: &str, transform: Transform, look: Option<&PlacedWorldAsset>, parent: Entity| {
+            let mut root = commands.spawn((
+                AshlarBuilding {
+                    building: server.load(asset.to_owned()),
+                    materials: materials.clone(),
+                },
+                transform,
+                Visibility::default(),
+                ChildOf(parent),
+            ));
+            if let Some(beyond) = beyond {
+                root.insert(AshlarSpawnBeyond(beyond));
+            }
+            // What the cook says is kept wet is drawn wet, a rock in spray,
+            // and each in the tint and wear it was given.
+            if let Some(placed) = look
+                && (placed.wet > 0.0
+                    || placed.wear != 0.0
+                    || placed
+                        .tint
+                        .iter()
+                        .any(|channel| (channel - 1.0).abs() > 1e-3))
+            {
+                root.insert(crate::anti_tiling::AshlarInstanceOverrides {
+                    wetness: placed.wet as f32,
+                    tint: placed.tint.map(|channel| channel as f32),
+                    wear: placed.wear as f32,
+                    ..Default::default()
+                });
+            }
+            root.id()
+        };
 
     let terrain = root(
         &chunk.terrain_asset,
@@ -890,9 +908,35 @@ fn spawn_chunk_hierarchy(
             chunk.terrain_translation[1] as f32,
             chunk.terrain_translation[2] as f32,
         ),
+        None,
+        chunk_entity,
     );
-    for placed in chunk.structures.iter().chain(&chunk.props) {
-        root(&placed.asset, placement_transform(placed));
+    let mut structures = std::collections::HashMap::new();
+    for placed in &chunk.structures {
+        let transform = placement_transform(placed);
+        let entity = root(&placed.asset, transform, Some(placed), chunk_entity);
+        structures.insert(placed.id.as_str(), (entity, transform));
+    }
+    let mut roomed = Vec::new();
+    for placed in &chunk.props {
+        let transform = placement_transform(placed);
+        // A prop in a structure's room hangs under that structure, in its
+        // frame, and is culled with the room.
+        let Some((holder, inside, frame)) = placed.room_of().and_then(|(structure, inside)| {
+            let (entity, frame) = structures.get(structure)?;
+            Some((*entity, inside, *frame))
+        }) else {
+            root(&placed.asset, transform, Some(placed), chunk_entity);
+            continue;
+        };
+        let local = Transform::from_matrix(frame.to_matrix().inverse() * transform.to_matrix());
+        let entity = root(&placed.asset, local, Some(placed), holder);
+        roomed.push((entity, inside.to_owned()));
+    }
+    for (entity, inside) in roomed {
+        commands
+            .entity(entity)
+            .insert(crate::portals::AshlarRoomOf(inside));
     }
     commands.entity(terrain).insert(AshlarChunkTerrain);
 
@@ -916,6 +960,8 @@ mod tests {
                     terrain_translation: [center_xz[0], 0.0, center_xz[1]],
                     structures: Vec::new(),
                     props: Vec::new(),
+                    scatter_asset: None,
+                    water_asset: None,
                 }
             })
             .collect();
@@ -926,6 +972,7 @@ mod tests {
             stream_load_distance: load,
             stream_unload_distance: unload,
             chunks,
+            scatter_species: std::collections::BTreeMap::new(),
         }
     }
 
@@ -967,6 +1014,10 @@ mod tests {
             translation: [0.0; 3],
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: 1.0,
+            wet: 0.0,
+            tint: [1.0; 3],
+            wear: 0.0,
+            room: None,
         }
     }
 
@@ -1605,5 +1656,39 @@ mod tests {
         for r in roots(&app, near) {
             assert!(app.world().get::<AshlarSpawnBeyond>(r).is_none());
         }
+    }
+
+    #[test]
+    fn a_prop_in_a_structures_room_hangs_under_it_marked_with_the_room() {
+        let mut world = strip();
+        for chunk in &mut world.chunks {
+            let mut keep = placed("keep", "structures/keep.ashlar");
+            keep.translation = [4.0, 0.0, 0.0];
+            chunk.structures = vec![keep];
+            let mut fern = placed("fern", "props/fern.ashlar").in_room("keep", "hall");
+            fern.translation = [5.0, 0.0, 1.0];
+            chunk.props = vec![fern, placed("oak", "props/oak.ashlar")];
+        }
+        let (mut app, root) = ringed(world, Vec3::ZERO, None);
+        settle(&mut app, 6);
+        let near = chunk(&app, root, [0, 0], false).expect("[0, 0] is near");
+        // The terrain, the keep and the oak hang under the chunk; the fern
+        // under the keep, in its frame, and culled with its hall.
+        assert_eq!(roots(&app, near).len(), 3);
+        let roomed: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::portals::AshlarRoomOf>>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(roomed.len(), 1);
+        let fern = roomed[0];
+        assert_eq!(
+            app.world().get::<crate::portals::AshlarRoomOf>(fern),
+            Some(&crate::portals::AshlarRoomOf("hall".into()))
+        );
+        let parent = app.world().get::<ChildOf>(fern).expect("a parent").parent();
+        assert!(roots(&app, near).contains(&parent), "under the keep");
+        let local = app.world().get::<Transform>(fern).expect("placed");
+        assert!((local.translation - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-5);
     }
 }

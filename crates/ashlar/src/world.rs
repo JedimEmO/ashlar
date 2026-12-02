@@ -6,6 +6,8 @@
 //! `ashlar` + default-feature `ashlar-bevy` without pulling procedural terrain
 //! or botanical generators into the runtime binary.
 
+use std::collections::BTreeMap;
+
 use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,51 @@ pub struct PlacedWorldAsset {
     pub rotation: [f64; 4],
     /// Uniform scale factor (`1.0` for architectural buildings).
     pub scale: f64,
+    /// How wet the thing is kept by what it stands in, `0.0..=1.0`: a rock
+    /// in a waterfall's spray. A renderer darkens and glosses it by this.
+    /// Zero, which is dry, is not written.
+    #[serde(default, skip_serializing_if = "is_dry")]
+    pub wet: f64,
+    /// What its colour is multiplied by, linear RGB: no two rocks of a
+    /// cliff are one grey. A renderer may keep it coarsely. All ones,
+    /// which changes nothing, is not written.
+    #[serde(default = "plain_tint", skip_serializing_if = "is_plain")]
+    pub tint: [f64; 3],
+    /// How much more worn and grimed it is than its material says,
+    /// `-0.4..=1.0`. Zero is not written.
+    #[serde(default, skip_serializing_if = "is_unworn")]
+    pub wear: f64,
+    /// The room it stands in, as `structure/room`: a structure placed in the
+    /// same chunk, by its [`Self::id`], and a room of its file. A renderer
+    /// draws it while that room is in sight and hides it with the room: a
+    /// garden's ground and trees under a dome a portal looks into. `None`, out
+    /// of doors, is not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+}
+
+const fn plain_tint() -> [f64; 3] {
+    [1.0; 3]
+}
+
+fn is_plain(tint: &[f64; 3]) -> bool {
+    tint.iter().all(|channel| (channel - 1.0).abs() < 1e-9)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes a reference"
+)]
+fn is_unworn(wear: &f64) -> bool {
+    wear.abs() < 1e-9
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes a reference"
+)]
+fn is_dry(wet: &f64) -> bool {
+    *wet <= 0.0
 }
 
 impl PlacedWorldAsset {
@@ -52,7 +99,43 @@ impl PlacedWorldAsset {
             translation: pose.translation.to_array(),
             rotation: [q.x, q.y, q.z, q.w],
             scale,
+            wet: 0.0,
+            tint: [1.0; 3],
+            wear: 0.0,
+            room: None,
         }
+    }
+
+    /// Stand it in `room` of the structure `structure`; see [`Self::room`].
+    /// The structure's id is read back as far as the first `/`, so it holds
+    /// none; the room's may. [`WorldManifest::validate`] refuses a prop whose
+    /// structure is not one of its chunk's, or is one whose id holds a `/`.
+    #[must_use]
+    pub fn in_room(mut self, structure: &str, room: &str) -> Self {
+        self.room = Some(format!("{structure}/{room}"));
+        self
+    }
+
+    /// The structure and the room of [`Self::room`], or `None`.
+    #[must_use]
+    pub fn room_of(&self) -> Option<(&str, &str)> {
+        self.room.as_deref()?.split_once('/')
+    }
+
+    /// Keep it wet by `wet`, `0.0..=1.0`; see [`Self::wet`].
+    #[must_use]
+    pub fn with_wet(mut self, wet: f64) -> Self {
+        self.wet = wet.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Multiply its colour by `tint` and wear it by `wear`; see
+    /// [`Self::tint`] and [`Self::wear`].
+    #[must_use]
+    pub fn with_look(mut self, tint: [f64; 3], wear: f64) -> Self {
+        self.tint = tint.map(|channel| channel.clamp(0.0, 2.0));
+        self.wear = wear.clamp(-0.4, 1.0);
+        self
     }
 
     /// Reconstruct the world-space [`Pose`] of this placement.
@@ -94,6 +177,21 @@ impl PlacedWorldAsset {
             &format!("{item_path}.scale"),
             "must be finite and positive",
         )?;
+        require(
+            self.wet.is_finite()
+                && self.wear.is_finite()
+                && self.tint.iter().all(|channel| channel.is_finite()),
+            &format!("{item_path}.look"),
+            "wet, tint and wear must be finite",
+        )?;
+        require(
+            self.room.is_none()
+                || self
+                    .room_of()
+                    .is_some_and(|(structure, room)| !structure.is_empty() && !room.is_empty()),
+            &format!("{item_path}.room"),
+            "must be a structure's id and a room's, as `structure/room`",
+        )?;
         Ok(())
     }
 }
@@ -113,6 +211,17 @@ pub struct ChunkManifest {
     pub structures: Vec<PlacedWorldAsset>,
     /// Scattered or hero botanical/geological props belonging to this chunk.
     pub props: Vec<PlacedWorldAsset>,
+    /// Asset-root-relative `.scatter` path of the chunk's density-driven scatter
+    /// (or a logical key before cooking), read with [`crate::scatter::ScatterFile::decode`].
+    /// `None` for a world without strata, and then the field is not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scatter_asset: Option<String>,
+    /// Asset-root-relative `.ashwater` path of the chunk's water field (or a
+    /// logical key before cooking), read with
+    /// [`crate::water::WaterField::decode`]. `None` for a chunk no river or
+    /// lake crosses, and then the field is not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_asset: Option<String>,
 }
 
 impl ChunkManifest {
@@ -130,6 +239,41 @@ impl ChunkManifest {
         }
         for p in &self.props {
             p.validate(&format!("{label}.prop"))?;
+            let Some((structure, _)) = p.room_of() else {
+                continue;
+            };
+            let path = format!("{label}.prop({}).room", p.id);
+            // `structure/room` is read at the first `/`, so a structure whose
+            // id holds one can never be found again: say so rather than
+            // draw the prop out of doors without a word.
+            if let Some(slashed) = self.structures.iter().find(|s| {
+                s.id.contains('/')
+                    && p.room
+                        .as_deref()
+                        .and_then(|room| room.strip_prefix(s.id.as_str()))
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }) {
+                return Err(ValidationError {
+                    path,
+                    reason: format!(
+                        "names a room of the structure `{}`, whose id holds a `/`: \
+                         `structure/room` is read at the first `/`, so a structure \
+                         that holds rooms must have an id without one",
+                        slashed.id
+                    ),
+                });
+            }
+            require(
+                self.structures.iter().any(|s| s.id == structure),
+                &path,
+                &format!("names the structure `{structure}`, which this chunk does not place"),
+            )?;
+        }
+        if let Some(scatter) = &self.scatter_asset {
+            name(scatter, &format!("{label}.scatter_asset"))?;
+        }
+        if let Some(water) = &self.water_asset {
+            name(water, &format!("{label}.water_asset"))?;
         }
         Ok(())
     }
@@ -154,6 +298,11 @@ pub struct WorldManifest {
     pub stream_unload_distance: f32,
     /// Ordered list of chunks comprising the world.
     pub chunks: Vec<ChunkManifest>,
+    /// The prop of each species the chunks' scatter files name: species key to
+    /// asset-root-relative `.ashlar` path (or the logical key before cooking).
+    /// Empty for a world without strata, and then the field is not written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scatter_species: BTreeMap<String, String>,
 }
 
 impl WorldManifest {
@@ -201,6 +350,10 @@ impl WorldManifest {
             )?;
             chunk.validate()?;
         }
+        for (species, asset) in &self.scatter_species {
+            name(species, "world.scatter_species")?;
+            name(asset, &format!("world.scatter_species({species})"))?;
+        }
         Ok(())
     }
 
@@ -223,5 +376,65 @@ impl WorldManifest {
             .unwrap_or(self.stream_unload_distance)
             .max(min_unload);
         (load, unload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placed(id: &str) -> PlacedWorldAsset {
+        PlacedWorldAsset::from_pose(id, format!("{id}.ashlar"), Pose::default(), 1.0)
+    }
+
+    fn world(structures: Vec<PlacedWorldAsset>, props: Vec<PlacedWorldAsset>) -> WorldManifest {
+        WorldManifest {
+            version: WORLD_MANIFEST_VERSION,
+            id: "test:rooms".into(),
+            chunk_size: 64.0,
+            stream_load_distance: 100.0,
+            stream_unload_distance: 120.0,
+            chunks: vec![ChunkManifest {
+                coords: [0, 0],
+                center_xz: [0.0, 0.0],
+                terrain_asset: "terrain.ashlar".into(),
+                terrain_translation: [0.0; 3],
+                structures,
+                props,
+                scatter_asset: None,
+                water_asset: None,
+            }],
+            scatter_species: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_room_is_read_at_the_first_slash_so_the_room_may_hold_one() {
+        let fern = placed("fern").in_room("keep", "east/hall");
+        assert_eq!(fern.room_of(), Some(("keep", "east/hall")));
+        world(vec![placed("keep")], vec![fern])
+            .validate()
+            .expect("a room id with a slash in a plain structure");
+    }
+
+    #[test]
+    fn a_room_of_a_structure_whose_id_holds_a_slash_is_refused() {
+        let fern = placed("fern").in_room("keep/east", "hall");
+        let error = world(vec![placed("keep/east")], vec![fern])
+            .validate()
+            .expect_err("the structure could never be found again");
+        assert_eq!(error.path, "chunk[0, 0].prop(fern).room");
+        assert!(error.reason.contains("`keep/east`"), "{}", error.reason);
+        assert!(error.reason.contains("holds a `/`"), "{}", error.reason);
+    }
+
+    #[test]
+    fn a_room_of_a_structure_the_chunk_does_not_place_is_refused() {
+        let fern = placed("fern").in_room("keep", "hall");
+        let error = world(vec![placed("tower")], vec![fern])
+            .validate()
+            .expect_err("no keep in the chunk");
+        assert_eq!(error.path, "chunk[0, 0].prop(fern).room");
+        assert!(error.reason.contains("`keep`"), "{}", error.reason);
     }
 }

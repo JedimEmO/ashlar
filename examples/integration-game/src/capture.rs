@@ -1647,30 +1647,53 @@ impl StationShot<'_> {
     }
 }
 
+/// Puts [`PipelinesReady`] in the app and has the render world write it every
+/// frame, once however often it is asked. Answers the flag where there is a
+/// render world to write it, and `None` where there is none.
+///
+/// The resource is there either way, since the capture reads it and a test
+/// with no renderer sets it by hand. Without a render world nothing else
+/// ever sets it, so a caller that would wait on it for good waits only on
+/// what this answers, as the loading screen does.
+///
+/// A still waits on it, and so does the loading screen. With the driver's
+/// shader cache warm the last pipeline is created about as the last file
+/// loads. With it cold, as on a first run after a shader changes, a place
+/// whose content step placed strata was still creating its dozen more
+/// pipelines some five seconds later.
+pub fn watch_pipelines(app: &mut App) -> Option<PipelinesReady> {
+    let rendered = app.get_sub_app(RenderApp).is_some();
+    if let Some(ready) = app.world().get_resource::<PipelinesReady>() {
+        return rendered.then(|| ready.clone());
+    }
+    let ready = PipelinesReady::default();
+    app.insert_resource(ready.clone());
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render
+            .insert_resource(ready.clone())
+            .add_systems(Render, note_pipelines.in_set(RenderSystems::Cleanup));
+    }
+    rendered.then_some(ready)
+}
+
 /// Registers the captures and the render world's pipeline check. The
 /// place's resource is in the app by now, as [`crate::SlicePlugin`] put it
 /// there, and the shots of another place's ghost tour are dropped
 /// ([`in_place`]).
 pub fn plugin(shots: Vec<(Shot, PathBuf)>) -> impl Fn(&mut App) {
     move |app: &mut App| {
-        let ready = PipelinesReady::default();
+        watch_pipelines(app);
         let place = app
             .world()
             .get_resource::<crate::place::Place>()
             .copied()
             .unwrap_or_default();
         app.insert_resource(Captures::new(in_place(shots.clone(), place)))
-            .insert_resource(ready.clone())
             .init_resource::<DoorsHeld>()
             .init_resource::<Mode>()
             .init_resource::<RecipeJoints>()
             .add_systems(Update, (note_recipe_joints, hold_doors).chain())
             .add_systems(Last, capture.after(bevy::diagnostic::update_frame_count));
-        if let Some(render) = app.get_sub_app_mut(RenderApp) {
-            render
-                .insert_resource(ready)
-                .add_systems(Render, note_pipelines.in_set(RenderSystems::Cleanup));
-        }
     }
 }
 

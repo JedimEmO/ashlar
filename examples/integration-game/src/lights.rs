@@ -121,6 +121,10 @@ pub enum FixtureKind {
     /// A grow light over a hydroponics rack, a `light-glow-hydro-` part: a
     /// magenta-white spot onto the rack's tiers. It counts as a glow.
     Grow,
+    /// A grow lamp high in a garden's dome, a `light-canopy-` part: a broad
+    /// spot of near daylight down onto the garden from overhead, the light
+    /// a garden grows by. It counts as a lamp.
+    Canopy,
 }
 
 /// How one kind of fixture shines in a look.
@@ -211,6 +215,8 @@ pub struct LampLook {
     pub guide: FixtureLook,
     /// A hydroponics grow light.
     pub grow: FixtureLook,
+    /// A garden's grow lamp under its dome.
+    pub canopy: FixtureLook,
     /// A window in the station: the planet's light, the same at every hour.
     pub planetshine: FixtureLook,
     /// A station's warm lamp, a `light-lamp-` part: the one warm light in a
@@ -263,6 +269,7 @@ impl LampLook {
         glow: station::GLOW,
         guide: station::GUIDE,
         grow: station::GROW,
+        canopy: station::CANOPY,
         planetshine: station::PLANETSHINE,
         accent: station::ACCENT,
         // Plain has no haze to lift its shadows and its tonemapper crushes
@@ -291,6 +298,7 @@ impl LampLook {
         glow: station::GLOW,
         guide: station::GUIDE,
         grow: station::GROW,
+        canopy: station::CANOPY,
         planetshine: station::PLANETSHINE,
         accent: station::ACCENT,
         // The bounce lifts the ceiling between the strips, which they do
@@ -318,6 +326,7 @@ impl LampLook {
         glow: station::GLOW,
         guide: station::GUIDE,
         grow: station::GROW,
+        canopy: station::CANOPY,
         planetshine: station::PLANETSHINE,
         accent: station::ACCENT,
         // A stop under soft, with less bounce: darker, and the pools of the
@@ -346,6 +355,7 @@ impl LampLook {
             FixtureKind::Glow => &self.glow,
             FixtureKind::Guide => &self.guide,
             FixtureKind::Grow => &self.grow,
+            FixtureKind::Canopy => &self.canopy,
         }
     }
 
@@ -444,6 +454,23 @@ pub mod station {
     /// How far a grow light reaches, metres: from under the service ceiling
     /// to the deck in front of its rack.
     pub const GROW_RANGE: f32 = 4.5;
+    /// A garden's grow lamp, high under its dome: near daylight in a broad
+    /// cone by day, and by night a seventh of it, blue, as a garden's night
+    /// is kept for what grows in it; enough that the dome glows from outside
+    /// on the night shift.
+    pub const CANOPY: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[1.0, 0.94, 0.84], [0.62, 0.74, 1.0]],
+        lumens: [450_000.0, 60_000.0],
+        cone: Some((0.85, 0.45)),
+        flicker: 0.0,
+    };
+    /// How far a garden's grow lamp reaches, metres: from under a dome's
+    /// ribs down past the garden's floor.
+    pub const CANOPY_RANGE: f32 = 16.0;
+    /// The grow lamps the arboretum hangs, which the desktop's budget lights
+    /// every one of: the content step's `station::arboretum::lamps`.
+    pub const CANOPIES: usize = 11;
     /// A guide with its section's power off: red, at every hour.
     pub const EMERGENCY: ([f32; 3], f32) = ([1.0, 0.08, 0.04], 800.0);
     /// How far a glow reaches, metres.
@@ -554,6 +581,14 @@ pub struct RoomLights {
     pub glows: usize,
     /// The most floor guides and emergency lights.
     pub guides: usize,
+    /// The most grow lamps under a garden's dome. They are a kind of their
+    /// own and take no strip's or panel's slot; which of a dome's are lit
+    /// when it has more is [`spread`]'s choice and not the nearest's.
+    pub canopies: usize,
+    /// The most lamps and canopies together. Each canopy lit leaves one
+    /// fewer for the lamps, so a tier with few lights keeps to its count
+    /// with a garden in view.
+    pub lamp_pool: usize,
     /// Metres from the camera to a room's box past which its lights are off.
     /// The far pane's glow starts here, so a window lit by a real light hands
     /// over to a glowing one.
@@ -576,6 +611,8 @@ impl Default for RoomLights {
             streets: 6,
             glows: 6,
             guides: 4,
+            canopies: 12,
+            lamp_pool: 24,
             reach: 40.0,
             shadows: 3,
         }
@@ -587,12 +624,25 @@ impl RoomLights {
     /// guides and 4 viewports' planetshine, and two spare, with three spot
     /// shadows. On the handheld tier 8 with no shadows: 5 strips and panels
     /// and one of each other kind.
+    ///
+    /// The arboretum's grow lamps are counted apart ([`Self::canopies`]):
+    /// every one of its [`station::CANOPIES`] on the desktop, beside the 12
+    /// strips and panels and inside the same 28, so the most lights a frame
+    /// draws is what it was; in the garden those eleven were lit already.
+    /// What it costs is where the garden and several rooms are seen at once:
+    /// up to eleven spots without shadows more than the twelve lamps, where
+    /// the cap used to turn the lobby's and the mess's strips off instead.
+    /// The handheld tier lights two of them, chosen to cover the garden
+    /// ([`spread`]) and made up toward the light of all
+    /// ([`CANOPY_MAKE_UP`]), out of its five lamps and not beside them.
     #[must_use]
     pub fn station(handheld: bool) -> Self {
         if handheld {
             Self {
                 max: 8,
                 lamps: 5,
+                canopies: 2,
+                lamp_pool: 5,
                 glows: 1,
                 guides: 1,
                 windows: 1,
@@ -606,6 +656,8 @@ impl RoomLights {
             Self {
                 max: 28,
                 lamps: 12,
+                canopies: station::CANOPIES,
+                lamp_pool: 12 + station::CANOPIES,
                 glows: 6,
                 guides: 4,
                 windows: 4,
@@ -624,6 +676,7 @@ impl RoomLights {
             FixtureKind::Pendant | FixtureKind::Lamp | FixtureKind::Strip | FixtureKind::Panel => {
                 self.lamps
             }
+            FixtureKind::Canopy => self.canopies,
             FixtureKind::Hearth | FixtureKind::Range => self.fires,
             FixtureKind::Candle => self.candles,
             FixtureKind::Window => self.windows,
@@ -635,10 +688,11 @@ impl RoomLights {
 }
 
 /// The share of a cap `kind` draws from: pendants, lamps, strips and panels
-/// one, fires one.
+/// one, fires one, a garden's canopy lamps one of their own.
 fn cap_group(kind: FixtureKind) -> usize {
     match kind {
         FixtureKind::Pendant | FixtureKind::Lamp | FixtureKind::Strip | FixtureKind::Panel => 0,
+        FixtureKind::Canopy => 7,
         FixtureKind::Hearth | FixtureKind::Range => 1,
         FixtureKind::Candle => 2,
         FixtureKind::Window => 3,
@@ -646,6 +700,75 @@ fn cap_group(kind: FixtureKind) -> usize {
         FixtureKind::Glow | FixtureKind::Grow => 5,
         FixtureKind::Guide => 6,
     }
+}
+
+/// The most a lit canopy lamp is turned up to make up for those of its
+/// garden a budget leaves off: two of eleven at three times their light give
+/// a little over half of the eleven's.
+pub const CANOPY_MAKE_UP: f32 = 3.0;
+
+/// What each lit canopy lamp is multiplied by when `lit` of `wanted` are on:
+/// the light of the ones left off, shared among the ones lit, up to
+/// [`CANOPY_MAKE_UP`].
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "a handful of lamps")]
+pub fn canopy_make_up(wanted: usize, lit: usize) -> f32 {
+    if lit == 0 || wanted <= lit {
+        1.0
+    } else {
+        (wanted as f32 / lit as f32).min(CANOPY_MAKE_UP)
+    }
+}
+
+/// Which `most` of `lamps`, each where it hangs and the way it points, a
+/// budget lights when it cannot light them all: indices into `lamps`.
+///
+/// The nearest few would light one side of a garden and leave the rest
+/// dark, and would change as the camera walks. So the choice is the lamps'
+/// own and the same from anywhere: first the one that points most nearly
+/// straight down, which covers the most floor, and then, one at a time, the
+/// one farthest from every lamp chosen. Equals go to the lower `x`, then
+/// `z`, then `y`.
+#[must_use]
+pub fn spread(lamps: &[(Vec3, Vec3)], most: usize) -> Vec<usize> {
+    let by_place = |a: usize, b: usize| {
+        let (a, b) = (lamps[a].0, lamps[b].0);
+        a.x.total_cmp(&b.x)
+            .then(a.z.total_cmp(&b.z))
+            .then(a.y.total_cmp(&b.y))
+    };
+    // In thousandths, so two lamps hung plumb are equals whatever their
+    // poses' last bits say.
+    let down = |index: usize| (lamps[index].1.normalize_or_zero().y * 1000.0).round();
+    let mut left: Vec<usize> = (0..lamps.len()).collect();
+    left.sort_by(|&a, &b| by_place(a, b));
+    let mut chosen: Vec<usize> = Vec::new();
+    while chosen.len() < most && !left.is_empty() {
+        // `left` is in place order and `min_by`/`max_by` keep the first and
+        // the last of equals, so each is asked the way that keeps the first.
+        let next = if chosen.is_empty() {
+            left.iter()
+                .copied()
+                .min_by(|&a, &b| down(a).total_cmp(&down(b)))
+        } else {
+            let clear = |index: usize| {
+                chosen
+                    .iter()
+                    .map(|&lit| lamps[lit].0.distance(lamps[index].0))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            left.iter()
+                .rev()
+                .copied()
+                .max_by(|&a, &b| clear(a).total_cmp(&clear(b)))
+        };
+        let Some(next) = next else {
+            break;
+        };
+        left.retain(|&index| index != next);
+        chosen.push(next);
+    }
+    chosen
 }
 
 /// The radius a shadowed spot's penumbra has, metres, or `None` for a hard
@@ -1437,7 +1560,11 @@ fn shine_now(
     }
     if place == Place::Station && !power.powers(&light.structure) {
         match kind {
-            FixtureKind::Strip | FixtureKind::Panel | FixtureKind::Grow | FixtureKind::Lamp => {
+            FixtureKind::Strip
+            | FixtureKind::Panel
+            | FixtureKind::Grow
+            | FixtureKind::Lamp
+            | FixtureKind::Canopy => {
                 lumens = 0.0;
             }
             FixtureKind::Guide => (colour, lumens) = station::EMERGENCY,
@@ -1588,21 +1715,60 @@ pub fn rank_lights(
     // you stand in from above; it is left off, but for the stair's, which
     // you look up and down the well at.
     let hidden = |index: usize| sight.hides(ranked[index].root, &which[index].room);
+    // A garden's canopy lamps that could be lit, and which of them the
+    // budget lights: chosen to cover the garden and not by nearness
+    // ([`spread`]). Each one lit comes out of the pool the lamps share with
+    // them, so they neither starve the strips of the rooms beside the
+    // garden nor add to a small tier's count.
+    let canopies: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&index| {
+            which[index].fixture.kind == FixtureKind::Canopy
+                && ranked[index].distance <= budget.reach
+                && ranked[index].lumens >= 1.0
+                && !hidden(index)
+        })
+        .collect();
+    let hung: Vec<(Vec3, Vec3)> = canopies
+        .iter()
+        .map(|&index| (ranked[index].at, which[index].fixture.aim))
+        .collect();
+    let lit: HashSet<usize> = spread(&hung, budget.canopies.min(budget.lamp_pool))
+        .into_iter()
+        .map(|chosen| canopies[chosen])
+        .collect();
+    let lamps_cap = budget.lamps.min(budget.lamp_pool.saturating_sub(lit.len()));
     let mut on = vec![false; ranked.len()];
     let mut drawn = 0;
-    let mut per_kind = [0_usize; 7];
+    let mut per_kind = [0_usize; 8];
     for &index in &order {
         if drawn == budget.max || ranked[index].distance > budget.reach {
             break;
         }
         let kind = which[index].fixture.kind;
         let group = cap_group(kind);
-        if ranked[index].lumens < 1.0 || per_kind[group] >= budget.cap(kind) || hidden(index) {
+        let full = match kind {
+            FixtureKind::Canopy => !lit.contains(&index),
+            _ if group == 0 => per_kind[group] >= lamps_cap,
+            _ => per_kind[group] >= budget.cap(kind),
+        };
+        if ranked[index].lumens < 1.0 || full || hidden(index) {
             continue;
         }
         on[index] = true;
         per_kind[group] += 1;
         drawn += 1;
+    }
+    // The canopies lit carry some of the light of those left off.
+    let make_up = canopy_make_up(
+        canopies.len(),
+        canopies.iter().filter(|&&index| on[index]).count(),
+    );
+    if (make_up - 1.0).abs() > f32::EPSILON {
+        for &index in &canopies {
+            ranked[index].lumens *= make_up;
+        }
     }
     // Shadows: the camera's room's pendant, then the pendants of the rooms
     // of its house it sees, nearest first; from outside, the pendants of the

@@ -226,12 +226,12 @@ println!("{} chunks, {} bound materials", cooked.world.chunks_written, cooked.bo
 
 `cook` does these things in this order:
 
-1. It generates the world from `settlement::spec()`, a `WorldSpec`: a seeded river valley with a river, roads, pads that grade the ground under each structure, and scatter rules for trees, shrubs, reeds and rocks.
+1. It generates the world from `settlement::spec()`, a `WorldSpec`: a seeded river valley with a river, roads, pads that grade the ground under each structure, scatter rules for trees, boulders and logs, and three strata: the grass, an understory of shrubs and ferns, and the reeds in the river's shallows. The trees' rule is planted as a fourth stratum, `trees`. The river's banks wander and stones stand in it. It falls 2.4 m in its narrows as a sheet between rocks the world stands round it, with mist at the foot, and runs a rapid below. A pond lies in the meadow east of it with a log afloat, fed by a brook from above the fall and drained by another to the world's east edge. Each chunk the water crosses gets a flow field, `chunks/water_<cx>_<cz>.ashwater`, and the game draws the water with `ashlar-bevy`'s `water` feature and `WaterPlugin` unless it is run with `--no-water`; [the worlds guide](worlds.md#water) says how water is declared, drawn and floated on.
 2. `shape_props` says how far each prop is drawn. The oak's and the birch's last mesh level ends at 150 m, shrubs, ferns and reeds at 70 m, boulders and logs at 200 m. The bluff and the terrain are drawn at every distance.
 3. `add_impostors` bakes an impostor for each tree under `world/impostors/<key>/` and appends it as the prop's last level, so a far tree is one quad. The atlas is 8 by 8 frames of 64 texels over the upper hemisphere, written raw so every adapter can sample it.
 4. `flatten_overrides` resolves the per-instance colours of the four structures into materials of their own, as `ship` does.
-5. `Content::write_world("world", &world, &structures, &LodPolicy::ladder())` cooks every chunk and structure.
-6. It reads every cooked file for the materials it binds, plus the layers of each terrain splat, and fails when a bound key is missing from the library. Then it bakes only that subset into each copy in `options.outputs`. A material the kit holds and the world never wears costs nothing.
+5. `Content::write_world("world", &world, &structures, &LodPolicy::ladder())` cooks every chunk and structure, and writes each chunk's scatter file.
+6. It reads every cooked file for the materials it binds, the props of the strata's species among them, plus the layers of each terrain splat, and fails when a bound key is missing from the library. Then it bakes only that subset into each copy in `options.outputs`. A material the kit holds and the world never wears costs nothing.
 
 What lands under the asset root:
 
@@ -239,11 +239,20 @@ What lands under the asset root:
 | --- | --- |
 | `world/manifest.world.ron` | The chunks, what each places, and the load and unload distances |
 | `world/chunks/terrain_<x>_<z>.ashlar` | One terrain chunk, with its `HeightField` collider |
+| `world/chunks/scatter_<x>_<z>.scatter` | The chunk's grass and understory: a point a plant, by species |
 | `world/structures/<key>.ashlar`, `.collision` | A building at every level of detail, and its collision file |
-| `world/props/<key>.ashlar` | A prop at every level, the impostor last where it has one |
+| `world/props/<key>.ashlar` | A prop at every level, the impostor last where it has one; a grass tuft and a fern are props too, placed by the scatter file |
 | `world/impostors/<key>/albedo.ktx2`, `normal-depth.ktx2` | A tree's impostor atlas |
 | `world/things/<family>/<digest>.ashlar`, `.collision` | A loose thing, shared by every house that places that variant |
 | `materials/` and, with the features, `materials-bc/`, `materials-astc/` | The maps and a library for each copy |
+
+The boulders and the logs are props, an entity each.
+The 150 oaks and birches are a stratum the canopy rule plants: instances with no entity, each within 6.3 cm of where the rule puts a prop.
+The walker still collides with one and the play layer can fell one; [the worlds guide](worlds.md#trees-as-scatter-and-plants-a-game-can-touch) says how.
+The grass and the understory are strata too: up to 21,000 tufts on a chunk of open turf and 275,000 in all, drawn as instances.
+The showcase's library does not hold the grass blades' two materials, so `integration_content::materials()` inserts
+`ashlar_material::foliage::grass_blade()` and `grass_materials()` beside it.
+[The worlds guide](worlds.md#grass-and-understory) says how a stratum is declared and what it keeps off.
 
 Two things in `settlement.rs` are worth copying as habits.
 The settlement's structures come from two sources, as a game's would:
@@ -638,6 +647,39 @@ fn spawn_world(mut commands: Commands, server: Res<AssetServer>) {
 }
 ```
 
+A world whose content step placed strata needs one more plugin to draw them, behind a cargo feature:
+
+```toml
+ashlar-bevy = { git = "https://github.com/JedimEmO/ashlar", features = ["scatter"] }
+```
+
+```rust
+use ashlar_bevy::scatter::{ScatterLayerSettings, ScatterPlugin, ScatterSettings};
+
+let mut settings = ScatterSettings::default();
+settings.strata.insert("ground-cover".into(), ScatterLayerSettings::ground_cover());
+app.add_plugins(ScatterPlugin).insert_resource(settings);
+```
+
+`AshlarPlugin` adds none of it, so a game without the feature links no scatter code and loads no scatter file.
+The template's settings are `integration_game::scatter::settings(handheld)`:
+
+| | Desktop | `--handheld` |
+| --- | --- | --- |
+| Grass, every tuft within | 8 m | 5 m |
+| Grass, a quarter of the tufts from | 40 m | 22 m |
+| Grass ends between | 45 and 75 m | 24 and 40 m |
+| Understory and reeds | every plant to 70 m | two fifths of them from 40 m |
+| Trees | every tree, its impostor from 150 m | the same |
+| Shadows | shrubs cast; grass, ferns and reeds do not | none |
+
+A tile of scatter is one draw a piece in a shadow map, every plant at one level, where a camera's pass draws each plant at its own.
+The template sets `settings.handover.dissolve` to 0.04. A plant between two levels is dithered in a fixed screen pattern,
+which the temporal resolve does not blend away, so the stretch it dissolves across is short: 1.6 m at 40 m.
+
+`--no-scatter`, or `?scatter=0` on a page, leaves the plugin out.
+The station and the metropolis have no strata, and the plugin draws nothing there.
+
 The template waits until the library has loaded before it spawns the world, and loads the raw maps when the compressed copy fails.
 [The worlds guide](worlds.md#streaming-it-in-the-game) says how chunks stream, and what the retention and the far ring do.
 Two behaviours matter to a game:
@@ -660,9 +702,25 @@ The wait is `hud::Loading`, a resource the template writes every frame. It is re
 - every file the world holds, and every root's file, has loaded or failed;
 - every chunk within the far ring of the player is in the map it is wanted in, near or far, and has `AshlarChunkReady`;
 - every root has `AshlarSpawned` or `AshlarFailed`;
+- every chunk's scatter has `ScatterChunkBuilt`, where the scatter plugin is on;
 - every map of every surface, terrain, impostor and standard material the plugin made has loaded, failed or was never asked for.
 
 A loading screen sits over the view until then, and the headless captures wait on the same test.
+
+The screen waits for one thing more: the render world has no pipeline left to create (`capture::watch_pipelines`).
+A piece is not drawn before its pipeline exists, and in a window Bevy creates pipelines in the background.
+The settlement asks for several dozen at once, and scatter adds about thirteen.
+The screen lifts on the frame the last one is created.
+
+The wait matters when the graphics driver's shader cache is cold.
+With a warm cache the settlement's screen lifts between two and three seconds after the game starts;
+after a shader changes, the next run compiles it again and takes several seconds longer.
+A browser compiles every shader on a first visit, and that has not been measured.
+Without the wait the player would walk for those seconds before the grass came in,
+so the screen says `Loading the settlement: its shaders` and stays.
+
+A headless still pays more, because a capture compiles each pipeline before the frame that needs it, one after another.
+[ADR 0037](../adr/0037-a-landscape.md) has the figures as they were measured.
 
 ## Walking on it without a physics engine
 
@@ -709,6 +767,8 @@ The rules are few, and each is an approximation:
 - A riser up to the step height is stepped onto, met square or at an angle, and a walker that was on the ground follows a stair down.
 - A cliff is the convex hull of its mesh, so its overhangs are filled.
 - A shrub or a fern, a sphere under 0.75 m, does not block; a trunk does.
+  The settlement's trees, shrubs, ferns, reeds and grass are scattered instances with no entity.
+  `collect_scatter`, in `examples/integration-game/src/colliders.rs`, puts the solid of each plant within 96 m of the walker in the collision world, from `ScatterIndex::near`, and takes a felled tree's out. Grass and reeds have none.
 - A river is terrain, and a walker wades it.
 - A walker with no ground under it waits where it is, so a chunk still streaming in never drops it through the world.
   A fence set from the manifest keeps it from leaving the chunks, where a jump would hang in the air.
@@ -1016,6 +1076,7 @@ whose intensity the look sets from `AshlarAtmosphere::environment_illuminance` t
 
 `R` brings a storm in over twenty seconds, and out again.
 The storm is the sky clouding over, the fog thickening, the wind rising and every surface wetting through `AshlarWetness`.
+The grass leans in the same wind as the trees: scatter's vertex stage calls the surface shader's wind.
 A wet surface that lies level is glossier seen at a grazing angle, so a wet road streaks a lamp toward the eye.
 Rain is the template's own: one particle emitter of streaks kept ahead of the camera, in `air.rs`.
 
@@ -1029,8 +1090,9 @@ The sun casts no shadow from storm level 0.8, where its key is about a twentieth
 
 ## A second place: the station
 
-The template walks two places.
-The settlement is a river valley under a day and a storm; the station is a deck of four pressure sections under a sky of stars, with no ground and no weather.
+The template walks three places, and this section is about the second.
+The settlement is a river valley under a day and a storm; the station is a deck of pressure sections under a sky of stars, with no ground and no weather.
+Its fifth section, the arboretum, holds a garden under a glazed dome, and that garden is a small world of its own set down in the hull's chunk; [Worlds](worlds.md#a-garden-inside-a-hull) says how.
 A place is a content module and a switch, not a crate, so a game with two worlds copies the pattern and not a framework.
 
 ```sh
@@ -1039,7 +1101,7 @@ just station
 
 That cooks the station with `integration-content -- --place station`, which writes under `assets/station/` and leaves the settlement alone, then opens the game with `--place station`.
 The tree is the settlement's, one level down: `station/world/manifest.world.ron`, `station/world/structures/<key>.ashlar`, `station/world/things/` for the loose files, and `station/materials`, `station/materials-bc` and `station/materials-astc` for the maps.
-`just station-tour` takes the station's 26 stills, and `just station-look station-cabin` retakes a few beside their accepted ones; the other recipes are in the justfile.
+`just station-tour` takes the station's 30 stills, and `just station-look station-cabin` retakes a few beside their accepted ones; the other recipes are in the justfile.
 A browser has no command line, so a browser build takes its place when it is compiled, from `ASHLAR_PLACE=station`; `cargo check --target wasm32-unknown-unknown -p integration-game` builds with it, and nobody has run that page.
 
 What differs between the places is small.
@@ -1057,7 +1119,8 @@ Without them a chain of jumps from a counter puts the head above the ceiling, an
 
 ### Lights from ids
 
-The station has no sun indoors and no ambient light, so everything a room shows is a fixture, read from instance ids as a house's lamps are:
+The station has no ambient light and no sun in its rooms, so everything a room shows is a fixture, read from instance ids as a house's lamps are.
+The sun does come through the arboretum's glazing, which casts no shadow:
 
 | Id starts | Fixture |
 | --- | --- |
@@ -1065,6 +1128,7 @@ The station has no sun indoors and no ambient light, so everything a room shows 
 | `light-panel-` | A ceiling panel pointing down |
 | `light-glow-` | A screen's or a console's glow |
 | `light-glow-hydro-` | A grow light over a rack |
+| `light-canopy-` | A grow lamp hung under a garden's dome, pointing down |
 | `light-guide-` | A floor guide |
 | `light-lamp-` | A cabin's reading lamp |
 

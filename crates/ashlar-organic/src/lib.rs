@@ -1,6 +1,6 @@
 //! Deterministic procedural generators for organic environment props: rocks,
-//! cliffs, boulders, talus, broadleaf trees, conifers, shrubs, deadwood, and
-//! ivy grown over a building ([`ivy`]).
+//! cliffs, boulders, talus, broadleaf trees, conifers, shrubs, deadwood,
+//! grass tufts ([`grass`]), and ivy grown over a building ([`ivy`]).
 //!
 //! Each generator is pure, seed-deterministic, and free of Bevy and solid
 //! kernels, returning a validated [`ashlar::prop::Prop`] equipped with:
@@ -24,12 +24,14 @@
 //! ```
 
 pub mod deadwood;
+pub mod grass;
 pub mod ivy;
 pub mod noise;
 pub mod rock;
 pub mod tree;
 
 pub use deadwood::{DeadwoodKind, DeadwoodSpec, generate_deadwood};
+pub use grass::{GrassSpec, generate_grass};
 pub use ivy::{IvyHost, IvySpec, KeepOut, grow_ivy};
 pub use rock::{RockKind, RockSpec, generate_rock};
 pub use tree::{TreeKind, TreeSpec, generate_tree};

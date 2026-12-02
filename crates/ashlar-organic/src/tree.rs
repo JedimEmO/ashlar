@@ -246,6 +246,11 @@ struct BoughSpec {
     subcloud_center: DVec3,
     subcloud_radius: f64,
     base_wind: f32,
+    /// The height of the plant this card is rooted in the ground of, for a
+    /// reed's blade: its wind weight then goes by how high each point of it
+    /// stands, none at the ground, as its stalks' does, and `base_wind` is
+    /// not read. `None` for a card that rides a bough.
+    rooted: Option<f64>,
     /// Multiplies the card's occlusion and sky terms: below one for a card
     /// that stands for the shaded inside of a crown.
     shade: f32,
@@ -756,7 +761,14 @@ fn build_foliage_mesh(
                 mesh.uvs.push([u_uv, v_uv]);
                 ao_sky.push([ao, sky]);
                 curv.push(0.10);
-                let flutter = (bough.base_wind + 0.36 * (v_uv as f32)).clamp(0.0, 1.0);
+                let flutter = match bough.rooted {
+                    // A cattail's stalk has 0.22 at 0.38 of its height, 0.54
+                    // at 0.72 and 0.88 at its tip; a blade beside it has the
+                    // same at the same heights, so the clump bends as one
+                    // and no blade's foot moves.
+                    Some(height) => (0.88 * (v_pos.y / height).clamp(0.0, 1.0).powf(1.45)) as f32,
+                    None => (bough.base_wind + 0.36 * (v_uv as f32)).clamp(0.0, 1.0),
+                };
                 wind.push(flutter);
             }
         }
@@ -1415,6 +1427,7 @@ impl Grower<'_> {
                     subcloud_center: center - out * (h.cluster * 0.6),
                     subcloud_radius: h.cluster * 2.4,
                     base_wind: 0.42,
+                    rooted: None,
                     shade: if lod == 0 { INNER_SHADE } else { FAR_SHADE },
                 }
             })
@@ -1449,6 +1462,7 @@ impl Grower<'_> {
                     subcloud_center: cl.center,
                     subcloud_radius: h.cluster * 1.4,
                     base_wind: cl.wind,
+                    rooted: None,
                     shade: 1.0,
                 });
             }
@@ -1724,6 +1738,7 @@ fn build_pine(spec: &TreeSpec) -> Grown {
                         subcloud_center: p + DVec3::Y * 0.12,
                         subcloud_radius: (len * 0.6).max(0.4),
                         base_wind: wind,
+                        rooted: None,
                         shade: INNER_SHADE,
                     });
                 }
@@ -1744,6 +1759,7 @@ fn build_pine(spec: &TreeSpec) -> Grown {
                         subcloud_center: p + DVec3::Y * 0.12,
                         subcloud_radius: (len * 0.6).max(0.4),
                         base_wind: wind,
+                        rooted: None,
                         shade: 1.0,
                     },
                     &mut boughs,
@@ -1767,6 +1783,7 @@ fn build_pine(spec: &TreeSpec) -> Grown {
                         subcloud_center: p + DVec3::Y * 0.12,
                         subcloud_radius: (len * 0.6).max(0.4),
                         base_wind: wind,
+                        rooted: None,
                         shade: 1.0,
                     },
                     &mut boughs,
@@ -1789,6 +1806,7 @@ fn build_pine(spec: &TreeSpec) -> Grown {
                             subcloud_center: p + DVec3::Y * 0.15,
                             subcloud_radius: (len * 0.6).max(0.4),
                             base_wind: wind,
+                            rooted: None,
                             shade: 1.0,
                         },
                         &mut boughs,
@@ -1810,6 +1828,7 @@ fn build_pine(spec: &TreeSpec) -> Grown {
                     subcloud_center: tip + DVec3::Y * 0.1,
                     subcloud_radius: (len * 0.6).max(0.4),
                     base_wind: 0.8,
+                    rooted: None,
                     shade: 1.0,
                 },
                 &mut boughs,
@@ -1840,6 +1859,7 @@ fn build_pine(spec: &TreeSpec) -> Grown {
                 subcloud_center: base + DVec3::Y * 0.3,
                 subcloud_radius: 0.48,
                 base_wind: 0.88,
+                rooted: None,
                 shade: 1.0,
             });
             ranks.push(s % 2 * 2);
@@ -1941,6 +1961,7 @@ fn build_cypress(
                 subcloud_center: origin + DVec3::Y * (b_len * 0.45),
                 subcloud_radius: radius_env.max(0.38),
                 base_wind: 0.18 + (tf as f32) * 0.48,
+                rooted: None,
                 shade: 1.0,
             });
         }
@@ -1964,6 +1985,7 @@ fn build_cypress(
             subcloud_center: apex_origin + DVec3::Y * 0.4,
             subcloud_radius: 0.42,
             base_wind: 0.85,
+            rooted: None,
             shade: 1.0,
         });
     }
@@ -2065,6 +2087,7 @@ fn build_fern(
             subcloud_center: DVec3::new(0.0, spec.height * 0.35, 0.0),
             subcloud_radius: spec.crown_radius,
             base_wind: 0.38,
+            rooted: None,
             shade: 1.0,
         });
     }
@@ -2088,6 +2111,7 @@ fn build_fern(
             subcloud_center: DVec3::new(0.0, spec.height * 0.45, 0.0),
             subcloud_radius: spec.crown_radius * 0.85,
             base_wind: 0.46,
+            rooted: None,
             shade: 1.0,
         });
     }
@@ -2191,6 +2215,7 @@ fn build_reeds(
             subcloud_center: DVec3::new(0.0, spec.height * 0.48, 0.0),
             subcloud_radius: spec.crown_radius,
             base_wind: 0.58,
+            rooted: Some(spec.height),
             shade: 1.0,
         });
     }
@@ -2213,6 +2238,7 @@ fn build_reeds(
             subcloud_center: DVec3::new(0.0, spec.height * 0.58, 0.0),
             subcloud_radius: spec.crown_radius * 0.85,
             base_wind: 0.68,
+            rooted: Some(spec.height),
             shade: 1.0,
         });
     }
