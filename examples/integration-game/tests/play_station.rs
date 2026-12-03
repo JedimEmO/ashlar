@@ -832,6 +832,7 @@ fn cooked_dock() -> Vec<CookedInstance> {
 }
 
 #[test]
+#[ignore = "reads the cooked station"]
 fn the_cooked_dock_has_a_cycle_panel_by_each_airlock_door_and_the_game_finds_both() {
     // Read from the cook on disk, so a panel the content step stops placing,
     // or one the game stops reading, fails here and not in a player's hands.

@@ -406,6 +406,14 @@ fn the_airlocks_two_doors_close_two_different_portals() {
         "{inner:?}"
     );
     assert!(outer.is_disjoint(&inner));
+    // A cycle panel by each door, so a player coming in from the collar finds
+    // one without walking round the lockers.
+    for panel in ["airlock-panel", "airlock-panel-outer"] {
+        assert!(
+            cooked.instances.iter().any(|instance| instance.id == panel),
+            "the cooked dock has no {panel}"
+        );
+    }
 }
 
 #[test]
