@@ -231,11 +231,11 @@ pub mod prelude {
         PieceMaterialRequest, PieceMaterials, VertexColor,
     };
     pub use crate::environment::{
-        AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AshlarSoftShadow, AtmosphereCamera,
-        AtmosphereFillLight, AtmosphereKeyLight, AtmospherePlugin, DAY_ENVIRONMENT_INTENSITY,
-        NIGHT_ENVIRONMENT_INTENSITY, SUN_PENUMBRA, atmosphere_distance_fog, sky_dome_bundle,
-        sky_environment_cubemap, sky_environment_cubemap_from, sky_environment_light,
-        sky_environment_light_from,
+        AshlarAtmosphere, AshlarCloudDrift, AshlarSkyDome, AshlarSkyMaterial, AshlarSoftShadow,
+        AtmosphereCamera, AtmosphereFillLight, AtmosphereKeyLight, AtmospherePlugin,
+        CLOUD_DECK_METRES, DAY_ENVIRONMENT_INTENSITY, NIGHT_ENVIRONMENT_INTENSITY, SUN_PENUMBRA,
+        atmosphere_distance_fog, sky_dome_bundle, sky_environment_cubemap,
+        sky_environment_cubemap_from, sky_environment_light, sky_environment_light_from,
     };
     pub use crate::film::{
         AshlarDepthOfField, AshlarFilm, AshlarFilmPlugin, AshlarFocus, AshlarLens, AshlarLensSettle,

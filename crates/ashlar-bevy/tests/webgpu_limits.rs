@@ -1546,7 +1546,8 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
             };
             assert!(
                 text.contains(ashlar_bevy::haze::FOG_SHADER_PATCH[1])
-                    && text.contains(ashlar_bevy::haze::FOG_SHADER_ERODE[1]),
+                    && text.contains(ashlar_bevy::haze::FOG_SHADER_ERODE[1])
+                    && text.contains(ashlar_bevy::haze::FOG_SHADER_LOCAL[1]),
                 "Bevy's haze shader did not take ashlar's dither: its jitter line changed"
             );
         }

@@ -303,8 +303,8 @@ struct ScatterDrawUniform {
     /// Where the draw's rung starts and ends, and the handover's band and
     /// dissolve.
     levels: Vec4,
-    /// How heavy the piece is in the wind, how far its layer sways, and two
-    /// spare.
+    /// How heavy the piece is in the wind, how far its layer sways, how far
+    /// a plant's tint strays, and one spare.
     sway: Vec4,
 }
 
@@ -345,7 +345,7 @@ impl ScatterDrawUniform {
                     0.0
                 },
                 settings.sway.max(0.0),
-                0.0,
+                settings.tint_spread.clamp(0.0, 1.0),
                 0.0,
             ),
         }

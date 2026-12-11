@@ -270,6 +270,85 @@ impl AshlarAtmosphere {
     }
 }
 
+/// How high the cloud deck stands for [`AshlarCloudDrift::Steady`], metres:
+/// the base of fair-weather cumulus. The dome has no real height; this is
+/// what turns a speed in metres a second into how fast the deck slides.
+pub const CLOUD_DECK_METRES: f32 = 2_000.0;
+
+/// How far the dome's cloud pattern slides for a metre at the deck: the dome
+/// lays its clouds at `0.72` units of pattern for every unit of the ray's
+/// run over its rise.
+const CLOUD_UNITS_A_METRE: f32 = 0.72 / CLOUD_DECK_METRES;
+
+/// How the sky dome's cloud deck drifts. A resource; with none the clouds
+/// drift with the wind, [`AshlarCloudDrift::Wind`].
+///
+/// The wind a game sets in [`AshlarWind`] is the sway of a twig, a few
+/// centimetres, and the deck drifting with it moves at about
+/// `0.008 + 0.45 × strength` units a second: a breeze for the trees is a gale
+/// aloft. A game that wants its plants to sway and its clouds to sail slowly
+/// says so with [`AshlarCloudDrift::Steady`].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub enum AshlarCloudDrift {
+    /// Along [`AshlarWind::direction`], faster the stronger the wind, and
+    /// not at all with no wind or no [`AshlarWind`].
+    #[default]
+    Wind,
+    /// Along `direction` in the XZ plane at `metres_per_second` at a deck
+    /// [`CLOUD_DECK_METRES`] up, whatever the wind. Fair-weather cumulus
+    /// sails at about 5 to 15 m/s; zero holds the deck still.
+    Steady {
+        /// Which way the deck drifts; a zero vector holds it still.
+        direction: Vec2,
+        /// How fast, metres a second at the deck.
+        metres_per_second: f32,
+    },
+}
+
+impl AshlarCloudDrift {
+    /// A deck that does not move.
+    pub const STILL: Self = Self::Steady {
+        direction: Vec2::X,
+        metres_per_second: 0.0,
+    };
+
+    /// A deck drifting along `direction` at `metres_per_second`.
+    #[must_use]
+    pub const fn steady(direction: Vec2, metres_per_second: f32) -> Self {
+        Self::Steady {
+            direction,
+            metres_per_second,
+        }
+    }
+
+    /// How far the dome's cloud pattern slides a second, in its own units,
+    /// under `wind`.
+    #[must_use]
+    pub fn velocity(self, wind: Option<&AshlarWind>) -> Vec2 {
+        match self {
+            Self::Wind => {
+                let Some(wind) = wind else {
+                    return Vec2::ZERO;
+                };
+                let strength = wind.strength.max(0.0);
+                // No wind leaves the deck where it is, so a still stays a still.
+                if strength <= 1e-5 {
+                    return Vec2::ZERO;
+                }
+                let direction = wind
+                    .direction
+                    .try_normalize()
+                    .unwrap_or(Vec2::new(0.85, 0.52));
+                direction * (0.008 + strength * 0.45)
+            }
+            Self::Steady {
+                direction,
+                metres_per_second,
+            } => direction.normalize_or_zero() * (metres_per_second.max(0.0) * CLOUD_UNITS_A_METRE),
+        }
+    }
+}
+
 /// Precomputed linear HDR sky palette derived from [`AshlarAtmosphere`], shared
 /// between CPU cubemap generation, [`DistanceFog`] matching, and [`AshlarSkyUniform`].
 #[derive(Clone, Copy, Debug)]
@@ -294,6 +373,25 @@ struct SkyPalette {
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// The sky's glow toward the sun, from the pale blue-white of a high sun at
+/// `golden_t` 0 to the orange of one on the horizon at 1, by way of gold.
+///
+/// Straight from blue-white to orange, green falls more slowly than blue and
+/// red rises: a third of the way the two are level under a high red, and the
+/// sky toward a sun some fifteen degrees up was mauve. Through gold, blue goes
+/// first, as it goes from the light of a lowering sun.
+fn golden_glow(golden_t: f32) -> Vec3 {
+    const HIGH: Vec3 = Vec3::new(0.62, 0.72, 0.88);
+    const GOLD: Vec3 = Vec3::new(1.0, 0.80, 0.52);
+    const SET: Vec3 = Vec3::new(1.24, 0.54, 0.20);
+    let t = golden_t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        HIGH.lerp(GOLD, t * 2.0)
+    } else {
+        GOLD.lerp(SET, t * 2.0 - 1.0)
+    }
 }
 
 impl SkyPalette {
@@ -337,8 +435,7 @@ impl SkyPalette {
             Vec3::new(0.026, 0.038, 0.072).lerp(Vec3::new(0.022, 0.028, 0.046), overcast);
         let horizon = night_horizon.lerp(day_horizon, day_t);
 
-        let clear_solar_glow =
-            Vec3::new(0.62, 0.72, 0.88).lerp(Vec3::new(1.24, 0.54, 0.20), golden_t);
+        let clear_solar_glow = golden_glow(golden_t);
         let day_solar_glow = clear_solar_glow.lerp(storm_day_horizon * 1.18, overcast * 0.82);
         let night_solar_glow = Vec3::new(0.042, 0.058, 0.105).lerp(night_horizon, overcast * 0.75);
         let solar_glow = night_solar_glow.lerp(day_solar_glow, day_t);
@@ -763,7 +860,7 @@ fn stars_clock(night_t: f32, star_intensity: f32, overcast: f32, elapsed: f32) -
 fn sync_atmosphere(
     atmosphere: Option<Res<AshlarAtmosphere>>,
     wetness: Option<Res<AshlarWetness>>,
-    wind: Option<Res<AshlarWind>>,
+    (wind, drift): (Option<Res<AshlarWind>>, Option<Res<AshlarCloudDrift>>),
     (time, clock): (Option<Res<Time>>, Option<Res<crate::clock::AshlarClock>>),
     mut state: ResMut<AtmosphereSyncState>,
     sky_domes: Query<&MeshMaterial3d<AshlarSkyMaterial>, With<AshlarSkyDome>>,
@@ -805,20 +902,8 @@ fn sync_atmosphere(
         None => time.as_ref().map_or(0.0, |t| t.delta_secs()),
     };
     if dt > 0.0 {
-        let (wind_dir, wind_speed) = wind.map_or((Vec2::new(0.85, 0.52), 0.0), |w| {
-            let d = w.direction.normalize_or_zero();
-            let dir = if d.length_squared() > 1e-4 {
-                d
-            } else {
-                Vec2::new(0.85, 0.52)
-            };
-            (dir, w.strength.max(0.0))
-        });
-        // Calm scenes with zero wind stay deterministic for screenshots; active wind drifts clouds.
-        if wind_speed > 1e-5 {
-            let drift_rate = 0.008 + wind_speed * 0.45;
-            state.cloud_offset += wind_dir * (dt * drift_rate);
-        }
+        let drift = drift.map_or(AshlarCloudDrift::Wind, |drift| *drift);
+        state.cloud_offset += drift.velocity(wind.as_deref()) * dt;
     }
 
     if let Some(mats) = sky_materials.as_deref_mut() {
@@ -1231,6 +1316,62 @@ mod tests {
             a, b,
             "and not by however far they had drifted while loading"
         );
+    }
+
+    #[test]
+    fn the_clouds_drift_with_the_wind_unless_told_a_speed_of_their_own() {
+        let breeze = AshlarWind {
+            direction: Vec2::new(3.0, 4.0),
+            strength: 0.14,
+            sway_hertz: 0.6,
+        };
+        // With the wind, as the dome always drifted: 0.008 + 0.45 x strength.
+        let with_wind = AshlarCloudDrift::Wind.velocity(Some(&breeze));
+        assert!((with_wind - Vec2::new(0.6, 0.8) * 0.071).length() < 1e-6);
+        assert_eq!(AshlarCloudDrift::Wind.velocity(None), Vec2::ZERO);
+        assert_eq!(
+            AshlarCloudDrift::Wind.velocity(Some(&AshlarWind::still())),
+            Vec2::ZERO
+        );
+        // A steady deck goes its own way at its own speed, whatever the wind.
+        let steady = AshlarCloudDrift::steady(Vec2::new(0.0, -2.0), 12.0);
+        let slid = steady.velocity(Some(&breeze));
+        assert_eq!(slid, steady.velocity(None));
+        assert!(slid.x.abs() < 1e-9 && slid.y < 0.0);
+        // Twelve metres a second at a deck two kilometres up is a slide of the
+        // pattern's 0.72 units for each deck height, a twentieth of the wind's.
+        assert!((slid.length() - 12.0 * 0.72 / CLOUD_DECK_METRES).abs() < 1e-7);
+        assert!(slid.length() < with_wind.length() / 15.0);
+        assert_eq!(AshlarCloudDrift::STILL.velocity(Some(&breeze)), Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_lowering_sun_turns_the_sky_toward_it_gold_and_not_mauve() {
+        for degrees in [8.0_f32, 12.0, 17.0, 22.0, 28.0] {
+            let atmosphere = AshlarAtmosphere::day().with_elevation_deg(degrees);
+            let palette = SkyPalette::evaluate(&atmosphere, None);
+            let glow = palette.solar_glow;
+            // Mauve is red over a green no higher than the blue. Where red
+            // leads, green is clear of blue: gold, not mauve.
+            assert!(
+                glow.x <= glow.y || glow.y > glow.z + 0.08,
+                "toward a sun {degrees} degrees up the sky is {glow}"
+            );
+            if degrees < 18.0 {
+                assert!(glow.x > glow.y, "and warm, not {glow}");
+            }
+            // And the horizon away from it is blue while the sun stands clear.
+            if degrees > 12.0 {
+                let horizon = palette.horizon;
+                assert!(
+                    horizon.z > horizon.y && horizon.y > horizon.x,
+                    "away from a sun {degrees} degrees up the horizon is {horizon}"
+                );
+            }
+        }
+        // A high sun and a set one keep the colours they had.
+        assert_eq!(golden_glow(0.0), Vec3::new(0.62, 0.72, 0.88));
+        assert_eq!(golden_glow(1.0), Vec3::new(1.24, 0.54, 0.20));
     }
 
     #[test]

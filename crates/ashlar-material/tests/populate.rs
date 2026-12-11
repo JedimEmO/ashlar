@@ -547,6 +547,41 @@ fn each_produce_kind_differs_in_mean_colour_by_at_least_ten_in_cielab() {
     }
 }
 
+/// Lichen grows in colonies and not as a lattice. Whole cells of the repeat,
+/// one in six, stood on every board as dots in rows that read from across a
+/// yard; now a strip of the repeat along the grain is crusted and the next is
+/// bare, and the crusts there are at all are of more than one size.
+#[test]
+fn weathered_wood_lichen_gathers_in_colonies() {
+    let lichen = extra("library:weathered-wood", "lichen", &[("lichen", 0.3)]);
+    let strips = 8;
+    let width = RESOLUTION / strips;
+    let cover: Vec<f32> = (0..strips)
+        .map(|strip| {
+            let mut sum = 0.0;
+            for y in 0..RESOLUTION {
+                for x in strip * width..(strip + 1) * width {
+                    sum += lichen[(y * RESOLUTION + x) as usize];
+                }
+            }
+            sum / (width * RESOLUTION) as f32
+        })
+        .collect();
+    let most = cover.iter().copied().fold(0.0, f32::max);
+    let least = cover.iter().copied().fold(1.0, f32::min);
+    assert!(most > 0.02, "no lichen to speak of: {cover:?}");
+    assert!(
+        least < 0.25 * most,
+        "the lichen is spread evenly along the grain: {cover:?}"
+    );
+    let crusted = lichen.iter().filter(|&&amount| amount > 0.5).count();
+    let total = lichen.len();
+    assert!(
+        crusted * 8 < total,
+        "a board is mostly lichen: {crusted} of {total}"
+    );
+}
+
 #[test]
 fn weathered_wood_silvers_with_its_parameter() {
     let mean_lab = |silver: f32| {

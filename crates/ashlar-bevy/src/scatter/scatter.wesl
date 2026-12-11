@@ -31,6 +31,7 @@ import bevy_pbr::render::view_transformations::position_world_to_clip;
 import package::ashlar::anti_tiling::{ashlar_oct_decode, ashlar_vertex_wind};
 import package::ashlar::scatter_plant::{
     ScatterPlant, ScatterPresence, scatter_draw, scatter_plant, scatter_presence, scatter_stand,
+    scatter_tint_code,
 };
 
 @if(PREPASS_PIPELINE) @group(0) @binding(1) var<uniform> scatter_globals: Globals;
@@ -162,8 +163,11 @@ fn vertex(vertex: ScatterVertex) -> VertexOutput {
     out.uv = scatter_uv(vertex.uv, plant);
     @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = presence.dither;
     // `[local_ao, sky_visibility, signed_curvature, cut_flag]`, as the surface
-    // shader packs them.
-    out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, is_cut);
+    // shader packs them, with the plant's own tint in place of the cut flag
+    // where its layer gives it one: the surface's fragment stage reads no cut
+    // flag of a plant.
+    let tint = scatter_tint_code(plant);
+    out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, select(is_cut, tint, tint > 1.5));
     out.instance_index = 0u;
     return out;
 }

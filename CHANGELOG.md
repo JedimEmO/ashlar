@@ -12,6 +12,15 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **What a game on the landscape found** (2026-12-11). Changes to what existing games draw first.
+  - Changed: the glow round a low sun goes from white through gold to orange. It went through a dusky pink, and the sky toward a sun between ten and twenty degrees up was mauve.
+  - Changed: `library:weathered-wood`'s `lichen` grows in colonies, crusts of every size gathered in patches with specks between them and one crust in eight orange. It was one round dot to a cell of an even lattice, and read as polka dots. A definition with `lichen` 0 draws as before.
+  - Changed: on the water a gust's front is broken into catspaws that wander and come apart, where it was a straight band the width of the lake.
+  - Changed: the water's mirror of the scene is dithered afresh each frame under a temporal resolve, which averages it away; it was a still grain. A camera with no `TemporalJitter` keeps the still dither.
+  - Changed: in a hazed camera a lamp lights the haze by its light over a whole step of the march and never nearer than its `radius`, so a shadowed fire is a glow over the hearth and not a white ball (`haze::FOG_SHADER_LOCAL`, a third line of Bevy's fog shader). A lamp seen in haze is dimmer within its radius and the same past a step from it.
+  - Added: `AshlarCloudDrift`, a resource that moves the clouds at a speed and a heading of their own (`steady`), holds them (`STILL`) or leaves them with the wind (`Wind`, the default and the old rule). `CLOUD_DECK_METRES` is the height the speed is measured at.
+  - Added: `ScatterLayerSettings::tint_spread`, a colour for each plant from its seed, which its impostor wears too. 0 by default.
+  - Added: `WaterUniform::with_far_roughness`, a cap on the roughness the ripples too small to draw turn into, and `with_broken_fronts`, how broken a gust's front is, 1 by default. A cap of 0, the default, keeps the old rule.
 - **A landscape: scatter, water and one wind** (2026-12-02, ADR 0037; the arboretum is ADR 0020 amended). Changes to what existing games draw first.
   - Changed: `ashlar_vertex_wind` is rewritten, and every tree, shrub, tuft of grass, reed and ivy in an existing game sways otherwise. A plant leans down the wind as a gust crosses it and swings about that lean by a third as much; the gust is `ashlar_gust`, two waves that travel down the wind. A vertex higher on a plant answers up to a seventh of a second later and keeps its distance from the plant's foot. A banner and the water's ripples read the same gust.
   - Changed: the surface uniform is 80 bytes longer for every surface, for `WaterProfile::swell`.

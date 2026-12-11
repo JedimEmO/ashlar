@@ -444,7 +444,23 @@ struct AshlarImpostorVarying {
     @if(VISIBILITY_RANGE_DITHER) @location(6) @interpolate(flat) dither: i32,
     @if(MOTION_VECTOR_PREPASS) @location(7) previous: vec4<f32>,
     @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) @location(8) unclipped: f32,
+    // A scatter plant's own tint, packed: `ashlar_plant_tint`. An entity's
+    // impostor has none.
+    @location(9) @interpolate(flat) tint: f32,
 };
+
+// A scatter plant's own tint, as `scatter_tint_code` in `scatter_plant.wesl`
+// packs it: past 2, its warmth and its value as six bits apiece. Anything under
+// 1.5 is no tint.
+fn ashlar_plant_tint(code: f32) -> vec3<f32> {
+    if code < 1.5 {
+        return vec3<f32>(1.0);
+    }
+    let bits = u32(round(code - 2.0));
+    let warm = (f32((bits >> 6u) & 63u) - 31.5) / 31.5;
+    let value = (f32(bits & 63u) - 31.5) / 31.5;
+    return (1.0 + 0.3 * value) * vec3<f32>(1.0 + 0.15 * warm, 1.0 + 0.03 * warm, 1.0 - 0.15 * warm);
+}
 
 fn ashlar_impostor_orthographic() -> bool {
     return view.clip_from_view[3].w == 1.0;
@@ -658,6 +674,7 @@ fn vertex(vertex: AshlarImpostorVertex) -> AshlarImpostorVarying {
     out.axis_y = instance.rotation[1];
     out.axis_z = instance.rotation[2];
     out.instance = vertex.instance_index;
+    out.tint = -1.0;
     @if(VISIBILITY_RANGE_DITHER) out.dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index,
         world_from_local[3],
@@ -713,7 +730,7 @@ fn fragment(in: AshlarImpostorVarying) -> FragmentOutput {
     standard.world_normal = seen.normal;
     @if(VERTEX_OUTPUT_INSTANCE_INDEX) standard.instance_index = in.instance;
     var pbr_input = pbr_input_from_standard_material(standard, true);
-    pbr_input.material.base_color = vec4(pbr_input.material.base_color.rgb * seen.albedo.rgb, 1.0);
+    pbr_input.material.base_color = vec4(pbr_input.material.base_color.rgb * seen.albedo.rgb * ashlar_plant_tint(in.tint), 1.0);
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         out.color = apply_pbr_lighting(pbr_input);
@@ -742,6 +759,26 @@ mod tests {
             centre: [0.0, 2.5, 0.0],
             hemispherical: true,
         }
+    }
+
+    /// A scatter plant's tint is read back the same way on its mesh and on its
+    /// impostor, so a tree keeps its colour as it changes rung: the two
+    /// shaders have the same function body.
+    #[test]
+    fn a_plant_s_tint_is_read_alike_near_and_far() {
+        fn body<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source
+                .find(&format!("fn {name}("))
+                .unwrap_or_else(|| panic!("no `{name}`"));
+            let from = start + source[start..].find('{').expect("a body");
+            let to = from + source[from..].find("\n}").expect("an end");
+            &source[from..to]
+        }
+        let text = wgsl();
+        let far = body(&text, "ashlar_plant_tint");
+        assert!(far.contains("(bits >> 6u) & 63u"), "{far}");
+        assert_eq!(far, body(crate::anti_tiling::WGSL, "ashlar_plant_tint"));
+        assert!(text.contains("ashlar_plant_tint(in.tint)"));
     }
 
     #[test]

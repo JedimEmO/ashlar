@@ -21,7 +21,9 @@ import bevy_pbr::render::view_transformations::position_world_to_clip;
 import package::ashlar::impostor::{
     AshlarImpostorInstance, AshlarImpostorVarying, ashlar_impostor, ashlar_impostor_corner,
 };
-import package::ashlar::scatter_plant::{scatter_plant, scatter_presence, scatter_stand};
+import package::ashlar::scatter_plant::{
+    scatter_plant, scatter_presence, scatter_stand, scatter_tint_code,
+};
 
 struct ScatterImpostorVertex {
     // The quad's corner, (0, 0) at the top left.
@@ -71,6 +73,8 @@ fn vertex(vertex: ScatterImpostorVertex) -> AshlarImpostorVarying {
     out.axis_y = instance.rotation[1];
     out.axis_z = instance.rotation[2];
     out.instance = 0u;
+    // The plant's tint, as its mesh levels are given it.
+    out.tint = scatter_tint_code(plant);
     @if(VISIBILITY_RANGE_DITHER) out.dither = presence.dither;
     // A tile's previous transform is its current one, and a billboard's turn
     // with the camera is not reported.

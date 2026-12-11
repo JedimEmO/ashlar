@@ -350,9 +350,11 @@ pub struct WaterUniform {
     /// [`WaterWaves::terms`](ashlar::WaterWaves::terms), each
     /// `[k_x, k_z, omega, amplitude]`.
     pub swell: [Vec4; 4],
-    /// `[wind gain, the wind's sway in hertz, spare, spare]`. The hertz is
-    /// [`AshlarWind::sway_hertz`], which sets the pace of the gusts that
-    /// cross the water as it does of those that bend the trees.
+    /// `[wind gain, the wind's sway in hertz, far roughness, broken
+    /// fronts]`. The hertz is [`AshlarWind::sway_hertz`], which sets the pace
+    /// of the gusts that cross the water as it does of those that bend the
+    /// trees. The last two are [`Self::with_far_roughness`] and
+    /// [`Self::with_broken_fronts`].
     pub swell_gain: Vec4,
     /// [`WaterRings`]: each `[x, z, the second it began, strength]`.
     pub rings: [Vec4; 8],
@@ -384,9 +386,36 @@ impl WaterUniform {
             field: Vec4::ZERO,
             field_size: Vec4::ONE,
             swell: profile.swell.terms().map(Vec4::from_array),
-            swell_gain: Vec4::new(profile.swell.wind_gain, 0.0, 0.0, 0.0),
+            swell_gain: Vec4::new(profile.swell.wind_gain, 0.0, 0.0, 1.0),
             rings: [Vec4::ZERO; 8],
         }
+    }
+
+    /// The most roughness the ripples a pixel cannot show bring to the
+    /// surface, far off where a pixel spans many of them.
+    ///
+    /// At 0, which [`Self::of`] leaves, they add to the still roughness up to
+    /// a roughness of 0.6, and a low sun's highlight on water a few hundred
+    /// metres off spreads to a sheet. Above 0 they add as slopes add, the
+    /// spreads squared, and bring at most `roughness`: about 0.3 keeps the
+    /// sun on far water as a broad path of glitter.
+    #[must_use]
+    pub fn with_far_roughness(mut self, roughness: f32) -> Self {
+        self.swell_gain.z = roughness.clamp(0.0, 1.0);
+        self
+    }
+
+    /// How broken a gust's front is as it crosses the water, from 0 to 1.
+    ///
+    /// The plants' gust comes in straight fronts across the wind, ten and
+    /// seventeen metres apart, and at 0 the water's ripples rise in those
+    /// bands: steps down a river, and on the far sea a moire. At 1, which
+    /// [`Self::of`] gives, the front wanders and the gust raises the ripples
+    /// in drifting patches, faded to its average where a pixel spans a patch.
+    #[must_use]
+    pub fn with_broken_fronts(mut self, broken: f32) -> Self {
+        self.swell_gain.w = broken.clamp(0.0, 1.0);
+        self
     }
 }
 
@@ -836,6 +865,44 @@ mod tests {
         assert!(uniform.field.w < 0.5, "no field until one is bound");
     }
 
+    /// Far water's roughness: the shader's lines held as text, and the rule
+    /// they say worked out here. With no far roughness a low sun's highlight
+    /// spreads to the old ceiling; with one, the lost ripples bring at most
+    /// that much, and add to the still roughness as spreads do.
+    #[test]
+    fn far_roughness_caps_what_the_lost_ripples_bring() {
+        for line in [
+            "let lost_alpha = far * far * min(lost, 1.0) * min(lost, 1.0);",
+            "let spread = sqrt(sqrt(still * still * still * still + lost_alpha * lost_alpha)) + blown;",
+            "clamp(water.optics.z + 0.55 * lost + blown, 0.045, 0.6),",
+            "clamp(spread, 0.045, 1.0),",
+        ] {
+            assert!(WESL.contains(line), "the shader no longer has `{line}`");
+        }
+        let rough = |still: f32, lost: f32, far: f32| {
+            if far > 0.0 {
+                let lost_alpha = far * far * lost.min(1.0) * lost.min(1.0);
+                (still.max(0.0).powi(4) + lost_alpha * lost_alpha)
+                    .sqrt()
+                    .sqrt()
+                    .clamp(0.045, 1.0)
+            } else {
+                (still + 0.55 * lost).clamp(0.045, 0.6)
+            }
+        };
+        // Two and a half times the ripples, all of them lost: the old rule's
+        // ceiling, and the far roughness asked for.
+        assert!((rough(0.07, 2.5, 0.0) - 0.6).abs() < 1e-6);
+        assert!((rough(0.07, 2.5, 0.3) - 0.3).abs() < 1e-3);
+        // Near, where nothing is lost, the still roughness alone.
+        assert!((rough(0.07, 0.0, 0.3) - 0.07).abs() < 1e-6);
+        let uniform = WaterUniform::of(&ashlar::WaterProfile::default(), 0.06);
+        assert_eq!(uniform.swell_gain.z, 0.0, "the old rule unless asked");
+        assert_eq!(uniform.swell_gain.w, 1.0, "fronts broken unless asked");
+        let asked = uniform.with_far_roughness(0.3).with_broken_fronts(0.0);
+        assert_eq!((asked.swell_gain.z, asked.swell_gain.w), (0.3, 0.0));
+    }
+
     /// The shader's waves are `ashlar::WaterWaves`': the lines that sum them
     /// are held as text, and evaluated here they answer what the CPU does.
     #[test]
@@ -980,8 +1047,11 @@ mod tests {
         assert!(water.contains("along * 0.095"), "{water}");
         assert_eq!(water, body(crate::anti_tiling::WGSL, "ashlar_gust"));
         assert!(WESL.contains(
-            "water_gust(xz, water.wind.xy, max(water.swell_gain.y, 0.05), globals.time)"
+            "water_catspaw(xz, water.wind.xy, max(water.swell_gain.y, 0.05), globals.time, footprint)"
         ));
+        // Broken or not, the front the water reads is the plants' gust.
+        let catspaw = body(WESL, "water_catspaw");
+        assert!(catspaw.contains("water_gust(place + wander * (18.0 * broken), dir, hz, seconds)"));
 
         let mut world = World::new();
         let mut materials = Assets::<WaterMaterial>::default();

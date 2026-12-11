@@ -43,7 +43,8 @@ struct ScatterDraw {
     levels: vec4<f32>,
     // x: how heavy the piece is in the wind, 0 for leaves and for wood that
     // carries them, up to 1 for wood that stands free of them; y: how far the
-    // layer's plants go for the wind they are given, 1 for most; zw: spare.
+    // layer's plants go for the wind they are given, 1 for most; z: how far a
+    // plant's tint strays, 0 to 1; w: spare.
     sway: vec4<f32>,
 }
 
@@ -199,4 +200,26 @@ fn scatter_presence(world_from_tile: mat4x4<f32>, plant: ScatterPlant) -> Scatte
         dither = left_for_next;
     }
     return ScatterPresence(size, wider, dither);
+}
+
+// A plant's own tint, packed for the fragment stage: its warmth and its value,
+// each from a hash of its seed and scaled by how far the layer lets a tint
+// stray, as six bits apiece in one number past 2. Under 1.5 the number the
+// surface's fragment stage reads in that place is a cut flag, a sheet's pour
+// or a splat weight; `ashlar_plant_tint` in `anti_tiling.wesl` and the
+// impostor's shader read it back. With no spread the plant has none: -1.
+fn scatter_tint_code(plant: ScatterPlant) -> f32 {
+    let spread = clamp(scatter_draw.sway.z, 0.0, 1.0);
+    if spread <= 0.0 {
+        return -1.0;
+    }
+    var h = u32(plant.seed * 65535.0 + 0.5) * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    // Two draws each, so most plants stray a little and few a lot.
+    let warm = (f32(h & 255u) + f32((h >> 8u) & 255u)) / 255.0 - 1.0;
+    let value = (f32((h >> 16u) & 255u) + f32((h >> 24u) & 255u)) / 255.0 - 1.0;
+    let a = round(clamp(warm * spread, -1.0, 1.0) * 31.5 + 31.5);
+    let b = round(clamp(value * spread, -1.0, 1.0) * 31.5 + 31.5);
+    return 2.0 + a * 64.0 + b;
 }

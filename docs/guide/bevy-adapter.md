@@ -470,6 +470,20 @@ It binds one texture and one uniform, well within the browser floor, and its 32-
 `AshlarAtmosphere::key_illuminance(wetness)` and `environment_illuminance(wetness)` return what `AtmospherePlugin` gives an `AtmosphereKeyLight` and an `AtmosphereCamera` with no `fixed_*` value.
 A game that wants a storm to take more of the sun sets `fixed_illuminance` from the first times its own factor, and the key keeps following the hour.
 
+The clouds drift with the wind unless you say otherwise.
+That suits a scene where the wind is weather, and not one where the wind is turned up to move the grass: the clouds then race.
+`AshlarCloudDrift` is a resource that parts them.
+
+```rust
+app.insert_resource(AshlarCloudDrift::steady(Vec2::new(1.0, 0.35), 12.0));
+```
+
+`Steady` moves the clouds one way at a speed in metres a second at the cloud deck, which stands `CLOUD_DECK_METRES` up.
+`Wind`, the default and what a game with no resource gets, is the old rule, and `STILL` holds them.
+
+As the sun sets the glow round it goes from white through gold to orange.
+It went through a dusky pink before, and the horizon toward a sun two hands up was mauve.
+
 ## The clock, haze and particles
 
 `AshlarPlugin` adds three plugins for what moves in the air: `AshlarClockPlugin`, `AshlarHazePlugin` and `AshlarParticlesPlugin`.
@@ -525,7 +539,9 @@ A beam's edge is otherwise counted in whole steps and shows as rings of bands; w
 The edit is to the shader every `VolumetricFog` in the app uses, and a positive jitter there still does what Bevy's does.
 A second line is replaced with it (`haze::FOG_SHADER_ERODE`): with the dither on, a step of a directional light's march is lit only where three taps of the shadow map, a texel and a half out, are all lit.
 Pieces that meet without sharing an edge leave single texels of a shadow map open along the seam, and each is a hair of beam through a solid wall; a lit patch under about three texels across now scatters nothing.
-If either of Bevy's lines is not the one the edit expects, the shader is left alone, an error is logged, and the haze is drawn with no jitter.
+A third (`haze::FOG_SHADER_LOCAL`) lights a step of a lamp's march by the lamp's light over the whole step, and never nearer than the light's `radius`.
+Bevy reads it at the step's point alone, so a step that lands a hand from a lamp reads a hundred times the light of one a metre off, and the steps move with the dither.
+If any of Bevy's lines is not the one the edit expects, the shader is left alone, an error is logged, and the haze is drawn with no jitter.
 
 On a camera with a temporal filter (Bevy's `TemporalJitter`, which an `AshlarLens` with `temporal` brings) the plugin sets the jitter to `TEMPORAL_DITHER` instead.
 A jitter under −2 asks the edited line for a dither of `-(jitter + 2)` of a step that moves with `frame_count % 8`, in step with TAA's eight-point jitter,
@@ -535,7 +551,7 @@ Both happen only once the edit has taken; an unknown fog shader gives no dither,
 Light scatters only from a light that casts shadows and carries `VolumetricLight`; Bevy ignores every other.
 So a lamp in a shut room never glows through its wall, and an unshadowed fire never glows in the haze at all.
 A game marks its own shadowed lamps with `bevy::light::VolumetricLight`; the slice marks a pendant or a room lamp while it has a shadow and it is night.
-Do not mark a fire: close to a point light the haze is as bright as the light, and it draws over the flames as a white ball.
+A shadowed fire may be marked too. Give its light the radius of its flames: the haze round it is as bright as a body of that size makes it, a glow over the hearth and not a white ball.
 
 The pass draws after the transparent phase and before bloom, the tonemapper and the film.
 Haze is laid over glazing and over particles, unattenuated by either, and a bright beam blooms.

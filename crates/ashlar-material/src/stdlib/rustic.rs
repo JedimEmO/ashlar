@@ -16,7 +16,7 @@ use crate::{
     Channel, Input, MaterialGraph, MaterialGraphBuilder, MathOp, Param, PbrOutput,
     nodes::{
         Clamp, Colorize, Decompose, Invert, Levels, Math, Mix, Noise, OcclusionFromHeight, Uv,
-        Voronoi, VoronoiOutput,
+        Voronoi, VoronoiOutput, Warp,
     },
 };
 
@@ -590,7 +590,7 @@ const WEATHERED_LINES: f32 = 24.0;
     reason = "one graph, in field dependency order"
 )]
 pub fn weathered_wood() -> MaterialGraph {
-    use MathOp::{Abs, Add, Div, Fract, Mul, Pow, Sin, Step, Sub};
+    use MathOp::{Abs, Add, Div, Fract, Max, Mul, Pow, Sin, Step, Sub};
     let g = MaterialGraph::builder("library:weathered-wood")
         .param(Param::float("finish", 0.0).range(0.0, 2.0))
         .param(Param::color("color", [0.20, 0.12, 0.06]))
@@ -734,33 +734,109 @@ pub fn weathered_wood() -> MaterialGraph {
             ),
         )
         .node("wood", Mix::new("brown", "grey", "silvered"))
+        // Lichen grows in colonies: where a board stays damp it takes, and a
+        // hand's breadth on it is bare. A crust is a rosette a centimetre or
+        // two across with a lobed edge, each its own size, and specks of young
+        // ones lie round the colonies. The colonies wander over the repeat, so
+        // the crusts do not stand in rows, and seen from afar a board is
+        // mottled where they are and plain where they are not.
+        .node(
+            "lichen_patch",
+            ramp(
+                Noise::perlin().periods(4, 1).octaves(4).seed(1323),
+                0.44,
+                0.7,
+            ),
+        )
+        .node(
+            "lichen_wander",
+            remap(
+                Noise::perlin().periods(32, 8).octaves(2).seed(1321),
+                -1.0,
+                1.0,
+            ),
+        )
         .node(
             "lichen_cells",
-            Voronoi::new().periods(16, 4).jitter(0.9).seed(1317),
+            Warp::new(
+                Voronoi::new().periods(32, 8).jitter(0.95).seed(1317),
+                "lichen_wander",
+            )
+            .amount(0.008),
         )
         .node(
             "lichen_id",
-            Voronoi::new()
-                .periods(16, 4)
-                .jitter(0.9)
-                .seed(1317)
-                .output(VoronoiOutput::Cell),
+            Warp::new(
+                Voronoi::new()
+                    .periods(32, 8)
+                    .jitter(0.95)
+                    .seed(1317)
+                    .output(VoronoiOutput::Cell),
+                "lichen_wander",
+            )
+            .amount(0.008),
         )
         .node(
             "lichen_rim",
-            Noise::perlin().periods(64, 16).octaves(2).seed(1319),
+            Noise::perlin().periods(128, 32).octaves(2).seed(1319),
+        )
+        // How far a crust reaches from its middle, a fifth to a half of its cell.
+        .node(
+            "lichen_size",
+            m(
+                Add,
+                0.18,
+                m(Mul, Math::unary(Fract, m(Mul, "lichen_id", 13.7)), 0.3),
+            ),
         )
         .node(
-            "lichen",
+            "lichen_crust",
             m(
                 Mul,
-                m(Step, m(Mul, p("lichen"), 0.55), "lichen_id"),
+                m(
+                    Step,
+                    m(Mul, m(Mul, p("lichen"), 1.7), "lichen_patch"),
+                    "lichen_id",
+                ),
                 Invert::new(ramp(
-                    m(Add, "lichen_cells", m(Mul, m(Sub, "lichen_rim", 0.5), 0.16)),
-                    0.12,
-                    0.2,
+                    m(
+                        Sub,
+                        m(Add, "lichen_cells", m(Mul, m(Sub, "lichen_rim", 0.5), 0.35)),
+                        "lichen_size",
+                    ),
+                    -0.04,
+                    0.03,
                 )),
             ),
+        )
+        .node(
+            "lichen_speck_id",
+            Voronoi::new()
+                .periods(64, 16)
+                .jitter(0.95)
+                .seed(1325)
+                .output(VoronoiOutput::Cell),
+        )
+        .node(
+            "lichen_specks",
+            m(
+                Mul,
+                m(
+                    Step,
+                    m(Mul, m(Mul, p("lichen"), 0.6), "lichen_patch"),
+                    "lichen_speck_id",
+                ),
+                Invert::new(ramp(
+                    Voronoi::new().periods(64, 16).jitter(0.95).seed(1325),
+                    0.14,
+                    0.22,
+                )),
+            ),
+        )
+        // Thin crusts let the wood show through a little.
+        .node(
+            "lichen",
+            m(Mul, m(Max, "lichen_crust", "lichen_specks"), 0.88),
         )
         .node(
             "lichen_color",
@@ -771,8 +847,8 @@ pub fn weathered_wood() -> MaterialGraph {
                     remap("lichen_rim", 0.8, 1.15),
                 ),
                 Input::color([0.40, 0.21, 0.04]),
-                // One crust in four is the orange one.
-                m(Step, Math::unary(Fract, m(Mul, "lichen_id", 7.0)), 0.75),
+                // One crust in eight is the orange one.
+                m(Step, Math::unary(Fract, m(Mul, "lichen_id", 7.0)), 0.875),
             ),
         )
         .node("crusted", Mix::new("wood", "lichen_color", "lichen"))

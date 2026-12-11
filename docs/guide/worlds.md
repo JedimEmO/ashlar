@@ -188,6 +188,10 @@ That suits a twig and is little for two metres of reed, so a layer has two setti
 `sway` is how far the layer's plants go for the wind they are given, 1 by default; the template's reeds have 1.7.
 `heavy_wood` makes the pieces that pass no light answer a gust up to a third of a second after the leaves, slower and less far.
 Use it for a plant whose stalks stand free of its leaves, as a cattail's do. Leave it at 0 for a tree, whose twigs must move with the leaves they carry.
+
+A wood of one species is one colour, which reads as a carpet from a hill.
+`tint_spread` gives each plant a colour of its own from its seed: at 1 it is up to three tenths lighter or darker and a shade warmer or cooler, and its impostor is tinted alike, so a tree keeps its colour as it goes far.
+It is 0 by default, which draws every plant in its material's colour as before.
 Each plant thins, changes level and ends by its own distance from the camera, so no tile shows its outline.
 
 A chunk's scatter is loaded when the chunk is near or far, and both selves share it.
@@ -418,6 +422,12 @@ and Bevy warns once that their mesh has no vertex normals, which they do not nee
 Rain (`AshlarWetness::rain_intensity`) covers open water near the camera with rings of its own.
 The wind (`AshlarWind::strength`) raises the ripples and dulls the mirror, so a storm's water is rough and dark.
 The ripples rise and lie down with the same gusts that bend the plants, so a gust is seen crossing a pond before it reaches the reeds on the far bank.
+On the water a gust's front is broken into catspaws, patches that wander and come apart, so a lake does not show the gust field's straight bands.
+`WaterUniform::with_broken_fronts(0.0)` gives the straight fronts back.
+
+Ripples too small to draw do not vanish; they turn into roughness, so far water is duller than near water.
+How dull it gets is the water's to say: `WaterUniform::with_far_roughness(r)` caps it at `r`, and a calm lake wants a low cap and a mirror to the far shore.
+Without it the old rule holds, up to 0.6, which is a sheet of milk at a kilometre.
 
 Where water meets something that stands steeply out of it, a stone or a pier, a thin line of broken water stands against it.
 The line is brighter the faster the water passes,

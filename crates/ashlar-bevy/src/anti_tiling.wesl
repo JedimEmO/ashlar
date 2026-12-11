@@ -1069,6 +1069,19 @@ fn ashlar_unpack_tag(tag: u32, origin_y: f32) -> AshlarTagInfo {
     return info;
 }
 
+// A scatter plant's own tint, as `scatter_tint_code` in `scatter_plant.wesl`
+// packs it: past 2, its warmth and its value as six bits apiece. Anything under
+// 1.5 is no tint.
+fn ashlar_plant_tint(code: f32) -> vec3<f32> {
+    if code < 1.5 {
+        return vec3<f32>(1.0);
+    }
+    let bits = u32(round(code - 2.0));
+    let warm = (f32((bits >> 6u) & 63u) - 31.5) / 31.5;
+    let value = (f32(bits & 63u) - 31.5) / 31.5;
+    return (1.0 + 0.3 * value) * vec3<f32>(1.0 + 0.15 * warm, 1.0 + 0.03 * warm, 1.0 - 0.15 * warm);
+}
+
 fn ashlar_gradient_from_info(world_y: f32, info: AshlarTagInfo) -> vec3<f32> {
     let g = ashlar_anti_tiling.gradient;
     if !info.has_gradient || (g.y <= 0.0 && g.w <= 0.0) {
@@ -2163,7 +2176,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let dielectric = 1.0 - pbr_input.material.metallic;
     let wet_darken = mix(1.0, 0.58, tag_info.wetness * dielectric);
 
-    var smart_color = pbr_input.material.base_color.rgb * variation.x * painted * tag_info.tint * wear_albedo * wet_darken;
+    // A scatter plant carries a tint of its own where the instance index
+    // names its tile, not it.
+    @if(ASHLAR_COMPACT_VERTEX) let plant_tint = ashlar_plant_tint(in.color.w);
+    @if(!ASHLAR_COMPACT_VERTEX) let plant_tint = vec3<f32>(1.0);
+    var smart_color = pbr_input.material.base_color.rgb * variation.x * painted * tag_info.tint * plant_tint * wear_albedo * wet_darken;
     var smart_rough = pbr_input.material.perceptual_roughness * variation.y + tag_info.wear * convex_edge * 0.14;
     var smart_metal = pbr_input.material.metallic;
     var moss_amount = 0.0;

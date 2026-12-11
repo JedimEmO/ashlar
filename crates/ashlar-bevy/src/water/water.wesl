@@ -44,7 +44,8 @@ struct AshlarWater {
     field_size: vec4<f32>,
     // `ashlar::WaterWaves::terms`, each [k_x, k_z, omega, amplitude].
     swell: array<vec4<f32>, 4>,
-    // [wind gain, the wind's sway in hertz, spare, spare]
+    // [wind gain, the wind's sway in hertz, far roughness, how broken a gust's
+    // front is]
     swell_gain: vec4<f32>,
     // Where something entered the water: [x, z, the second it did, strength].
     rings: array<vec4<f32>, 8>,
@@ -402,6 +403,36 @@ fn water_gust(place: vec2<f32>, dir: vec2<f32>, hz: f32, seconds: f32) -> f32 {
     return smoothstep(0.2, 0.8, a * 0.62 + b * 0.38);
 }
 
+// The gust over the water at `place`, from 0 in a lull to 1 in a gust: the
+// plants' gust, with its front broken into patches by `swell_gain.w`.
+//
+// The plants' gust comes in fronts straight across the wind, ten and seventeen
+// metres apart. On grass that reads as wind; on water it was bands of rough and
+// smooth, steps down a river and a moire on the far sea. Broken, the front is
+// read at a place a slow noise moves by up to nine metres, so it wanders, and
+// it is laid over patches of two sizes that drift with it: catspaws, darker
+// where the wind touches the water. A pixel that spans more than a patch sees
+// the gust's average, so nothing far off flickers or beats against the pixels.
+// At 0 the front is the plants' own, straight; a reed on the bank bends to the
+// same gust that crosses the water by it either way.
+fn water_catspaw(place: vec2<f32>, dir: vec2<f32>, hz: f32, seconds: f32, footprint: f32) -> f32 {
+    let broken = clamp(water.swell_gain.w, 0.0, 1.0);
+    // The fronts cross the water at about 2.8 m a second for each hertz of sway.
+    let carried = place - dir * (2.8 * hz * seconds);
+    let wander = vec2<f32>(
+        water_noise(carried * 0.071 + vec2<f32>(3.1, 7.7)),
+        water_noise(carried * 0.071 + vec2<f32>(11.3, 1.9)),
+    ) - vec2<f32>(0.5);
+    let front = water_gust(place + wander * (18.0 * broken), dir, hz, seconds);
+    let patches = water_noise(carried * 0.043 + vec2<f32>(0.7, 5.3)) * 0.6
+        + water_noise(carried * 0.13 + vec2<f32>(9.1, 2.6)) * 0.4;
+    let gust = mix(front, smoothstep(0.2, 0.85, front * 0.5 + patches * 0.7 - 0.1), broken);
+    // The smallest patch is about seven metres across; past a metre a pixel
+    // the gust fades to its middle.
+    let unseen = smoothstep(0.35, 1.4, footprint) * broken;
+    return mix(gust, 0.5, unseen);
+}
+
 // The ripples' slope at `pos`, three sizes of the one texture, each drifting
 // its own way with the wind. `jitter` moves the read to another part of the
 // texture, so a read that starts over does not start where it was.
@@ -575,7 +606,9 @@ fn fragment(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     // the last hand of depth and against a bank.
     // By the gust over this water: under half in a lull, half as much again
     // in a gust, and as it was on the average.
-    let gust = water_gust(xz, water.wind.xy, max(water.swell_gain.y, 0.05), globals.time);
+    // How far apart on the water two neighbouring pixels are.
+    let footprint = max(length(dpdx(xz)), length(dpdy(xz)));
+    let gust = water_catspaw(xz, water.wind.xy, max(water.swell_gain.y, 0.05), globals.time, footprint);
     let wind_raise = 1.0 + 9.0 * water.wind.z * (0.45 + 1.1 * gust);
     let ripple_gain = water.shape.z
         * (0.3 + 0.75 * smoothstep(0.6, 1.9, speed))
@@ -623,9 +656,22 @@ fn fragment(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     }
 
     // What a pixel cannot show of the ripples widens its highlight.
-    let footprint = max(length(dpdx(xz)), length(dpdy(xz)));
     let lost = smoothstep(0.004, 0.25, footprint) * ripple_gain;
-    let roughness = clamp(water.optics.z + 0.55 * lost + 0.35 * max(water.wind.z - 0.17, 0.0), 0.045, 0.6);
+    let blown = 0.35 * max(water.wind.z - 0.17, 0.0);
+    // With no far roughness set, the lost ripples add to the still roughness
+    // up to 0.6. Set, they add as slopes do, their spreads squared, and bring
+    // at most that much: still water and lost ripples are not rougher together
+    // than the rougher of them by much, and the sun lies on far water as a
+    // path and not a sheet.
+    let far = water.swell_gain.z;
+    let lost_alpha = far * far * min(lost, 1.0) * min(lost, 1.0);
+    let still = max(water.optics.z, 0.0);
+    let spread = sqrt(sqrt(still * still * still * still + lost_alpha * lost_alpha)) + blown;
+    let roughness = select(
+        clamp(water.optics.z + 0.55 * lost + blown, 0.045, 0.6),
+        clamp(spread, 0.045, 1.0),
+        far > 0.0,
+    );
 
     let ndotv = clamp(dot(N, V), 0.0, 1.0);
     let omc = 1.0 - ndotv;
@@ -843,7 +889,14 @@ fn fragment(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     // meets, and where it answers the sky's mirror gives way to it.
     var mirror = vec4<f32>(0.0);
     @if(VIEW_TRANSMISSION_TEXTURE && DEPTH_PREPASS) if water.optics.w > 0.5 {
-        let dither = fract(52.9829189 * fract(dot(in.position.xy, vec2<f32>(0.06711056, 0.00583715))));
+        // Where along its first stride each pixel's ray starts: interleaved
+        // gradient noise. Under a temporal filter it moves with the frame, so
+        // the filter averages the strides' grain away; held still, the filter
+        // keeps it, and the far end of a mirror is a halftone.
+        @if(TEMPORAL_JITTER) let frame = globals.frame_count % 64u;
+        @if(!TEMPORAL_JITTER) let frame = 0u;
+        let grain = in.position.xy + 5.588238 * f32(frame);
+        let dither = fract(52.9829189 * fract(dot(grain, vec2<f32>(0.06711056, 0.00583715))));
         mirror = water_scene_mirror(
             in.world_position.xyz + vec3<f32>(0.0, 0.02, 0.0),
             normalize(vec3<f32>(mirrored.x, max(mirrored.y, 0.01), mirrored.z)),

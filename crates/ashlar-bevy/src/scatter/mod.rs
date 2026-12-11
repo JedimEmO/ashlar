@@ -265,6 +265,15 @@ pub struct ScatterLayerSettings {
     /// of it to lean as far as it would. A plant's bounds allow for 1 m of
     /// sway, so keep this under about 3 in a storm.
     pub sway: f32,
+    /// How far each plant's colour strays from its kind's, from 0 to 1. The
+    /// default is 0: every plant of a kind is the colour its material gives
+    /// it, and a wood of one kind seen from above is one even green. Above 0
+    /// each plant is a little warmer or cooler and lighter or darker, by a
+    /// hash of its seed, so the same plant has the same colour on every run.
+    /// At 1 a plant is up to 30 % lighter or darker and its warmth shifts by
+    /// as much again in red against blue. Its impostor is tinted as its mesh
+    /// is, so a tree keeps its colour as it changes rung.
+    pub tint_spread: f32,
 }
 
 impl Default for ScatterLayerSettings {
@@ -284,6 +293,7 @@ impl ScatterLayerSettings {
         follow_slope: 0.0,
         heavy_wood: 0.0,
         sway: 1.0,
+        tint_spread: 0.0,
     };
 
     /// Grass and other ground cover.
@@ -313,6 +323,7 @@ impl ScatterLayerSettings {
             follow_slope: 1.0,
             heavy_wood: 0.0,
             sway: 1.0,
+            tint_spread: 0.0,
         }
     }
 

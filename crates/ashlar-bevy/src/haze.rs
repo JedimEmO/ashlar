@@ -15,7 +15,7 @@
 //! [`AtmosphereKeyLight`] while any camera has haze on; a game marks its own
 //! shadowed lamps itself.
 //!
-//! Three of Bevy's defaults are changed, and they are why this wraps the pass
+//! Four of Bevy's defaults are changed, and they are why this wraps the pass
 //! rather than handing a game the components:
 //!
 //! - The ambient term is off. Bevy adds an unshadowed ambient glow along the
@@ -40,6 +40,12 @@
 //!   eight jitters, so the filter averages the grain away, and the march
 //!   takes half the steps it would. Should the shader's text ever differ,
 //!   the edit is not made, an error is logged, and the haze bands as before.
+//! - A lamp is a body and not a point. Bevy reads a point or spot light's
+//!   falloff at each step's point, so a step that happens to land a
+//!   centimetre from a lamp reads its light ten thousand times over, and a
+//!   lamp's haze was a ball of glare that crawled as the camera moved. The
+//!   same edit takes the falloff over the whole step and no nearer than the
+//!   light's `radius` ([`FOG_SHADER_LOCAL`]).
 //!
 //! What it does with the rest of the frame: the pass is drawn after the
 //! transparent phase and before bloom and tonemapping. So haze is laid over
@@ -247,6 +253,37 @@ pub const FOG_SHADER_ERODE: [&str; 2] = [
                 }",
 ];
 
+/// A third line of the same shader the plugin replaces, and what it puts
+/// there: with the still dither on, a point or spot light lights a step of
+/// the march by the light along the whole step, and as a body of its own
+/// radius, not by the light at one point of it.
+///
+/// Bevy reads a light's falloff at each step's point, and a lamp is a point
+/// to it. A ray that passes a hand from a hearth's light has a step that
+/// lands a centimetre from it, by chance, and reads ten thousand times the
+/// light of a step a metre off: a ball of glare round every lamp that is not
+/// shut in a cone, which flickers as the camera moves the steps. Here the
+/// light is the inverse square integrated over the step, so a ray that
+/// passes close is as bright as it should be however its steps fall, and no
+/// nearer than the light's radius, so a lamp of 10 cm shows a glow and not a
+/// spark.
+pub const FOG_SHADER_LOCAL: [&str; 2] = [
+    "let distance_atten = getDistanceAttenuation(distance_square, (*light).color_inverse_square_range.w);",
+    "var ashlar_square = distance_square;
+            if (jitter_strength < 0.0) {
+                let ashlar_along = dot(light_to_frag, Rd_world);
+                let ashlar_past = sqrt(max(
+                    max(distance_square - ashlar_along * ashlar_along, 0.0),
+                    max((*light).position_radius.w * (*light).position_radius.w, 1e-4)));
+                let ashlar_half = 0.5 * step_size_world;
+                let ashlar_mean = (atan((ashlar_half - ashlar_along) / ashlar_past)
+                    - atan((-ashlar_half - ashlar_along) / ashlar_past))
+                    / (ashlar_past * max(step_size_world, 1e-4));
+                ashlar_square = 1.0 / max(ashlar_mean, 1e-8);
+            }
+            let distance_atten = getDistanceAttenuation(ashlar_square, (*light).color_inverse_square_range.w);",
+];
+
 /// Whether Bevy's fog shader has taken [`FOG_SHADER_PATCH`], or was found
 /// not to have the line.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -386,11 +423,13 @@ fn patch_fog_shader(mut state: ResMut<FogShader>, shaders: Option<ResMut<Assets<
     let patched = match &shader.source {
         Source::Wesl(text)
             if text.matches(FOG_SHADER_PATCH[0]).count() == 1
-                && text.matches(FOG_SHADER_ERODE[0]).count() == 1 =>
+                && text.matches(FOG_SHADER_ERODE[0]).count() == 1
+                && text.matches(FOG_SHADER_LOCAL[0]).count() == 1 =>
         {
             Some(
                 text.replace(FOG_SHADER_PATCH[0], FOG_SHADER_PATCH[1])
-                    .replace(FOG_SHADER_ERODE[0], FOG_SHADER_ERODE[1]),
+                    .replace(FOG_SHADER_ERODE[0], FOG_SHADER_ERODE[1])
+                    .replace(FOG_SHADER_LOCAL[0], FOG_SHADER_LOCAL[1]),
             )
         }
         _ => None,
@@ -776,8 +815,8 @@ mod tests {
     #[test]
     fn a_temporal_camera_moves_its_dither_and_halves_its_steps() {
         let bevys = format!(
-            "fn f() {{\n    {}\n    let a = {}\n}}\n",
-            FOG_SHADER_PATCH[0], FOG_SHADER_ERODE[0]
+            "fn f() {{\n    {}\n    let a = {}\n    {}\n}}\n",
+            FOG_SHADER_PATCH[0], FOG_SHADER_ERODE[0], FOG_SHADER_LOCAL[0]
         );
         let (still, _) = fog_with(&bevys, false);
         assert_eq!((still.jitter, still.step_count), (-DITHER, 96));
@@ -810,13 +849,14 @@ mod tests {
         );
 
         let bevys = format!(
-            "fn f() {{\n    {}\n    let a = {}\n}}\n",
-            FOG_SHADER_PATCH[0], FOG_SHADER_ERODE[0]
+            "fn f() {{\n    {}\n    let a = {}\n    {}\n}}\n",
+            FOG_SHADER_PATCH[0], FOG_SHADER_ERODE[0], FOG_SHADER_LOCAL[0]
         );
         let (jitter, text) = jitter_with(&bevys);
         assert_eq!(jitter, -DITHER, "a negative jitter is the still dither");
         assert!(text.contains(FOG_SHADER_PATCH[1]));
         assert!(text.contains(FOG_SHADER_ERODE[1]));
+        assert!(text.contains(FOG_SHADER_LOCAL[1]));
         assert!(
             text.contains("select(0u, globals.frame_count % 8u, ashlar_moving)"),
             "the pattern is of the pixel alone unless the camera asks for a moving one"
