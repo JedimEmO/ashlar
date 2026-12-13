@@ -349,6 +349,7 @@ impl JacketPattern {
             for pt in &mut upper.points[first..] {
                 fit_upper(pt);
             }
+            ease_underarm(&mut upper.points[first..]);
             cut.cuff(&mut trim, &upper.points[first..], side);
             // The yoke goes over the top of the shoulder, and a board over the yoke.
             let (cut, arm, surface, fit_upper) = (&cut, &arm, &surface, &fit_upper);
@@ -449,6 +450,63 @@ const SLEEVE_ROWS: usize = 24;
 const BODY_ROWS: usize = 20;
 const PIT_ROW: usize = BODY_ROWS - YOKE_ROWS;
 const NECK_ANGLE: f32 = PI * 0.26;
+
+/// Where the arm rests against the ribs, projecting adjacent samples onto
+/// their nearest skin triangle can send them to opposite sides of the gap.
+/// Spread the fabric between the two fixed rings. Keep the raglan seam
+/// and the outer shoulder cap exactly where the pattern put them.
+fn ease_underarm(sleeve: &mut [Point]) {
+    const COLS: usize = 3 * YOKE_ROWS;
+    const STRIDE: usize = COLS + 1;
+    const END: usize = 7;
+    let cap = &mut sleeve[..(END + 1) * STRIDE];
+    let origin: Vec<_> = cap.iter().map(|pt| pt.p).collect();
+    let mut next = origin.clone();
+    for _ in 0..24 {
+        for row in 1..END {
+            for col in 0..COLS {
+                let d = col.min(COLS - col);
+                if d >= YOKE_ROWS {
+                    continue;
+                }
+                let i = row * STRIDE + col;
+                let across = (cap[i - STRIDE].p + cap[i + STRIDE].p) * 0.5;
+                let prev = if col == 0 { i + COLS - 1 } else { i - 1 };
+                let around = (cap[prev].p + cap[i + 1].p) * 0.5;
+                let t = (d as f32 / YOKE_ROWS as f32).powi(3);
+                next[i] = origin[i].lerp(across.lerp(around, 0.20), 1.0 - t);
+            }
+            next[row * STRIDE + COLS] = next[row * STRIDE];
+        }
+        for (pt, &p) in cap.iter_mut().zip(&next) {
+            pt.p = p;
+        }
+    }
+}
+
+/// A long closed skirt hangs from both legs. At the centre front the two
+/// UV vertices must follow exactly the same joints even without a cloth
+/// solver. Spread the pull from each knee across several adjacent folds.
+fn closed_ring(ring: &mut [Point]) {
+    let count = ring.len();
+    let mut source = ring.to_vec();
+    for stride in [3, 2, 1] {
+        for (i, pt) in ring.iter_mut().enumerate() {
+            let [a, b, c] = [
+                source[(i + count - stride) % count],
+                source[i],
+                source[(i + stride) % count],
+            ];
+            (pt.joints, pt.weights) = transfer_triangle_weights(
+                [0, 1, 2],
+                [0.25, 0.5, 0.25],
+                &[a.joints, b.joints, c.joints],
+                &[a.weights, b.weights, c.weights],
+            );
+        }
+        source.copy_from_slice(ring);
+    }
+}
 
 /// An arm a sleeve is cut for.
 struct Arm {
@@ -968,7 +1026,9 @@ impl<'a, 'b> Cut<'a, 'b> {
                     pin
                 });
             }
-            if row > 0 {
+            if row > 0 && self.pattern.closure == ClosureCut::Laced && vent_row == ROWS {
+                closed_ring(&mut panels.points[curr[0] as usize..curr[COLS + 1] as usize]);
+            } else if row > 0 {
                 let ring = curr.map(|i| panels.points[i as usize]);
                 for (col, &id) in curr.iter().enumerate() {
                     let left = ring[col.saturating_sub(3)];
@@ -989,11 +1049,12 @@ impl<'a, 'b> Cut<'a, 'b> {
                 }
             }
             if self.pattern.closure == ClosureCut::Laced {
+                panels.points[curr[COLS + 1] as usize] = panels.points[curr[0] as usize];
                 stitches.push((curr[0], curr[COLS + 1]));
             }
             prev = curr;
         }
-        let mesh = panels.finish(
+        let mesh = panels.finish_sewn(
             format!("{name}_skirt"),
             material.with_param("repeat_v", MaterialParam::Bool(true)),
         );
@@ -1160,6 +1221,66 @@ impl<'a> FittingSkin<'a> {
 mod tests {
     use super::*;
     use ashlar_people::{CharacterSpec, build_synthetic_pack, generate_character};
+
+    #[test]
+    fn a_pinched_sleeve_relaxes_without_moving_the_seams_or_rig() {
+        const STRIDE: usize = 3 * YOKE_ROWS + 1;
+        let mut sleeve = Panels::default();
+        sleeve.grid(STRIDE - 1, SLEEVE_ROWS, false, |u, v| {
+            let (s, c) = (u * TAU).sin_cos();
+            let crease = if c > 0.9 && (v - 0.125).abs() < 0.01 {
+                0.03
+            } else {
+                0.0
+            };
+            Point::rigid(Vec3::new(v * 0.5, s * 0.06, c * 0.06 + crease), 2)
+        });
+        let before = sleeve.points.clone();
+        ease_underarm(&mut sleeve.points);
+        let fold = |points: &[Point]| {
+            let p = |i: usize| points[i * STRIDE].p;
+            p(3).distance(p(2).midpoint(p(4)))
+        };
+        assert!(fold(&sleeve.points) < fold(&before) * 0.1);
+        for (i, (old, new)) in before.iter().zip(&sleeve.points).enumerate() {
+            assert_eq!(old.joints, new.joints);
+            assert_eq!(old.weights, new.weights);
+            if i / STRIDE == 0 || i / STRIDE >= 7 || i % STRIDE == STRIDE / 2 {
+                assert_eq!(new.p, old.p);
+            }
+        }
+        for ring in sleeve.points.as_chunks::<STRIDE>().0 {
+            assert!(ring[0].p.distance(ring[STRIDE - 1].p) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn lacing_joins_both_sides_of_the_front_seam_but_a_wrap_stays_open() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        let cloth = MaterialBinding::new("cloth:wool", ashlar_people::PbrFallback::default());
+        let mut pattern = JacketPattern::traveler_coat();
+        pattern.closure = ClosureCut::Laced;
+        pattern.vent_fraction = 0.;
+        let (closed, _) = Cut::new(&profile, pattern).skirt("dress", cloth.clone(), None, None);
+        pattern.closure = ClosureCut::Wrap;
+        let (open, _) = Cut::new(&profile, pattern).skirt("coat", cloth, None, None);
+        for start in (0..closed.positions.len()).step_by(65) {
+            let end = start + 64;
+            assert_ne!(closed.uvs[start], closed.uvs[end]);
+            assert_eq!(closed.positions[start], closed.positions[end]);
+            assert_eq!(closed.normals[start], closed.normals[end]);
+            assert_eq!(closed.joint_indices[start], closed.joint_indices[end]);
+            assert_eq!(closed.joint_weights[start], closed.joint_weights[end]);
+            assert_ne!(open.positions[start], open.positions[end]);
+        }
+    }
 
     #[test]
     fn skirt_follows_the_size_and_rig_of_a_custom_underlayer() {

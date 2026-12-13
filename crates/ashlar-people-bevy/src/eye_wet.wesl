@@ -41,8 +41,8 @@ fn fragment(
     // (IOR 1.336) with zero non-uniform texture sampling.
     let duv = in.uv - vec2<f32>(0.5, 0.5);
     let r = length(duv);
-    let iris_r = eye.params.y;
-    let mask = smoothstep(iris_r, iris_r * 0.72, r);
+    let iris_r = max(eye.params.y, 0.0001);
+    let mask = 1.0 - smoothstep(iris_r * 0.72, iris_r, r);
     let n = safe_normalize(in.world_normal, vec3<f32>(0.0, 0.0, 1.0));
     let t = safe_normalize(in.world_tangent.xyz, vec3<f32>(1.0, 0.0, 0.0));
     let b = safe_normalize(cross(n, t) * in.world_tangent.w, vec3<f32>(0.0, 1.0, 0.0));
@@ -60,7 +60,7 @@ fn fragment(
     // The lids and lashes shade the eyeball: most at the corners and under the upper lid.
     // Without this the white of the eye stays bright when the face around it is in shadow.
     let socket = smoothstep(iris_r * 1.1, iris_r * 3.6, r);
-    let under_lid = smoothstep(0.02, -0.14, duv.y);
+    let under_lid = 1.0 - smoothstep(-0.14, 0.02, duv.y);
     // The whole eye sits back in its socket behind the lashes, so even its centre
     // gets less light than the cheek. Fully lit, the white outshines the face.
     let lid_shade = 0.84 * (1.0 - 0.45 * socket) * (1.0 - 0.4 * under_lid);
@@ -85,7 +85,35 @@ fn fragment(
     // catchlight drawn below. With the coat on the eyeball, three tenths and the 0.08 held
     // here look alike outdoors; the lower holds the studio's panels down.
     let room_reflection = 0.08;
+
+    // The iris is recessed behind the dome. Concentrate transmitted light
+    // on the far side of its annulus, leaving pupil and sclera alone.
+    let radial = duv / iris_r;
+    let annulus = smoothstep(0.32, 0.61, length(radial)) * mask;
+    if lights.n_directional_lights > 0u {
+        let sun = lights.directional_lights[0].direction_to_light;
+        let across = vec2<f32>(dot(sun, t), dot(sun, b));
+        let focus = saturate(-dot(across, radial) * 1.8);
+        // Bevy applies material occlusion to indirect light. The high
+        // sides of the socket also cut direct light at the corners.
+        // Keep the exposed centre and its surface reflection separate.
+        let white = smoothstep(0.84, 1.36, length(radial));
+        let shelter = 1.0 - key_light * (0.15 + 0.23 * white + 0.26 * under_lid);
+        let gain = shelter + 0.92 * focus * annulus * key_light * saturate(dot(n, sun) + 0.35);
+        pbr_input.material.base_color = vec4<f32>(
+            pbr_input.material.base_color.rgb * gain, pbr_input.material.base_color.a);
+    }
+    // Filter the reflected panel before subpixel changes in gaze can
+    // flick it on and off. Derivatives must precede divergent branches.
+    let mirror = reflect(-v, n);
+    let footprint = clamp(length(fwidth(mirror)) * 0.32, 0.017, 0.42);
     pbr_input.specular_occlusion = pbr_input.specular_occlusion * mix(1.0, lid_shade, 0.5) * open_sky * room_reflection;
+    // The explicit reflection below represents the bright disc. Keep
+    // the clear coat broad enough that a single pixel cannot also
+    // mirror an unfiltered point sun as the eye turns.
+    pbr_input.material.clearcoat_perceptual_roughness =
+        max(pbr_input.material.clearcoat_perceptual_roughness, 0.19);
+    pbr_input.material.clearcoat *= 0.38;
     var lit = apply_pbr_lighting(pbr_input);
     lit = vec4<f32>(lit.rgb + max(eye.indoor.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
         * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure, lit.a);
@@ -103,7 +131,17 @@ fn fragment(
             v,
         );
 
-        let mirror = reflect(-v, n);
+        // Broad sky reflected through the opening between the lids.
+        // This stays visible when the face turns out of direct light.
+        // The source follows the horizon, never the painted pupil.
+        let sky_dir = safe_normalize(v + vec3<f32>(0.0, 0.54, 0.0) + to_light * 0.28, v);
+        let separation = length(mirror - sky_dir);
+        let radius = 0.115;
+        let sky_mask = 1.0 - smoothstep(radius - footprint, radius + footprint, separation);
+        let sky_coverage = min(1.0, radius * radius / (footprint * footprint));
+        let sky = key.color.rgb * vec3<f32>(0.062, 0.082, 0.108) * view.exposure;
+        lit = vec4<f32>(lit.rgb + sky * (sky_mask * sky_coverage * lid_shade * mask), lit.a);
+
         let facing = dot(mirror, to_light);
         if facing > 0.0 {
             // A light straight above or below the eye has no right from the world's up.
@@ -111,10 +149,12 @@ fn fragment(
             let up = cross(to_light, right);
             let half_size = vec2<f32>(0.08, 0.10);
             let offset = abs(vec2<f32>(dot(mirror, right), dot(mirror, up)) / facing);
-            let inside = smoothstep(half_size * 1.25, half_size * 0.8, offset);
+            let feather = vec2<f32>(footprint);
+            let inside = vec2<f32>(1.0) - smoothstep(half_size - feather, half_size + feather, offset);
             let solid_angle = 4.0 * half_size.x * half_size.y;
             let fresnel = 0.025 + 0.975 * pow(1.0 - saturate(dot(n, v)), 5.0);
-            let panel = key.color.rgb * (inside.x * inside.y * fresnel / solid_angle);
+            let coverage = min(1.0, solid_angle / (4.0 * footprint * footprint));
+            let panel = key.color.rgb * (inside.x * inside.y * fresnel * coverage / solid_angle);
             lit = vec4<f32>(lit.rgb + panel * (lid_shade * key_light * view.exposure), lit.a);
         }
     }

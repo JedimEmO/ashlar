@@ -35,6 +35,7 @@ use ashlar_people::{
 };
 use bevy::{
     asset::{StrongHandle, UntypedAssetId, UntypedHandle},
+    camera::visibility::DynamicSkinnedMeshBounds,
     light::NotShadowCaster,
     mesh::{
         morph::MeshMorphWeights,
@@ -1385,6 +1386,7 @@ fn spawn_levels(
             Name::new(name),
             Transform::IDENTITY,
             Visibility::default(),
+            DynamicSkinnedMeshBounds,
             SkinnedMesh {
                 inverse_bindposes: body.inverse_bindposes.clone(),
                 joints: joints.to_vec(),
@@ -1588,6 +1590,7 @@ fn spawn_part(
         CookedAttach::Skin => {
             entity.insert((
                 Transform::IDENTITY,
+                DynamicSkinnedMeshBounds,
                 SkinnedMesh {
                     inverse_bindposes: inverse_bindposes.clone(),
                     joints: joints.to_vec(),

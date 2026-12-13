@@ -148,6 +148,11 @@ pub(crate) fn merged<'a>(
         VertexAttributeValues::Uint16x4(joints),
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
+    // A seated actor can move a small part entirely outside its
+    // bind-pose bounds. Keep the per-joint boxes after extraction.
+    if let Err(error) = mesh.generate_skinned_mesh_bounds() {
+        warn!("Could not calculate character bounds: {error}");
+    }
     mesh.insert_indices(Indices::U32(indices));
     Some((mesh, triangles))
 }

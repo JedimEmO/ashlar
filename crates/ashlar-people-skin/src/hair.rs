@@ -1217,6 +1217,49 @@ struct HairGroomBuilder {
 }
 
 impl HairGroomBuilder {
+    // Break up the straight edge of the broadest card. The short hairs
+    // at the temple start inside the part and end just ahead of the ear.
+    fn temple_locks(&mut self, seed: u32, long: bool) {
+        for (side, salt) in [(-1_f32, 2999_u32), (1_f32, 5987_u32)] {
+            for i in 0..16_u32 {
+                let id = seed ^ (salt + i * 211);
+                let drift = hash_u32(id);
+                let reach = hash_u32(id ^ 0xC151_3A8D);
+                let t = (i as f32 + drift) / 16.;
+                let az = if long {
+                    0.54 + t * 0.27
+                } else {
+                    0.80 + t * 0.39
+                };
+                let start = self.hull.hairline_phi(az, long) - 0.25;
+                let end = self.hull.brow_phi + reach * 0.18 + if long { 0.05 } else { -0.045 };
+                self.push_short_tapered_lock(
+                    start,
+                    side * az,
+                    end,
+                    side * if long {
+                        0.58 + 0.23 * t + 0.05 * reach
+                    } else {
+                        1.07 + 0.37 * t + 0.07 * reach
+                    },
+                    0.,
+                    0.005 + drift * 0.007,
+                    if long {
+                        0.005 + 0.052 * drift
+                    } else {
+                        0.016 * drift * t
+                    },
+                    0.004 + 0.004 * reach,
+                    drift * TAU,
+                    0.0032 + 0.0027 * reach,
+                    if i % 3 == 0 { 2 } else { 3 },
+                    (reach - 0.5) * 0.38,
+                    10,
+                );
+            }
+        }
+    }
+
     /// Trace ONE unified coherent swept-back medium-wave strand:
     /// ALL hairs on the scalp follow ONE continuous off-center parted swept-back flow field
     /// (ZERO crossing basket-weave angles!), sweeping smoothly over the temples & behind the
@@ -1313,9 +1356,12 @@ impl HairGroomBuilder {
                 let to_neck = Vec3::new(self.hull.neck_x - p.x, 0.0, self.hull.neck_z - p.z);
                 let dist_neck = to_neck.length();
                 if dist_neck > self.hull.neck_r + 0.036 {
-                    let pull =
-                        ((dist_neck - (self.hull.neck_r + 0.030)) * 0.34 * dt * side_clear_s)
-                            .min(0.018);
+                    // The nape turns under the occiput. Keep the wider
+                    // silhouette above the ears and follow the neck below.
+                    let at_nape = ((az_here.abs() - 1.65) / 0.9).clamp(0., 1.);
+                    let target = self.hull.neck_r + 0.030 - 0.017 * at_nape;
+                    let pull = ((dist_neck - target) * (0.34 + 0.59 * at_nape) * dt * side_clear_s)
+                        .min(0.038);
                     p += (to_neck / dist_neck) * pull;
                 }
 
@@ -1329,7 +1375,7 @@ impl HairGroomBuilder {
                 p += lat * wave_l + rad * wave_r + tip_curl;
             }
 
-            let min_clear = (0.0022 + 0.008 * v) * self.clip_scale;
+            let min_clear = (0.0022 + 0.008 * v * (1.0 - back_w * v)) * self.clip_scale;
             let (p_safe, macro_n) = self.hull.project_outside(p, min_clear);
             spine.push((p_safe, macro_n));
         }
@@ -1896,11 +1942,15 @@ pub fn build_hair_cards_mesh(
                     let (phi0, az0, az_end) = if parted {
                         // Roots run along the part. Their tips fan out along the temple.
                         let across = ((fc * 6 + sub) as f32 + 0.5) / (fringe_clumps * 6) as f32;
-                        let tip = part_az + (across - 0.5) * 3.05;
-                        let reach = (tip - part_az).abs() / 1.53;
+                        // A centre part grows outwards. Bias the exits to the
+                        // temples so the locks sweep across the forehead instead
+                        // of ending in a straight row above it.
+                        let reach = (2.0 * across - 1.0).abs();
+                        let tip = part_az + side_s * (0.49 + reach * 1.09 + 0.07 * (f1 - 0.5));
                         (
-                            gb.hull.hairline_phi(part_az, true) * (0.50 - 0.40 * reach),
-                            part_az + 0.10 * (tip - part_az),
+                            gb.hull.hairline_phi(part_az, true)
+                                * (1.02 - 0.90 * reach + 0.029 * (s1 - 0.5)),
+                            part_az - 0.015 * side_s + 0.04 * (s2 - 0.5),
                             tip,
                         )
                     } else {
@@ -1914,8 +1964,9 @@ pub fn build_hair_cards_mesh(
                     // Adjacent locks share a guide, with a softer, staggered tip line.
                     let open_part = (1. - (dist_part / 0.48).min(1.)).powi(2);
                     let phi_end = if parted {
-                        gb.hull.hairline_phi(az_end, true) - 0.075 - 0.045 * open_part
-                            + 0.027 * (s0 - 0.5)
+                        gb.hull.hairline_phi(az_end, true) + 0.06 - 0.08 * open_part
+                            + 0.085 * (f0 - 0.5)
+                            + 0.045 * (s0 - 0.5)
                     } else {
                         (brow_phi - 0.09 - 0.24 * open_part
                             + 0.18 * outer_t
@@ -1947,8 +1998,8 @@ pub fn build_hair_cards_mesh(
                         phi_end,
                         az_end,
                         0.018,
-                        if parted { lift * 0.62 } else { lift },
-                        if parted { drop * 0.42 } else { drop },
+                        if parted { lift * 0.78 } else { lift },
+                        if parted { drop * 0.81 } else { drop },
                         if parted { width * 0.74 } else { width },
                         f0 * TAU + (s2 - 0.5) * 0.35,
                         0.0026 + 0.0014 * f1,
@@ -2087,6 +2138,41 @@ pub fn build_hair_cards_mesh(
                 }
             }
 
+            // A short crop follows the contour behind the ear into the
+            // nape. Comb overlapping, increasingly fine locks down the
+            // side instead of leaving the edge of the cap exposed.
+            for sign in [-1.0_f32, 1.] {
+                for i in 0..48_u32 {
+                    let u = i as f32 / 47.;
+                    let seed = seed32 ^ (i * 157 + if sign > 0. { 5311 } else { 7291 });
+                    let a = hash_u32(seed);
+                    let b = hash_u32(seed ^ 0x4ead_0105);
+                    let az = sign * (1.02 + u * 2.14 + 0.038 * (a - 0.5));
+                    let edge = gb.hull.hairline_phi(az, false);
+                    let temple = (-((az.abs() - 1.21) / 0.185).powi(2)).exp();
+                    let back = ((az.abs() - 1.70) / 0.64).clamp(0., 1.);
+                    for row in 0..2 {
+                        let t = row as f32;
+                        gb.push_short_tapered_lock(
+                            edge - 0.22 + 0.16 * t,
+                            az,
+                            (edge + 0.22 + temple * 0.15 + back * 0.10 + 0.07 * (b - 0.5))
+                                .min(1.72),
+                            az + sign * (0.10 + 0.055 * a - 0.11 * temple),
+                            0.,
+                            0.003 + 0.0015 * b,
+                            0.005 + 0.012 * t + 0.013 * back + (a - 0.5) * 0.005,
+                            0.0135 - 0.004 * t + 0.002 * b,
+                            a * TAU,
+                            0.0012,
+                            if row == 0 { 1 } else { 2 },
+                            0.16 * (b - 0.5),
+                            6,
+                        );
+                    }
+                }
+            }
+
             // Tier 2: Textured tousled crown & subtly lifted swept-side front quiff (26 guides × 6 locks)
             let guide_count = 26usize;
             for g in 0..guide_count {
@@ -2173,6 +2259,10 @@ pub fn build_hair_cards_mesh(
             gb.gathered_hair(seed32, style == HairStyle::LowBun);
         }
         HairStyle::Bald => return None,
+    }
+
+    if matches!(style, HairStyle::CenterPart | HairStyle::SweptMedium) {
+        gb.temple_locks(seed32, style == HairStyle::CenterPart);
     }
 
     let HairGroomBuilder {
@@ -2268,7 +2358,9 @@ fn append_spine_ribbon(
         let n_rot = (macro_n * ct - side_base * st).normalize_or(macro_n);
 
         // Soft root pinch -> full sculpted mid-body -> graceful tapered tip
-        let w_here = width * (0.72 + 0.34 * (v * PI).sin()) * (1.0 - 0.30 * v);
+        let tip = ((v - 0.58) / 0.42).clamp(0.0, 1.0);
+        let w_here =
+            width * (0.72 + 0.34 * (v * PI).sin()) * (1.0 - 0.30 * v) * (1.0 - 0.70 * tip * tip);
         // Stronger tubular dome (`0.26`) so narrow locks have real 3D volume even edge-on!
         let dome = w_here * 0.26;
 
@@ -2298,30 +2390,41 @@ fn append_spine_ribbon(
     }
 }
 
-/// Shared continuous analytic signed-distance anatomical beard contour (`> 0` inside beard).
-/// Connects smoothly along jaw toward sideburns, curves naturally over upper cheeks & mustache,
-/// and frames the vermilion lips cleanly with ZERO bald chin holes!
+/// Margin inside the groom in metres. All three layers (skin tint,
+/// root mesh and tufts) share this outline. In profile the cheek and
+/// the throat turn at different depths, even at the same distance from
+/// the centre of the face.
 #[inline]
-fn eval_beard_sdf(c: Vec3, mouth_y: f32, chin_y: f32, head_scale: f32) -> f32 {
-    let ax = c.x.abs();
-    let stache_w = (-((ax / (0.024 * head_scale)).powi(2))).exp();
-    let cheek_curve = mouth_y
-        + 0.004 * head_scale
-        + ((ax - 0.020 * head_scale).max(0.0)) * 0.56
-        + stache_w * 0.0115 * head_scale;
-    let d_top = cheek_curve - c.y;
-    // Extend cleanly beneath front chin curve so chin center never thins into edge fade!
-    let d_bot = c.y - (chin_y - 0.011 * head_scale);
-    let d_side = 0.072 * head_scale - ax;
-    // Extend cleanly back along the jawline to connect with sideburns in profile view!
-    let d_back = c.z - (0.056 * head_scale - ax * 0.22);
-
-    // Clean tight elliptical lip cutout (keeps soul patch & chin beard rich and unbroken!)
-    let lx = c.x / (0.0230 * head_scale);
-    let ly = (c.y - (mouth_y - 0.0012 * head_scale)) / (0.0062 * head_scale);
-    let d_lip = ((lx * lx + ly * ly).sqrt() - 1.0) * 0.010 * head_scale;
-
-    d_top.min(d_bot).min(d_side).min(d_back).min(d_lip)
+pub(crate) fn eval_beard_sdf(c: Vec3, mouth_y: f32, chin_y: f32, head_scale: f32) -> f32 {
+    // Work in millimetres on the canonical head, relative to the lip seam.
+    let unit = 0.001 * head_scale;
+    let x = c.x.abs() / unit;
+    let y = (c.y - mouth_y) / unit;
+    let z = c.z / unit;
+    let chin = (chin_y - mouth_y) / unit;
+    let rise = ((136. - z) / 66.).clamp(0., 1.);
+    let blend = |a: f32, b: f32, radius: f32| {
+        let lap = (radius - (a - b).abs()).max(0.);
+        a.max(b) + lap * lap / (4. * radius)
+    };
+    let cheek = 8. + 0.25 * (x - 25.).max(0.) + 24. * rise * rise;
+    let moustache = 15. - 0.011 * x * x;
+    let upper = blend(cheek, moustache, 6.) - y;
+    // From the underside of the chin follow the jaw up toward the ear.
+    let throat = chin - 12. + (127. - z).max(0.) * 0.62;
+    let lower = y - throat;
+    let corner = z - 61. + 0.76 * y;
+    let jaw = upper.min(lower).min(z - 58.).min(76. - x).min(corner);
+    // Leave a narrow bridge in front of the ear where the temples end.
+    let width = 13. + (50. - y).clamp(0., 45.) * 0.20;
+    let temple = (width - (z - 70. - (50. - y) * 0.28).abs())
+        .min(x - 46.)
+        .min(82. - x)
+        .min(80. - y)
+        .min(y - 4.);
+    let lip = Vec2::new(x / 22.2, (y + 1.2) / 6.1);
+    let opening = (lip.length() - 1.) * 10.;
+    blend(jaw, temple, 19.).min(opening) * unit
 }
 
 /// Build the feathered beard root-shadow mesh and transfer jaw/mouth facial morph
@@ -2438,7 +2541,10 @@ pub fn build_beard_mesh_with_morphs(
         let grain = (c.x * 260.0 + seed_phase).sin() * 0.0003;
         let lift = 0.0006 + (0.0015 + 0.0022 * chin_w + grain) * smooth_t;
 
-        let u_coord = (c.x / (0.14 * head_scale) + 0.5).clamp(0.0, 1.0) * 3.0;
+        // Wrap the grain around the jaw. Projecting only x stretches
+        // the texture into horizontal bands at the side of the face.
+        let azimuth = c.x.atan2(c.z - 0.042 * head_scale);
+        let u_coord = 2. + azimuth * 1.16;
         let out_i = positions.len() as u32;
         remap[vi as usize] = Some(out_i);
         positions.push(p + n * lift);
@@ -2521,6 +2627,8 @@ pub fn build_beard_cards_mesh_with_morphs(
     seed: u64,
     body_mesh: Option<&BakedMesh>,
 ) -> Option<BakedMesh> {
+    const SEGMENTS: usize = 3;
+    const TUFT_VERTICES: usize = (SEGMENTS + 1) * 3;
     if beard != BeardStyle::ShortBeard {
         return None;
     }
@@ -2553,6 +2661,10 @@ pub fn build_beard_cards_mesh_with_morphs(
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
     let mut indices = Vec::new();
+    // Sample speech at the four vertices of the skin patch under a
+    // tuft. The tip can be nearest the opposite lip during speech.
+    let mut patches = Vec::new();
+    let mut roots = Vec::new();
     let mut face_normals = Vec::new();
     let mut joint_indices = Vec::new();
     let mut joint_weights = Vec::new();
@@ -2594,7 +2706,7 @@ pub fn build_beard_cards_mesh_with_morphs(
         let q_core_t = if is_mustache {
             ((sd + 0.002 * head_scale) / (0.007 * head_scale)).clamp(0.0, 1.0)
         } else {
-            ((sd - 0.004 * head_scale) / (0.014 * head_scale)).clamp(0.0, 1.0)
+            ((sd - 0.001 * head_scale) / (0.014 * head_scale)).clamp(0.0, 1.0)
         };
         if q_core_t <= 0.12 && !is_mustache {
             continue;
@@ -2608,10 +2720,12 @@ pub fn build_beard_cards_mesh_with_morphs(
         let c3 = canonical.positions[q[3] as usize];
         let chin_w =
             ((mouth_y - 0.012 * head_scale - c_mid.y) / (0.038 * head_scale)).clamp(0.0, 1.0);
-        let count_here = if q_core_t > 0.45 || is_mustache {
+        let count_here = if is_mustache || chin_w > 0.30 {
             4usize
-        } else {
+        } else if q_core_t > 0.55 {
             3usize
+        } else {
+            2usize
         };
 
         for sub in 0..count_here {
@@ -2626,16 +2740,28 @@ pub fn build_beard_cards_mesh_with_morphs(
             let core_t = if is_mustache {
                 ((sd_pt + 0.002 * head_scale) / (0.007 * head_scale)).clamp(0.0, 1.0)
             } else {
-                ((sd_pt - 0.005 * head_scale) / (0.014 * head_scale)).clamp(0.0, 1.0)
+                ((sd_pt - 0.001 * head_scale) / (0.015 * head_scale)).clamp(0.0, 1.0)
             };
-            if !is_mustache && core_t < 0.22 {
+            // A quad may cross the mouth. Reject individual roots
+            // inside the opening and feather the edge of the moustache.
+            if core_t
+                < (if is_mustache {
+                    0.13 + 0.16 * h3
+                } else {
+                    0.13 + 0.23 * h3
+                })
+            {
                 continue;
             }
-            let base_lift = (0.0006 + 0.0018 * core_t + 0.0012 * chin_w) * head_scale;
+            if body_mesh.is_some() {
+                patches.extend([p0, p1, p2, p3]);
+                roots.push((bu, bv));
+            }
+            let base_lift = (0.0004 + 0.0012 * core_t + 0.0009 * chin_w) * head_scale;
             let root = (p0.lerp(p1, bu)).lerp(p3.lerp(p2, bu), bv) + n_mid * base_lift;
 
             let raw_flow = if is_mustache {
-                Vec3::new(c_mid.x.signum() * (0.48 + 0.20 * h3), -0.82, 0.12)
+                Vec3::new(canon_pt.x.signum() * (0.67 + 0.30 * h3), -0.66, 0.08)
             } else {
                 let side_drag = c_mid.x.signum() * (0.14 + 0.08 * (1.0 - chin_w));
                 let back_drag =
@@ -2648,11 +2774,11 @@ pub fn build_beard_cards_mesh_with_morphs(
             let side = n_mid.cross(growth_dir).normalize_or(Vec3::X);
 
             let tuft_len = if is_mustache {
-                (0.0072 + 0.0040 * h2) * head_scale
+                (0.0030 + 0.0025 * core_t + 0.0021 * h2) * head_scale
             } else {
-                (0.0040 + 0.0096 * core_t + 0.0056 * chin_w) * (0.85 + 0.30 * h3) * head_scale
+                (0.0028 + 0.0055 * core_t + 0.0028 * chin_w) * (0.71 + 0.52 * h3) * head_scale
             };
-            let tuft_w = (0.0018 + 0.0030 * core_t) * (0.86 + 0.28 * h1) * head_scale;
+            let tuft_w = (0.0012 + 0.0020 * core_t) * (0.86 + 0.28 * h1) * head_scale;
             let atlas_col = if is_mustache {
                 3u32
             } else if core_t < 0.56 {
@@ -2679,14 +2805,14 @@ pub fn build_beard_cards_mesh_with_morphs(
                 .copied()
                 .unwrap_or([1.0, 0.0, 0.0, 0.0]);
             let base_v = positions.len() as u32;
-            let segs = 3usize;
+            let segs = SEGMENTS;
             for is in 0..=segs {
                 let v = (is as f32) / (segs as f32);
                 let curl_down = Vec3::new(0.0, -0.20 * v * v * tuft_len, 0.0);
                 let out_arch = n_mid * ((v * PI).sin() * 0.0012 * core_t * head_scale);
                 let center = root + growth_dir * (v * tuft_len) + curl_down + out_arch;
                 // Smoothly taper width at BOTH root & tip so zero flat rectangular card tops ever appear!
-                let w_here = tuft_w * (0.45 + 0.65 * (v * PI).sin().max(0.0)) * (1.0 - 0.25 * v);
+                let w_here = tuft_w * (0.45 + 0.65 * (v * PI).sin().max(0.0)) * (1.0 - 0.55 * v);
 
                 for ix in 0..3usize {
                     let u_local = (ix as f32) * 0.5;
@@ -2734,7 +2860,20 @@ pub fn build_beard_cards_mesh_with_morphs(
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
     let morph_targets = body_mesh
         .map(|body| {
-            transfer_nearest_morphs(&positions, body, BEARD_MORPH_NAMES, 0.030 * head_scale)
+            let mut targets =
+                transfer_nearest_morphs(&patches, body, BEARD_MORPH_NAMES, 0.030 * head_scale);
+            for shape in &mut targets {
+                let mut motion = Vec::with_capacity(positions.len());
+                for (&[a, b, c, d], &(u, v)) in
+                    shape.position_deltas.as_chunks::<4>().0.iter().zip(&roots)
+                {
+                    let delta = a.lerp(b, u).lerp(d.lerp(c, u), v);
+                    motion.extend([delta; TUFT_VERTICES]);
+                }
+                shape.position_deltas = motion;
+                shape.normal_deltas.resize(positions.len(), Vec3::ZERO);
+            }
+            targets
         })
         .unwrap_or_default();
 
@@ -3168,6 +3307,34 @@ fn tuck_under_brim(
                     tucked
                 };
                 *p = final_p;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod groom_tests {
+    use super::eval_beard_sdf;
+    use glam::vec3;
+
+    #[test]
+    fn beard_follows_the_jaw_up_to_the_temple_and_clears_the_lips_and_throat() {
+        for scale in [0.8, 1., 1.2] {
+            for sign in [-1.0_f32, 1.] {
+                let margin = |x, y, z| {
+                    eval_beard_sdf(
+                        vec3(sign * x, y, z) * scale * 0.001,
+                        0.,
+                        -0.035 * scale,
+                        scale,
+                    )
+                };
+                assert!(margin(0., 0., 150.) < 0.);
+                assert!(margin(0., 10., 150.) > 0.);
+                assert!(margin(23., -28., 130.) > 0.);
+                assert!(margin(42., -29., 56.) < 0.);
+                assert!(margin(70., 50., 70.) > 0.);
+                assert!(margin(63., 42., 118.) < 0.);
             }
         }
     }

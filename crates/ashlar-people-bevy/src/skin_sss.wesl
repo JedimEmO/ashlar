@@ -94,33 +94,47 @@ fn fragment(
         );
     }
 
+    // The geometric normal varies across the pixel at grazing angles.
+    // Fold that unresolved variance into the width of the specular lobe.
+    let dx = dpdx(pbr_input.world_normal);
+    let dy = dpdy(pbr_input.world_normal);
+    let variance = min(0.035, 0.12 * (dot(dx, dx) + dot(dy, dy)));
+    let rough = pbr_input.material.perceptual_roughness;
+    pbr_input.material.perceptual_roughness =
+        min(1.0, sqrt(sqrt(rough * rough * rough * rough + variance)));
+
     // Specular and everything else, from the detailed normal.
     var full_input = pbr_input;
     full_input.N = n_spec;
     full_input.clearcoat_N = n_spec;
     let full = apply_pbr_lighting(full_input);
 
-    // Diffuse alone, once from the detailed normal and once from the smooth one.
-    // Red light travels furthest under the skin, so red sees the smoothest normal
-    // and blue keeps most of the surface detail.
-    var diffuse_input = pbr_input;
-    diffuse_input.material.reflectance = vec3<f32>(0.0);
-    diffuse_input.material.clearcoat = 0.0;
-    diffuse_input.N = n_spec;
-    let diffuse_sharp = apply_pbr_lighting(diffuse_input).rgb;
-    diffuse_input.N = normalize(mix(pbr_input.N, pbr_input.world_normal, 0.85));
-    let diffuse_soft = apply_pbr_lighting(diffuse_input).rgb;
-
-    let reach = scatter * (1.0 - 0.45 * melanin);
-    let keep_detail = vec3<f32>(1.0) - vec3<f32>(0.95, 0.62, 0.32) * reach;
-    let diffuse = mix(diffuse_soft, diffuse_sharp, keep_detail);
-    var color = full.rgb - diffuse_sharp + diffuse + max(skin.indoor.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
+    // Only resolve colour-dependent diffusion while the face is
+    // large enough to show it. Use world-space derivatives because
+    // the face, ear and body do not share a texel density.
+    let mm = 1000.0 * max(length(dpdx(in.world_position.xyz)), length(dpdy(in.world_position.xyz)));
+    let near_weight = 1.0 - smoothstep(1.4, 3.6, mm);
+    let reach = scatter * (1.0 - 0.45 * melanin) * near_weight;
+    var color = full.rgb;
+    var irradiance_sample = full.rgb;
+    if reach > 0.001 {
+        var diffuse_input = pbr_input;
+        diffuse_input.material.reflectance = vec3<f32>(0.0);
+        diffuse_input.material.clearcoat = 0.0;
+        diffuse_input.N = n_spec;
+        let sharp = apply_pbr_lighting(diffuse_input).rgb;
+        diffuse_input.N = normalize(mix(pbr_input.N, pbr_input.world_normal, 0.85));
+        let soft = apply_pbr_lighting(diffuse_input).rgb;
+        color = color + (soft - sharp) * vec3<f32>(0.95, 0.62, 0.32) * reach;
+        irradiance_sample = mix(full.rgb, soft, near_weight);
+    }
+    color = color + max(skin.indoor.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
         * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure;
 
     // Vellus hair catches light at grazing angles. Its brightness follows the light
     // that reaches the skin, recovered from the diffuse result.
     let albedo = max(pbr_input.material.base_color.rgb, vec3<f32>(0.02));
-    let irradiance = diffuse_soft / albedo;
+    let irradiance = min(irradiance_sample / albedo, vec3<f32>(4.0));
     let ndv = clamp(dot(pbr_input.N, pbr_input.V), 0.0, 1.0);
     let fuzz = pow(1.0 - ndv, 4.0) * sheen * 0.05;
     color = color + irradiance * vec3<f32>(1.0, 0.95, 0.9) * fuzz;

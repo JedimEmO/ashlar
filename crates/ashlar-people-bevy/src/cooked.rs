@@ -705,6 +705,11 @@ pub(crate) fn mesh_of(cooked: &CookedMesh) -> Mesh {
             VertexAttributeValues::Uint16x4(cooked.joint_indices.clone()),
         );
         mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, cooked.joint_weights.clone());
+        // A seated actor can move a small part entirely outside its
+        // bind-pose bounds. Keep the per-joint boxes after extraction.
+        if let Err(error) = mesh.generate_skinned_mesh_bounds() {
+            warn!("Could not calculate character bounds: {error}");
+        }
     }
     mesh.insert_indices(Indices::U32(cooked.indices.clone()));
     if !cooked.morphs.is_empty() {
@@ -867,6 +872,23 @@ fn material_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skinned_trim_keeps_its_joint_bounds_after_upload() {
+        let mut trim = CookedMesh {
+            positions: vec![[-0.1, 1.7, 0.], [0.1, 1.7, 0.], [0., 1.72, 0.]],
+            normals: vec![[0., 0., 1.]; 3],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        assert!(mesh_of(&trim).skinned_mesh_bounds().is_none());
+        trim.joint_indices = vec![[4, 7, 0, 0]; 3];
+        trim.joint_weights = vec![[0.95, 0.05, 0., 0.]; 3];
+        let mut mesh = mesh_of(&trim);
+        let _upload = mesh.take_gpu_data().expect("render mesh");
+        let bounds = mesh.skinned_mesh_bounds().expect("posed bounds");
+        assert_eq!(bounds.aabbs.len(), 2);
+    }
 
     #[test]
     fn the_hair_shader_is_told_soft_edges_by_the_rule_a_game_reads() {

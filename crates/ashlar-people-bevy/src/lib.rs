@@ -788,10 +788,81 @@ struct Stand {
     eyes: [Option<usize>; 2],
 }
 
+/// Secondary motion for an optional pair of shaped-part targets,
+/// hairSweepLeft (+X) and hairSweepRight (-X). Positive head yaw
+/// swings the nape towards -X, so a trailing lock is displaced to +X.
+#[derive(Debug, Clone, Copy, Default)]
+struct LockMotion {
+    last: Option<Quat>,
+    angle: f32,
+    speed: f32,
+}
+
+impl LockMotion {
+    fn advance(&mut self, facing: Quat, dt: f32) -> f32 {
+        let previous = self.last.replace(facing);
+        if let Some(old) = previous
+            && dt > 0.
+            && dt <= 0.15
+        {
+            let impulse = (old.inverse() * facing).to_scaled_axis().y;
+            if impulse.abs() < 0.8 {
+                // A critically damped spring's exact solution over the
+                // time step. Integrate a steady turn over that interval,
+                // keeping the same response at different render rates.
+                let rate = 13.;
+                let decay = (-rate * dt).exp();
+                let target = impulse / (dt * rate);
+                let offset = self.angle - target;
+                let slope = self.speed + rate * offset;
+                self.angle = target + (offset + slope * dt) * decay;
+                self.speed = (self.speed - slope * rate * dt) * decay;
+                return (self.angle * 3.5).clamp(-1., 1.);
+            }
+        }
+        // First frame, teleport, long cull gap or a still capture.
+        self.angle = 0.;
+        self.speed = 0.;
+        0.
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn turn_then_settle() {
+        let sample = |hz: u16| {
+            let mut motion = LockMotion::default();
+            let dt = 1. / f32::from(hz);
+            assert_eq!(motion.advance(Quat::IDENTITY, dt), 0.);
+            let mut result = 0.;
+            for tick in 1..=hz / 2 {
+                result = motion.advance(Quat::from_rotation_y(f32::from(tick) * dt), dt);
+            }
+            let held = Quat::from_rotation_y(0.5);
+            for _ in 0..hz {
+                motion.advance(held, dt);
+            }
+            assert!(motion.angle.abs() < 0.0001);
+            assert_eq!(motion.advance(Quat::from_rotation_y(-2.), dt), 0.);
+            assert!(motion.advance(Quat::from_rotation_y(-2.04), dt) < 0.);
+            assert_eq!(motion.advance(held, 0.5), 0.);
+            result
+        };
+        let low = sample(30);
+        assert!((0.2..0.3).contains(&low));
+        assert!((low - sample(120)).abs() < 0.001);
+    }
+}
+
 /// What the library keeps of a person's pose from one frame to the next, on their root.
 /// It comes with their [`PersonAnimation`] and goes with them.
 #[derive(Component, Clone, Debug, Default)]
 pub(crate) struct PoseMemory {
+    locks: LockMotion,
+    has_locks: bool,
     /// The look the head has turned to, following [`PersonAnimation::look`] over
     /// [`HEAD_LOOK_SMOOTH`]; `None` until they are posed near.
     head_look: Option<Vec2>,
@@ -976,6 +1047,11 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         }
         memory.since += dt;
         if ch.is_changed() {
+            memory.has_locks = ch
+                .shaped_parts
+                .iter()
+                .any(|(_, names)| names.iter().any(|name| name == "hairSweepLeft"));
+            memory.locks = LockMotion::default();
             memory.stand = None;
             memory.posed = false;
         }
@@ -987,6 +1063,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         let skipped =
             shown.is_some_and(|shown| !shown.get()) || posed.is_some_and(|posed| !posed.0);
         if hidden || (skipped && !unposed) {
+            memory.locks = LockMotion::default();
             if hidden && !unposed {
                 commands.entity(person).try_insert(Unposed);
             }
@@ -1204,6 +1281,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             }
         }
 
+        let mut head_turn = root.map_or(Quat::IDENTITY, |root| root.rotation);
         for &bone_ent in ch.bone_entities.values() {
             let Ok((rest, mut tf)) = bones.get_mut(bone_ent) else {
                 continue;
@@ -1234,6 +1312,12 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             };
             let translation = rest.translation + offset;
             let rotation = (look * rest.rotation * rot).normalize();
+            if memory.has_locks && rest.name == "head" {
+                head_turn *= Quat::from_rotation_y(head_look.x)
+                    * rest.rotation
+                    * rot
+                    * rest.rotation.inverse();
+            }
             if tf.translation != translation {
                 tf.translation = translation;
             }
@@ -1243,8 +1327,15 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         }
 
         if !near {
+            memory.locks = LockMotion::default();
             continue;
         }
+        let sweep = if memory.has_locks && anim.playing {
+            memory.locks.advance(head_turn, step)
+        } else {
+            memory.locks = LockMotion::default();
+            0.
+        };
 
         let blink_w = if anim.playing {
             let period = 3.0 + entity_unit_hash(person, 1) * 1.6;
@@ -1304,7 +1395,11 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             {
                 let mut changed = false;
                 for (w, name) in weights.iter_mut().zip(names) {
-                    let next = weight(name);
+                    let next = match name.as_str() {
+                        "hairSweepLeft" => sweep.max(0.),
+                        "hairSweepRight" => (-sweep).max(0.),
+                        _ => weight(name),
+                    };
                     if (*w - next).abs() > 1e-5 {
                         *w = next;
                         changed = true;
@@ -1378,6 +1473,62 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
 
     use super::*;
+
+    #[test]
+    fn loose_hair_trails_a_turn_and_a_still_has_no_residual_motion() {
+        let mut world = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+        world.insert_resource(time);
+        let hair = world
+            .spawn(MeshMorphWeights::Value {
+                weights: vec![0.; 2],
+            })
+            .id();
+        let face = world.spawn_empty().id();
+        let person = world
+            .spawn((
+                AshlarPerson {
+                    bone_entities: BTreeMap::new(),
+                    socket_entities: BTreeMap::new(),
+                    body_entity: face,
+                    eyelash_entity: None,
+                    morph_names: vec![],
+                    shaped_parts: vec![(
+                        hair,
+                        vec!["hairSweepLeft".into(), "hairSweepRight".into()],
+                    )],
+                },
+                PersonAnimation {
+                    playing: true,
+                    ..default()
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        let read = |world: &World| {
+            let MeshMorphWeights::Value { weights } =
+                world.get::<MeshMorphWeights>(hair).expect("hair")
+            else {
+                panic!("weights by value")
+            };
+            [weights[0], weights[1]]
+        };
+        let mut schedule = Schedule::default();
+        schedule.add_systems(animate_people::<LevelGround>);
+        schedule.run(&mut world);
+        assert_eq!(read(&world), [0., 0.]);
+        world.get_mut::<Transform>(person).expect("root").rotation = Quat::from_rotation_y(0.13);
+        schedule.run(&mut world);
+        let [left, right] = read(&world);
+        assert!(left > 0. && right.abs() < f32::EPSILON);
+        world
+            .get_mut::<PersonAnimation>(person)
+            .expect("anim")
+            .playing = false;
+        schedule.run(&mut world);
+        assert_eq!(read(&world), [0., 0.]);
+    }
 
     #[test]
     fn skin_and_eyes_mark_themselves_with_the_paints_face_mark() {

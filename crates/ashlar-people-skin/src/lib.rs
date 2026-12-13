@@ -351,6 +351,21 @@ mod tests {
         )
         .expect("beard_cards_mesh");
         check_mesh("beard_cards_mesh", &bcm);
+        // One 3-by-4 ribbon per tuft. Even when the lower lip drops
+        // past its tip the entire ribbon follows its own root.
+        for target in &bcm.morph_targets {
+            assert_eq!(target.position_deltas.len(), bcm.positions.len());
+            assert_eq!(target.normal_deltas.len(), bcm.positions.len());
+            let (tufts, tail) = target.position_deltas.as_chunks::<12>();
+            assert_eq!(tail, []);
+            for tuft in tufts {
+                assert!(
+                    tuft.iter().all(|delta| *delta == tuft[0]),
+                    "split tuft in {}",
+                    target.name
+                );
+            }
+        }
 
         if let Some(eyes) = evaluated.eyes {
             check_mesh(

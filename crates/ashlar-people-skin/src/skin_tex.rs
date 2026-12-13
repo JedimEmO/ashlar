@@ -821,8 +821,9 @@ pub fn generate_skin_planes_cached(
                                 }
                             }
 
-                            // Anatomically accurate facial hair / beard stubble across jaw, chin, mustache & sideburns!
-                            if appearance.beard != BeardStyle::CleanShaven
+                            // Keep the follicle tint continuous into the sideburns.
+                            if tag != 4
+                                && appearance.beard != BeardStyle::CleanShaven
                                 && p.z > 0.025 * head_scale
                             {
                                 let beard_density = match appearance.beard {
@@ -832,29 +833,16 @@ pub fn generate_skin_planes_cached(
                                     BeardStyle::ShortBeard => 0.92,
                                 };
                                 let ax = p.x.abs();
-                                // Cheek line slopes smoothly up from mouth corner toward sideburn/ear
-                                let cheek_line = if ax < 0.028 * head_scale {
-                                    // Mustache top right under nose base
-                                    mouth_y + 0.017 * head_scale
-                                        - (ax / (0.028 * head_scale)) * 0.005 * head_scale
+                                let margin =
+                                    crate::hair::eval_beard_sdf(p, mouth_y, chin_y, head_scale)
+                                        / head_scale;
+                                // On a bare scalp the sideburn ends below the temple.
+                                let margin = if bald {
+                                    margin.min((mouth_y - p.y) / head_scale + 0.055)
                                 } else {
-                                    mouth_y + 0.010 * head_scale + (ax - 0.028 * head_scale) * 0.62
+                                    margin
                                 };
-                                // Wide, ultra-natural 2.5cm cheek-to-jaw density gradient so skin shows
-                                // organically through sparse upper-cheek hairs (no harsh dark mask edge!)
-                                let neck_cut = chin_y - 0.008 * head_scale;
-                                let below_cheek = ((cheek_line + 0.006 * head_scale - p.y)
-                                    / (0.026 * head_scale))
-                                    .clamp(0.0, 1.0)
-                                    .powf(1.35);
-                                let above_neck =
-                                    ((p.y - neck_cut) / (0.012 * head_scale)).clamp(0.0, 1.0);
-                                let side_span = 1.0
-                                    - ((ax - 0.072 * head_scale) / (0.012 * head_scale))
-                                        .clamp(0.0, 1.0);
-                                // Extend beard jawline stubble cleanly back toward the sideburns in profile view
-                                let jaw_z = ((p.z - 0.052 * head_scale) / (0.026 * head_scale))
-                                    .clamp(0.0, 1.0);
+                                let fade = ((margin + 0.004) / 0.019).clamp(0., 1.);
                                 // Keep lips & nostrils completely clean
                                 let lip_clear = (1.0 - lip_mask * 3.2).clamp(0.0, 1.0);
                                 let nose_clear = (1.0 - nose_zone * 2.4).clamp(0.0, 1.0);
@@ -864,10 +852,9 @@ pub fn generate_skin_planes_cached(
                                     (p.y - (mouth_y - 0.0135 * head_scale)) / (0.0055 * head_scale);
                                 let soul_gap =
                                     1.0 - 0.26 * (-(soul_dx * soul_dx + soul_dy * soul_dy)).exp();
-                                let beard_env = below_cheek
-                                    * above_neck
-                                    * side_span
-                                    * jaw_z
+                                let beard_env = fade
+                                    * fade
+                                    * (3. - 2. * fade)
                                     * lip_clear
                                     * nose_clear
                                     * soul_gap;
@@ -1060,18 +1047,20 @@ pub fn generate_skin_planes_cached(
                         } else if tag == 3 && !bald {
                             // The scalp shows between locks. Close to the hair's own colour it
                             // reads as depth in the hair, where bare skin reads as a bald patch.
-                            // The scalp region is a set of whole quads with a stepped edge, so at the
-                            // front it fades in along the hairline curve.
-                            let hairline =
-                                brow_y + 0.034 * head_scale - (p.x * p.x) * 1.4 / head_scale;
-                            let rise = ((p.y - hairline - 0.008 * head_scale)
-                                / (0.016 * head_scale))
-                                .clamp(0.0, 1.0);
-                            let under_hair = if p.z > 0.0 {
-                                rise * rise * (3.0 - 2.0 * rise)
-                            } else {
-                                1.0
-                            };
+                            // The side of the head crosses z=0 behind the ear. A
+                            // hard front/back test leaves a rectangle on a short crop.
+                            // Follow the nape around the skull and fade out before
+                            // the stepped scalp boundary on the exposed neck.
+                            let unit = head_scale * 0.001;
+                            let forward = p.z / unit;
+                            let height = (p.y - brow_y) / unit;
+                            let temples = ((forward - 20.) / 68.).clamp(0., 1.);
+                            let hairline = 42. - 1.4 * p.x.powi(2) / (head_scale * unit);
+                            let nape = -56. + 52. * ((forward + 25.) / 60.).clamp(0., 1.);
+                            let side = temples * temples * (3. - 2. * temples);
+                            let edge = nape.lerp(hairline, side);
+                            let rise = ((height - edge) / (43. - side * 27.)).clamp(0., 1.);
+                            let under_hair = rise * rise * (3. - 2. * rise);
                             col = col.lerp(hair_rgb * 0.85 + base_rgb * 0.06, 0.92 * under_hair);
                             // Fully rough marks the texel as scalp under hair: the skin
                             // shader drops the oil sheen there, which would flash pale
