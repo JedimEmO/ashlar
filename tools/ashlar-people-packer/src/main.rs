@@ -103,6 +103,11 @@ enum Command {
         /// Height in metres, for a pack that normalises its height to the person's.
         #[arg(long)]
         height: Option<f32>,
+        /// How much of it is cooked: `street` for a person met a few metres off, whose
+        /// small parts cast no shadow and who has pieces to be drawn from far off;
+        /// `portrait` for one who fills the frame, every part casting and no far pieces.
+        #[arg(long, value_enum, default_value_t = CookDetail::Street)]
+        detail: CookDetail,
         /// Output `.body` path.
         #[arg(short, long)]
         out: PathBuf,
@@ -119,13 +124,26 @@ enum Command {
         #[arg(long)]
         hero_rig: bool,
     },
-    /// Inspect an existing `.bodypack` archive and verify its BLAKE3 integrity.
+    /// Inspect an existing `.bodypack` archive and verify its BLAKE3 integrity, or say
+    /// what a cooked `.body` holds: its parts, materials, maps and clips.
     Inspect {
-        /// Path to `.bodypack` file.
+        /// Path to a `.bodypack` or a `.body` file.
         path: PathBuf,
-        /// Also list the names of the pack's morphs, sliders and landmarks.
+        /// Also list the names of the pack's morphs, sliders and landmarks, or of a
+        /// body's bones and each part's shapes.
         #[arg(long)]
         list: bool,
+        /// Where a body's bones are in a pose of one of its clips, `NAME@SECONDS`, in
+        /// metres from its feet: what the clip alone makes, before a game holds a foot
+        /// down or turns a head. Give it more than once to see how far each bone moved
+        /// from the first.
+        #[arg(long, value_name = "CLIP@SECONDS")]
+        pose: Vec<String>,
+        /// With `--pose`: hold the feet that are down as a game does, the poses played in
+        /// the order given, and say how far that moves and turns each bone from where the
+        /// clip alone has it.
+        #[arg(long, requires = "pose")]
+        held: bool,
     },
     /// Write a character's baked skin, eye and brow maps as PNG files for inspection.
     Textures {
@@ -155,12 +173,22 @@ enum Command {
     },
 }
 
+/// The detail `cook-character` cooks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CookDetail {
+    /// `PeopleDetail::STREET`.
+    Street,
+    /// `PeopleDetail::PORTRAIT`.
+    Portrait,
+}
+
 /// Cooks the pack at `pack` with the clips in `clips` into a `.body` at `out`.
 fn cook_character(
     pack: &Path,
     clips: &[PathBuf],
     looped: &[String],
     height: Option<f32>,
+    detail: CookDetail,
     out: &Path,
 ) -> Result<()> {
     use ashlar_people_bake::{ImportedClip, PeopleDetail, PeopleWorkshop};
@@ -192,7 +220,11 @@ fn cook_character(
     if let Some(height) = height {
         spec.phenotype.height_m = height;
     }
-    let workshop = PeopleWorkshop::new(body_pack, PeopleDetail::STREET);
+    let detail = match detail {
+        CookDetail::Street => PeopleDetail::STREET,
+        CookDetail::Portrait => PeopleDetail::PORTRAIT,
+    };
+    let workshop = PeopleWorkshop::new(body_pack, detail);
     let body = workshop.cook_body_with_clips(&spec, &[], &imported)?;
     fs::write(out, body.to_bytes()?).with_context(|| format!("writing {}", out.display()))?;
     println!(
@@ -206,6 +238,168 @@ fn cook_character(
             .collect::<Vec<_>>(),
         out.display()
     );
+    Ok(())
+}
+
+/// Says what the cooked body in `bytes` holds: what was cooked is what a game draws, so
+/// this is where to look when a person on screen lacks something their source has.
+fn inspect_body(bytes: &[u8], list: bool) -> Result<()> {
+    use ashlar_people::cooked::CookedBody;
+    let body = CookedBody::from_bytes(bytes)?;
+    let drawn = &body.drawn;
+    println!("Size:       {} bytes", bytes.len());
+    println!("Bones:      {}", body.bones.len());
+    println!("Sockets:    {}", body.sockets.len());
+    println!("Distant:    {} pieces", body.distant.len());
+    println!(
+        "Parts:      {} ({} meshes, {} materials, {} maps)",
+        drawn.parts.len(),
+        drawn.meshes.len(),
+        drawn.materials.len(),
+        drawn.images.len()
+    );
+    for part in &drawn.parts {
+        let mesh = &drawn.meshes[part.mesh as usize];
+        let material = &drawn.materials[part.material as usize];
+        let base = &material.base;
+        let kind = format!("{:?}", material.kind);
+        let kind = kind.split([' ', '{']).next().unwrap_or_default();
+        let map = |slot: Option<u32>| slot.map_or_else(|| "-".to_owned(), |at| at.to_string());
+        println!(
+            "part {:28} {:?}: {} vertices, {} triangles, {} shapes{}{}{}; {kind} {:?}{}{}, \
+             maps colour {} normal {} rough {} occlusion {}, uv {:?}",
+            part.name,
+            part.role,
+            mesh.positions.len(),
+            mesh.indices.len() / 3,
+            mesh.morphs.len(),
+            if mesh.colors.is_empty() {
+                ""
+            } else {
+                ", colours"
+            },
+            if mesh.tangents.is_empty() {
+                ""
+            } else {
+                ", tangents"
+            },
+            if mesh.joint_indices.is_empty() {
+                ", rigid"
+            } else {
+                ""
+            },
+            base.alpha,
+            if base.double_sided { " two-sided" } else { "" },
+            if part.casts_shadows { "" } else { " no shadow" },
+            map(base.base_color_texture),
+            map(base.normal_map_texture),
+            map(base.metallic_roughness_texture),
+            map(base.occlusion_texture),
+            base.uv_transform,
+        );
+        if list {
+            for morph in &mesh.morphs {
+                println!("  shape {}", morph.name);
+            }
+        }
+    }
+    for (at, image) in drawn.images.iter().enumerate() {
+        println!(
+            "map {at}: {}x{} {:?}{}, {} levels, {} bytes",
+            image.width,
+            image.height,
+            image.encoding,
+            if image.srgb { " sRGB" } else { "" },
+            image.mip_levels,
+            image.data.len()
+        );
+    }
+    for clip in &body.clips {
+        println!(
+            "clip {:16} {} poses, {:.2} s{}, {:.2} m/s, shapes {:?}",
+            clip.name,
+            clip.pelvis_offsets.len(),
+            clip.duration,
+            if clip.looped { ", looped" } else { "" },
+            clip.speed,
+            clip.shapes
+                .iter()
+                .map(|track| track.name.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    if list {
+        for bone in &body.bones {
+            println!("bone {} {:?}", bone.name, bone.role);
+        }
+    }
+    Ok(())
+}
+
+/// Prints where each bone of a cooked body is in the poses asked for, and from the
+/// second pose on how far it has moved from the first. With `held`, the feet that are down
+/// are held as a game holds them, and each bone that moves or turns for it is listed.
+fn inspect_poses(bytes: &[u8], asked: &[String], held: bool) -> Result<()> {
+    use ashlar_people::cooked::CookedBody;
+    use ashlar_people_anim::{Contacts, FootLock, MotionBank, Pose, Rig};
+    let body = CookedBody::from_bytes(bytes)?;
+    let rig = Rig::from_cooked(&body.bones).context("the body's bones make no rig")?;
+    let bank = MotionBank::from_cooked_clips(&body.clips);
+    let mut lock = FootLock::default();
+    let mut first: Option<Vec<glam::Vec3>> = None;
+    for pose in asked {
+        let (name, seconds) = pose
+            .split_once('@')
+            .with_context(|| format!("{pose}: a pose is written CLIP@SECONDS"))?;
+        let seconds: f32 = seconds
+            .parse()
+            .with_context(|| format!("{pose}: {seconds} is not a time in seconds"))?;
+        let Some(clip) = bank.get(name) else {
+            let holds: Vec<&str> = body.clips.iter().map(|clip| clip.name.as_str()).collect();
+            anyhow::bail!("the body has no clip {name}; it holds {holds:?}");
+        };
+        let mut made = Pose::bind(&rig);
+        clip.sample_into(seconds, &mut made);
+        let places = |pose: &Pose| -> Vec<glam::Vec3> {
+            (0..body.bones.len())
+                .map(|bone| pose.position(&rig, bone))
+                .collect()
+        };
+        let at = places(&made);
+        println!("{name} at {seconds} s");
+        if held {
+            let down = Contacts::of_compressed(&rig, clip).at(seconds);
+            let mut stood = made.clone();
+            lock.hold(&rig, &mut stood, (glam::Vec3::ZERO, 0.0), down, 1.0 / 60.0);
+            println!("  feet down {down:?}");
+            for (index, (bone, was)) in body.bones.iter().zip(&at).enumerate() {
+                let now = stood.position(&rig, index);
+                let turned = stood
+                    .world(&rig, index)
+                    .angle_between(made.world(&rig, index))
+                    .to_degrees();
+                let moved = (now - *was) * 1000.0;
+                if moved.length() > 0.05 || turned > 0.05 {
+                    println!(
+                        "  {:28} held {:7.1} {:7.1} {:7.1} mm, turned {turned:5.1} deg",
+                        bone.name, moved.x, moved.y, moved.z
+                    );
+                }
+            }
+            continue;
+        }
+        for (index, (bone, here)) in body.bones.iter().zip(&at).enumerate() {
+            let moved = first.as_ref().map_or_else(String::new, |first| {
+                let from = (*here - first[index]) * 1000.0;
+                format!("  moved {:7.1} {:7.1} {:7.1} mm", from.x, from.y, from.z)
+            });
+            println!(
+                "  {:28} {:8.4} {:8.4} {:8.4}{moved}",
+                bone.name, here.x, here.y, here.z
+            );
+        }
+        first.get_or_insert(at);
+    }
     Ok(())
 }
 
@@ -228,6 +422,41 @@ struct RigEndpointJson {
 #[derive(Deserialize)]
 struct WeightsFileJson {
     weights: BTreeMap<String, Vec<(u32, f32)>>,
+}
+
+/// Prints what a body pack holds, and with `list` each morph, slider and landmark.
+fn inspect_pack(bytes: &[u8], list: bool) -> Result<()> {
+    let pack = decode_body_pack(bytes)?;
+    println!("Pack:       {}", pack.name);
+    println!("License:    {}", pack.license);
+    println!("Size:       {} bytes (compressed)", bytes.len());
+    println!("Vertices:   {}", pack.mesh.positions.len());
+    println!("UV Pool:    {}", pack.mesh.uv_pool.len());
+    println!("Body Quads: {}", pack.mesh.quads.len());
+    println!("Regions:    {}", pack.regions.len());
+    println!("Morphs:     {}", pack.morphs.len());
+    println!("Sliders:    {}", pack.sliders.len());
+    println!("Bones:      {}", pack.bones.len());
+    println!("Sockets:    {}", pack.sockets.len());
+    println!("Colliders:  {}", pack.colliders.len());
+    println!("Landmarks:  {}", pack.landmarks.len());
+    println!("Has Eyes:   {}", pack.eyes.is_some());
+    println!("Aux Meshes: {}", pack.aux_submeshes.len());
+    if list {
+        for morph in &pack.morphs {
+            println!("morph {:?} {}", morph.category, morph.name);
+        }
+        for slider in &pack.sliders {
+            println!(
+                "slider {} {}..{} {:?}",
+                slider.name, slider.min, slider.max, slider.rule
+            );
+        }
+        for name in pack.landmarks.keys() {
+            println!("landmark {name}");
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -263,8 +492,9 @@ fn main() -> Result<()> {
             clips,
             looped,
             height,
+            detail,
             out,
-        } => cook_character(&pack, &clips, &looped, height, &out)?,
+        } => cook_character(&pack, &clips, &looped, height, detail, &out)?,
         Command::UpgradePack {
             input,
             out,
@@ -277,38 +507,20 @@ fn main() -> Result<()> {
             }
             write_pack(&pack, &out)?;
         }
-        Command::Inspect { path, list } => {
+        Command::Inspect {
+            path,
+            list,
+            pose,
+            held,
+        } => {
             let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let pack = decode_body_pack(&bytes)?;
-            println!("Pack:       {}", pack.name);
-            println!("License:    {}", pack.license);
-            println!("Size:       {} bytes (compressed)", bytes.len());
-            println!("Vertices:   {}", pack.mesh.positions.len());
-            println!("UV Pool:    {}", pack.mesh.uv_pool.len());
-            println!("Body Quads: {}", pack.mesh.quads.len());
-            println!("Regions:    {}", pack.regions.len());
-            println!("Morphs:     {}", pack.morphs.len());
-            println!("Sliders:    {}", pack.sliders.len());
-            println!("Bones:      {}", pack.bones.len());
-            println!("Sockets:    {}", pack.sockets.len());
-            println!("Colliders:  {}", pack.colliders.len());
-            println!("Landmarks:  {}", pack.landmarks.len());
-            println!("Has Eyes:   {}", pack.eyes.is_some());
-            println!("Aux Meshes: {}", pack.aux_submeshes.len());
-            if list {
-                for morph in &pack.morphs {
-                    println!("morph {:?} {}", morph.category, morph.name);
+            if path.extension().and_then(|e| e.to_str()) == Some("body") {
+                if pose.is_empty() {
+                    return inspect_body(&bytes, list);
                 }
-                for slider in &pack.sliders {
-                    println!(
-                        "slider {} {}..{} {:?}",
-                        slider.name, slider.min, slider.max, slider.rule
-                    );
-                }
-                for name in pack.landmarks.keys() {
-                    println!("landmark {name}");
-                }
+                return inspect_poses(&bytes, &pose, held);
             }
+            inspect_pack(&bytes, list)?;
         }
         Command::Textures {
             character,
@@ -1224,6 +1436,8 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
             joint_indices,
             joint_weights,
             face_materials: Vec::new(),
+            normals: Vec::new(),
+            colors: Vec::new(),
         },
         morphs,
         sliders,

@@ -22,8 +22,12 @@ fn fnv(text: &str) -> u64 {
 
 /// The digest of everything a character is made of but its spec. `Debug` prints each
 /// float as the shortest text that reads back to the same bits.
+///
+/// A mesh's vertex colours came after the digests were taken. They are a pack's own, and
+/// the library's humans have none, so the digest is of the text without the empty list
+/// and stays the one taken then; a human given colours would change it.
 fn digest(character: &GeneratedCharacter) -> u64 {
-    fnv(&format!(
+    let text = format!(
         "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         character.deformed_canonical_positions,
         character.body_mesh,
@@ -36,7 +40,8 @@ fn digest(character: &GeneratedCharacter) -> u64 {
         character.sockets,
         character.colliders,
         character.hidden_regions,
-    ))
+    );
+    fnv(&text.replace(", colors: []", ""))
 }
 
 fn specs() -> Vec<(&'static str, CharacterSpec)> {

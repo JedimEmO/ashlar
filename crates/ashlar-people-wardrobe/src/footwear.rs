@@ -536,6 +536,7 @@ impl BootPattern {
             joint_weights: jw,
             morph_targets: Vec::new(),
             material: leather_mat,
+            colors: Vec::new(),
         });
 
         if armored_greaves && let Some(m_mat) = metal_mat {
@@ -554,6 +555,7 @@ impl BootPattern {
                 joint_weights: gr_jw,
                 morph_targets: Vec::new(),
                 material: m_mat.with_param("double_sided", MaterialParam::Bool(true)),
+                colors: Vec::new(),
             });
         }
 

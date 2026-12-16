@@ -8,6 +8,41 @@ use crate::rig::{Rig, Side};
 /// Poses stored for each second of a clip.
 pub const FRAMES_PER_SECOND: f32 = 30.0;
 
+/// One shape's weights over a clip: how far a morph target of that name is in at each
+/// pose, a face's smile or blink. The meshes name their shapes, and a mesh with none of
+/// the name is left as it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapeTrack {
+    /// The shape's name, as the meshes name it: `mouthSmileLeft`.
+    pub name: String,
+    /// Its weight at each pose.
+    pub weights: Vec<f32>,
+}
+
+impl ShapeTrack {
+    /// The weight `time` seconds into a clip of [`FRAMES_PER_SECOND`], between the poses
+    /// either side: round a loop, held at the ends of a clip played once.
+    #[must_use]
+    pub fn at(&self, time: f32, looped: bool) -> f32 {
+        let count = self.weights.len();
+        if count < 2 {
+            return self.weights.first().copied().unwrap_or(0.0);
+        }
+        let at = if looped {
+            (time * FRAMES_PER_SECOND).rem_euclid(count as f32)
+        } else {
+            (time * FRAMES_PER_SECOND).clamp(0.0, (count - 1) as f32)
+        };
+        let first = (at.floor() as usize).min(count - 1);
+        let next = if looped {
+            (first + 1) % count
+        } else {
+            (first + 1).min(count - 1)
+        };
+        self.weights[first] + (self.weights[next] - self.weights[first]) * at.fract()
+    }
+}
+
 /// An animation for one skeleton: poses at even intervals.
 #[derive(Clone, Debug)]
 pub struct Clip {
@@ -24,6 +59,8 @@ pub struct Clip {
     travel: Vec<f32>,
     /// The feet the take reported down at each pose, `[left, right]`.
     contacts: Option<Vec<[bool; 2]>>,
+    /// The shapes it moves, each with a weight a pose.
+    shapes: Vec<ShapeTrack>,
 }
 
 impl Clip {
@@ -54,7 +91,27 @@ impl Clip {
             frames,
             travel: Vec::new(),
             contacts: None,
+            shapes: Vec::new(),
         })
+    }
+
+    /// The clip with the shapes it moves, a face's smile or blink, each with a weight a
+    /// pose; a track without one weight a pose is left out.
+    #[must_use]
+    pub fn with_shapes(mut self, shapes: Vec<ShapeTrack>) -> Self {
+        let poses = self.frames.len();
+        self.shapes = shapes
+            .into_iter()
+            .filter(|track| track.weights.len() == poses)
+            .collect();
+        self
+    }
+
+    /// The shapes it moves, each with a weight a pose; none for a clip that moves bones
+    /// alone.
+    #[must_use]
+    pub fn shapes(&self) -> &[ShapeTrack] {
+        &self.shapes
     }
 
     /// The clip with `travel`, how far along the ground it has gone at each of its poses:

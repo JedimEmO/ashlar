@@ -377,6 +377,7 @@ impl Plates {
             joint_weights: self.weights,
             morph_targets: Vec::new(),
             material: material.with_param("double_sided", MaterialParam::Bool(true)),
+            colors: Vec::new(),
         }
     }
 }

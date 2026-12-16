@@ -751,6 +751,7 @@ mod tests {
             morph_targets: Vec::new(),
             material: MaterialBinding::new("cloth:linen", PbrFallback::default()),
             positions,
+            colors: Vec::new(),
         }
     }
 

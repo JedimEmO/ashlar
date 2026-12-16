@@ -10,11 +10,14 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+use ashlar_people::cooked::CookedShapeTrack;
 use ashlar_people::cooked::{CookedClip, PackedQuat};
 use glam::{Quat, Vec3};
 
 use crate::clip::{
-    Clip, ClipSet, FRAMES_PER_SECOND, far_hand_of, lowest_hand_over, reaches_over, travelled,
+    Clip, ClipSet, FRAMES_PER_SECOND, ShapeTrack, far_hand_of, lowest_hand_over, reaches_over,
+    travelled,
 };
 use crate::pose::Pose;
 use crate::rig::{Rig, Side};
@@ -47,6 +50,8 @@ pub struct CompressedClip {
     travel: Vec<f32>,
     /// The take's `[left, right]` foot contacts per frame, when it reported them.
     contacts: Option<Vec<[bool; 2]>>,
+    /// The shapes it moves, each with a weight a frame.
+    shapes: Vec<ShapeTrack>,
 }
 
 /// What a clip is, for [`CompressedClip::pack`], whatever holds it.
@@ -59,12 +64,13 @@ struct Source<'a> {
     bones: usize,
     travel: &'a [f32],
     contacts: Option<&'a [[bool; 2]]>,
+    shapes: Vec<ShapeTrack>,
 }
 
 impl CompressedClip {
     /// Packs a clip whose bone `bone` in frame `frame` turns by `rotation(frame, bone)`.
     fn pack(
-        source: &Source<'_>,
+        source: Source<'_>,
         rotation: impl Fn(usize, usize) -> Quat,
         pelvis_offsets: Vec<Vec3>,
     ) -> Self {
@@ -111,6 +117,11 @@ impl CompressedClip {
                 .contacts
                 .filter(|contacts| contacts.len() == frames)
                 .map(<[[bool; 2]]>::to_vec),
+            shapes: source
+                .shapes
+                .into_iter()
+                .filter(|track| track.weights.len() == frames)
+                .collect(),
         }
     }
 
@@ -127,9 +138,10 @@ impl CompressedClip {
             bones: clip.bone_count(),
             travel: clip.travel(),
             contacts: clip.contacts(),
+            shapes: clip.shapes().to_vec(),
         };
         Self::pack(
-            &source,
+            source,
             |frame, bone| frames[frame].rotations[bone],
             frames.iter().map(|f| f.pelvis_offset).collect(),
         )
@@ -155,9 +167,17 @@ impl CompressedClip {
             bones,
             travel: &cooked.travel,
             contacts: (!cooked.contacts.is_empty()).then_some(cooked.contacts.as_slice()),
+            shapes: cooked
+                .shapes
+                .iter()
+                .map(|track| ShapeTrack {
+                    name: track.name.clone(),
+                    weights: track.weights.clone(),
+                })
+                .collect(),
         };
         Some(Self::pack(
-            &source,
+            source,
             |frame, bone| Quat::from_array(cooked.rotations[frame * bones + bone]),
             cooked
                 .pelvis_offsets
@@ -194,6 +214,14 @@ impl CompressedClip {
             pelvis_offsets: self.pelvis_offsets.iter().map(Vec3::to_array).collect(),
             travel: self.travel.clone(),
             contacts: self.contacts.clone().unwrap_or_default(),
+            shapes: self
+                .shapes
+                .iter()
+                .map(|track| CookedShapeTrack {
+                    name: track.name.clone(),
+                    weights: track.weights.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -236,6 +264,21 @@ impl CompressedClip {
     #[must_use]
     pub fn travelled(&self, time: f32) -> f32 {
         travelled(&self.travel, time)
+    }
+
+    /// The shapes it moves, a face's smile or blink, each with a weight a frame; none
+    /// for a clip that moves bones alone.
+    #[must_use]
+    pub fn shapes(&self) -> &[ShapeTrack] {
+        &self.shapes
+    }
+
+    /// How far the shape `name` is in at `time` seconds, or `None` when the clip does
+    /// not move it and whoever plays it is free to.
+    #[must_use]
+    pub fn shape(&self, name: &str, time: f32) -> Option<f32> {
+        let track = self.shapes.iter().find(|track| track.name == name)?;
+        Some(track.at(time, self.looped))
     }
 
     /// Cumulative ground travel per frame (empty for stationary or steady-speed clips).
@@ -493,6 +536,65 @@ mod tests {
         let drift =
             CompressedClip::from_clip(&Clip::new("drift", poses, 0.0, false).expect("poses"));
         assert_eq!(drift.animated_track_count(), 1, "a slow drift is kept");
+    }
+
+    #[test]
+    fn a_clips_shapes_come_back_from_a_body_file_and_play_between_their_poses() {
+        let rig = rig();
+        let poses = 6;
+        let smile: Vec<f32> = (0..poses).map(|f| f as f32 * 0.1).collect();
+        let clip = Clip::new("smile", vec![Pose::bind(&rig); poses], 0.0, true)
+            .expect("poses")
+            .with_shapes(vec![
+                ShapeTrack {
+                    name: "mouthSmileLeft".into(),
+                    weights: smile.clone(),
+                },
+                // One weight short of a pose: not this clip's, so not kept.
+                ShapeTrack {
+                    name: "jawOpen".into(),
+                    weights: vec![1.0; poses - 1],
+                },
+            ]);
+        let live = CompressedClip::from_clip(&clip);
+        assert_eq!(live.shapes().len(), 1);
+        let file = CookedBody {
+            bones: (0..rig.len())
+                .map(|b| CookedBone {
+                    name: rig.name(b).to_owned(),
+                    parent: rig.parent(b).and_then(|p| u16::try_from(p).ok()),
+                    translation: [0.0; 3],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    relaxed: [0.0, 0.0, 0.0, 1.0],
+                    relaxed_offset: [0.0; 3],
+                    role: None,
+                    twist: None,
+                })
+                .collect(),
+            inverse_bindposes: vec![glam::Mat4::IDENTITY.to_cols_array(); rig.len()],
+            sockets: Vec::new(),
+            envelope_hash: 0,
+            drawn: CookedDrawn::default(),
+            clips: vec![live.to_cooked()],
+            distant: Vec::new(),
+        };
+        let bytes = file.to_bytes().expect("it encodes");
+        let read = MotionBank::from_cooked_clips(
+            &CookedBody::from_bytes(&bytes).expect("it decodes").clips,
+        );
+        let cooked = read.get("smile").expect("smile");
+        assert_eq!(cooked.shapes(), live.shapes());
+        assert_eq!(
+            cooked.shape("jawOpen", 0.0),
+            None,
+            "the clip leaves the jaw be"
+        );
+        let at = |time: f32| cooked.shape("mouthSmileLeft", time).expect("it smiles");
+        assert!((at(0.0) - 0.0).abs() < 1e-6);
+        assert!((at(2.5 / FRAMES_PER_SECOND) - 0.25).abs() < 1e-6);
+        // A loop's last pose leads back into its first.
+        assert!((at(5.5 / FRAMES_PER_SECOND) - 0.25).abs() < 1e-6);
+        assert!((at(6.0 / FRAMES_PER_SECOND) - 0.0).abs() < 1e-6);
     }
 
     #[test]

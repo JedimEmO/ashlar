@@ -80,6 +80,11 @@ pub(crate) struct ClipManifest {
     pub(crate) bones: u16,
     /// Binary-table record index holding compressed rotations, pelvis offsets, and travel.
     pub(crate) blob: u32,
+    /// The shapes the clip moves, each with a weight a pose. Left out of the manifest
+    /// of a clip with none, so a file written before clips had shapes reads as it did
+    /// and one without them is written as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shapes: Vec<super::CookedShapeTrack>,
 }
 
 /// Binary table builder collecting mesh, image, and clip records during encoding.
@@ -181,6 +186,7 @@ impl BinaryTable {
                 looped: clip.looped,
                 bones: clip.bones,
                 blob,
+                shapes: clip.shapes.clone(),
             });
         }
         Ok(out)
@@ -319,6 +325,7 @@ impl<'a> DecodedTable<'a> {
                 pelvis_offsets: tracks.pelvis_offsets,
                 travel: tracks.travel,
                 contacts: tracks.contacts,
+                shapes: item.shapes,
             });
         }
         Ok(out)
@@ -1171,6 +1178,7 @@ mod tests {
             pelvis_offsets: vec![[0.0; 3]; 2],
             travel: Vec::new(),
             contacts: vec![[true, false]; 2],
+            shapes: Vec::new(),
         };
         let bytes = encode_clip_blob(&clip).expect("it encodes");
         decode_clip_blob(&bytes, 2, "motion").expect("the record as written reads");

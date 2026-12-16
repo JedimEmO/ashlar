@@ -388,6 +388,17 @@ impl Rig {
         self.parents[bone]
     }
 
+    /// The turn that takes a move of the pelvis in character space into the frame its
+    /// parent rests in, which is the frame an engine moves the bone in. Nothing on a
+    /// skeleton whose root rests unturned, as the library's own do; a skeleton made with
+    /// another axis up has a root that rests turned.
+    #[must_use]
+    pub fn pelvis_frame(&self) -> Quat {
+        self.parent(self.pelvis).map_or(Quat::IDENTITY, |parent| {
+            self.bind_world_rotation(parent).inverse()
+        })
+    }
+
     /// Bind position of a bone's joint in character space.
     #[must_use]
     pub fn bind(&self, bone: usize) -> Vec3 {

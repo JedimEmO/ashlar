@@ -317,6 +317,29 @@ pub struct PackMaterial {
     /// The emissive map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emissive_map: Option<u32>,
+    /// How its maps are laid over the surface's UVs: the 2 by 2 matrix by columns, then
+    /// the translation. A fine weave is one small tile, repeated by a scale here. glTF
+    /// gives each map a transform of its own; a material has the base colour map's.
+    #[serde(default = "uv_identity", skip_serializing_if = "is_uv_identity")]
+    pub uv_transform: [f32; 6],
+}
+
+/// The texture transform that leaves UVs as they are.
+#[must_use]
+pub const fn uv_identity() -> [f32; 6] {
+    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes the field by reference"
+)]
+#[allow(
+    clippy::float_cmp,
+    reason = "the transform a material without one is given, exactly"
+)]
+fn is_uv_identity(transform: &[f32; 6]) -> bool {
+    *transform == uv_identity()
 }
 
 impl PackMaterial {
@@ -469,9 +492,21 @@ impl BodyPack {
         if m.uvs.len() != v_count
             || m.joint_indices.len() != v_count
             || m.joint_weights.len() != v_count
+            || (!m.normals.is_empty() && m.normals.len() != v_count)
+            || (!m.colors.is_empty() && m.colors.len() != v_count)
         {
             return Err(PackError::Malformed(
                 "canonical mesh vertex attribute arrays have unequal lengths".into(),
+            ));
+        }
+        if m.normals.iter().any(|normal| !normal.is_finite())
+            || m.colors
+                .iter()
+                .flatten()
+                .any(|channel| !channel.is_finite())
+        {
+            return Err(PackError::Malformed(
+                "a vertex normal or colour of the canonical mesh is not a number".into(),
             ));
         }
         if m.face_regions.len() != q_count {
@@ -895,6 +930,14 @@ pub struct CanonicalMesh {
     /// The [`BodyPack::materials`] index of each quad face. Empty for a pack drawn in the
     /// library's human skin.
     pub face_materials: Vec<u16>,
+    /// The normals a pack's source drew its auxiliary parts with, one a vertex, where
+    /// they are not the ones its faces give: hair cards lit as the scalp under them. A
+    /// vertex left at zero has its normal worked out from the faces round it, as every
+    /// vertex has when this is empty.
+    pub normals: Vec<Vec3>,
+    /// Vertex colours, linear with alpha, one a vertex: a material's base colour is
+    /// multiplied by them. Empty for a pack with none.
+    pub colors: Vec<[f32; 4]>,
 }
 
 /// Semantic category of a morph target.
@@ -1272,6 +1315,20 @@ struct PackManifestV3 {
     materials: Vec<PackMaterial>,
     #[serde(default)]
     images: Vec<ImageMetaV3>,
+    /// Whether the table ends with a normal a vertex, and then a colour a vertex. A pack
+    /// written before it had either says nothing and reads as it did.
+    #[serde(default, skip_serializing_if = "is_false")]
+    vertex_normals: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    vertex_colors: bool,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes the field by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1503,6 +1560,8 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
                 repeat_v: image.repeat_v,
             })
             .collect(),
+        vertex_normals: !pack.mesh.normals.is_empty(),
+        vertex_colors: !pack.mesh.colors.is_empty(),
     };
     let manifest_text =
         ron::to_string(&manifest).map_err(|e| PackError::Malformed(e.to_string()))?;
@@ -1582,6 +1641,14 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
 
     for image in &pack.images {
         bin.extend_from_slice(&image.rgba);
+    }
+    for &normal in &m.normals {
+        write_vec3(&mut bin, normal);
+    }
+    for color in &m.colors {
+        for channel in color {
+            bin.extend_from_slice(&channel.to_le_bytes());
+        }
     }
 
     let mut payload = Vec::with_capacity(8 + manifest_text.len() + bin.len());
@@ -1760,6 +1827,23 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         });
     }
 
+    let mut normals = Vec::new();
+    if manifest.vertex_normals {
+        r.require_bytes(v_count, 12)?;
+        normals.reserve_exact(v_count);
+        for _ in 0..v_count {
+            normals.push(r.vec3()?);
+        }
+    }
+    let mut colors = Vec::new();
+    if manifest.vertex_colors {
+        r.require_bytes(v_count, 16)?;
+        colors.reserve_exact(v_count);
+        for _ in 0..v_count {
+            colors.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
+        }
+    }
+
     if r.remaining() != 0 {
         return Err(PackError::Malformed(
             "trailing bytes in v3 binary table".into(),
@@ -1780,6 +1864,8 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
             joint_indices,
             joint_weights,
             face_materials,
+            normals,
+            colors,
         },
         regions: manifest.regions,
         morphs,
@@ -2193,6 +2279,8 @@ fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
             joint_indices,
             joint_weights,
             face_materials: Vec::new(),
+            normals: Vec::new(),
+            colors: Vec::new(),
         },
         regions: RegionDef::standard_humanoid(),
         morphs,
@@ -2241,6 +2329,7 @@ mod tests {
             metallic_roughness_map: None,
             occlusion_map: Some(0),
             emissive_map: None,
+            uv_transform: [2.0, 0.0, 0.0, 3.0, 0.25, 0.5],
         });
         pack.mesh.face_materials = vec![0; pack.mesh.quads.len()];
         pack
@@ -2254,6 +2343,33 @@ mod tests {
         assert_eq!(back.materials, pack.materials);
         assert_eq!(back.images, pack.images);
         assert_eq!(back.mesh.face_materials, pack.mesh.face_materials);
+    }
+
+    #[test]
+    fn a_packs_own_normals_and_colours_read_back_and_a_pack_with_neither_is_as_it_was() {
+        let plain = build_synthetic_pack();
+        let before = encode_body_pack(&plain, false).expect("encodes");
+        assert!(
+            !before.windows(7).any(|bytes| bytes == b"vertex_"),
+            "a pack with neither says nothing of them"
+        );
+        let mut pack = plain.clone();
+        let vertices = pack.mesh.positions.len();
+        pack.mesh.normals = (0..vertices)
+            .map(|v| if v % 2 == 0 { Vec3::ZERO } else { Vec3::X })
+            .collect();
+        pack.mesh.colors = (0..vertices)
+            .map(|v| [1.0, 0.5, 0.25, v as f32 / vertices as f32])
+            .collect();
+        let back =
+            decode_body_pack(&encode_body_pack(&pack, false).expect("encodes")).expect("decodes");
+        assert_eq!(back.mesh.normals, pack.mesh.normals);
+        assert_eq!(back.mesh.colors, pack.mesh.colors);
+        assert_eq!(back.mesh.positions, pack.mesh.positions);
+
+        // One for every vertex, or none.
+        pack.mesh.colors.pop();
+        assert!(matches!(pack.validate(), Err(PackError::Malformed(_))));
     }
 
     #[test]

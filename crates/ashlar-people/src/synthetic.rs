@@ -1147,6 +1147,8 @@ pub fn build_synthetic_pack() -> BodyPack {
             joint_indices: b.joint_indices,
             joint_weights: b.joint_weights,
             face_materials: Vec::new(),
+            normals: Vec::new(),
+            colors: Vec::new(),
         },
         regions: RegionDef::standard_humanoid(),
         morphs,

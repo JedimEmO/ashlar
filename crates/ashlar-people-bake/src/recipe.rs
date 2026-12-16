@@ -707,7 +707,8 @@ fn count16(count: usize) -> u16 {
     u16::try_from(count).unwrap_or(u16::MAX)
 }
 
-/// `mesh` as a cooked mesh, its triangles in `order`.
+/// `mesh` as a cooked mesh, its triangles in `order`, in `colors` or, given none, in the
+/// mesh's own.
 pub(crate) fn cooked_mesh(
     mesh: &BakedMesh,
     colors: Option<Vec<[f32; 4]>>,
@@ -723,7 +724,7 @@ pub(crate) fn cooked_mesh(
         normals: mesh.normals.iter().map(Vec3::to_array).collect(),
         tangents: mesh.tangents.iter().map(glam::Vec4::to_array).collect(),
         uvs: mesh.uvs.iter().map(glam::Vec2::to_array).collect(),
-        colors: colors.unwrap_or_default(),
+        colors: colors.unwrap_or_else(|| mesh.colors.clone()),
         joint_indices: mesh.joint_indices.clone(),
         joint_weights: mesh.joint_weights.clone(),
         indices,
@@ -846,6 +847,10 @@ pub fn mouth_shade(part: &BakedMesh, front: f32) -> Vec<[f32; 4]> {
         .collect()
 }
 
+/// The size under which a part of a body cooked whole is small, in metres across its
+/// longest side: it casts no shadow at a detail without small shadows.
+const SMALL_PART_M: f32 = 0.15;
+
 impl PeopleWorkshop {
     /// The body of a pack that is not one of the library's people ([`BodyPack::is_human`]
     /// is false), drawn whole in its own materials: its skin a part a material, the
@@ -897,7 +902,7 @@ impl PeopleWorkshop {
             let mesh_i = push_mesh(drawn, &piece, None, Order::Cache);
             let mat_i = self.push_pack_material(drawn, usize::from(*material), &mut maps, equipped);
             drawn.parts.push(CookedPart {
-                casts_shadows: self.part_casts_shadows(&name, true),
+                casts_shadows: self.own_part_casts_shadows(drawn, mat_i, &piece),
                 name,
                 mesh: mesh_i,
                 material: mat_i,
@@ -928,13 +933,42 @@ impl PeopleWorkshop {
                 mesh: mesh_i,
                 material: mat_i,
                 attach: CookedAttach::Skin,
-                casts_shadows: self.part_casts_shadows(&aux.name, true),
+                casts_shadows: self.own_part_casts_shadows(drawn, mat_i, aux),
                 visible_to: None,
                 morph_weights: count16(aux.morph_targets.len()),
                 role: PartRole::Other,
                 shown: Shown::Always,
             });
         }
+    }
+
+    /// Whether a part of a body cooked whole casts shadows. The library's parts are told
+    /// small from large by their names; a pack's own are named as its source named them,
+    /// so one is small by its size: under [`SMALL_PART_M`] across, an eye, a row of teeth,
+    /// a pendant. Its hair is not, whatever it is called. A part blended over what is
+    /// behind it casts none at any detail: the shadow of a sheet of lashes or of lace is
+    /// the sheet's.
+    fn own_part_casts_shadows(&self, drawn: &CookedDrawn, material: u32, mesh: &BakedMesh) -> bool {
+        let blended = drawn
+            .materials
+            .get(material as usize)
+            .is_some_and(|material| {
+                !matches!(
+                    material.base.alpha,
+                    CookedAlpha::Opaque | CookedAlpha::Mask(_) | CookedAlpha::AlphaToCoverage
+                )
+            });
+        if blended {
+            return false;
+        }
+        if self.detail.small_shadows {
+            return true;
+        }
+        let (low, high) = mesh.positions.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(low, high), at| (low.min(*at), high.max(*at)),
+        );
+        (high - low).max_element() >= SMALL_PART_M
     }
 
     /// The pack's material `index` in `drawn`, its maps put in once each: `maps` holds the
@@ -999,6 +1033,7 @@ impl PeopleWorkshop {
             },
             double_sided: material.double_sided,
             cull: if material.double_sided { 0 } else { 2 },
+            uv_transform: material.uv_transform,
             ..standard_default()
         };
         let kind = if material.skin {
@@ -1067,5 +1102,6 @@ fn baked_piece(mesh: &BakedMesh, triangles: &[usize]) -> BakedMesh {
             })
             .collect(),
         material: mesh.material.clone(),
+        colors: pick(&mesh.colors, &old),
     }
 }

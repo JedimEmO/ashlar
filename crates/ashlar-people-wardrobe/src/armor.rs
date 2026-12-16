@@ -105,6 +105,7 @@ pub fn fit_rigid_plate(
         joint_weights,
         morph_targets: Vec::new(),
         material: plate.material.clone(),
+        colors: Vec::new(),
     }
 }
 

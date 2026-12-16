@@ -171,6 +171,7 @@ fn body() -> CookedBody {
             pelvis_offsets: vec![[0.0; 3]; 2],
             travel: Vec::new(),
             contacts: Vec::new(),
+            shapes: Vec::new(),
         }],
         distant: vec![
             far(Shown::Uncovered(rest), true, 0.0, 0, 0.5),

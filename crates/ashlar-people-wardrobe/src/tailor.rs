@@ -682,6 +682,7 @@ impl TrouserPattern {
                 joint_weights: Vec::new(),
                 morph_targets: Vec::new(),
                 material: material.with_param("repeat_v", MaterialParam::Bool(true)),
+                colors: Vec::new(),
             };
         }
 
@@ -738,6 +739,7 @@ impl TrouserPattern {
             joint_weights: jw,
             morph_targets: Vec::new(),
             material: material.with_param("repeat_v", MaterialParam::Bool(true)),
+            colors: Vec::new(),
         };
         let leg_centers = [
             (-1.0, "foot_r", "calf_r", "thigh_r"),
@@ -901,6 +903,7 @@ pub(crate) fn build_belt_panels(
         joint_weights: jw,
         morph_targets: Vec::new(),
         material: leather_mat,
+        colors: Vec::new(),
     });
 
     // 2. Forged metallic buckle frame + prong centered on front waist.
@@ -962,6 +965,7 @@ pub(crate) fn build_belt_panels(
         joint_weights: vec![belt_weights; bv],
         morph_targets: Vec::new(),
         material: buckle_mat,
+        colors: Vec::new(),
     });
 
     // 3. Optional cloth-simulated hanging front + back waist tabard banner!
@@ -1080,6 +1084,7 @@ fn build_simulated_tabard(
         joint_weights: weights,
         morph_targets: Vec::new(),
         material: material.with_param("double_sided", MaterialParam::Bool(true)),
+        colors: Vec::new(),
     };
     let mut tab_params = ClothSimParams::linen();
     // Strictly larger collision margin than inner skirt so tabard always drapes cleanly IN FRONT!
@@ -1295,6 +1300,7 @@ pub(crate) fn build_cloak_over_surface(
         material: cloak_mat
             .clone()
             .with_param("double_sided", MaterialParam::Bool(true)),
+        colors: Vec::new(),
     };
     let sim_params = match cut {
         CloakCut::RoyalMantle => ClothSimParams::silk(),
@@ -1436,6 +1442,7 @@ pub(crate) fn build_cloak_over_surface(
         joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; cv],
         morph_targets: Vec::new(),
         material: clasp_mat,
+        colors: Vec::new(),
     });
 
     out
@@ -1672,6 +1679,7 @@ fn build_chest_baldric(
         joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; n],
         morph_targets: Vec::new(),
         material: leather_mat,
+        colors: Vec::new(),
     };
 
     // Forged metallic chest buckle resting right on front sternum intersection
@@ -1735,6 +1743,7 @@ fn build_chest_baldric(
         joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; bn_len],
         morph_targets: Vec::new(),
         material: buckle_mat,
+        colors: Vec::new(),
     };
 
     vec![strap_mesh, buckle_mesh]
@@ -1856,6 +1865,7 @@ fn build_knight_cuirass(
         joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; count],
         morph_targets: Vec::new(),
         material,
+        colors: Vec::new(),
     }
 }
 
@@ -1996,6 +2006,7 @@ fn build_anatomical_cuirass(
         joint_weights: jw,
         morph_targets: Vec::new(),
         material,
+        colors: Vec::new(),
     }
 }
 
@@ -2116,6 +2127,7 @@ fn build_vambrace(
         joint_weights: jw,
         morph_targets: Vec::new(),
         material,
+        colors: Vec::new(),
     }
 }
 

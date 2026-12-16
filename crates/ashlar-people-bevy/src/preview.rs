@@ -638,6 +638,7 @@ mod tests {
                 normal_deltas: vec![Vec3::ZERO; 3],
             }],
             material: MaterialBinding::new("cloth:cloak", PbrFallback::default()),
+            colors: Vec::new(),
         }
     }
 

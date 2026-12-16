@@ -334,6 +334,24 @@ pub(crate) fn check_clips(clips: &[CookedClip], bones: usize) -> Result<(), Cook
                 len: clip.pelvis_offsets.len(),
             });
         }
+        for track in &clip.shapes {
+            if track.weights.len() != clip.pelvis_offsets.len() {
+                return Err(CookedError::Index {
+                    what: "clip shape weights",
+                    index: track.weights.len(),
+                    len: clip.pelvis_offsets.len(),
+                });
+            }
+            if track.name.is_empty() || track.weights.iter().any(|weight| !weight.is_finite()) {
+                return Err(CookedError::Decode {
+                    what: "clip",
+                    why: format!(
+                        "clip `{}` has a shape with no name or a weight that is not a number",
+                        clip.name
+                    ),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -1087,6 +1105,21 @@ pub struct CookedClip {
     /// Which feet the take that made it has down at each pose, left then right, as the
     /// motion model reported them; empty when it reported none.
     pub contacts: Vec<[bool; 2]>,
+    /// The shapes the clip moves, a face's smile or blink, each with a weight a pose.
+    /// Empty for a clip that moves bones alone.
+    #[serde(default)]
+    pub shapes: Vec<CookedShapeTrack>,
+}
+
+/// One shape's weights over a clip: how far a morph target of that name is in at each
+/// pose. A part that has a shape of the name is given the weight; one that has none is
+/// left as it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CookedShapeTrack {
+    /// The shape's name, as the meshes name it: `mouthSmileLeft`.
+    pub name: String,
+    /// Its weight at each pose of the clip.
+    pub weights: Vec<f32>,
 }
 
 #[cfg(test)]
@@ -1333,6 +1366,7 @@ mod tests {
                 pelvis_offsets: vec![[0.0; 3], [0.0, -0.01, 0.02], [0.0; 3]],
                 travel: Vec::new(),
                 contacts: vec![[true, true], [true, false], [false, true]],
+                shapes: Vec::new(),
             }],
             distant: vec![distant()],
         }
@@ -1404,6 +1438,40 @@ mod tests {
     }
 
     #[test]
+    fn a_clips_shapes_are_kept_and_a_clip_with_none_is_written_as_it_was() {
+        let mut body = body();
+        let plain = body.to_bytes().expect("it encodes");
+        assert!(
+            !plain.windows(7).any(|bytes| bytes == b"shapes:"),
+            "a clip that moves bones alone says nothing of shapes"
+        );
+        let frames = body.clips[0].pelvis_offsets.len();
+        body.clips[0].shapes = vec![
+            CookedShapeTrack {
+                name: "mouthSmileLeft".into(),
+                weights: (0..frames).map(|f| 0.125 * f as f32).collect(),
+            },
+            CookedShapeTrack {
+                name: "eyeBlinkLeft".into(),
+                weights: vec![1.0; frames],
+            },
+        ];
+        let bytes = body.to_bytes().expect("it encodes");
+        let read = CookedBody::from_bytes(&bytes).expect("it decodes");
+        assert_eq!(read.clips[0].shapes, body.clips[0].shapes);
+
+        // A weight a pose, or the file is refused when written and when read.
+        body.clips[0].shapes[0].weights.pop();
+        assert!(matches!(
+            body.to_bytes(),
+            Err(CookedError::Index {
+                what: "clip shape weights",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn a_clip_that_animates_reads_back_within_the_codecs_step_and_packs_once() {
         // Two bones, sixty frames: a slow sway of a hundredth of a degree on one, a walk's
         // swing on the other, and a third held still.
@@ -1428,6 +1496,7 @@ mod tests {
             pelvis_offsets: (0..frames).map(|f| [0.0, 0.001 * f as f32, 0.0]).collect(),
             travel: Vec::new(),
             contacts: (0..frames).map(|f| [f % 2 == 0, f % 3 == 0]).collect(),
+            shapes: Vec::new(),
         };
         // A body of three bones, the clip its only one.
         let mut body = body();

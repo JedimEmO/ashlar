@@ -15,8 +15,8 @@ use ashlar_people::{
     AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, HairClipMode,
     cooked::{
         CookedAttach, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedGarment, CookedHead,
-        CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedSocket, PartRole, Shown,
-        part_names,
+        CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedShapeTrack, CookedSocket,
+        PartRole, Shown, part_names,
     },
     generate_character_with_head,
 };
@@ -192,6 +192,14 @@ pub fn cooked_clip(clip: &Clip) -> CookedClip {
             .collect(),
         travel: clip.travel().to_vec(),
         contacts: clip.contacts().map(<[_]>::to_vec).unwrap_or_default(),
+        shapes: clip
+            .shapes()
+            .iter()
+            .map(|track| CookedShapeTrack {
+                name: track.name.clone(),
+                weights: track.weights.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -290,8 +298,10 @@ impl PeopleWorkshop {
             self.apply_near_parts(&mut drawn);
             distant
         } else {
+            // Its parts are drawn at every distance of the street level: which are small
+            // enough to leave out the library tells by its own names, and a pack's hair
+            // called `cards` has no shell under it to stand in.
             self.push_own_body(&mut drawn, &equipped);
-            self.apply_near_parts(&mut drawn);
             if self.detail.distant {
                 part_pieces(&drawn, &inverse_bindposes, |_| true, false)
             } else {
@@ -949,6 +959,7 @@ mod tests {
             indices: vec![0, 1, 2],
             morph_targets: Vec::new(),
             material: MaterialBinding::new("teeth", PbrFallback::default()),
+            colors: Vec::new(),
         };
         let shade = mouth_shade(&part, 0.15);
         let light = |c: [f32; 4]| c[0] + c[1] + c[2];
@@ -1303,6 +1314,7 @@ mod tests {
             pelvis_offsets: (0..frames).map(|f| [0.0, 0.01 * f as f32, 0.0]).collect(),
             travel: (0..frames).map(|f| 0.175 * f as f32).collect(),
             contacts: (0..frames).map(|f| [f < 4, f >= 4]).collect(),
+            shapes: Vec::new(),
         }
     }
 

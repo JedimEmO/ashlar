@@ -244,6 +244,7 @@ fn build_eye_meshes_with_bones(eyes: [EyeAnchor; 2], eye_bones: [u16; 2]) -> Bak
                 clearcoat_roughness: 0.02,
             },
         ),
+        colors: Vec::new(),
     }
 }
 
@@ -543,6 +544,7 @@ fn eyelash_strips(
                 clearcoat_roughness: 0.5,
             },
         ),
+        colors: Vec::new(),
     }
 }
 
@@ -675,6 +677,7 @@ pub fn build_tear_meniscus_meshes(eyes: [EyeAnchor; 2]) -> BakedMesh {
                 clearcoat_roughness: 0.015,
             },
         ),
+        colors: Vec::new(),
     }
 }
 
@@ -940,6 +943,7 @@ pub fn build_eyebrow_meshes_with_morphs(
                 clearcoat_roughness: 0.5,
             },
         ),
+        colors: Vec::new(),
     }
 }
 

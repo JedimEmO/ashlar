@@ -15,9 +15,11 @@
 //! - Shape keys on every mesh are kept, merged by name. A shape a manifest slider names,
 //!   or one the manifest lists as `identity_morphs`, is baked at build; the rest stay
 //!   live.
-//! - Each primitive's material comes through with its factors and its base colour,
-//!   normal, metallic-roughness, occlusion and emissive maps. The manifest says which are
-//!   skin.
+//! - Each primitive's material comes through with its factors, its base colour, normal,
+//!   metallic-roughness, occlusion and emissive maps, and the base colour map's
+//!   `KHR_texture_transform`. The manifest says which are skin.
+//! - Vertex colours come through. So do the normals of a mesh other than the primary
+//!   one whose file drew it otherwise than its faces lie, as hair cards are.
 //! - Triangle strips and fans are made triangles; points and lines are refused.
 //! - A skeleton with a pelvis, a head, arms and legs gives each face the humanoid region
 //!   of the bone that moves it most. Any other is given a region a material.
@@ -298,6 +300,8 @@ struct Primitive {
     positions: Vec<Vec3>,
     normals: Option<Vec<Vec3>>,
     uvs: Vec<Vec2>,
+    /// The colour of each vertex, linear with alpha, for a primitive that has them.
+    colors: Option<Vec<[f32; 4]>>,
     /// The four largest influences of each vertex, by pack bone, renormalised.
     influences: Vec<[(u16, f32); 4]>,
     triangles: Vec<[u32; 3]>,
@@ -308,8 +312,15 @@ struct Primitive {
 }
 
 /// How a vertex is told from another when vertices are joined: a quantised place, normal,
-/// influences and shape-key deltas. The UV is not in it; split UVs are kept per face.
-type WeldKey = ([i32; 3], [i16; 3], [(u16, u16); 4], Vec<(u16, [i32; 3])>);
+/// colour, influences and shape-key deltas. The UV is not in it; split UVs are kept per
+/// face.
+type WeldKey = (
+    [i32; 3],
+    [i16; 3],
+    [u16; 4],
+    [(u16, u16); 4],
+    Vec<(u16, [i32; 3])>,
+);
 
 fn quantised(v: Vec3, by: f32) -> [i32; 3] {
     [
@@ -342,9 +353,13 @@ fn weld_key(prim: &Primitive, vertex: usize, morph_ids: &[u16], face: usize) -> 
         }
     }
     shapes.sort_unstable();
+    let color = prim.colors.as_ref().map_or([1000; 4], |colors| {
+        colors[vertex].map(|channel| (channel.clamp(0.0, 1.0) * 1000.0).round() as u16)
+    });
     (
         quantised(prim.positions[vertex], 100_000.0),
         normal,
+        color,
         joints,
         shapes,
     )
@@ -355,6 +370,10 @@ fn weld_key(prim: &Primitive, vertex: usize, morph_ids: &[u16], face: usize) -> 
 #[derive(Default)]
 struct Gathered {
     positions: Vec<Vec3>,
+    /// The normal the file drew each vertex with, or zero for a primitive with none.
+    normals: Vec<Vec3>,
+    /// Each vertex's colour, white for a primitive with none.
+    colors: Vec<[f32; 4]>,
     uvs: Vec<Vec2>,
     joint_indices: Vec<[u16; 4]>,
     joint_weights: Vec<[f32; 4]>,
@@ -373,6 +392,42 @@ impl Gathered {
                 pool.push(uv);
                 (pool.len() - 1) as u32
             })
+    }
+
+    /// Forgets the normals the file drew the vertices from `first` on with, where the
+    /// faces `quads` give the same: a normal is kept only for a mesh shaded otherwise than
+    /// its faces lie, hair cards lit as the scalp under them, and then for the whole mesh.
+    /// A hard edge is already kept by its vertices staying apart.
+    fn keep_drawn_normals(&mut self, first: usize, quads: &[Vec<[u32; 4]>]) {
+        /// Further than this from what the faces give, a normal was drawn on purpose.
+        const APART: f32 = 0.087;
+        /// The share of a mesh's vertices that must be so for the mesh to keep its own.
+        const SHARE: f32 = 0.01;
+        let count = self.positions.len() - first;
+        let mut smooth = vec![Vec3::ZERO; count];
+        for quad in quads.iter().flatten() {
+            let [a, b, c] = [quad[0], quad[1], quad[2]].map(|v| v as usize);
+            let face = (self.positions[b] - self.positions[a])
+                .cross(self.positions[c] - self.positions[a]);
+            for vertex in [a, b, c] {
+                if let Some(sum) = vertex.checked_sub(first).and_then(|v| smooth.get_mut(v)) {
+                    *sum += face;
+                }
+            }
+        }
+        let drawn = &mut self.normals[first..];
+        let apart = drawn
+            .iter()
+            .zip(&smooth)
+            .filter(|(own, faces)| {
+                own.try_normalize()
+                    .zip(faces.try_normalize())
+                    .is_some_and(|(own, faces)| own.angle_between(faces) > APART)
+            })
+            .count();
+        if (apart as f32) <= SHARE * count as f32 {
+            drawn.fill(Vec3::ZERO);
+        }
     }
 
     /// The primitives of one mesh joined into one surface: each primitive's faces as quads
@@ -398,6 +453,10 @@ impl Gathered {
                     topo[c] = *map.entry(key).or_insert_with(|| {
                         let id = self.positions.len() as u32;
                         self.positions.push(prim.positions[v]);
+                        self.normals
+                            .push(prim.normals.as_ref().map_or(Vec3::ZERO, |n| n[v]));
+                        self.colors
+                            .push(prim.colors.as_ref().map_or([1.0; 4], |c| c[v]));
                         self.uvs.push(prim.uvs[v]);
                         self.joint_indices.push(prim.influences[v].map(|(j, _)| j));
                         self.joint_weights.push(prim.influences[v].map(|(_, w)| w));
@@ -536,6 +595,8 @@ fn compile_gltf_document(
         bail!("primary glTF mesh had no triangles");
     }
     let body_vertices = gathered.positions.len();
+    // The body's normals are worked out from its faces, as its shapes' are.
+    gathered.normals.fill(Vec3::ZERO);
 
     // 6. The other meshes as parts sharing the pack's vertices, each joined on its own.
     let mut aux_submeshes = Vec::new();
@@ -546,7 +607,10 @@ fn compile_gltf_document(
             .unwrap_or("aux")
             .to_owned();
         let parent_bone = joint_above(node.index(), &node_parent, &skeleton);
+        let first = gathered.positions.len();
         let welded = gathered.weld(prims, &morph_names);
+        let faces: Vec<Vec<[u32; 4]>> = welded.iter().map(|(q, _)| q.clone()).collect();
+        gathered.keep_drawn_normals(first, &faces);
         for (pi, (prim, (q, f))) in prims.iter().zip(welded).enumerate() {
             let part_name = if pi == 0 {
                 aux_name.clone()
@@ -576,6 +640,8 @@ fn compile_gltf_document(
     }
     let Gathered {
         positions,
+        mut normals,
+        mut colors,
         uvs,
         joint_indices,
         joint_weights,
@@ -583,6 +649,18 @@ fn compile_gltf_document(
         morphs: dense_morphs,
         ..
     } = gathered;
+    // Neither is kept by a pack no part of which it changes.
+    if normals.iter().all(|normal| *normal == Vec3::ZERO) {
+        normals = Vec::new();
+    }
+    let one = 1.0_f32.to_bits();
+    if colors
+        .iter()
+        .flatten()
+        .all(|channel| channel.to_bits() == one)
+    {
+        colors = Vec::new();
+    }
     let body = &positions[..body_vertices];
 
     // 7. Bones anchored on their nearest vertex of the body, the offset from it exact at
@@ -906,6 +984,8 @@ fn compile_gltf_document(
             joint_indices,
             joint_weights,
             face_materials,
+            normals,
+            colors,
         },
         regions,
         morphs,
@@ -1258,6 +1338,12 @@ fn read_mesh_node(
             || vec![Vec2::ZERO; n],
             |tc| tc.into_f32().map(Vec2::from_array).collect(),
         );
+        let colors: Option<Vec<[f32; 4]>> = reader
+            .read_colors(0)
+            .map(|colors| colors.into_rgba_f32().collect());
+        if colors.as_ref().is_some_and(|colors| colors.len() != n) {
+            bail!("{what} has a colour for some of its vertices and not for others");
+        }
         // Every set of joints and weights, merged by joint and cut to the four largest.
         let mut sets: Vec<(Vec<[u16; 4]>, Vec<[f32; 4]>)> = Vec::new();
         if skin.is_some() {
@@ -1402,6 +1488,7 @@ fn read_mesh_node(
             positions,
             normals,
             uvs,
+            colors,
             influences,
             triangles,
             morphs,
@@ -1515,6 +1602,19 @@ impl<'a> Materials<'a> {
             true,
             Tweak::None,
         )?;
+        // `KHR_texture_transform`, as Bevy's own loader reads it: the base colour map's
+        // for the whole material.
+        let uv_transform = pbr
+            .base_color_texture()
+            .and_then(|info| info.texture_transform())
+            .map_or_else(ashlar_people::uv_identity, |transform| {
+                glam::Affine2::from_scale_angle_translation(
+                    transform.scale().into(),
+                    -transform.rotation(),
+                    transform.offset().into(),
+                )
+                .to_cols_array()
+            });
         let metallic_roughness_map = map(
             pbr.metallic_roughness_texture()
                 .map(|i| (i.texture(), i.tex_coord())),
@@ -1565,6 +1665,7 @@ impl<'a> Materials<'a> {
             metallic_roughness_map,
             occlusion_map,
             emissive_map,
+            uv_transform,
         };
         let id = self.list.len() as u16;
         self.list.push(pack);
@@ -2247,6 +2348,7 @@ mod tests {
             pelvis_offsets: vec![[0.0, 0.0, 0.0]; frames],
             travel: Vec::new(),
             contacts: Vec::new(),
+            shapes: Vec::new(),
         };
         let mut moving = reloaded_body;
         moving.clips = vec![idle];

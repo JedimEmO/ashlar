@@ -276,6 +276,7 @@ pub fn fit_conforming_garment(
         joint_weights,
         morph_targets: Vec::new(),
         material: garment.material.clone(),
+        colors: Vec::new(),
     }
 }
 

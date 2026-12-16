@@ -549,11 +549,11 @@ pub struct PersonAnimation {
 /// Weights of a person's face's shapes by name, laid over their [`ExpressionPreset`], on
 /// the person's root.
 ///
-/// Each weight is added to what the preset gives that shape, blinks included, and held
-/// to 1. A driver that has a face of its own in mind, a scene's expression or a mouth
-/// that moves with a line, writes it here each frame. Only the shapes the person's head
-/// was cooked with move: at street detail that is the two that blink. Past street detail
-/// no shape moves.
+/// Each weight is added to what the preset gives that shape, blinks included, and to
+/// what the clip being played gives it, and held to 1. A driver that has a face of its
+/// own in mind, a scene's expression or a mouth that moves with a line, writes it here
+/// each frame. Only the shapes the person's head was cooked with move: at street detail
+/// that is the two that blink. Past street detail no shape moves.
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 pub struct PersonFace(pub Vec<(String, f32)>);
 
@@ -982,6 +982,9 @@ fn reach(
 /// - Each person blinks on a clock of their own while their animation plays, every 3 to
 ///   4.6 s, so a crowd does not blink together; with the clock held, as a still holds it,
 ///   the blinks go by the animation's time.
+/// - A clip that moves the face's shapes moves them: each is added to what the
+///   [`ExpressionPreset`] and a [`PersonFace`] give it. One that blinks has its own blinks,
+///   and the clock gives none while it plays.
 /// - A bone's transform is written only when it differs from what is there, and any
 ///   difference at all is written, so a pose held still marks nothing as changed and slow
 ///   motion never steps.
@@ -1282,6 +1285,10 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         }
 
         let mut head_turn = root.map_or(Quat::IDENTITY, |root| root.rotation);
+        // A pose moves the pelvis in character space and a bone is moved in its parent's
+        // frame: the same on a skeleton whose root rests unturned, and not on one made
+        // with another axis up.
+        let pelvis_frame = rig.map_or(Quat::IDENTITY, |rig| rig.0.pelvis_frame());
         for &bone_ent in ch.bone_entities.values() {
             let Ok((rest, mut tf)) = bones.get_mut(bone_ent) else {
                 continue;
@@ -1293,7 +1300,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                 .copied()
                 .unwrap_or(Quat::IDENTITY);
             let offset = if rest.name == "pelvis" {
-                s.pose.pelvis_offset
+                pelvis_frame * s.pose.pelvis_offset
             } else {
                 Vec3::ZERO
             };
@@ -1337,7 +1344,26 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             0.
         };
 
-        let blink_w = if anim.playing {
+        // The shapes the clip moves, a crossfade taking them from the clip that is left.
+        let played = |name: &str| -> f32 {
+            let now = clip.and_then(|clip| clip.shape(name, t));
+            match leaving {
+                Some((old, at, x)) => {
+                    let was = old.shape(name, at).unwrap_or(0.0);
+                    was + (now.unwrap_or(0.0) - was) * x
+                }
+                None => now.unwrap_or(0.0),
+            }
+        };
+        let blinks = clip.is_some_and(|clip| {
+            ["eyeBlinkLeft", "eyeBlinkRight"]
+                .iter()
+                .any(|lid| clip.shape(lid, t).is_some())
+        });
+
+        let blink_w = if blinks {
+            0.0
+        } else if anim.playing {
             let period = 3.0 + entity_unit_hash(person, 1) * 1.6;
             let offset = entity_unit_hash(person, 2) * period;
             let phase = (scratch.blink_clock + offset) % period;
@@ -1364,8 +1390,11 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                 "eyeBlinkLeft" | "eyeBlinkRight" => lid_follow.blink_follow,
                 _ => 0.0,
             };
-            (eval_preset_weight(anim.expression, name, pulse, blink_w) + laid + gaze_follow)
-                .clamp(0.0, 1.0)
+            (eval_preset_weight(anim.expression, name, pulse, blink_w)
+                + laid
+                + gaze_follow
+                + played(name))
+            .clamp(0.0, 1.0)
         };
         let blink_l = weight("eyeBlinkLeft");
         let blink_r = weight("eyeBlinkRight");
@@ -1610,6 +1639,81 @@ mod tests {
         assert!(
             (weights[0] - 0.6).abs() < 1e-6 && weights[1].abs() < 1e-6,
             "the teeth's jaw opens with the skin's, and nothing else moves them: {weights:?}"
+        );
+    }
+
+    #[test]
+    fn a_clip_that_moves_the_face_moves_it_and_keeps_its_own_blinks() {
+        use ashlar_people::cooked::{CookedClip, CookedShapeTrack};
+
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        let face = world
+            .spawn(MeshMorphWeights::Value {
+                weights: vec![0.0; 3],
+            })
+            .id();
+        let poses = 4;
+        let clips = anim::MotionBank::from_cooked_clips(&[CookedClip {
+            name: "smile".into(),
+            duration: 0.1,
+            speed: 0.0,
+            looped: false,
+            bones: 1,
+            rotations: vec![[0.0, 0.0, 0.0, 1.0]; poses],
+            pelvis_offsets: vec![[0.0; 3]; poses],
+            travel: Vec::new(),
+            contacts: Vec::new(),
+            shapes: vec![
+                CookedShapeTrack {
+                    name: "mouthSmileLeft".into(),
+                    weights: vec![0.0, 0.2, 0.4, 0.6],
+                },
+                CookedShapeTrack {
+                    name: "eyeBlinkLeft".into(),
+                    weights: vec![0.2; poses],
+                },
+            ],
+        }]);
+        world.spawn((
+            AshlarPerson {
+                bone_entities: BTreeMap::new(),
+                socket_entities: BTreeMap::new(),
+                body_entity: face,
+                eyelash_entity: None,
+                morph_names: vec![
+                    "eyeBlinkLeft".into(),
+                    "mouthSmileLeft".into(),
+                    "eyeBlinkRight".into(),
+                ],
+                shaped_parts: Vec::new(),
+            },
+            PersonClips(Arc::new(clips)),
+            // Held half way between the clip's third pose and its fourth, at a time the
+            // clock of a still has the lids half shut.
+            PersonAnimation {
+                playing: false,
+                clip: Some("smile".into()),
+                time: 2.5 / anim::FRAMES_PER_SECOND,
+                ..default()
+            },
+            PersonFace(vec![("mouthSmileLeft".into(), 0.25)]),
+        ));
+        world
+            .run_system_once(animate_people::<LevelGround>)
+            .expect("the system runs");
+        let MeshMorphWeights::Value { weights } =
+            world.get::<MeshMorphWeights>(face).expect("weights")
+        else {
+            panic!("weights by value");
+        };
+        assert!(
+            (weights[1] - 0.75).abs() < 1e-5,
+            "the clip's smile between its poses, and the face laid over it: {weights:?}"
+        );
+        assert!(
+            (weights[0] - 0.2).abs() < 1e-5 && weights[2].abs() < 1e-5,
+            "the clip has its own blinks, so the clock gives neither lid one: {weights:?}"
         );
     }
 

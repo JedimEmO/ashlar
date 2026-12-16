@@ -129,6 +129,7 @@ impl PanelMesh {
             joint_weights: self.points.iter().map(|p| p.weights).collect(),
             morph_targets: vec![],
             material: material.with_param("double_sided", MaterialParam::Bool(true)),
+            colors: Vec::new(),
         }
     }
 }

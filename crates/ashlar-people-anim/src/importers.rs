@@ -11,7 +11,7 @@
 use ashlar_people::{BoneRole, cooked::CookedBone, cooked::motion_bone, infer_bone_role};
 use glam::{Mat4, Quat, Vec3};
 
-use crate::clip::{Clip, FRAMES_PER_SECOND};
+use crate::clip::{Clip, FRAMES_PER_SECOND, ShapeTrack};
 use crate::motion::{Joint, Motion};
 use crate::pose::Pose;
 use crate::rig::Rig;
@@ -61,6 +61,9 @@ pub struct GenericMotionClip {
     pub root_translations: Vec<Vec3>,
     /// Optional `[left_heel, left_toe, right_heel, right_toe]` foot contact flags per frame.
     pub foot_contacts: Option<Vec<[bool; 4]>>,
+    /// The shapes the clip moves, a face's smile or blink, each with a weight a frame;
+    /// none for a format that has none, or a clip that moves bones alone.
+    pub shapes: Vec<ShapeTrack>,
 }
 
 impl GenericMotionClip {
@@ -114,6 +117,7 @@ impl GenericMotionClip {
             motion_bone: Joint::Hips as usize,
             root_translations,
             foot_contacts: motion.foot_contacts.clone(),
+            shapes: Vec::new(),
         }
     }
 
@@ -244,6 +248,92 @@ fn contacts_at(
     )
 }
 
+/// The shapes `source` moves at each output frame, between the source frames either side.
+/// A clip that loops has each shape come round to the weight it began with, as
+/// [`close_loop`] has its bones, where it ends within [`SEAM_WEIGHT`] of it.
+fn shapes_at(
+    source: &GenericMotionClip,
+    frames: &[(usize, usize, f32)],
+    looped: bool,
+) -> Vec<ShapeTrack> {
+    let last = source.frame_count.saturating_sub(1);
+    source
+        .shapes
+        .iter()
+        .filter(|track| track.weights.len() == source.frame_count)
+        .map(|track| {
+            let short = if looped && last > 0 {
+                Some(track.weights[0] - track.weights[last])
+                    .filter(|short| short.abs() <= SEAM_WEIGHT)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let at =
+                |frame: usize| track.weights[frame] + short * (frame as f32 / last.max(1) as f32);
+            ShapeTrack {
+                name: track.name.clone(),
+                weights: frames
+                    .iter()
+                    .map(|&(lo, hi, x)| at(lo) + (at(hi) - at(lo)) * x)
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// How far from where it began a bone may end a looping clip, radians, and still be brought
+/// round by [`close_loop`]: what a cut from a longer take leaves.
+const SEAM_TURN: f32 = 0.2;
+/// The same for the pelvis, metres.
+const SEAM_MOVE: f32 = 0.05;
+/// And for a shape's weight.
+const SEAM_WEIGHT: f32 = 0.25;
+
+/// Brings a looping clip round to where it began: what its last pose differs from its
+/// first by is taken out, none of it at the first pose and all of it at the last.
+///
+/// A loop is played from its last pose into its first. A cycle made to repeat ends where
+/// it began and is left as it is; a take cut out of a longer performance does not, and
+/// what it is short by is a jolt each time round. Spread over the whole clip it is a
+/// drift nobody sees.
+///
+/// Only a small difference is one a cut left, so each bone is brought round only from
+/// within [`SEAM_TURN`] and the pelvis from within [`SEAM_MOVE`]. A bone that ends
+/// further off was not made to come round, and is left to play as it was made: taking
+/// that much out would change the motion more than its jolt does.
+fn close_loop(poses: &mut [Pose]) {
+    let [first, .., last] = poses else {
+        return;
+    };
+    let (first, last) = (first.clone(), last.clone());
+    let end = (poses.len() - 1) as f32;
+    let short: Vec<Quat> = first
+        .rotations
+        .iter()
+        .zip(&last.rotations)
+        .map(|(first, last)| {
+            let turn = (last.inverse() * *first).normalize();
+            let turn = if turn.w < 0.0 { -turn } else { turn };
+            if 2.0 * turn.w.clamp(-1.0, 1.0).acos() <= SEAM_TURN {
+                turn
+            } else {
+                Quat::IDENTITY
+            }
+        })
+        .collect();
+    let moved = Some(first.pelvis_offset - last.pelvis_offset)
+        .filter(|moved| moved.length() <= SEAM_MOVE)
+        .unwrap_or(Vec3::ZERO);
+    for (index, pose) in poses.iter_mut().enumerate() {
+        let share = index as f32 / end;
+        for (rotation, short) in pose.rotations.iter_mut().zip(&short) {
+            *rotation = (*rotation * Quat::IDENTITY.slerp(*short, share)).normalize();
+        }
+        pose.pelvis_offset += moved * share;
+    }
+}
+
 /// Retargets `source` onto `rig` by bone role, falling back to an exact name, and
 /// resamples it to [`FRAMES_PER_SECOND`].
 ///
@@ -251,7 +341,8 @@ fn contacts_at(
 /// being turned from where the rig's rest points it to where the source's rest does: a
 /// T-pose take on an A-pose rig holds its arms as the take does. The pelvis moves as the
 /// source's hips do from their standing height, scaled by the two figures' hip heights.
-/// A looping clip's travel along the ground is taken out and given as its speed. Fingers
+/// A looping clip's travel along the ground is taken out and given as its speed, and it
+/// is brought round to the pose and the face it began with where it ends near them. Fingers
 /// the source has keep its animation; the rest curl as a resting hand. Foot contacts the
 /// source reports are carried.
 #[must_use]
@@ -324,7 +415,10 @@ pub fn retarget_generic(source: &GenericMotionClip, rig: &Rig, looped: bool) -> 
         }
         pose
     };
-    let poses: Vec<Pose> = (0..source.frame_count).map(pose_at).collect();
+    let mut poses: Vec<Pose> = (0..source.frame_count).map(pose_at).collect();
+    if looped {
+        close_loop(&mut poses);
+    }
     let frames_at = output_frames(source, looped);
     let frames: Vec<Pose> = frames_at
         .iter()
@@ -335,7 +429,8 @@ pub fn retarget_generic(source: &GenericMotionClip, rig: &Rig, looped: bool) -> 
         })
         .collect();
     let contacts = contacts_at(source, &frames_at);
-    let clip = Clip::new(source.name.clone(), frames, travel.length() * scale, looped)?;
+    let clip = Clip::new(source.name.clone(), frames, travel.length() * scale, looped)?
+        .with_shapes(shapes_at(source, &frames_at, looped));
     Some(match contacts {
         Some(contacts) => clip.with_contacts(contacts),
         None => clip,
@@ -347,10 +442,12 @@ pub fn retarget_generic(source: &GenericMotionClip, rig: &Rig, looped: bool) -> 
 ///
 /// Each bone of `bones` the source names turns as the source's does in character space;
 /// one it does not name keeps its rest. The bone a clip's pelvis offset moves,
-/// [`motion_bone`], moves as the source's bone of that name does from its rest, in the
-/// frame of its parent, scaled by the two skeletons' sizes: a skeleton cooked at another
+/// [`motion_bone`], moves as the source's bone of that name does from its rest, in
+/// character space, scaled by the two skeletons' sizes: a skeleton cooked at another
 /// height or from a file in other units plays the clip at its own size. A looping clip's
-/// travel along the ground is taken out and given as its speed.
+/// travel along the ground is taken out and given as its speed, and it is brought round to
+/// the pose and the face it began with where its last frame is a little short of them, as
+/// a take cut from a longer one is. What ends far from where it began plays as it was made.
 ///
 /// # Errors
 ///
@@ -439,40 +536,43 @@ pub fn onto_skeleton(
             posed.push(world);
         }
         if let (Some(target), Some(src)) = (moves, moved_by) {
-            // Where the source's bone is, less the travel a loop carries, as a turn and a
-            // distance from its parent's place: the frame the pelvis offset is applied in.
+            // Where the source's bone is, less the travel a loop carries, from where it
+            // rests, in character space: the frame a pose keeps its pelvis offset in.
             let carried = travel * (frame as f32 / source.fps);
             let at = source.root_translations[frame] - carried;
             pose.pelvis_offset = scale
                 * match source.bone_parents[src] {
-                    // From its rest in character space, taken into the frame the target's
-                    // parent rests in, which is character space for a root.
-                    None => {
-                        let parent_rest = bones[target]
-                            .parent
-                            .map_or(Quat::IDENTITY, |parent| rest_world[usize::from(parent)]);
-                        parent_rest.inverse() * (at - source.rest_positions[src])
-                    }
-                    // From its rest in its parent's frame, as it moves with its parent.
+                    None => at - source.rest_positions[src],
+                    // Under a parent it moves with its parent: how far it is from its rest
+                    // in that parent's frame, stood back up the way the target's parent
+                    // rests. A root that rests on its side, as one made with another axis
+                    // up does, would otherwise have the pelvis sway into the ground.
                     Some(parent) => {
                         let parent_at = source_position(source, frame, parent);
                         let now = source.world_rotation(frame, parent).inverse() * (at - parent_at);
                         let then = source.rest_world_rotation(parent).inverse()
                             * (source.rest_positions[src] - source.rest_positions[parent]);
-                        now - then
+                        let parent_rest = bones[target]
+                            .parent
+                            .map_or(Quat::IDENTITY, |parent| rest_world[usize::from(parent)]);
+                        parent_rest * (now - then)
                     }
                 };
         }
         pose
     };
-    let poses: Vec<Pose> = (0..source.frame_count).map(pose_at).collect();
+    let mut poses: Vec<Pose> = (0..source.frame_count).map(pose_at).collect();
+    if looped {
+        close_loop(&mut poses);
+    }
     let frames_at = output_frames(source, looped);
     let frames: Vec<Pose> = frames_at
         .iter()
         .map(|&(lo, hi, x)| poses[lo].blend(&poses[hi], x))
         .collect();
     let clip = Clip::new(source.name.clone(), frames, travel.length() * scale, looped)
-        .ok_or(ImportError::Empty)?;
+        .ok_or(ImportError::Empty)?
+        .with_shapes(shapes_at(source, &frames_at, looped));
     Ok(match contacts_at(source, &frames_at) {
         Some(contacts) => clip.with_contacts(contacts),
         None => clip,
@@ -767,6 +867,7 @@ pub fn from_bvh_in(
         motion_bone,
         root_translations,
         foot_contacts: None,
+        shapes: Vec::new(),
     })
 }
 
@@ -794,6 +895,8 @@ enum Path {
     Translation,
     Rotation,
     Scale,
+    /// A mesh's shape weights; a track of them holds one shape's, a float a key.
+    Weights,
 }
 
 impl Track {
@@ -928,7 +1031,26 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
     }
     let rest: Vec<Trs> = nodes.iter().map(node_trs).collect::<Result<_, _>>()?;
 
-    let mut tracks_of: Vec<(String, Vec<Track>)> = Vec::new();
+    // The names a node's mesh gives its shapes, as exporters write them.
+    let meshes = array("meshes");
+    let shape_names = |node: usize| -> Vec<String> {
+        nodes[node]
+            .get("mesh")
+            .and_then(index_of)
+            .and_then(|mesh| meshes.get(mesh))
+            .and_then(|mesh| mesh.get("extras"))
+            .and_then(|extras| extras.get("targetNames"))
+            .and_then(|names| names.as_array())
+            .map(|names| {
+                names
+                    .iter()
+                    .map(|name| name.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut tracks_of: Vec<(String, Vec<Track>, Vec<(String, Track)>)> = Vec::new();
     for (anim_i, anim) in animations.iter().enumerate() {
         let name = anim
             .get("name")
@@ -943,6 +1065,7 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
             .and_then(|v| v.as_array())
             .map_or(&[][..], Vec::as_slice);
         let mut tracks = Vec::new();
+        let mut shaped = Vec::new();
         for ch in channels {
             let target = ch.get("target");
             let Some(node) = target.and_then(|t| t.get("node")).and_then(index_of) else {
@@ -957,6 +1080,7 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
                 Some("translation") => Path::Translation,
                 Some("rotation") => Path::Rotation,
                 Some("scale") => Path::Scale,
+                Some("weights") => Path::Weights,
                 _ => continue,
             };
             let sampler = ch
@@ -989,13 +1113,43 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
                 )));
             }
             let (values, width) = read_accessor(&doc, &buffers, output)?;
-            let want = if path == Path::Rotation { 4 } else { 3 };
             let keys = times.len()
                 * if interpolation == Interpolation::CubicSpline {
                     3
                 } else {
                     1
                 };
+            if path == Path::Weights {
+                // One weight a shape a key, the mesh's shapes in turn. A shape with no
+                // name cannot be told from another mesh's, so it is not played.
+                let names = shape_names(node);
+                let each = values.len() / keys;
+                if width != 1 || each == 0 || values.len() != keys * each {
+                    return Err(ImportError::Gltf(format!(
+                        "sampler output {output} holds {} weights for {} keys",
+                        values.len(),
+                        times.len()
+                    )));
+                }
+                for (shape, name) in names.into_iter().enumerate().take(each) {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    shaped.push((
+                        name,
+                        Track {
+                            node,
+                            path,
+                            times: times.clone(),
+                            values: values.iter().skip(shape).step_by(each).copied().collect(),
+                            width: 1,
+                            interpolation,
+                        },
+                    ));
+                }
+                continue;
+            }
+            let want = if path == Path::Rotation { 4 } else { 3 };
             if width != want || values.len() != keys * width {
                 return Err(ImportError::Gltf(format!(
                     "sampler output {output} holds {} values for {} keys",
@@ -1013,7 +1167,7 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
             });
         }
         if !tracks.is_empty() {
-            tracks_of.push((name, tracks));
+            tracks_of.push((name, tracks, shaped));
         }
     }
 
@@ -1032,7 +1186,7 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
         }
     }
     if !is_joint.contains(&true) {
-        for (_, tracks) in &tracks_of {
+        for (_, tracks, _) in &tracks_of {
             for track in tracks {
                 let mut node = Some(track.node);
                 while let Some(n) = node {
@@ -1124,7 +1278,7 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
     let (rest_positions, _, rest_rotations) = pose(&rest);
 
     let mut clips = Vec::new();
-    for (name, tracks) in tracks_of {
+    for (name, tracks, shaped) in tracks_of {
         if !tracks.iter().any(|t| bone_of[t.node].is_some()) {
             continue;
         }
@@ -1146,6 +1300,7 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
                 let v = track.sample(t);
                 let at = &mut trs[track.node];
                 match track.path {
+                    Path::Weights => {}
                     Path::Translation => at.translation = Vec3::new(v[0], v[1], v[2]),
                     Path::Rotation => at.rotation = Quat::from_array(v).normalize(),
                     Path::Scale => {
@@ -1166,6 +1321,29 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
             local_rotations.extend(locals);
             root_translations.push(joints_at[motion_bone]);
         }
+        // Several meshes of one character, its skin, lashes and teeth, carry one shape
+        // each under one name and are keyed alike: the name is played once, at the
+        // weight furthest from nought among them. A shape that stays out is left to
+        // whoever plays the clip.
+        let mut shapes: Vec<ShapeTrack> = Vec::new();
+        for (shape, track) in &shaped {
+            let weights = (0..frame_count)
+                .map(|frame| track.sample((start + frame as f32 / sample_fps).min(end))[0]);
+            match shapes.iter_mut().find(|known| known.name == *shape) {
+                Some(known) => {
+                    for (held, weight) in known.weights.iter_mut().zip(weights) {
+                        if weight.abs() > held.abs() {
+                            *held = weight;
+                        }
+                    }
+                }
+                None => shapes.push(ShapeTrack {
+                    name: shape.clone(),
+                    weights: weights.collect(),
+                }),
+            }
+        }
+        shapes.retain(|track| track.weights.iter().any(|weight| weight.abs() > 1e-4));
         clips.push(GenericMotionClip {
             name,
             fps: sample_fps,
@@ -1178,6 +1356,7 @@ pub fn from_gltf(bytes: &[u8], sample_fps: f32) -> Result<Vec<GenericMotionClip>
             motion_bone,
             root_translations,
             foot_contacts: None,
+            shapes,
         });
     }
     if clips.is_empty() {
@@ -1826,6 +2005,268 @@ Frame Time: 0.0083333
     }
 
     #[test]
+    fn a_faces_shapes_are_read_by_name_and_go_with_the_clip_onto_its_skeleton() {
+        // A pelvis that turns under two meshes that name their shapes. The skin keys its
+        // smile and its blink and leaves its jaw shut; the lashes key the blink again.
+        let mut bin = Bin::new();
+        let times = bin.floats(&[0.0, 1.0], "SCALAR", 1);
+        let turn = Quat::from_rotation_y(0.4);
+        let turns = bin.floats(
+            &[Quat::IDENTITY.to_array(), turn.to_array()].concat(),
+            "VEC4",
+            4,
+        );
+        // A key holds every shape of the mesh in turn: smile, blink, jaw.
+        let skin = bin.floats(&[0.0, 0.2, 0.0, 0.5, 1.0, 0.0], "SCALAR", 1);
+        let lashes = bin.floats(&[0.2, 1.0], "SCALAR", 1);
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "nodes": [
+                { "name": "pelvis", "translation": [0.0, 1.0, 0.0] },
+                { "name": "skin", "mesh": 0 },
+                { "name": "lashes", "mesh": 1 }
+            ],
+            "meshes": [
+                { "primitives": [],
+                  "extras": { "targetNames": ["mouthSmileLeft", "eyeBlinkLeft", "jawOpen"] } },
+                { "primitives": [], "extras": { "targetNames": ["eyeBlinkLeft"] } }
+            ],
+            "skins": [{ "joints": [0] }],
+            "buffers": [{ "byteLength": bin.bytes.len() }],
+            "bufferViews": bin.views, "accessors": bin.accessors,
+            "animations": [{
+                "name": "smile",
+                "samplers": [
+                    { "input": times, "output": turns },
+                    { "input": times, "output": skin },
+                    { "input": times, "output": lashes }
+                ],
+                "channels": [
+                    { "sampler": 0, "target": { "node": 0, "path": "rotation" } },
+                    { "sampler": 1, "target": { "node": 1, "path": "weights" } },
+                    { "sampler": 2, "target": { "node": 2, "path": "weights" } }
+                ]
+            }]
+        });
+        let source = &from_gltf(&glb(&json, &bin.bytes), 10.0).expect("imports")[0];
+        let names: Vec<&str> = source.shapes.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["mouthSmileLeft", "eyeBlinkLeft"],
+            "one track a name, and none for the jaw that stays shut"
+        );
+        let smile = &source.shapes[0].weights;
+        assert_eq!(smile.len(), source.frame_count);
+        assert!(
+            (smile[5] - 0.25).abs() < 1e-5,
+            "half way it is {}",
+            smile[5]
+        );
+        let blink = &source.shapes[1].weights;
+        assert!((blink[0] - 0.2).abs() < 1e-6 && (blink[10] - 1.0).abs() < 1e-6);
+
+        // Played on its own skeleton it is resampled, the shapes with the bones.
+        let bones = [CookedBone {
+            name: "pelvis".into(),
+            parent: None,
+            translation: [0.0, 1.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            relaxed: [0.0, 0.0, 0.0, 1.0],
+            relaxed_offset: [0.0; 3],
+            role: None,
+            twist: None,
+        }];
+        let clip = onto_skeleton(source, &bones, false).expect("plays");
+        assert_eq!(clip.frames().len(), 31);
+        let smile = &clip.shapes()[0];
+        assert_eq!(smile.name, "mouthSmileLeft");
+        assert_eq!(smile.weights.len(), 31, "a weight a pose");
+        assert!((smile.weights[15] - 0.25).abs() < 1e-5);
+        assert!((smile.at(0.5, false) - 0.25).abs() < 1e-5);
+        assert!((smile.at(9.0, false) - 0.5).abs() < 1e-6, "held at its end");
+    }
+
+    #[test]
+    fn a_take_cut_from_a_longer_one_comes_round_to_where_it_began_when_it_loops() {
+        // One bone that has turned a little further by the last frame than it began, sunk
+        // a little, and whose smile has not quite gone: a take cut from a performance.
+        let frames = 31;
+        let turn_at = |frame: usize| {
+            let round = frame as f32 / 30.0 * std::f32::consts::TAU;
+            Quat::from_rotation_x(0.05 * round.sin() + 0.004 * frame as f32)
+        };
+        let source = GenericMotionClip {
+            name: "idle".into(),
+            fps: FRAMES_PER_SECOND,
+            frame_count: frames,
+            bone_names: vec!["pelvis".into()],
+            bone_parents: vec![None],
+            rest_positions: vec![Vec3::new(0.0, 0.9, 0.0)],
+            rest_rotations: vec![Quat::IDENTITY],
+            local_rotations: (0..frames).map(turn_at).collect(),
+            motion_bone: 0,
+            root_translations: (0..frames)
+                .map(|frame| Vec3::new(0.0, 0.9 - 0.0002 * frame as f32, 0.0))
+                .collect(),
+            foot_contacts: None,
+            shapes: vec![ShapeTrack {
+                name: "mouthSmileLeft".into(),
+                weights: (0..frames)
+                    .map(|frame| 0.2 + 0.004 * frame as f32)
+                    .collect(),
+            }],
+        };
+        let bones = [CookedBone {
+            name: "pelvis".into(),
+            parent: None,
+            translation: [0.0, 0.9, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            relaxed: [0.0, 0.0, 0.0, 1.0],
+            relaxed_offset: [0.0; 3],
+            role: None,
+            twist: None,
+        }];
+        let ends_short = apart(turn_at(frames - 1), turn_at(0));
+        assert!(ends_short > 0.1, "the take does not close: {ends_short}");
+
+        // Played once it is as it was made.
+        let once = onto_skeleton(&source, &bones, false).expect("plays");
+        assert!(apart(once.frames()[30].rotations[0], turn_at(30)) < 1e-5);
+        assert!((once.shapes()[0].weights[30] - 0.32).abs() < 1e-5);
+
+        // Looped, the pose after its last is its first, and no step in it is larger than
+        // the take's own plus a share of what it was short by.
+        let looped = onto_skeleton(&source, &bones, true).expect("loops");
+        let poses = looped.frames();
+        assert_eq!(poses.len(), 30, "the last frame is the first come round");
+        assert!(
+            apart(poses[0].rotations[0], turn_at(0)) < 1e-6,
+            "it starts as it was"
+        );
+        let step = |a: &Pose, b: &Pose| apart(a.rotations[0], b.rotations[0]);
+        let seam = step(&poses[29], &poses[0]);
+        let widest = (0..29)
+            .map(|at| step(&poses[at], &poses[at + 1]))
+            .fold(0.0, f32::max);
+        assert!(
+            seam <= widest * 1.5,
+            "the seam {seam} against {widest} inside"
+        );
+        assert!(
+            seam < ends_short * 0.2,
+            "{seam} of {ends_short} left at the seam"
+        );
+        let sunk = poses[29].pelvis_offset.y - poses[0].pelvis_offset.y;
+        assert!(sunk.abs() < 3e-4, "the pelvis comes back up: {sunk}");
+        let smile = &looped.shapes()[0].weights;
+        assert!((smile[0] - 0.2).abs() < 1e-6);
+        assert!(
+            (smile[29] - smile[0]).abs() < 0.01,
+            "the smile too: {}",
+            smile[29]
+        );
+    }
+
+    #[test]
+    fn a_take_that_ends_far_from_where_it_began_loops_as_it_was_made() {
+        // A head that turns away over the take and never comes back, a pelvis that sinks
+        // a hand's breadth and a mouth that opens: none of it a cut's leftover.
+        let frames = 31;
+        let turn_at = |frame: usize| Quat::from_rotation_y(0.4 * frame as f32 / 30.0);
+        let source = GenericMotionClip {
+            name: "turn away".into(),
+            fps: FRAMES_PER_SECOND,
+            frame_count: frames,
+            bone_names: vec!["pelvis".into()],
+            bone_parents: vec![None],
+            rest_positions: vec![Vec3::new(0.0, 0.9, 0.0)],
+            rest_rotations: vec![Quat::IDENTITY],
+            local_rotations: (0..frames).map(turn_at).collect(),
+            motion_bone: 0,
+            root_translations: (0..frames)
+                .map(|frame| Vec3::new(0.0, 0.9 - 0.004 * frame as f32, 0.0))
+                .collect(),
+            foot_contacts: None,
+            shapes: vec![ShapeTrack {
+                name: "jawOpen".into(),
+                weights: (0..frames).map(|frame| 0.02 * frame as f32).collect(),
+            }],
+        };
+        let bones = [CookedBone {
+            name: "pelvis".into(),
+            parent: None,
+            translation: [0.0, 0.9, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            relaxed: [0.0, 0.0, 0.0, 1.0],
+            relaxed_offset: [0.0; 3],
+            role: None,
+            twist: None,
+        }];
+        assert!(apart(turn_at(30), turn_at(0)) > SEAM_TURN);
+
+        let looped = onto_skeleton(&source, &bones, true).expect("loops");
+        let poses = looped.frames();
+        assert_eq!(poses.len(), 30);
+        for (frame, pose) in poses.iter().enumerate() {
+            assert!(
+                apart(pose.rotations[0], turn_at(frame)) < 1e-5,
+                "frame {frame} turns as it was made"
+            );
+            assert!(
+                (pose.pelvis_offset.y + 0.004 * frame as f32).abs() < 1e-5,
+                "frame {frame} sinks as it was made: {}",
+                pose.pelvis_offset.y
+            );
+            let open = looped.shapes()[0].weights[frame];
+            assert!(
+                (open - 0.02 * frame as f32).abs() < 1e-5,
+                "frame {frame} opens as it was made: {open}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pelvis_that_sways_under_a_root_resting_on_its_side_sways_level() {
+        // A skeleton made with z up: its root rests turned a quarter about x, and the
+        // pelvis under it sways a centimetre forward and sinks two millimetres.
+        let side = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let rest = Vec3::new(0.0, 0.9, 0.0);
+        let sway = Vec3::new(0.0, -0.002, 0.01);
+        let source = GenericMotionClip {
+            name: "sway".into(),
+            fps: FRAMES_PER_SECOND,
+            frame_count: 2,
+            bone_names: vec!["root".into(), "pelvis".into()],
+            bone_parents: vec![None, Some(0)],
+            rest_positions: vec![Vec3::ZERO, rest],
+            rest_rotations: vec![side, side.inverse()],
+            local_rotations: vec![side, side.inverse(), side, side.inverse()],
+            motion_bone: 1,
+            root_translations: vec![rest, rest + sway],
+            foot_contacts: None,
+            shapes: Vec::new(),
+        };
+        let bone = |name: &str, parent: Option<u16>, step: Vec3, turn: Quat| CookedBone {
+            name: name.into(),
+            parent,
+            translation: step.to_array(),
+            rotation: turn.to_array(),
+            relaxed: [0.0, 0.0, 0.0, 1.0],
+            relaxed_offset: [0.0; 3],
+            role: None,
+            twist: None,
+        };
+        let bones = [
+            bone("root", None, Vec3::ZERO, side),
+            bone("pelvis", Some(0), side.inverse() * rest, side.inverse()),
+        ];
+        let clip = onto_skeleton(&source, &bones, false).expect("plays");
+        let moved = clip.frames()[1].pelvis_offset;
+        assert!(moved.abs_diff_eq(sway, 1e-6), "in character space: {moved}");
+        assert!(clip.frames()[0].pelvis_offset.length() < 1e-6);
+    }
+
+    #[test]
     fn normalised_short_rotations_a_root_bone_above_the_pelvis_and_an_armature_are_read() {
         // Armature (scale 0.01, turned from Z up) -> root -> pelvis, the pelvis rising 10
         // units and turning about its own z with rotations stored as normalised shorts.
@@ -1912,6 +2353,7 @@ Frame Time: 0.0083333
             motion_bone: rig.pelvis,
             root_translations: vec![rig.bind(rig.pelvis); 2],
             foot_contacts: Some(vec![[true, true, false, false]; 2]),
+            shapes: Vec::new(),
         };
         let clip = retarget_generic(&source, &rig, false).expect("retargets");
         let pose = &clip.frames()[0];
@@ -2014,6 +2456,7 @@ Frame Time: 0.0083333
                 .expect("a pelvis"),
             root_translations: vec![rig.bind(rig.pelvis); 2],
             foot_contacts: None,
+            shapes: Vec::new(),
         };
         let clip = retarget_generic(&source, &rig, false).expect("retargets");
         let last = clip.frames().last().expect("a pose");
@@ -2075,6 +2518,7 @@ Frame Time: 0.0083333
             motion_bone: 0,
             root_translations,
             foot_contacts: None,
+            shapes: Vec::new(),
         };
         let clip = onto_skeleton(&source, &bones, false).expect("plays");
         assert_eq!(clip.frames().len(), frames);

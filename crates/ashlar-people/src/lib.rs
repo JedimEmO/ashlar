@@ -52,7 +52,7 @@ pub use pack::{
     EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, MAX_BODYPACK_BYTES,
     MorphCategory, MorphTargetDef, PackAlpha, PackError, PackImage, PackMaterial, SliderDef,
     SliderRule, SocketId, SocketTemplate, SparseDelta, TwistDriver, decode_body_pack,
-    encode_body_pack, populate_standard_landmarks, upgrade_v2_to_v3,
+    encode_body_pack, populate_standard_landmarks, upgrade_v2_to_v3, uv_identity,
 };
 pub use spec::{
     AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec,

@@ -40,7 +40,7 @@ mod rig;
 pub mod stand;
 
 pub use bank::{CompressedClip, MotionBank};
-pub use clip::{Clip, ClipSet, FRAMES_PER_SECOND, travelled};
+pub use clip::{Clip, ClipSet, FRAMES_PER_SECOND, ShapeTrack, travelled};
 pub use feet::{Contacts, FootLock};
 pub use gait::Gait;
 pub use importers::{

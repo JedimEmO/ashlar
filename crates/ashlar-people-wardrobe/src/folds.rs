@@ -694,6 +694,7 @@ mod tests {
             joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; count],
             morph_targets: Vec::new(),
             material: MaterialBinding::new("cloth:linen", PbrFallback::default()),
+            colors: Vec::new(),
         }
     }
 

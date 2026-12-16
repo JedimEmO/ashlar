@@ -65,6 +65,10 @@ pub struct BakedMesh {
     pub morph_targets: Vec<RuntimeMorphTarget>,
     /// Material binding (key + parameter overrides + PBR fallback).
     pub material: MaterialBinding,
+    /// Vertex colours, linear with alpha, that the material's base colour is multiplied
+    /// by. Empty for a mesh with none, as every mesh the library makes is: a pack's own
+    /// parts bring theirs.
+    pub colors: Vec<[f32; 4]>,
 }
 
 /// One live runtime morph target (dense position + normal deltas per vertex).
@@ -380,6 +384,7 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
     let height_scale = apply_height_policy(
         &mut deformed,
         &cm.quads,
+        &pack.aux_submeshes,
         pack.height_policy,
         spec.phenotype.height_m,
     );
@@ -1218,6 +1223,13 @@ fn generate(
         human_skin(&active_spec)
     };
 
+    // The pack's own colours, where the skin is drawn as the pack has it: a surface
+    // subdivided has vertices the pack gave no colour.
+    let body_colors = if skin.subdiv.is_none() {
+        pack_colors(pack, skin.render_to_work.iter().copied())
+    } else {
+        Vec::new()
+    };
     let body_mesh = BakedMesh {
         name: "human_body".into(),
         positions: skin.positions,
@@ -1229,6 +1241,7 @@ fn generate(
         joint_weights: skin.joint_weights,
         morph_targets,
         material: skin_material,
+        colors: body_colors,
     };
 
     // 9. Build auxiliary anatomical submeshes with consistent morph filtering.
@@ -1340,6 +1353,27 @@ fn unbaked_share(baked_expr_weights: &BTreeMap<String, f32>, morph: &str) -> f32
 /// hm08 pack's `mouthFunnel` moves the front teeth by a tenth of a millimetre.
 const AUX_SHAPE_LEAST_M: f32 = 0.0005;
 
+/// The pack's colours at its vertices `canon`, or none for a pack without them or where
+/// every one is white and so changes nothing.
+#[allow(
+    clippy::float_cmp,
+    reason = "white as a file writes it, exactly one in each channel"
+)]
+fn pack_colors(pack: &BodyPack, canon: impl Iterator<Item = u32>) -> Vec<[f32; 4]> {
+    let all = &pack.mesh.colors;
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let colors: Vec<[f32; 4]> = canon
+        .map(|vertex| all.get(vertex as usize).copied().unwrap_or([1.0; 4]))
+        .collect();
+    if colors.iter().all(|color| *color == [1.0; 4]) {
+        Vec::new()
+    } else {
+        colors
+    }
+}
+
 fn build_aux_mesh(
     aux: &AuxSubmeshTemplate,
     pack: &BodyPack,
@@ -1415,8 +1449,17 @@ fn build_aux_mesh(
         }
     }
 
-    let normals = compute_smooth_normals(&positions, &indices);
+    // The normals its faces give, and over them the ones the pack's source drew it with.
+    let mut normals = compute_smooth_normals(&positions, &indices);
+    if cm.normals.len() == cm.positions.len() {
+        for (normal, &canon) in normals.iter_mut().zip(&new_to_canon) {
+            if let Some(own) = cm.normals[canon as usize].try_normalize() {
+                *normal = own;
+            }
+        }
+    }
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+    let colors = pack_colors(pack, new_to_canon.iter().copied());
 
     let morph_targets = match aux.morph_policy {
         AuxMorphPolicy::PackMatched => aux_shapes(
@@ -1445,6 +1488,7 @@ fn build_aux_mesh(
             Some(index) => pack_binding(usize::from(index), &pack.materials[usize::from(index)]),
             None => MaterialBinding::new(aux.material_key.clone(), aux.fallback),
         },
+        colors,
     }
 }
 
@@ -1616,6 +1660,7 @@ fn build_tusks(
                 clearcoat_roughness: 0.25,
             },
         ),
+        colors: Vec::new(),
     })
 }
 
@@ -2052,6 +2097,7 @@ fn apply_subtle_asymmetry(positions: &mut [Vec3], seed: u64, amount: f32) {
 fn apply_height_policy(
     positions: &mut [Vec3],
     body_quads: &[[u32; 4]],
+    parts: &[AuxSubmeshTemplate],
     policy: HeightPolicy,
     target_height_m: f32,
 ) -> f32 {
@@ -2090,6 +2136,13 @@ fn apply_height_policy(
         }
         HeightPolicy::PreserveAuthored { ground_y } => {
             if ground_y {
+                // A character drawn in its shoes stands on their soles: the lowest of
+                // its parts is on the ground, not the foot inside them.
+                let min_y = parts
+                    .iter()
+                    .flat_map(|part| part.quads.iter().flatten())
+                    .filter_map(|&vertex| positions.get(vertex as usize))
+                    .fold(min_y, |low, at| low.min(at.y));
                 for p in positions.iter_mut() {
                     p.y -= min_y;
                 }

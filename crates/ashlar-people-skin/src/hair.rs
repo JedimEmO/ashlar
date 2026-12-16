@@ -2318,6 +2318,7 @@ pub fn build_hair_cards_mesh(
             },
         )
         .with_param("strand_atlas", ashlar_people::MaterialParam::Bool(true)),
+        colors: Vec::new(),
     })
 }
 
@@ -2611,6 +2612,7 @@ pub fn build_beard_mesh_with_morphs(
                 clearcoat_roughness: 0.5,
             },
         ),
+        colors: Vec::new(),
     })
 }
 
@@ -2903,6 +2905,7 @@ pub fn build_beard_cards_mesh_with_morphs(
                 clearcoat_roughness: 0.45,
             },
         ),
+        colors: Vec::new(),
     })
 }
 
@@ -3197,6 +3200,7 @@ pub fn build_procedural_hair_mesh(
                 clearcoat_roughness: 0.4,
             },
         ),
+        colors: Vec::new(),
     })
 }
 

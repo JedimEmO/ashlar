@@ -10,8 +10,9 @@ use crate::rig::{Rig, Side};
 /// A rotation here turns a bone after its rest rotation, in the bone's own frame: an
 /// engine applies `rest.rotation * pose.rotations[bone]`. Where bones rest with identity
 /// rotations, as the `MakeHuman` skeleton does, that is the whole local rotation. The pelvis
-/// offset is in the frame of the pelvis's parent, which never rotates, so it is in
-/// character space.
+/// offset is in character space, whichever way the pelvis's parent rests: an engine that
+/// moves the bone in its parent's frame takes the offset there with [`Rig::pelvis_frame`].
+/// A pose that turns that parent carries the offset round with it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pose {
     /// Rotation of each bone from its rest, in its own frame.
@@ -71,8 +72,7 @@ impl Pose {
         match rig.parent(bone) {
             Some(parent) => {
                 self.position(rig, parent)
-                    + self.world(rig, parent) * (rig.bind(bone) - rig.bind(parent))
-                    + shift
+                    + self.world(rig, parent) * (rig.bind(bone) - rig.bind(parent) + shift)
             }
             None => rig.bind(bone) + shift,
         }
@@ -140,13 +140,42 @@ impl Pose {
         self.set_world(rig, bone, world);
     }
 
+    /// How far `bone`, lying along `along`, is rolled about its length from where
+    /// [`Pose::aim_with_pole`] would leave it with its forward facing `bend`, radians.
+    /// Nothing for a limb so straight its bend cannot be told.
+    fn roll_from_bend(&self, rig: &Rig, bone: usize, along: Vec3, bend: Vec3) -> f32 {
+        let Some(along) = along.try_normalize() else {
+            return 0.0;
+        };
+        let forward = (self.world(rig, bone) * Vec3::Z).reject_from_normalized(along);
+        let bend = bend.reject_from_normalized(along);
+        // A knee less than a tenth of a millimetre off the line from hip to ankle.
+        if forward.length_squared() < 1e-6 || bend.length_squared() < 1e-8 {
+            return 0.0;
+        }
+        let (forward, bend) = (forward.normalize(), bend.normalize());
+        bend.cross(forward).dot(along).atan2(bend.dot(forward))
+    }
+
+    /// Rolls `bone`, lying along `along` in character space, about its length.
+    fn roll(&mut self, rig: &Rig, bone: usize, along: Vec3, angle: f32) {
+        if angle.abs() < 1e-6 {
+            return;
+        }
+        let world = Quat::from_axis_angle(along, angle) * self.world(rig, bone);
+        self.set_world(rig, bone, world);
+    }
+
     /// Places a foot. `ankle` is where the ankle joint goes and `foot` is the rotation of
     /// the foot from flat on the ground, both in character space. `toes` is the same for
     /// the front of the foot. The knee bends towards `pole`, or the way the pelvis faces
     /// when `pole` lies along the leg.
     ///
-    /// A target beyond the leg's reach is pulled in until the leg is almost straight. The
-    /// thigh is turned so the knee points the way it bends.
+    /// A target beyond the leg's reach is pulled in until the leg is almost straight, or
+    /// as straight as the pose already has it. The thigh and the calf keep the roll about
+    /// their lengths the pose has them at, measured from the way the knee bends: a foot
+    /// placed where it already is leaves the leg as it was, however straight it stands
+    /// and whichever way its skeleton was made to roll.
     pub fn place_foot(
         &mut self,
         rig: &Rig,
@@ -161,15 +190,31 @@ impl Pose {
         let thigh = rig.bind(leg.upper).distance(rig.bind(leg.lower));
         let calf = rig.bind(leg.lower).distance(rig.bind(leg.end));
         let pelvis_fwd = (self.world(rig, rig.pelvis) * Vec3::Z).normalize_or(Vec3::Z);
-        let (knee, clamped_ankle) = hinge_clamped(hip, ankle, thigh, calf, pole, pelvis_fwd);
+        let knee_was = self.position(rig, leg.lower);
+        let ankle_was = self.position(rig, leg.end);
+        let bend_was = knee_was - (hip + ankle_was) * 0.5;
+        let thigh_roll = self.roll_from_bend(rig, leg.upper, knee_was - hip, bend_was);
+        let calf_roll = self.roll_from_bend(rig, leg.lower, ankle_was - knee_was, bend_was);
+        let drawn = hip.distance(ankle_was) / (thigh + calf).max(1e-6);
+        let (knee, clamped_ankle) = hinge_clamped(
+            hip,
+            ankle,
+            thigh,
+            calf,
+            pole,
+            pelvis_fwd,
+            MAX_REACH.max(drawn.min(1.0)),
+        );
         let upper_dir = (knee - hip).normalize_or(Vec3::NEG_Y);
         let bend_dir = (knee - (hip + clamped_ankle) * 0.5)
             .try_normalize()
             .unwrap_or(pelvis_fwd);
         self.aim_with_pole(rig, leg.upper, upper_dir, Vec3::Z, bend_dir);
+        self.roll(rig, leg.upper, upper_dir, thigh_roll);
         let reached_knee = hip + upper_dir * thigh;
         let lower_dir = (clamped_ankle - reached_knee).normalize_or(Vec3::NEG_Y);
         self.aim_with_pole(rig, leg.lower, lower_dir, Vec3::Z, bend_dir);
+        self.roll(rig, leg.lower, lower_dir, calf_roll);
         self.set_world(rig, leg.end, foot);
         if let Some(tip) = leg.tip {
             self.set_world(rig, tip, toes);
@@ -210,6 +255,7 @@ impl Pose {
             lower_len,
             elbow_pole,
             fallback_pole,
+            MAX_REACH,
         );
         let upper_dir = (elbow - shoulder).normalize_or(Vec3::NEG_Y);
         let bend_dir = (elbow - (shoulder + clamped_wrist) * 0.5)
@@ -258,8 +304,9 @@ impl Pose {
 const MAX_REACH: f32 = 0.995;
 
 /// Where the middle joint of a two-bone limb goes, given its root, its end and the lengths
-/// of its two bones, and where the end goes once pulled within reach. The joint bends
-/// towards `pole`, or `fallback_pole` when `pole` lies along the limb.
+/// of its two bones, and where the end goes once pulled within reach: `straightest` of the
+/// limb's full length. The joint bends towards `pole`, or `fallback_pole` when `pole` lies
+/// along the limb.
 fn hinge_clamped(
     root: Vec3,
     end: Vec3,
@@ -267,8 +314,9 @@ fn hinge_clamped(
     lower: f32,
     pole: Vec3,
     fallback_pole: Vec3,
+    straightest: f32,
 ) -> (Vec3, Vec3) {
-    let reach = (upper + lower) * MAX_REACH;
+    let reach = (upper + lower) * straightest;
     let shortest = (upper - lower).abs() + 1e-4;
     let span = end - root;
     let raw_dist = span.length();
@@ -305,7 +353,7 @@ mod tests {
     fn the_hinge_keeps_both_bone_lengths() {
         let root = Vec3::new(0.1, 0.9, 0.0);
         let end = Vec3::new(0.1, 0.2, 0.25);
-        let (joint, clamped) = hinge_clamped(root, end, 0.42, 0.40, Vec3::Z, Vec3::Z);
+        let (joint, clamped) = hinge_clamped(root, end, 0.42, 0.40, Vec3::Z, Vec3::Z, MAX_REACH);
         assert!((joint.distance(root) - 0.42).abs() < 1e-4);
         assert!((joint.distance(clamped) - 0.40).abs() < 1e-4);
         assert!(joint.z > 0.1, "the knee should bend forward, got {joint}");
@@ -314,8 +362,15 @@ mod tests {
     #[test]
     fn a_target_out_of_reach_leaves_the_limb_almost_straight() {
         let root = Vec3::new(0.0, 1.0, 0.0);
-        let (joint, clamped) =
-            hinge_clamped(root, Vec3::new(0.0, -1.0, 0.0), 0.4, 0.4, Vec3::Z, Vec3::Z);
+        let (joint, clamped) = hinge_clamped(
+            root,
+            Vec3::new(0.0, -1.0, 0.0),
+            0.4,
+            0.4,
+            Vec3::Z,
+            Vec3::Z,
+            MAX_REACH,
+        );
         assert!((joint.distance(root) - 0.4).abs() < 1e-4);
         assert!((joint.distance(clamped) - 0.4).abs() < 1e-4);
         assert!(joint.z > 0.0 && joint.z < 0.1);
@@ -339,6 +394,133 @@ mod tests {
         assert!(
             reached.distance(target) < 0.003,
             "wrist should reach {target}, got {reached}"
+        );
+    }
+
+    #[test]
+    fn a_foot_placed_where_it_is_leaves_a_straight_rolled_leg_as_it_was() {
+        let rig = rig();
+        for side in Side::BOTH {
+            // A leg all but straight, its thigh and calf rolled about their lengths as a
+            // skeleton made elsewhere has them, and its foot turned out.
+            let leg = rig.leg(side);
+            let mut pose = Pose::bind(&rig);
+            let down = rig.direction(leg.upper);
+            pose.set_world(
+                &rig,
+                leg.upper,
+                Quat::from_rotation_x(-0.06) * Quat::from_axis_angle(down, 0.3 * side.sign()),
+            );
+            let knee = pose.world(&rig, leg.upper);
+            pose.set_world(
+                &rig,
+                leg.lower,
+                Quat::from_rotation_x(0.05) * knee * Quat::from_axis_angle(down, 0.2),
+            );
+            pose.set_world(&rig, leg.end, Quat::from_rotation_y(0.3 * side.sign()));
+            let hip = pose.position(&rig, leg.upper);
+            let knee_at = pose.position(&rig, leg.lower);
+            let ankle = pose.position(&rig, leg.end);
+            let (thigh, calf) = rig.leg_lengths();
+            assert!(
+                hip.distance(ankle) > (thigh + calf) * MAX_REACH,
+                "straighter than a reach is let go"
+            );
+
+            let was = pose.clone();
+            let foot = pose.world(&rig, leg.end);
+            let toes = leg.tip.map_or(foot, |tip| pose.world(&rig, tip));
+            let bend = (knee_at - hip).reject_from(ankle - hip);
+            pose.place_foot(&rig, side, ankle, foot, toes, bend);
+            for bone in [leg.upper, leg.lower, leg.end] {
+                let turned = pose.world(&rig, bone).angle_between(was.world(&rig, bone));
+                assert!(turned < 2e-3, "{} turned {turned}", rig.name(bone));
+            }
+            assert!(pose.position(&rig, leg.lower).distance(knee_at) < 2e-4);
+            assert!(pose.position(&rig, leg.end).distance(ankle) < 2e-4);
+
+            // Moved a hand's breadth, the foot gets there and the rolls go with the leg.
+            let target = ankle + Vec3::new(0.02, 0.06, 0.08);
+            pose.place_foot(&rig, side, target, foot, toes, bend);
+            assert!(pose.position(&rig, leg.end).distance(target) < 1e-3);
+            let thigh_turn = pose.world(&rig, leg.upper);
+            let rolled = |turn: Quat, was: Quat, along: Vec3| {
+                let (_, twist) = crate::rig::swing_twist(turn * was.inverse(), along);
+                twist
+                    .to_axis_angle()
+                    .1
+                    .min(std::f32::consts::TAU - twist.to_axis_angle().1)
+            };
+            let along = (was.world(&rig, leg.upper) * down).normalize();
+            assert!(
+                rolled(thigh_turn, was.world(&rig, leg.upper), along) < 0.12,
+                "the thigh keeps its roll as the foot moves"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pelvis_moved_under_a_root_that_rests_on_its_side_moves_in_character_space() {
+        use ashlar_people::cooked::CookedBone;
+
+        // The synthetic person under a root turned as a skeleton made with z up has it.
+        let plain = rig();
+        let side = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let bone = |name: &str, parent: Option<usize>, step: Vec3, turn: Quat| CookedBone {
+            name: name.to_owned(),
+            parent: parent.map(|parent| parent as u16),
+            translation: step.to_array(),
+            rotation: turn.to_array(),
+            relaxed: [0.0, 0.0, 0.0, 1.0],
+            relaxed_offset: [0.0; 3],
+            role: None,
+            twist: None,
+        };
+        let mut bones = vec![bone("armature", None, Vec3::ZERO, side)];
+        for index in 0..plain.len() {
+            bones.push(match plain.parent(index) {
+                Some(parent) => bone(
+                    plain.name(index),
+                    Some(parent + 1),
+                    plain.bind(index) - plain.bind(parent),
+                    Quat::IDENTITY,
+                ),
+                None => bone(
+                    plain.name(index),
+                    Some(0),
+                    side.inverse() * plain.bind(index),
+                    side.inverse(),
+                ),
+            });
+        }
+        let rig = Rig::from_cooked(&bones).expect("a rig under a turned root");
+        let mut pose = Pose::bind(&rig);
+        let rest = pose.position(&rig, rig.pelvis);
+        let foot = pose.position(&rig, rig.leg(Side::Left).end);
+        assert!(rest.abs_diff_eq(plain.bind(plain.pelvis), 1e-5), "{rest}");
+
+        // Down two centimetres and forward one, as a clip or a foot on low ground asks.
+        let moved = Vec3::new(0.0, -0.02, 0.01);
+        pose.pelvis_offset = moved;
+        let now = pose.position(&rig, rig.pelvis);
+        assert!((now - rest).abs_diff_eq(moved, 1e-6), "{}", now - rest);
+        let carried = pose.position(&rig, rig.leg(Side::Left).end) - foot;
+        assert!(
+            carried.abs_diff_eq(moved, 1e-6),
+            "the legs go with it: {carried}"
+        );
+
+        // An engine moves the bone in the frame its parent rests in.
+        let local = rig.pelvis_frame() * moved;
+        assert!(
+            local.abs_diff_eq(Vec3::new(0.0, -0.01, -0.02), 1e-6),
+            "{local}"
+        );
+        assert!((side * local).abs_diff_eq(moved, 1e-6));
+        assert_eq!(
+            plain.pelvis_frame(),
+            Quat::IDENTITY,
+            "nothing on the library's own"
         );
     }
 }

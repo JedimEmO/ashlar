@@ -394,6 +394,7 @@ pub fn render_review_view(
             joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; n],
             morph_targets: Vec::new(),
             material: att.material.clone(),
+            colors: Vec::new(),
         });
     }
 
