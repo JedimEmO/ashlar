@@ -351,6 +351,7 @@ mod tests {
             distant: Vec::new(),
             skin_base: Vec3::ONE,
             feet: None,
+            eye_shapes: None,
         });
         world.insert_resource(bodies);
         let spawned = || AshlarPerson {

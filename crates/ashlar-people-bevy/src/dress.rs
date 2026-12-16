@@ -1145,6 +1145,9 @@ fn spawn_body(
             crate::PersonFeet::of(feet),
         ));
     }
+    if let Some(eyes) = body.eye_shapes {
+        person.insert(eyes);
+    }
     person.insert((
         PersonClips(Arc::clone(&body.clips)),
         PersonAnimation::default(),

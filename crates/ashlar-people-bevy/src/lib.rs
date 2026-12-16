@@ -61,6 +61,7 @@ mod cooked;
 mod distant;
 pub mod dress;
 pub mod drive;
+mod gaze;
 mod indoor;
 pub mod levels;
 pub mod materials;
@@ -109,6 +110,7 @@ pub use drive::{
     Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, PersonReach, Reach,
     head_turn,
 };
+pub use gaze::EyeShapes;
 pub use indoor::PeopleInteriorLightShare;
 pub use levels::{
     LevelDistances, LevelPeople, LevelsPlugin, PartLevels, PeopleLevels, PeopleView, PersonLevel,
@@ -978,7 +980,9 @@ fn reach(
 ///   cut, is blended over [`CUT_BLEND`] from the pose the person was in, by
 ///   [`anim::InertialBlend`], so a person is never drawn jumping from one pose to another.
 /// - The head follows the look over [`HEAD_LOOK_SMOOTH`]; the eyes turn at once, by what
-///   the head has not turned yet, so they rest on what is looked at.
+///   the head has not turned yet, so they rest on what is looked at: on one part of it
+///   and then another, as eyes go about a face. Eyes with no bones are turned by the
+///   body's [`EyeShapes`], and the lids follow by the skin's shapes of the same names.
 /// - Each person blinks on a clock of their own while their animation plays, every 3 to
 ///   4.6 s, so a crowd does not blink together; with the clock held, as a still holds it,
 ///   the blinks go by the animation's time.
@@ -1016,6 +1020,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                 Option<&mut PersonFeet>,
                 Option<&PersonReach>,
                 Option<&PersonBuild>,
+                Option<&EyeShapes>,
             ),
         ),
         Without<BoneRestPose>,
@@ -1042,7 +1047,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         posed,
         level,
         face,
-        (rig, mut feet, reaching, build),
+        (rig, mut feet, reaching, build, eye_shapes),
     ) in &mut chars
     {
         if anim.playing {
@@ -1098,11 +1103,22 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             memory.head_look = None;
             Vec2::ZERO
         };
-        let eye_look = if near {
+        // Eyes that look at somebody go from one part of their face to another.
+        let eye_look = if !near {
+            Vec2::ZERO
+        } else if anim.look == Vec2::ZERO {
             anim.look - head_look
         } else {
-            Vec2::ZERO
+            anim.look - head_look + gaze::rests(entity_unit_hash(person, 3), t)
         };
+        // Eyes with no bones are turned by their shapes, where the body has them.
+        let shaped_eyes = eye_shapes.filter(|_| {
+            near && rig.is_none_or(|rig| {
+                anim::Side::BOTH
+                    .iter()
+                    .all(|side| rig.0.eye(*side).is_none())
+            })
+        });
 
         // A clip, when the person has the one asked for, is the whole pose, and the feet
         // it has down are those of the clips it is made of.
@@ -1304,16 +1320,23 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             } else {
                 Vec3::ZERO
             };
-            // A look is turned in the parent's frame, which for a person upright is the
-            // world's: left about the vertical, down about the axis through the ears.
+            // A look is turned as a person upright stands: left about the vertical, down
+            // about the axis through the ears. A bone is turned in its parent's frame,
+            // which is that on a skeleton whose bones rest unturned and is not on one
+            // made with other axes, so the turn is taken into the frame the parent rests
+            // in.
             let share = match rest.name {
                 "neck_01" => 0.4,
                 "head" => 0.6,
                 _ => 0.0,
             };
             let look = if near && share > 0.0 && head_look != Vec2::ZERO {
-                Quat::from_rotation_y(head_look.x * share)
-                    * Quat::from_rotation_x(head_look.y * share)
+                let turn = Quat::from_rotation_y(head_look.x * share)
+                    * Quat::from_rotation_x(head_look.y * share);
+                let frame = rig
+                    .and_then(|rig| Some(rig.0.bind_world_rotation(rig.0.parent(rest.index)?)))
+                    .unwrap_or(Quat::IDENTITY);
+                frame.inverse() * turn * frame
             } else {
                 Quat::IDENTITY
             };
@@ -1384,10 +1407,15 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
 
         let weight = |name: &str| {
             let laid = face.map_or(0.0, |face| face.weight(name));
-            let gaze_follow = match name {
-                "eyeLookUpLeft" | "eyeLookUpRight" => lid_follow.look_up,
-                "eyeLookDownLeft" | "eyeLookDownRight" => lid_follow.look_down,
-                "eyeBlinkLeft" | "eyeBlinkRight" => lid_follow.blink_follow,
+            let shaped = shaped_eyes.and_then(|eyes| eyes.weight(name, eye_look));
+            let gaze_follow = match (shaped, name) {
+                (Some(weight), _) => weight,
+                (None, "eyeLookUpLeft" | "eyeLookUpRight") => lid_follow.look_up,
+                (None, "eyeLookDownLeft" | "eyeLookDownRight") => lid_follow.look_down,
+                // A shape that turns an eye down takes the lid down with it.
+                (None, "eyeBlinkLeft" | "eyeBlinkRight") if shaped_eyes.is_none() => {
+                    lid_follow.blink_follow
+                }
                 _ => 0.0,
             };
             (eval_preset_weight(anim.expression, name, pulse, blink_w)
@@ -1786,13 +1814,200 @@ mod tests {
             frame(&mut world);
         }
         // Once the head faces it, its 0.6 of the look and the neck's 0.4, the eyes look
-        // straight out of it: they rest on what is looked at, not past it.
+        // out of it at what is looked at, not past it: at one part of a face or another,
+        // none of them further aside than a face is wide.
         assert!(
             (turned(&world, head) - 0.3).abs() < 1e-3,
             "{}",
             turned(&world, head)
         );
-        assert!(turned(&world, eye).abs() < 1e-3, "{}", turned(&world, eye));
+        assert!(turned(&world, eye).abs() < 0.021, "{}", turned(&world, eye));
+    }
+
+    /// A skeleton whose bones all rest turned by `along`, standing as a person here
+    /// stands, and which of its bones are the neck and the head.
+    fn skeleton_resting(along: Quat) -> (Vec<ashlar_people::cooked::CookedBone>, [u16; 2]) {
+        use ashlar_people::{BoneRole, cooked::CookedBone};
+
+        let mut frames = Vec::<(Quat, Vec3)>::new();
+        let mut cooked = Vec::<CookedBone>::new();
+        let mut bone = |name: &str, role: BoneRole, parent: Option<u16>, place: [f32; 3]| {
+            let place = Vec3::from_array(place);
+            let (above, from) = parent.map_or((Quat::IDENTITY, Vec3::ZERO), |parent| {
+                frames[usize::from(parent)]
+            });
+            frames.push((along, place));
+            cooked.push(CookedBone {
+                name: name.to_owned(),
+                parent,
+                translation: (above.inverse() * (place - from)).to_array(),
+                rotation: (above.inverse() * along).normalize().to_array(),
+                relaxed: [0.0, 0.0, 0.0, 1.0],
+                relaxed_offset: [0.0; 3],
+                role: Some(role),
+                twist: None,
+            });
+            u16::try_from(cooked.len() - 1).expect("a few bones")
+        };
+        let pelvis = bone("pelvis", BoneRole::Pelvis, None, [0.0, 0.95, 0.0]);
+        let chest = bone(
+            "spine_03",
+            BoneRole::Spine(2),
+            Some(pelvis),
+            [0.0, 1.3, 0.0],
+        );
+        let neck = bone("neck_01", BoneRole::Neck(0), Some(chest), [0.0, 1.48, 0.0]);
+        let head = bone("head", BoneRole::Head, Some(neck), [0.0, 1.59, 0.0]);
+        for (sign, [upper, lower, hand], [thigh, calf, foot]) in [
+            (
+                1.0,
+                [
+                    BoneRole::UpperArmLeft,
+                    BoneRole::LowerArmLeft,
+                    BoneRole::HandLeft,
+                ],
+                [BoneRole::ThighLeft, BoneRole::CalfLeft, BoneRole::FootLeft],
+            ),
+            (
+                -1.0,
+                [
+                    BoneRole::UpperArmRight,
+                    BoneRole::LowerArmRight,
+                    BoneRole::HandRight,
+                ],
+                [
+                    BoneRole::ThighRight,
+                    BoneRole::CalfRight,
+                    BoneRole::FootRight,
+                ],
+            ),
+        ] {
+            let side = if sign > 0.0 { "l" } else { "r" };
+            let arm = bone(
+                &format!("upperarm_{side}"),
+                upper,
+                Some(chest),
+                [0.18 * sign, 1.42, 0.0],
+            );
+            let fore = bone(
+                &format!("lowerarm_{side}"),
+                lower,
+                Some(arm),
+                [0.2 * sign, 1.14, 0.0],
+            );
+            bone(
+                &format!("hand_{side}"),
+                hand,
+                Some(fore),
+                [0.21 * sign, 0.88, 0.0],
+            );
+            let leg = bone(
+                &format!("thigh_{side}"),
+                thigh,
+                Some(pelvis),
+                [0.09 * sign, 0.92, 0.0],
+            );
+            let shin = bone(
+                &format!("calf_{side}"),
+                calf,
+                Some(leg),
+                [0.09 * sign, 0.5, 0.0],
+            );
+            bone(
+                &format!("foot_{side}"),
+                foot,
+                Some(shin),
+                [0.09 * sign, 0.08, 0.0],
+            );
+        }
+        (cooked, [neck, head])
+    }
+
+    #[test]
+    fn a_head_on_bones_made_with_other_axes_turns_about_the_vertical_to_a_look() {
+        // Bones that rest with their length along their own `x`, as many made elsewhere
+        // do.
+        let along = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+            * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let (cooked, [neck, head]) = skeleton_resting(along);
+        let rig = anim::Rig::from_cooked(&cooked).expect("a whole skeleton");
+
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        let joint = |world: &mut World, name: &'static str, index: u16| {
+            let rest = &cooked[usize::from(index)];
+            world
+                .spawn((
+                    Transform::default(),
+                    BoneRestPose {
+                        name,
+                        translation: Vec3::from_array(rest.translation),
+                        rotation: Quat::from_array(rest.rotation),
+                        index: usize::from(index),
+                        relaxed: Quat::IDENTITY,
+                        relaxed_offset: Vec3::ZERO,
+                    },
+                ))
+                .id()
+        };
+        let (neck_bone, head_bone) = (
+            joint(&mut world, "neck_01", neck),
+            joint(&mut world, "head", head),
+        );
+        let person = world
+            .spawn((
+                Transform::default(),
+                AshlarPerson {
+                    bone_entities: [
+                        ("neck_01".to_owned(), neck_bone),
+                        ("head".to_owned(), head_bone),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    socket_entities: BTreeMap::new(),
+                    body_entity: Entity::PLACEHOLDER,
+                    eyelash_entity: None,
+                    morph_names: Vec::new(),
+                    shaped_parts: Vec::new(),
+                },
+                PersonAnimation {
+                    playing: false,
+                    ..default()
+                },
+                PersonRig(rig),
+            ))
+            .id();
+        world
+            .get_mut::<PersonAnimation>(person)
+            .expect("animated")
+            .look = Vec2::new(0.5, 0.2);
+        for _ in 0..180 {
+            world
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+            world
+                .run_system_once(animate_people::<LevelGround>)
+                .expect("the system runs");
+        }
+        // The head as it stands in the person's own space: the chest at rest, and the
+        // neck and the head as they were turned.
+        let turned = |world: &World, bone| world.get::<Transform>(bone).expect("a bone").rotation;
+        let stands = along * turned(&world, neck_bone) * turned(&world, head_bone);
+        let asked = Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.2);
+        // The neck takes two fifths and the head the rest, each left and then down, so
+        // the whole is near the look and not exactly it.
+        let faces = stands * along.inverse() * Vec3::Z;
+        let wanted = asked * Vec3::Z;
+        assert!(
+            faces.angle_between(wanted) < 0.03,
+            "it faces {faces}, for {wanted}"
+        );
+        let ears = stands * along.inverse() * Vec3::X;
+        assert!(
+            ears.y.abs() < 0.04,
+            "one ear is {} over the other: a look is no tilt of the head",
+            ears.y
+        );
     }
 
     #[test]

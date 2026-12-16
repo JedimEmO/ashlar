@@ -76,6 +76,8 @@ pub struct BodyAsset {
     /// The skeleton measured, and which feet each clip has down, for holding them there.
     /// `None` for a skeleton with no pelvis, arms or legs to measure.
     pub(crate) feet: Option<Arc<BodyFeet>>,
+    /// How far its eye-look shapes turn its eyes, for a body whose eyes have no bones.
+    pub(crate) eye_shapes: Option<crate::EyeShapes>,
 }
 
 /// A body's skeleton measured for its feet, and which feet each of its clips has down.
@@ -364,8 +366,18 @@ impl AssetLoader for BodyLoader {
                 Vec3::new(r, g, b)
             });
         let feet = BodyFeet::of(&body.bones, &clips).map(Arc::new);
+        let boned = |feet: &Arc<BodyFeet>| {
+            anim::Side::BOTH
+                .iter()
+                .any(|side| feet.rig.eye(*side).is_some())
+        };
+        let eye_shapes = feet
+            .as_ref()
+            .filter(|feet| !boned(feet))
+            .and_then(|_| crate::EyeShapes::of(&body.drawn.meshes));
         Ok(BodyAsset {
             feet,
+            eye_shapes,
             parts: drawables(body.drawn, context, self.materials.as_ref(), &Of::Body),
             bones: body.bones,
             sockets: body.sockets,
