@@ -851,6 +851,26 @@ pub fn mouth_shade(part: &BakedMesh, front: f32) -> Vec<[f32; 4]> {
 /// longest side: it casts no shadow at a detail without small shadows.
 const SMALL_PART_M: f32 = 0.15;
 
+/// A body's `triangles` by the material each is drawn in, `ids` holding a material a
+/// triangle, in the order the materials are first met; and which of the lists is the
+/// longest.
+fn triangles_by_material(ids: &[u16], triangles: usize) -> (Vec<(u16, Vec<usize>)>, usize) {
+    let mut by_material: Vec<(u16, Vec<usize>)> = Vec::new();
+    for triangle in 0..triangles {
+        let material = ids.get(triangle).copied().unwrap_or(0);
+        match by_material.iter_mut().find(|(m, _)| *m == material) {
+            Some((_, list)) => list.push(triangle),
+            None => by_material.push((material, vec![triangle])),
+        }
+    }
+    let largest = by_material
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (_, list))| list.len())
+        .map_or(0, |(at, _)| at);
+    (by_material, largest)
+}
+
 impl PeopleWorkshop {
     /// The body of a pack that is not one of the library's people ([`BodyPack::is_human`]
     /// is false), drawn whole in its own materials: its skin a part a material, the
@@ -861,25 +881,10 @@ impl PeopleWorkshop {
     pub(crate) fn push_own_body(&self, drawn: &mut CookedDrawn, equipped: &EquippedCharacter) {
         let character = &equipped.character;
         let body = &character.body_mesh;
-        let triangles = body.indices.len() / 3;
-        let mut by_material: Vec<(u16, Vec<usize>)> = Vec::new();
-        for triangle in 0..triangles {
-            let material = character
-                .body_material_ids
-                .get(triangle)
-                .copied()
-                .unwrap_or(0);
-            match by_material.iter_mut().find(|(m, _)| *m == material) {
-                Some((_, list)) => list.push(triangle),
-                None => by_material.push((material, vec![triangle])),
-            }
-        }
-        let largest = by_material
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, list))| list.len())
-            .map_or(0, |(at, _)| at);
+        let (by_material, largest) =
+            triangles_by_material(&character.body_material_ids, body.indices.len() / 3);
         let mut maps = vec![None; self.pack.images.len()];
+        let mut swaying = crate::sway::Swaying::new(&self.pack.sways, &character.skeleton.bones);
         for (at, (material, list)) in by_material.iter().enumerate() {
             let mut piece = baked_piece(body, list);
             if self.is_hair(usize::from(*material)) {
@@ -897,11 +902,11 @@ impl PeopleWorkshop {
                     .iter()
                     .any(|delta| delta.length_squared() > 1e-12)
             });
-            let name = self
-                .pack
-                .materials
-                .get(usize::from(*material))
-                .map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
+            let own = self.pack.materials.get(usize::from(*material));
+            if let Some(own) = own {
+                swaying.shape(&mut piece, &own.name);
+            }
+            let name = own.map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
             let mesh_i = push_mesh(drawn, &piece, None, Order::Cache);
             let mat_i = self.push_pack_material(drawn, usize::from(*material), &mut maps, equipped);
             drawn.parts.push(CookedPart {
@@ -921,12 +926,22 @@ impl PeopleWorkshop {
                 continue;
             }
             let of_pack = pack_material_index(&aux.material);
-            let massed = of_pack.is_some_and(|index| self.is_hair(index)).then(|| {
-                let mut cards = aux.clone();
-                crate::mass::lit_as_a_mass(&mut cards);
-                cards
+            let hair = of_pack.is_some_and(|index| self.is_hair(index));
+            let own = of_pack
+                .and_then(|index| self.pack.materials.get(index))
+                .map(|material| material.name.as_str());
+            // A part the cook changes is changed in a copy of its own.
+            let changed = (hair || own.is_some_and(|own| swaying.moves(own))).then(|| {
+                let mut part = aux.clone();
+                if hair {
+                    crate::mass::lit_as_a_mass(&mut part);
+                }
+                if let Some(own) = own {
+                    swaying.shape(&mut part, own);
+                }
+                part
             });
-            let aux = massed.as_ref().unwrap_or(aux);
+            let aux = changed.as_ref().unwrap_or(aux);
             let mesh_i = push_mesh(drawn, aux, None, Order::Cache);
             let mat_i = match of_pack {
                 Some(index) => self.push_pack_material(drawn, index, &mut maps, equipped),
@@ -950,6 +965,7 @@ impl PeopleWorkshop {
                 shown: Shown::Always,
             });
         }
+        drawn.sways = swaying.finish();
     }
 
     /// Whether the pack's material `index` is the hair of a head made elsewhere.

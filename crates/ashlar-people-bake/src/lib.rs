@@ -23,6 +23,7 @@ mod distant;
 pub mod maps;
 mod mass;
 mod recipe;
+mod sway;
 mod workshop;
 
 /// Re-export of `ashlar-people-anim` for content-step callers cooking motion takes.

@@ -418,9 +418,130 @@ pub struct BodyPack {
     pub materials: Vec<PackMaterial>,
     /// The maps [`Self::materials`] read.
     pub images: Vec<PackImage>,
+    /// What of the pack's own surfaces hangs loose and swings behind the bone it hangs
+    /// from. Empty for a pack none of whose surfaces do.
+    pub sways: Vec<PackSway>,
+}
+
+/// Something of a pack's own surfaces that hangs loose: a head of hair, the hem of a
+/// skirt, soft flesh.
+///
+/// The cook gives the surfaces it names shapes that move them, and a runtime swings them
+/// behind the bone they hang from: see [`CookedSway`](crate::cooked::CookedSway). What it
+/// moves is moved whole, by one weight on a spring, so it suits what swings together and
+/// a few centimetres, and is no cloth.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PackSway {
+    /// Its name. Two sways of one pack have different names, and a name has no colon.
+    pub name: String,
+    /// The materials whose surfaces it moves, by name.
+    pub materials: Vec<String>,
+    /// The bone it hangs from, by name: what it lags behind.
+    pub bone: String,
+    /// Which of those surfaces are held and which are loose.
+    pub loose: Looseness,
+    /// How many times a second it swings to and fro when let go.
+    pub rate: f32,
+    /// How fast the swing dies: at 1 it comes to rest without swinging past, and nearer 0
+    /// it swings longer.
+    pub damping: f32,
+    /// The furthest its loosest point is moved from where it rests, in metres.
+    pub reach: f32,
+}
+
+/// Which of a [`PackSway`]'s surfaces are held and which are loose, measured from the
+/// bone it hangs from as that bone rests, in the character's own axes and in metres.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Looseness {
+    /// It hangs: held `top` above the bone and higher, and loosest `drop` below that and
+    /// lower. Hair is held at the crown and a skirt at the waist. What hangs hangs round
+    /// the body and is as long as it is: it swings level, out from the upright line
+    /// through its bone and round that line, and is not pushed in toward it.
+    Hanging {
+        /// How far above the bone it is still held; below the bone if negative.
+        top: f32,
+        /// How far below that it is loosest.
+        drop: f32,
+    },
+    /// It is soft round some points: loosest at each of `middles` and held `radius` from
+    /// the nearest of them.
+    Round {
+        /// The points, each as far from the bone.
+        middles: Vec<[f32; 3]>,
+        /// How far from a point it is held.
+        radius: f32,
+    },
+}
+
+impl Looseness {
+    /// How loose the surface at `at` is, from 0 held to 1 loosest, with the bone it hangs
+    /// from resting at `bone`.
+    #[must_use]
+    pub fn at(&self, at: Vec3, bone: Vec3) -> f32 {
+        let along = match self {
+            Self::Hanging { top, drop } => (bone.y + top - at.y) / drop.max(1e-6),
+            Self::Round { middles, radius } => {
+                let nearest = middles
+                    .iter()
+                    .map(|middle| at.distance(bone + Vec3::from_array(*middle)))
+                    .fold(f32::INFINITY, f32::min);
+                1.0 - nearest / radius.max(1e-6)
+            }
+        }
+        .clamp(0.0, 1.0);
+        along * along * (3.0 - 2.0 * along)
+    }
 }
 
 impl BodyPack {
+    /// Checks that each sway names a bone and materials the pack has, that no two share
+    /// a name, and that each can swing.
+    fn validate_sways(&self) -> Result<(), PackError> {
+        for (at, sway) in self.sways.iter().enumerate() {
+            let wrong = |why: String| {
+                Err(PackError::Malformed(format!(
+                    "the sway `{}` {why}",
+                    sway.name
+                )))
+            };
+            if sway.name.is_empty() || sway.name.contains(':') {
+                return wrong("needs a name with no colon in it".into());
+            }
+            if self.sways[..at].iter().any(|other| other.name == sway.name) {
+                return wrong("shares its name with another".into());
+            }
+            if !self.bones.iter().any(|bone| bone.name == sway.bone) {
+                return wrong(format!("hangs from `{}`, which is no bone", sway.bone));
+            }
+            if let Some(lost) = sway.materials.iter().find(|name| {
+                !self
+                    .materials
+                    .iter()
+                    .any(|material| material.name == **name)
+            }) {
+                return wrong(format!("moves `{lost}`, which is no material"));
+            }
+            let swings = [sway.rate, sway.damping, sway.reach]
+                .iter()
+                .all(|value| value.is_finite())
+                && sway.rate > 0.0
+                && sway.damping >= 0.0
+                && sway.reach >= 0.0;
+            let lies = match &sway.loose {
+                Looseness::Hanging { top, drop } => top.is_finite() && *drop > 0.0,
+                Looseness::Round { middles, radius } => {
+                    !middles.is_empty()
+                        && *radius > 0.0
+                        && middles.iter().flatten().all(|at| at.is_finite())
+                }
+            };
+            if !swings || !lies {
+                return wrong("cannot swing as it is given".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the pack is a person the library's face, hair, garments and figure controls
     /// are made for: it declares how its head and neck are swapped ([`Self::head_swap`]).
     /// The canonical and synthetic packs do. A pack compiled from a glTF character does
@@ -491,6 +612,7 @@ impl BodyPack {
     /// acyclicity, and region/morph/aux invariant.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), PackError> {
+        self.validate_sways()?;
         let m = &self.mesh;
         let v_count = m.positions.len();
         let q_count = m.quads.len();
@@ -1321,6 +1443,8 @@ struct PackManifestV3 {
     materials: Vec<PackMaterial>,
     #[serde(default)]
     images: Vec<ImageMetaV3>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sways: Vec<PackSway>,
     /// Whether the table ends with a normal a vertex, and then a colour a vertex. A pack
     /// written before it had either says nothing and reads as it did.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1566,6 +1690,7 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
                 repeat_v: image.repeat_v,
             })
             .collect(),
+        sways: pack.sways.clone(),
         vertex_normals: !pack.mesh.normals.is_empty(),
         vertex_colors: !pack.mesh.colors.is_empty(),
     };
@@ -1886,6 +2011,7 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         height_policy: manifest.height_policy,
         materials: manifest.materials,
         images,
+        sways: manifest.sways,
     })
 }
 
@@ -2301,6 +2427,7 @@ fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         height_policy: HeightPolicy::default(),
         materials: Vec::new(),
         images: Vec::new(),
+        sways: Vec::new(),
     })
 }
 

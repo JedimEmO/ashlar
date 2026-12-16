@@ -39,6 +39,8 @@ pub(crate) struct DrawnManifest {
     pub(crate) meshes: Vec<u32>,
     pub(crate) materials: Vec<CookedMaterial>,
     pub(crate) images: Vec<ImageManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sways: Vec<super::CookedSway>,
 }
 
 /// Manifest-side metadata for one [`CookedImage`].
@@ -150,6 +152,7 @@ impl BinaryTable {
             meshes,
             materials: drawn.materials.clone(),
             images,
+            sways: drawn.sways.clone(),
         })
     }
 
@@ -283,6 +286,7 @@ impl<'a> DecodedTable<'a> {
             meshes,
             materials: manifest.materials,
             images,
+            sways: manifest.sways,
         })
     }
 

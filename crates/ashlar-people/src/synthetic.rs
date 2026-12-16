@@ -1173,6 +1173,7 @@ pub fn build_synthetic_pack() -> BodyPack {
         height_policy: HeightPolicy::default(),
         materials: Vec::new(),
         images: Vec::new(),
+        sways: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack

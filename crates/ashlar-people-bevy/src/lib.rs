@@ -70,6 +70,7 @@ pub mod presence;
 #[cfg(feature = "preview")]
 pub mod preview;
 mod skins;
+mod sway;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -129,6 +130,7 @@ pub use preview::{
     SpawnedCharacter, StudioEnvironmentMap, baked_mesh_to_bevy_unskinned,
     generate_studio_hdr_cubemap, spawn_preview_person,
 };
+pub use sway::Sways;
 
 /// Extended PBR material pairing Bevy's [`StandardMaterial`] with our single-pass WESL skin shader.
 pub type SkinMaterial = ExtendedMaterial<StandardMaterial, SkinExtension>;
@@ -776,6 +778,9 @@ pub(crate) struct AnimateScratch {
     old_pose: anim::Pose,
     blended_pose: anim::Pose,
     blink_clock: f32,
+    /// How far each of a person's sways is left behind this frame, along the character's
+    /// axes as the character rests, in metres.
+    swayed: Vec<Vec3>,
 }
 
 /// What a person stands in with no clip: each bone's relaxed rotation, and which bones
@@ -865,6 +870,8 @@ mod lock_tests {
 pub(crate) struct PoseMemory {
     locks: LockMotion,
     has_locks: bool,
+    /// The weight of each of their [`Sways`], in that order.
+    swings: Vec<sway::Swing>,
     /// The look the head has turned to, following [`PersonAnimation::look`] over
     /// [`HEAD_LOOK_SMOOTH`]; `None` until they are posed near.
     head_look: Option<Vec2>,
@@ -1021,12 +1028,14 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                 Option<&PersonReach>,
                 Option<&PersonBuild>,
                 Option<&EyeShapes>,
+                Option<&Sways>,
             ),
         ),
         Without<BoneRestPose>,
     >,
     sockets: Query<(&Transform, &ChildOf), Without<BoneRestPose>>,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
+    stood: Query<&GlobalTransform, With<BoneRestPose>>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
@@ -1047,7 +1056,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         posed,
         level,
         face,
-        (rig, mut feet, reaching, build, eye_shapes),
+        (rig, mut feet, reaching, build, eye_shapes, sways),
     ) in &mut chars
     {
         if anim.playing {
@@ -1060,6 +1069,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                 .iter()
                 .any(|(_, names)| names.iter().any(|name| name == "hairSweepLeft"));
             memory.locks = LockMotion::default();
+            memory.swings.clear();
             memory.stand = None;
             memory.posed = false;
         }
@@ -1072,6 +1082,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             shown.is_some_and(|shown| !shown.get()) || posed.is_some_and(|posed| !posed.0);
         if hidden || (skipped && !unposed) {
             memory.locks = LockMotion::default();
+            memory.swings.clear();
             if hidden && !unposed {
                 commands.entity(person).try_insert(Unposed);
             }
@@ -1358,6 +1369,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
 
         if !near {
             memory.locks = LockMotion::default();
+            memory.swings.clear();
             continue;
         }
         let sweep = if memory.has_locks && anim.playing {
@@ -1365,6 +1377,36 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         } else {
             memory.locks = LockMotion::default();
             0.
+        };
+        // What hangs loose is left behind by the bone it hangs from, as that bone stood
+        // when the last frame was drawn. It asks nothing of the clip or its clock: a
+        // person held in one frame of a take has bones that stand still, and what hangs
+        // from them comes to rest.
+        s.swayed.clear();
+        if let Some(sways) = sways {
+            memory.swings.resize(sways.0.len(), sway::Swing::default());
+            for (sway, swing) in sways.0.iter().zip(&mut memory.swings) {
+                let place = ch
+                    .bone_entities
+                    .get(&sway.bone)
+                    .and_then(|bone| stood.get(*bone).ok());
+                let left = if let Some(place) = place {
+                    let (scale, turned, _) = place.to_scale_rotation_translation();
+                    let left = swing.advance(place.transform_point(sway.rest), step, sway);
+                    sway.bind * (turned.inverse() * left) / scale.x.max(1e-6)
+                } else {
+                    swing.settle();
+                    Vec3::ZERO
+                };
+                s.swayed.push(left);
+            }
+        }
+        // A sway's shapes are given how far it is left along their axis and their way,
+        // in metres.
+        let swayed = |name: &str| -> Option<f32> {
+            let (sway, axis, way) = ashlar_people::cooked::sway_of_shape(name)?;
+            let left = s.swayed.get(sways?.named(sway)?)?;
+            Some(way.weight(left.to_array()[axis]))
         };
 
         // The shapes the clip moves, a crossfade taking them from the clip that is left.
@@ -1389,7 +1431,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         } else if anim.playing {
             let period = 3.0 + entity_unit_hash(person, 1) * 1.6;
             let offset = entity_unit_hash(person, 2) * period;
-            let phase = (scratch.blink_clock + offset) % period;
+            let phase = (s.blink_clock + offset) % period;
             if phase < 0.16 {
                 ((phase / 0.16) * std::f32::consts::PI).sin()
             } else {
@@ -1434,7 +1476,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             let mut changed = false;
             for (i, w) in weights.iter_mut().enumerate() {
                 let name = ch.morph_names.get(i).map_or("", String::as_str);
-                let next = weight(name);
+                let next = swayed(name).unwrap_or_else(|| weight(name));
                 if (*w - next).abs() > 1e-5 {
                     *w = next;
                     changed = true;
@@ -1455,7 +1497,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
                     let next = match name.as_str() {
                         "hairSweepLeft" => sweep.max(0.),
                         "hairSweepRight" => (-sweep).max(0.),
-                        _ => weight(name),
+                        name => swayed(name).unwrap_or_else(|| weight(name)),
                     };
                     if (*w - next).abs() > 1e-5 {
                         *w = next;

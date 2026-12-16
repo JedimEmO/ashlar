@@ -394,7 +394,8 @@ cargo run --release -p people-studio -- --body out/fox.body --body-clip walk
 
 The skeleton, the skin weights, the shape keys and the materials come through as the file has them.
 A Z-up export or an armature scaled by a hundredth comes out in metres with Y up.
-An optional manifest, passed with `--manifest`, declares sliders, sockets and which materials are skin.
+An optional manifest, passed with `--manifest`, declares sliders, sockets, which materials are skin or hair,
+and what hangs loose.
 
 Such a character is cooked whole.
 It gets no generated face, hair or garments, since the wardrobe's patterns are fitted to the library's people,
@@ -404,9 +405,71 @@ A game spawns it with a `PersonBody` on the entity and no recipe.
 At runtime it gets what its skeleton supports.
 With two arms and two legs it has a rig, and so foot lock, reach and gaze.
 Without, it plays its clips and its shapes and no more.
+Eyes with no bones are turned by the face's own shapes, `eyeLookInLeft` and the seven like it, where the body has them.
 
 Clips come from glTF animations or `.bvh` files.
 One made for the skeleton plays on it bone for bone, and any other is retargeted.
+A glTF animation brings the weights of the shape keys it moves, so a take that blinks and smiles plays so.
+
+### Hair made as cards
+
+A character often brings its hair as cards: strips of mesh with locks baked into an alpha map.
+Drawn as an ordinary cut-out they read as ribbons, each cut hard and lit by its own flat normal.
+
+Name the material in the manifest's `hair_materials`, and its cards are drawn with the people's hair shader:
+
+```ron
+hair_materials: ["Hair cards"],
+```
+
+The cards are cut softly about the material's own alpha cutoff,
+coloured by its base colour as a pigment, and lit as one mass of hair round the head.
+A material is skin or hair and not both; the packer refuses a name that is in both lists.
+
+### What hangs loose
+
+A character of your own has no cloth and no strands, so its hair and its skirt move only as its bones do.
+`sways` in the manifest names what hangs loose, and the runtime swings it behind the bone it hangs from.
+Here is a head of hair and a soft belly:
+
+```ron
+sways: [
+    (
+        name: "hair",
+        materials: ["Hair cards"],
+        bone: "head",
+        loose: Hanging(top: 0.05, drop: 0.30),
+        rate: 1.6, damping: 0.5, reach: 0.05,
+    ),
+    (
+        name: "belly",
+        materials: ["Skin", "Shirt"],
+        bone: "spine_02",
+        loose: Round(middles: [(0.0, -0.05, 0.14)], radius: 0.10),
+        rate: 3.0, damping: 0.35, reach: 0.01,
+    ),
+],
+```
+
+Notice that a sway names materials and not meshes.
+Every surface drawn in them moves by where it lies, so the shirt follows the skin under it.
+
+`Hanging` is for hair, a hem or the skirts of a coat.
+It is held `top` metres above the bone and higher, and loosest `drop` metres below that.
+`Round` is for soft flesh: loosest at each of its `middles`, measured from the bone as it rests,
+and held `radius` from the nearest of them.
+`rate` is how many times a second it swings when let go, `damping` is 1 for no swinging past,
+and `reach` is the furthest its loosest point is moved, in metres.
+
+A sway is one weight on a spring, and all it names moves together.
+It gives a few centimetres of lag at a start, a stop and a turn.
+It is not cloth; a skirt does not fold over a knee.
+
+What hangs swings level, out from the upright line through its bone and round it, and is never pushed in toward it.
+The side a swing would press into the body stays where the skin put it, and the other side flies out.
+
+`ashlar-people-packer inspect out/fox.body` lists a cooked body's sways and how many parts each moves.
+A person spawned from such a body has a `Sways` component on its root.
 
 ## A person in a material of your own
 

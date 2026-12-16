@@ -35,9 +35,9 @@ use anyhow::{Context, Result, bail};
 use ashlar_people::{
     AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BoneRole, BoneTemplate,
     CanonicalMesh, ColliderTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule,
-    MorphCategory, MorphTargetDef, PackAlpha, PackImage, PackMaterial, PbrFallback, RegionDef,
-    SliderDef, SliderRule, SocketTemplate, TwistDriver, ensure_hero_rig, infer_bone_role,
-    populate_standard_landmarks,
+    MorphCategory, MorphTargetDef, PackAlpha, PackImage, PackMaterial, PackSway, PbrFallback,
+    RegionDef, SliderDef, SliderRule, SocketTemplate, TwistDriver, ensure_hero_rig,
+    infer_bone_role, populate_standard_landmarks,
 };
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,9 @@ pub struct GltfPackManifest {
     /// glTF material names drawn with the people's hair shader: the cards of a head of
     /// hair, cut out softly by their own map's alpha and lit as one mass of hair.
     pub hair_materials: Vec<String>,
+    /// What of the character hangs loose and swings behind a bone: hair, a hem, soft
+    /// flesh. Each names the glTF materials it moves and the bone it hangs from.
+    pub sways: Vec<PackSway>,
     /// Pack-declared named sockets (in addition to any `socket_*` empty nodes in the glTF).
     pub sockets: Vec<GltfSocketSpec>,
     /// Pack-declared named landmarks (in addition to bone-derived landmarks).
@@ -98,6 +101,7 @@ impl Default for GltfPackManifest {
             material_regions: BTreeMap::new(),
             skin_materials: Vec::new(),
             hair_materials: Vec::new(),
+            sways: Vec::new(),
             sockets: Vec::new(),
             landmarks: BTreeMap::new(),
             sliders: Vec::new(),
@@ -1011,6 +1015,7 @@ fn compile_gltf_document(
         height_policy: cfg.height_policy,
         materials: materials_list,
         images,
+        sways: cfg.sways.clone(),
     };
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {
@@ -2295,6 +2300,104 @@ mod tests {
                 .iter()
                 .any(|m| m.name == "jawOpen")
         );
+    }
+
+    #[test]
+    fn what_a_manifest_says_hangs_loose_is_cooked_with_the_shapes_that_swing_it() {
+        use ashlar_people::{
+            Looseness,
+            cooked::{CookedBody, sway_of_shape},
+        };
+        use ashlar_people_bake::{PeopleDetail, PeopleWorkshop};
+
+        let glb = build_non_humanoid_test_glb();
+        let plain = compile_gltf_slice(&glb, None, false).expect("compile glb");
+        let material = plain.materials[0].name.clone();
+        // All of the creature hangs loose from its head: it is held ten metres up.
+        let manifest = |material: &str| GltfPackManifest {
+            sways: vec![PackSway {
+                name: "tail".into(),
+                materials: vec![material.to_owned()],
+                bone: "head".into(),
+                loose: Looseness::Hanging {
+                    top: 10.0,
+                    drop: 0.5,
+                },
+                rate: 2.0,
+                damping: 0.4,
+                reach: 0.05,
+            }],
+            height_policy: HeightPolicy::PreserveAuthored { ground_y: true },
+            ..Default::default()
+        };
+        let asked = manifest(&material);
+        let pack = compile_gltf_slice(&glb, Some(&asked), false).expect("compile glb");
+        assert_eq!(pack.sways, asked.sways);
+        let bytes = encode_body_pack(&pack, true).expect("encode .bodypack");
+        let pack = decode_body_pack(&bytes).expect("decode .bodypack");
+        assert_eq!(pack.sways, asked.sways, "a pack keeps its sways");
+
+        let mut spec = CharacterSpec::default();
+        spec.phenotype.asymmetry = 0.0;
+        let body = PeopleWorkshop::new(pack, PeopleDetail::STREET)
+            .cook_body(&spec, &[])
+            .expect("cook the body");
+        let body =
+            CookedBody::from_bytes(&body.to_bytes().expect("encode .body")).expect("decode .body");
+        let [sway] = body.drawn.sways.as_slice() else {
+            panic!("one sway is cooked, not {:?}", body.drawn.sways);
+        };
+        assert_eq!(sway.name, "tail");
+        assert_eq!(body.bones[usize::from(sway.bone)].name, "head");
+        assert!((sway.rate - 2.0).abs() < 1e-6 && (sway.reach - 0.05).abs() < 1e-6);
+        // The part drawn in that material holds the four shapes of what hangs, each a
+        // metre long where it is loosest, and its weights count them.
+        let part = body
+            .drawn
+            .parts
+            .iter()
+            .find(|part| {
+                let mesh = &body.drawn.meshes[part.mesh as usize];
+                mesh.morphs
+                    .iter()
+                    .any(|morph| sway_of_shape(&morph.name).is_some())
+            })
+            .expect("a part is swung");
+        let mesh = &body.drawn.meshes[part.mesh as usize];
+        let shapes: Vec<&str> = mesh
+            .morphs
+            .iter()
+            .filter(|morph| sway_of_shape(&morph.name).is_some())
+            .map(|morph| morph.name.as_str())
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                "sway:tail:+x",
+                "sway:tail:-x",
+                "sway:tail:+z",
+                "sway:tail:-z"
+            ]
+        );
+        assert_eq!(usize::from(part.morph_weights), mesh.morphs.len());
+        for morph in mesh
+            .morphs
+            .iter()
+            .filter(|m| sway_of_shape(&m.name).is_some())
+        {
+            let furthest = morph
+                .positions
+                .iter()
+                .map(|delta| Vec3::from_array(*delta).length())
+                .fold(0.0, f32::max);
+            assert!((furthest - 1.0).abs() < 1e-3, "{}: {furthest}", morph.name);
+        }
+
+        // A sway of a material the character does not have is refused, by its name.
+        let refused =
+            compile_gltf_slice(&glb, Some(&manifest("fur")), false).expect_err("no such material");
+        let said = format!("{refused:#}");
+        assert!(said.contains("tail") && said.contains("fur"), "{said}");
     }
 
     #[test]

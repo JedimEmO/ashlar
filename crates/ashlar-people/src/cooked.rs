@@ -110,6 +110,102 @@ pub struct CookedDrawn {
     pub materials: Vec<CookedMaterial>,
     /// The maps the materials name.
     pub images: Vec<CookedImage>,
+    /// What of the parts hangs loose and swings behind a bone. Empty where nothing does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sways: Vec<CookedSway>,
+}
+
+/// Something that hangs loose from a bone and lags behind it: a head of hair, the hem of
+/// a skirt, soft flesh.
+///
+/// The parts it moves each carry its shapes, named by [`sway_shape`]. Each moves the part
+/// along one axis of the character as it rests: a metre where the part is loosest, less
+/// where it is less loose, and not at all where it is held. A runtime keeps a weight on a
+/// spring at [`Self::rest`], finds how far the bone's movement leaves it behind, and
+/// gives each shape as much of that distance as lies its [`Way`], in metres.
+///
+/// Soft flesh has three shapes, one an axis, that take the distance either way. What
+/// hangs has four, forth and back along the two level axes: it hangs round a body, so
+/// each of its points goes out from the bone it hangs from and round it, never in toward
+/// it, and the two ways along an axis move it differently.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookedSway {
+    /// Its name, which its shapes' names hold.
+    pub name: String,
+    /// The bone it hangs from.
+    pub bone: u16,
+    /// Where its weight rests, in that bone's own frame: the middle of what is loose.
+    pub rest: [f32; 3],
+    /// How many times a second it swings to and fro when let go.
+    pub rate: f32,
+    /// How fast the swing dies: at 1 it comes to rest without swinging past.
+    pub damping: f32,
+    /// The furthest it is moved from where it rests, in metres.
+    pub reach: f32,
+}
+
+/// Which way along its axis one of a sway's shapes moves what it moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// Either way: its weight is how far the sway is left along the axis, and below
+    /// nought when that is toward the axis's other end.
+    Both,
+    /// Toward the positive end of the axis only.
+    Forth,
+    /// Toward its negative end only.
+    Back,
+}
+
+impl Way {
+    /// The weight of a shape that moves this way, for a sway left `along` metres along
+    /// the shape's axis.
+    #[must_use]
+    pub const fn weight(self, along: f32) -> f32 {
+        match self {
+            Self::Both => along,
+            Self::Forth => along.max(0.0),
+            Self::Back => (-along).max(0.0),
+        }
+    }
+
+    /// What stands before the axis's letter in the name of a shape that moves this way.
+    const fn mark(self) -> &'static str {
+        match self {
+            Self::Both => "",
+            Self::Forth => "+",
+            Self::Back => "-",
+        }
+    }
+}
+
+/// The letters that end the names of a sway's shapes, in the order of the axes.
+const SWAY_AXES: [&str; 3] = ["x", "y", "z"];
+
+/// The name of the shape that moves what the sway `name` moves along `axis`, 0 to 2 for
+/// the character's `x`, `y` and `z`, and `way` along it: `sway:hem:-x`, `sway:chest:y`.
+///
+/// # Panics
+///
+/// If `axis` is not one of the three.
+#[must_use]
+pub fn sway_shape(name: &str, axis: usize, way: Way) -> String {
+    format!("sway:{name}:{}{}", way.mark(), SWAY_AXES[axis])
+}
+
+/// The sway a shape called `shape` belongs to, the axis it moves along and which way,
+/// `None` for a shape that is no sway's.
+#[must_use]
+pub fn sway_of_shape(shape: &str) -> Option<(&str, usize, Way)> {
+    let (name, end) = shape.strip_prefix("sway:")?.rsplit_once(':')?;
+    let (way, letter) = if let Some(letter) = end.strip_prefix('+') {
+        (Way::Forth, letter)
+    } else if let Some(letter) = end.strip_prefix('-') {
+        (Way::Back, letter)
+    } else {
+        (Way::Both, end)
+    };
+    let axis = SWAY_AXES.iter().position(|held| *held == letter)?;
+    Some((name, axis, way))
 }
 
 impl CookedDrawn {
@@ -151,6 +247,22 @@ impl CookedDrawn {
         for (image, map) in self.images.iter().enumerate() {
             map.check(image)?;
         }
+        for sway in &self.sways {
+            index("bone", usize::from(sway.bone), bones)?;
+            let sound = sway.rest.iter().all(|at| at.is_finite())
+                && sway.rate.is_finite()
+                && sway.rate > 0.0
+                && sway.damping.is_finite()
+                && sway.damping >= 0.0
+                && sway.reach.is_finite()
+                && sway.reach >= 0.0;
+            if !sound {
+                return Err(CookedError::Decode {
+                    what: "sway",
+                    why: format!("`{}` does not swing: {sway:?}", sway.name),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -191,13 +303,21 @@ impl CookedDrawn {
             part.material = materials[part.material as usize];
             self.parts.push(part);
         }
+        for sway in other.sways {
+            if !self.sways.iter().any(|held| held.name == sway.name) {
+                self.sways.push(sway);
+            }
+        }
         first
     }
 
     /// The parts `keep` chooses, with only the meshes, materials and maps they use.
     #[must_use]
     pub fn only(&self, keep: impl Fn(&CookedPart) -> bool) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            sways: self.sways.clone(),
+            ..Self::default()
+        };
         let mut meshes = Vec::new();
         let mut materials = Vec::new();
         let mut images = Vec::new();
@@ -1154,6 +1274,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sways_shapes_are_named_by_their_axis_and_their_way() {
+        assert_eq!(sway_shape("chest", 1, Way::Both), "sway:chest:y");
+        assert_eq!(sway_shape("hem", 0, Way::Back), "sway:hem:-x");
+        assert_eq!(sway_of_shape("sway:hem:+z"), Some(("hem", 2, Way::Forth)));
+        assert_eq!(sway_of_shape("sway:hem:-x"), Some(("hem", 0, Way::Back)));
+        assert_eq!(sway_of_shape("sway:chest:y"), Some(("chest", 1, Way::Both)));
+        assert_eq!(sway_of_shape("sway:hem:+w"), None);
+        assert_eq!(sway_of_shape("eyeBlinkLeft"), None);
+        // A shape takes as much of the distance as lies its way, and none the other.
+        assert!((Way::Both.weight(-0.02) + 0.02).abs() < 1e-9);
+        assert!((Way::Back.weight(-0.02) - 0.02).abs() < 1e-9);
+        assert!(Way::Forth.weight(-0.02).abs() < 1e-9);
+        assert!(Way::Back.weight(0.02).abs() < 1e-9);
+    }
+
+    #[test]
     fn soft_hair_edges_are_hair_asking_for_them_on_a_masked_part() {
         let hair = |w: f32, alpha| CookedMaterial {
             kind: MaterialKind::Hair {
@@ -1329,6 +1465,7 @@ mod tests {
                 true,
                 8,
             )],
+            sways: Vec::new(),
         }
     }
 

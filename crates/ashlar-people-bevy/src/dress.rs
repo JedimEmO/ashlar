@@ -1148,6 +1148,9 @@ fn spawn_body(
     if let Some(eyes) = body.eye_shapes {
         person.insert(eyes);
     }
+    if let Some(sways) = &body.sways {
+        person.insert(sways.clone());
+    }
     person.insert((
         PersonClips(Arc::clone(&body.clips)),
         PersonAnimation::default(),

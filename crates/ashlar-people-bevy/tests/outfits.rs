@@ -160,6 +160,7 @@ fn body() -> CookedBody {
                 base: standard(Some(0)),
             }],
             images: vec![map(180)],
+            sways: Vec::new(),
         },
         clips: vec![CookedClip {
             name: "idle".into(),
@@ -247,6 +248,7 @@ fn head(fits: u64, tone: [f32; 4], skin: [f32; 4], hair: u8) -> CookedHead {
                 },
             ],
             images: vec![map(hair)],
+            sways: Vec::new(),
         },
         distant: vec![
             far(
@@ -281,6 +283,7 @@ fn garment(slot: &str, fits: u64, covers: BodyRegionMask, hair: HairClipMode) ->
                 base: standard(Some(0)),
             }],
             images: vec![map(u8::try_from(slot.len()).unwrap_or(1))],
+            sways: Vec::new(),
         },
         distant: vec![far(Shown::Always, false, 1.0, 0, 0.3)],
     }

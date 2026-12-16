@@ -12,6 +12,17 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **A character of your own, drawn as its file draws it** (2026-12-17). Changes to what existing games draw first.
+  - Changed: eyes that look at something rest on one part of it and then another, each eye and the mouth, a second or so at each on a beat that is each person's own. They rested dead on the point.
+  - Fixed: a look turned the head in the frame of the neck's parent, which is the person's own only where bones rest unturned. On a skeleton made with its bones' length along their own `x` the head rolled to the shoulder.
+  - Fixed: a pose's pelvis offset is in character space, and on a skeleton whose root rests on its side the pelvis swayed into the ground. `Rig::pelvis_frame` turns the offset into the bone's own frame. A `.body` cooked before this is cooked again.
+  - Fixed: a foot placed where it already is leaves the leg as it was. The solver keeps the roll of the thigh and the calf about their own lengths, and lets a leg drawn straighter than a reach stay that straight.
+  - Changed: a pack keeps its source's vertex normals and colours and each material's `KHR_texture_transform`, and the cook draws a pack's own parts with them. A character kept at its authored height stands on the lowest of its parts, the sole of a shoe and not the foot inside it. A part in a blended material casts no shadow.
+  - Added: a clip holds the weights of the shapes it moves (`ShapeTrack`), through the importers, the cooked container and the bank, and the runtime plays them in place of the procedural blink where a take has its own. A looping clip that ends near the pose and the face it began with is brought round to them (`close_loop`).
+  - Added: `EyeShapes`, on a person whose eyes have no bones. It measures how far `eyeLookInLeft` and the seven like it turn each eye, and a look the head has not turned yet is given to them.
+  - Added: `hair_materials` in a glTF pack's manifest. Cards of baked locks are drawn with the people's hair shader, cut softly about their own cutoff and lit as one mass of hair: `MaterialKind::Hair` with `tint[3]` at `HAIR_MADE_ELSEWHERE`. Hair made here is drawn as it was.
+  - Added: `sways` in a glTF pack's manifest, `BodyPack::sways` and `CookedDrawn::sways`: what hangs loose from a bone, a head of hair, a hem or soft flesh, is cooked with shapes named by `sway_shape` and swung on a spring by the runtime (`Sways`). What hangs is moved out from its bone and round it and never in toward the body. A file without sways reads as before.
+  - Added: `cook-character --detail portrait|street`; `inspect X.body` lists a body's sways, and with `--pose CLIP@SECONDS` and `--held` says where each bone is and what the foot lock changes.
 - **What a game on the landscape found** (2026-12-11). Changes to what existing games draw first.
   - Changed: the glow round a low sun goes from white through gold to orange. It went through a dusky pink, and the sky toward a sun between ten and twenty degrees up was mauve.
   - Changed: `library:weathered-wood`'s `lichen` grows in colonies, crusts of every size gathered in patches with specks between them and one crust in eight orange. It was one round dot to a cell of an even lattice, and read as polka dots. A definition with `lichen` 0 draws as before.

@@ -243,6 +243,35 @@ fn cook_character(
 
 /// Says what the cooked body in `bytes` holds: what was cooked is what a game draws, so
 /// this is where to look when a person on screen lacks something their source has.
+/// Says what of a cooked body hangs loose: each sway, the bone it hangs from and how
+/// many parts it moves.
+fn print_sways(body: &ashlar_people::cooked::CookedBody) {
+    let drawn = &body.drawn;
+    for sway in &drawn.sways {
+        let moved = drawn
+            .parts
+            .iter()
+            .filter(|part| {
+                drawn.meshes[part.mesh as usize].morphs.iter().any(|morph| {
+                    ashlar_people::cooked::sway_of_shape(&morph.name)
+                        .is_some_and(|(name, ..)| name == sway.name)
+                })
+            })
+            .count();
+        println!(
+            "sway {:10} hangs from `{}`, resting at {:?} in its frame: {} parts, {} swings a \
+             second, damping {}, reach {} m",
+            sway.name,
+            body.bones[usize::from(sway.bone)].name,
+            sway.rest,
+            moved,
+            sway.rate,
+            sway.damping,
+            sway.reach
+        );
+    }
+}
+
 fn inspect_body(bytes: &[u8], list: bool) -> Result<()> {
     use ashlar_people::cooked::CookedBody;
     let body = CookedBody::from_bytes(bytes)?;
@@ -258,6 +287,7 @@ fn inspect_body(bytes: &[u8], list: bool) -> Result<()> {
         drawn.materials.len(),
         drawn.images.len()
     );
+    print_sways(&body);
     for part in &drawn.parts {
         let mesh = &drawn.meshes[part.mesh as usize];
         let material = &drawn.materials[part.material as usize];
@@ -1461,6 +1491,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         aux_submeshes,
         materials: Vec::new(),
         images: Vec::new(),
+        sways: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack.validate()?;

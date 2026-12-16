@@ -78,6 +78,8 @@ pub struct BodyAsset {
     pub(crate) feet: Option<Arc<BodyFeet>>,
     /// How far its eye-look shapes turn its eyes, for a body whose eyes have no bones.
     pub(crate) eye_shapes: Option<crate::EyeShapes>,
+    /// What of the body hangs loose and swings, `None` for a body nothing of which does.
+    pub(crate) sways: Option<crate::Sways>,
 }
 
 /// A body's skeleton measured for its feet, and which feet each of its clips has down.
@@ -378,6 +380,7 @@ impl AssetLoader for BodyLoader {
         Ok(BodyAsset {
             feet,
             eye_shapes,
+            sways: crate::Sways::of(&body.drawn.sways, &body.bones),
             parts: drawables(body.drawn, context, self.materials.as_ref(), &Of::Body),
             bones: body.bones,
             sockets: body.sockets,
