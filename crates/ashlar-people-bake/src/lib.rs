@@ -23,6 +23,7 @@ mod distant;
 pub mod maps;
 mod mass;
 mod recipe;
+mod shade;
 mod sway;
 mod workshop;
 

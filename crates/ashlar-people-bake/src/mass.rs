@@ -48,7 +48,7 @@ pub fn lit_as_a_mass(mesh: &mut BakedMesh) {
 }
 
 /// The middle of the head that hair at `positions` grows on, `None` for no hair.
-fn middle_of_the_head(positions: &[Vec3]) -> Option<Vec3> {
+pub(crate) fn middle_of_the_head(positions: &[Vec3]) -> Option<Vec3> {
     let (low, high) = bounds(positions.iter().copied())?;
     let crown_from = high.y - (high.y - low.y) * CROWN;
     let (crown_low, crown_high) =

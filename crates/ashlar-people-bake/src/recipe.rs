@@ -885,11 +885,19 @@ impl PeopleWorkshop {
             triangles_by_material(&character.body_material_ids, body.indices.len() / 3);
         let mut maps = vec![None; self.pack.images.len()];
         let mut swaying = crate::sway::Swaying::new(&self.pack.sways, &character.skeleton.bones);
+        let shading = self.hair_of(character, &by_material).shading();
         for (at, (material, list)) in by_material.iter().enumerate() {
             let mut piece = baked_piece(body, list);
-            if self.is_hair(usize::from(*material)) {
+            let hair = self.is_hair(usize::from(*material));
+            if hair {
                 crate::mass::lit_as_a_mass(&mut piece);
             }
+            // Skin the hair lies close over is in its shade. Skin is the body's own
+            // mesh: an eye or a collar near a lock is not the scalp it grows from.
+            let shade = shading
+                .as_ref()
+                .filter(|_| !hair)
+                .and_then(|shading| shading.shade(&piece));
             let role = if at == largest {
                 PartRole::Body
             } else {
@@ -907,7 +915,7 @@ impl PeopleWorkshop {
                 swaying.shape(&mut piece, &own.name);
             }
             let name = own.map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
-            let mesh_i = push_mesh(drawn, &piece, None, Order::Cache);
+            let mesh_i = push_mesh(drawn, &piece, shade, Order::Cache);
             let mat_i = self.push_pack_material(drawn, usize::from(*material), &mut maps, equipped);
             drawn.parts.push(CookedPart {
                 casts_shadows: self.own_part_casts_shadows(drawn, mat_i, &piece),
@@ -966,6 +974,27 @@ impl PeopleWorkshop {
             });
         }
         drawn.sways = swaying.finish();
+    }
+
+    /// The hair of a head made elsewhere on `character`, whose body's triangles are
+    /// `by_material`: what of its body and of its other parts is in a hair material.
+    fn hair_of(
+        &self,
+        character: &ashlar_people::GeneratedCharacter,
+        by_material: &[(u16, Vec<usize>)],
+    ) -> crate::shade::Hair {
+        let mut hair = crate::shade::Hair::default();
+        for (material, list) in by_material {
+            if self.is_hair(usize::from(*material)) {
+                hair.add(&character.body_mesh, list.iter().copied());
+            }
+        }
+        for aux in &character.aux_meshes {
+            if pack_material_index(&aux.material).is_some_and(|index| self.is_hair(index)) {
+                hair.add_all(aux);
+            }
+        }
+        hair
     }
 
     /// Whether the pack's material `index` is the hair of a head made elsewhere.

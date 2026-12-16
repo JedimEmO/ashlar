@@ -426,6 +426,12 @@ The cards are cut softly about the material's own alpha cutoff,
 coloured by its base colour as a pigment, and lit as one mass of hair round the head.
 A material is skin or hair and not both; the packer refuses a name that is in both lists.
 
+Cards bring no scalp of their own.
+Where they part, the skin under them shows as bright as a forehead, and the parting reads as a white line.
+So the cook puts the body's skin in the hair's shade wherever cards lie within 12 mm over it, from the crown down to the jaw:
+deeply under a head of hair, lightly along a hairline, and hardly at all under one stray lock.
+The shade is in the skin's vertex colours, so it costs nothing to draw.
+
 ### What hangs loose
 
 A character of your own has no cloth and no strands, so its hair and its skirt move only as its bones do.
