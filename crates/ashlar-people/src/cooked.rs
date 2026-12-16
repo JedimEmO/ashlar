@@ -930,6 +930,15 @@ impl CookedMaterial {
             && matches!(self.base.alpha, CookedAlpha::Mask(_))
     }
 
+    /// Whether it is hair made elsewhere: a [`MaterialKind::Hair`] with `tint[3]` at
+    /// [`HAIR_MADE_ELSEWHERE`]. Its cards lie wherever their maker put them in the map, so
+    /// the people's hair shader reads nothing from where `v` stands, and it lights each
+    /// card by the normals it was cooked with whichever way the card faces.
+    #[must_use]
+    pub fn hair_made_elsewhere(&self) -> bool {
+        matches!(self.kind, MaterialKind::Hair { tint, .. } if tint[3] > 1.5)
+    }
+
     /// The cut-off a masked part is cut at, `None` for a part that is not masked.
     #[must_use]
     pub const fn alpha_cutoff(&self) -> Option<f32> {
@@ -979,6 +988,15 @@ pub enum MaterialKind {
         /// `1 - 0.9 * smoothstep(0.45, 1.0, v)`, so a lock ends in wisps. A prepass or
         /// shadow pass has to cut the same texels. `w` at 0 is a hard cut at the cutoff.
         /// [`CookedMaterial::soft_hair_edges`] is this rule.
+        ///
+        /// `w` at [`HAIR_MADE_ELSEWHERE`] is hair that was not made here, and it breaks
+        /// what is said above of `v`. Its edges are soft too, but by the map's own alpha
+        /// alone: the cards are not thinned towards `v = 1` and the roots are not
+        /// darkened towards `v = 0`, whatever `params` asks. The edge is where the mask's
+        /// cutoff has it: the alpha is taken from nothing at a quarter of the cutoff to
+        /// whole at twice it, `smoothstep(0.25 * cutoff, 2.0 * cutoff, alpha)`, before it
+        /// is compared with the hashed threshold.
+        /// [`CookedMaterial::hair_made_elsewhere`] is this rule.
         tint: [f32; 4],
     },
     /// An eye: the eyeball, its iris and its white, drawn with a wet coat.
@@ -995,6 +1013,15 @@ pub enum MaterialKind {
         params: [f32; 4],
     },
 }
+
+/// [`MaterialKind::Hair`]'s `tint[3]` for a head of hair that was made elsewhere and cooked
+/// from a pack's own cards.
+///
+/// Such cards lie in an atlas, each in a tile of its own, so `v` does not run from a root
+/// at 0 to a tip at 1, and the map's alpha already thins each card to its tip. The cook
+/// gives the cards the normals of the mass of hair they make up, so a card is lit by them
+/// from either side.
+pub const HAIR_MADE_ELSEWHERE: f32 = 2.0;
 
 /// How a material's alpha is used.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1149,6 +1176,10 @@ mod tests {
             base: standard(),
         };
         assert!(!skin.soft_hair_edges());
+        let elsewhere = hair(HAIR_MADE_ELSEWHERE, CookedAlpha::Mask(0.27));
+        assert!(elsewhere.soft_hair_edges() && elsewhere.hair_made_elsewhere());
+        assert!(!hair(1.0, CookedAlpha::Mask(0.5)).hair_made_elsewhere());
+        assert!(!skin.hair_made_elsewhere());
         assert_eq!(skin.alpha_cutoff(), Some(0.5));
         assert_eq!(hair(1.0, CookedAlpha::Blend).alpha_cutoff(), None);
     }

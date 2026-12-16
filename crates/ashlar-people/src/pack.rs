@@ -286,6 +286,12 @@ pub struct PackMaterial {
     /// Otherwise it is drawn with the standard material.
     #[serde(default)]
     pub skin: bool,
+    /// Drawn with the people's hair shader, as the cards of a head of hair made
+    /// elsewhere: cut out softly by this material's own alpha, and lit as the mass of hair
+    /// the cards make up, not card by card. See
+    /// [`HAIR_MADE_ELSEWHERE`](crate::cooked::HAIR_MADE_ELSEWHERE).
+    #[serde(default)]
+    pub hair: bool,
     /// Linear base colour factor, multiplied with the base colour map.
     pub base_color: [f32; 4],
     /// Metallic factor, multiplied with the blue channel of the metallic-roughness map.
@@ -2318,6 +2324,7 @@ mod tests {
         pack.materials.push(PackMaterial {
             name: "fur".into(),
             skin: true,
+            hair: false,
             base_color: [0.8, 0.7, 0.6, 1.0],
             metallic: 0.0,
             roughness: 0.7,

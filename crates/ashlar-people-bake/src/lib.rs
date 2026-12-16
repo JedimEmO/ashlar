@@ -21,6 +21,7 @@
 mod cook;
 mod distant;
 pub mod maps;
+mod mass;
 mod recipe;
 mod workshop;
 

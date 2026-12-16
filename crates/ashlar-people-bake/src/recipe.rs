@@ -9,7 +9,8 @@ use ashlar_people::{
     BakedMesh, MaterialBinding, PackAlpha, SPECIES_PART_KEY,
     cooked::{
         CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
-        CookedMorph, CookedPart, CookedStandard, MaterialKind, PartRole, Shown, part_names,
+        CookedMorph, CookedPart, CookedStandard, HAIR_MADE_ELSEWHERE, MaterialKind, PartRole,
+        Shown, part_names,
     },
 };
 use ashlar_people_skin::{
@@ -374,8 +375,7 @@ impl PeopleWorkshop {
             raw_hair.y.powf(2.15),
             raw_hair.z.powf(2.15),
         );
-        let tinted = (hair_lin * 3.0 + Vec3::splat(0.25)).min(Vec3::ONE);
-        let hair_spec = [tinted.x, tinted.y, tinted.z, 1.0];
+        let hair_spec = hair_highlight(hair_lin);
         let soft_edges = 1.0_f32;
         let hair_tint = [hair_lin.x, hair_lin.y, hair_lin.z, soft_edges];
 
@@ -882,6 +882,9 @@ impl PeopleWorkshop {
         let mut maps = vec![None; self.pack.images.len()];
         for (at, (material, list)) in by_material.iter().enumerate() {
             let mut piece = baked_piece(body, list);
+            if self.is_hair(usize::from(*material)) {
+                crate::mass::lit_as_a_mass(&mut piece);
+            }
             let role = if at == largest {
                 PartRole::Body
             } else {
@@ -917,8 +920,15 @@ impl PeopleWorkshop {
             if aux.positions.is_empty() || aux.indices.is_empty() {
                 continue;
             }
+            let of_pack = pack_material_index(&aux.material);
+            let massed = of_pack.is_some_and(|index| self.is_hair(index)).then(|| {
+                let mut cards = aux.clone();
+                crate::mass::lit_as_a_mass(&mut cards);
+                cards
+            });
+            let aux = massed.as_ref().unwrap_or(aux);
             let mesh_i = push_mesh(drawn, aux, None, Order::Cache);
-            let mat_i = match pack_material_index(&aux.material) {
+            let mat_i = match of_pack {
                 Some(index) => self.push_pack_material(drawn, index, &mut maps, equipped),
                 None => push_material(
                     drawn,
@@ -940,6 +950,14 @@ impl PeopleWorkshop {
                 shown: Shown::Always,
             });
         }
+    }
+
+    /// Whether the pack's material `index` is the hair of a head made elsewhere.
+    fn is_hair(&self, index: usize) -> bool {
+        self.pack
+            .materials
+            .get(index)
+            .is_some_and(|material| material.hair)
     }
 
     /// Whether a part of a body cooked whole casts shadows. The library's parts are told
@@ -1041,12 +1059,44 @@ impl PeopleWorkshop {
             MaterialKind::Skin {
                 params: [equipped.character.spec.appearance.melanin, 0.8, 0.6, 0.0],
             }
+        } else if material.hair {
+            // The hair shader over the pack's own cards. Their roots are as dark as the
+            // map has them, and their pigment is the colour they are drawn in.
+            let [red, green, blue, _] = material.base_color;
+            MaterialKind::Hair {
+                params: [OWN_HAIR_ANISOTROPY, 0.5, 0.0, 0.2],
+                tint: [red, green, blue, HAIR_MADE_ELSEWHERE],
+            }
         } else {
             MaterialKind::Standard
+        };
+        let base = if material.hair {
+            // The highlight is stretched across the strands only by a material that asks
+            // for it, and it is the pigment's colour, as on hair made here: the standard
+            // material's white sheen turns dark hair grey.
+            let [red, green, blue, _] = material.base_color;
+            CookedStandard {
+                anisotropy_strength: OWN_HAIR_ANISOTROPY,
+                reflectance: 0.4,
+                specular_tint: hair_highlight(Vec3::new(red, green, blue)),
+                ..base
+            }
+        } else {
+            base
         };
         push_material(drawn, CookedMaterial { kind, base })
     }
 }
+
+/// The tint of the highlight on hair of the linear `pigment`: dark hair shines less, and
+/// in its own colour.
+fn hair_highlight(pigment: Vec3) -> [f32; 4] {
+    let tinted = (pigment * 3.0 + Vec3::splat(0.25)).min(Vec3::ONE);
+    [tinted.x, tinted.y, tinted.z, 1.0]
+}
+
+/// How far the highlight of a pack's own hair is stretched across its strands.
+const OWN_HAIR_ANISOTROPY: f32 = 0.7;
 
 /// The index of the pack material a part's binding names, as
 /// [`ashlar_people::eval::PACK_MATERIAL_KEY`] writes it.

@@ -847,7 +847,11 @@ pub(crate) fn material_value(cooked: &CookedMaterial, images: &[Handle<Image>]) 
                     tint[0],
                     tint[1],
                     tint[2],
-                    if cooked.soft_hair_edges() { 1.0 } else { 0.0 },
+                    match (cooked.soft_hair_edges(), cooked.hair_made_elsewhere()) {
+                        (true, true) => ashlar_people::cooked::HAIR_MADE_ELSEWHERE,
+                        (true, false) => 1.0,
+                        (false, _) => 0.0,
+                    },
                 ),
             ),
         }),
@@ -923,6 +927,13 @@ mod tests {
         cooked.base.alpha = CookedAlpha::Blend;
         assert!(!cooked.soft_hair_edges());
         assert_eq!(soft(&cooked), 0.0, "a blended beard is never cut");
+        let MaterialKind::Hair { tint, .. } = &mut cooked.kind else {
+            panic!("hair");
+        };
+        tint[3] = ashlar_people::cooked::HAIR_MADE_ELSEWHERE;
+        assert_eq!(soft(&cooked), 0.0, "nor is one made elsewhere");
+        cooked.base.alpha = CookedAlpha::Mask(0.27);
+        assert_eq!(soft(&cooked), 2.0, "cards made elsewhere are told apart");
     }
 
     fn standard_default() -> ashlar_people::cooked::CookedStandard {

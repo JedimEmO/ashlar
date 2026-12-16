@@ -17,7 +17,8 @@ import bevy_pbr::render::pbr_functions::visibility_range_dither;
 struct HairUniform {
     // x = anisotropy (0..1), y = strand jitter (0..1), z = root darkening (0..1), w = back-light (0..1)
     params: vec4<f32>,
-    // rgb = linear hair pigment, w = 1 for soft hashed edges, 0 for a hard cutoff
+    // rgb = linear hair pigment, w = 1 for soft hashed edges, 0 for a hard cutoff, 2 for
+    // the soft edges of cards made elsewhere
     tint: vec4<f32>,
     // xyz = the light that has gone round the room the person stands in, as the walls
     // round them receive it, in linear cd/m²: on the diffuse albedo, under the same
@@ -64,6 +65,14 @@ fn tip_fade(v: f32) -> f32 {
     return 1.0 - 0.9 * smoothstep(0.45, 1.0, v);
 }
 
+// Cards made elsewhere were drawn to be cut at their own cutoff, so that is where their
+// edge lies. It is softened about the cutoff, and what lies well inside it stays whole:
+// taken as it stands, the alpha of a baked lock is seldom 1, and the scalp would show
+// through the middle of every card. Keep in step with `hair_prepass.wesl`.
+fn cut_softly(alpha: f32, cutoff: f32) -> f32 {
+    return smoothstep(0.25 * cutoff, 2.0 * cutoff, alpha);
+}
+
 @fragment
 fn fragment(
     vertex_output: VertexOutput,
@@ -73,7 +82,12 @@ fn fragment(
 @if(VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
 
-    var pbr_input = pbr_input_from_standard_material(in, is_front);
+    // Cards made elsewhere lie anywhere in an atlas, so nothing is read from where `v`
+    // stands: the map's alpha thins them, and their roots are as dark as the map has
+    // them. They carry the normals of the mass of hair they make up, and those hold
+    // whichever way a card faces.
+    let elsewhere = hair.tint.w > 1.5;
+    var pbr_input = pbr_input_from_standard_material(in, is_front || elsewhere);
 
     // Opaque hair shells never set a mask and are left whole.
     let masked = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS)
@@ -85,7 +99,12 @@ fn fragment(
     if masked {
         let soft = hair.tint.w > 0.5;
         let threshold = select(pbr_input.material.alpha_cutoff, hashed, soft);
-        let alpha = pbr_input.material.base_color.a * select(1.0, tip_fade(vertex_output.uv.y), soft);
+        let whole = pbr_input.material.base_color.a;
+        let alpha = select(
+            whole * select(1.0, tip_fade(vertex_output.uv.y), soft),
+            cut_softly(whole, pbr_input.material.alpha_cutoff),
+            elsewhere,
+        );
         if alpha < threshold {
             discard;
         }
@@ -112,7 +131,7 @@ fn fragment(
     pbr_input.anisotropy_B = normalize(select(vec3<f32>(0.0, 1.0, 0.0), aniso_b_raw, dot(aniso_b_raw, aniso_b_raw) > 1e-6));
 
     // Hair shadows itself towards the scalp.
-    let root = mix(1.0 - hair.params.z, 1.0, smoothstep(0.0, 0.6, in.uv.y));
+    let root = select(mix(1.0 - hair.params.z, 1.0, smoothstep(0.0, 0.6, in.uv.y)), 1.0, elsewhere);
     pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * root;
     pbr_input.specular_occlusion = pbr_input.specular_occlusion * root;
 

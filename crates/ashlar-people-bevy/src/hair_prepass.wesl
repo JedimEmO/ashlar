@@ -11,7 +11,9 @@ import bevy_pbr::{
 @if(VISIBILITY_RANGE_DITHER)
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
-// `hair_kajiya.wesl`'s uniform; the prepass reads only `tint.w`, soft edges or a hard cutoff.
+// `hair_kajiya.wesl`'s uniform; the prepass reads only `tint.w`: a hard cutoff at 0, soft
+// edges at 1, and at 2 the soft edges of cards made elsewhere, which are not thinned by
+// where `v` stands and keep their normals whichever way they face.
 struct HairUniform {
     params: vec4<f32>,
     tint: vec4<f32>,
@@ -62,6 +64,14 @@ fn tip_fade(v: f32) -> f32 {
     return 1.0 - 0.9 * smoothstep(0.45, 1.0, v);
 }
 
+// Cards made elsewhere were drawn to be cut at their own cutoff, so that is where their
+// edge lies. It is softened about the cutoff, and what lies well inside it stays whole:
+// taken as it stands, the alpha of a baked lock is seldom 1, and the scalp would show
+// through the middle of every card. Keep in step with `hair_kajiya.wesl`.
+fn cut_softly(alpha: f32, cutoff: f32) -> f32 {
+    return smoothstep(0.25 * cutoff, 2.0 * cutoff, alpha);
+}
+
 fn cut_out(in: VertexOutput) {
 @if(VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
@@ -81,10 +91,15 @@ fn cut_out(in: VertexOutput) {
     ).a;
     let hashed = hashed_threshold(in.uv, globals.frame_count);
     if masked {
-        let alpha = material.base_color.a * sampled_a;
+        let whole = material.base_color.a * sampled_a;
         let soft = hair.tint.w > 0.5;
         let threshold = select(material.alpha_cutoff, hashed, soft);
-        if alpha * select(1.0, tip_fade(in.uv.y), soft) < threshold {
+        let alpha = select(
+            whole * select(1.0, tip_fade(in.uv.y), soft),
+            cut_softly(whole, material.alpha_cutoff),
+            hair.tint.w > 1.5,
+        );
+        if alpha < threshold {
             discard;
         }
     }
@@ -105,7 +120,7 @@ fn fragment(
     out.frag_depth = in.unclipped_depth;
 
 @if(NORMAL_PREPASS)
-    out.normal = vec4<f32>(normalize(select(-in.world_normal, in.world_normal, is_front)) * 0.5 + vec3<f32>(0.5), 1.0);
+    out.normal = vec4<f32>(normalize(select(-in.world_normal, in.world_normal, is_front || hair.tint.w > 1.5)) * 0.5 + vec3<f32>(0.5), 1.0);
 
 @if(MOTION_VECTOR_PREPASS)
     out.motion_vector = pbr_prepass_functions::calculate_motion_vector(in.world_position, in.previous_world_position);

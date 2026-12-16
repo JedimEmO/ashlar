@@ -65,6 +65,9 @@ pub struct GltfPackManifest {
     pub material_regions: BTreeMap<String, String>,
     /// glTF material names drawn with the people's skin shader, over their own maps.
     pub skin_materials: Vec<String>,
+    /// glTF material names drawn with the people's hair shader: the cards of a head of
+    /// hair, cut out softly by their own map's alpha and lit as one mass of hair.
+    pub hair_materials: Vec<String>,
     /// Pack-declared named sockets (in addition to any `socket_*` empty nodes in the glTF).
     pub sockets: Vec<GltfSocketSpec>,
     /// Pack-declared named landmarks (in addition to bone-derived landmarks).
@@ -94,6 +97,7 @@ impl Default for GltfPackManifest {
             regions: Vec::new(),
             material_regions: BTreeMap::new(),
             skin_materials: Vec::new(),
+            hair_materials: Vec::new(),
             sockets: Vec::new(),
             landmarks: BTreeMap::new(),
             sliders: Vec::new(),
@@ -556,7 +560,14 @@ fn compile_gltf_document(
         .collect();
 
     // 4. Every mesh's primitives in the bind, their materials gathered.
-    let mut materials = Materials::new(buffers, base_dir, &cfg.skin_materials);
+    if let Some(both) = cfg
+        .hair_materials
+        .iter()
+        .find(|name| cfg.skin_materials.contains(name))
+    {
+        bail!("material `{both}` is named as skin and as hair; it is drawn as one of them");
+    }
+    let mut materials = Materials::new(buffers, base_dir, &cfg.skin_materials, &cfg.hair_materials);
     let mut read = Vec::with_capacity(ordered.len());
     for node in &ordered {
         read.push(read_mesh_node(
@@ -1537,11 +1548,21 @@ enum Tweak {
     Occlusion(f32),
 }
 
+/// How a glTF material's alpha is used.
+fn pack_alpha(material: &gltf::Material<'_>) -> PackAlpha {
+    match material.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => PackAlpha::Opaque,
+        gltf::material::AlphaMode::Mask => PackAlpha::Mask(material.alpha_cutoff().unwrap_or(0.5)),
+        gltf::material::AlphaMode::Blend => PackAlpha::Blend,
+    }
+}
+
 /// The pack's materials and maps, gathered from the glTF's as primitives use them.
 struct Materials<'a> {
     buffers: &'a [Vec<u8>],
     base_dir: Option<&'a Path>,
     skin: &'a [String],
+    hair: &'a [String],
     list: Vec<PackMaterial>,
     by_gltf: HashMap<Option<usize>, u16>,
     images: Vec<PackImage>,
@@ -1550,11 +1571,17 @@ struct Materials<'a> {
 }
 
 impl<'a> Materials<'a> {
-    fn new(buffers: &'a [Vec<u8>], base_dir: Option<&'a Path>, skin: &'a [String]) -> Self {
+    fn new(
+        buffers: &'a [Vec<u8>],
+        base_dir: Option<&'a Path>,
+        skin: &'a [String],
+        hair: &'a [String],
+    ) -> Self {
         Self {
             buffers,
             base_dir,
             skin,
+            hair,
             list: Vec::new(),
             by_gltf: HashMap::new(),
             images: Vec::new(),
@@ -1644,15 +1671,10 @@ impl<'a> Materials<'a> {
             true,
             Tweak::None,
         )?;
-        let alpha = match material.alpha_mode() {
-            gltf::material::AlphaMode::Opaque => PackAlpha::Opaque,
-            gltf::material::AlphaMode::Mask => {
-                PackAlpha::Mask(material.alpha_cutoff().unwrap_or(0.5))
-            }
-            gltf::material::AlphaMode::Blend => PackAlpha::Blend,
-        };
+        let alpha = pack_alpha(material);
         let pack = PackMaterial {
             skin: self.skin.contains(&name),
+            hair: self.hair.contains(&name),
             name,
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
