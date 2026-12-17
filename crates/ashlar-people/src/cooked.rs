@@ -1113,9 +1113,10 @@ pub enum MaterialKind {
         /// what is said above of `v`. Its edges are soft too, but by the map's own alpha
         /// alone: the cards are not thinned towards `v = 1` and the roots are not
         /// darkened towards `v = 0`, whatever `params` asks. The edge is where the mask's
-        /// cutoff has it: the alpha is taken from nothing at a quarter of the cutoff to
-        /// whole at twice it, `smoothstep(0.25 * cutoff, 2.0 * cutoff, alpha)`, before it
-        /// is compared with the hashed threshold.
+        /// cutoff has it: the alpha is taken from nothing at six tenths of the cutoff to
+        /// whole at fourteen tenths of it, `smoothstep(0.6 * cutoff, 1.4 * cutoff, alpha)`,
+        /// before it is compared with the hashed threshold. A wider band breaks a strand
+        /// a pixel or two across into specks.
         /// [`CookedMaterial::hair_made_elsewhere`] is this rule.
         tint: [f32; 4],
     },

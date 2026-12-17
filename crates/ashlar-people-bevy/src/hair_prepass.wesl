@@ -67,9 +67,10 @@ fn tip_fade(v: f32) -> f32 {
 // Cards made elsewhere were drawn to be cut at their own cutoff, so that is where their
 // edge lies. It is softened about the cutoff, and what lies well inside it stays whole:
 // taken as it stands, the alpha of a baked lock is seldom 1, and the scalp would show
-// through the middle of every card. Keep in step with `hair_kajiya.wesl`.
+// through the middle of every card. The band is narrow: a strand a pixel or two across
+// lies wholly in a wide one, and is drawn as specks. Keep in step with `hair_kajiya.wesl`.
 fn cut_softly(alpha: f32, cutoff: f32) -> f32 {
-    return smoothstep(0.25 * cutoff, 2.0 * cutoff, alpha);
+    return smoothstep(0.6 * cutoff, 1.4 * cutoff, alpha);
 }
 
 fn cut_out(in: VertexOutput) {
