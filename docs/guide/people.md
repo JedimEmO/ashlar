@@ -398,9 +398,20 @@ An optional manifest, passed with `--manifest`, declares sliders, sockets, which
 what hangs loose, what the character wears and the colours it can be given.
 
 Such a character gets no generated face or hair, and none of the wardrobe's garments.
-The wardrobe's patterns are fitted to the library's people,
-and `cook_head` and `cook_garments` refuse it with an error that says so.
+No step of the cook asks where a pack came from. Each asks for what it needs, a `PackAbility`:
+a head is cooked apart from a body that says where its neck leaves it,
+and the wardrobe cuts for a body that has the measures its patterns are made to.
+A file brings neither yet, so `cook_head` and `cook_garments` refuse it, and the error names what the pack lacks.
 With no parts declared it is cooked whole, and a game spawns it with a `PersonBody` on the entity and no recipe.
+
+A character with a trunk and limbs gets the library's seventeen sockets:
+a grip in each hand, the forearms, the back, the hips, the belt, the head, the neck, the shoulders and the chest.
+They are placed from the roles of its bones and the regions of its skin, under the names the library's own body has them,
+so gear made for one hangs on the other.
+A grip is in the palm, its forward across the palm to the front and its up across the arm as the arm rests.
+A node named `socket_...` in the file, or a socket in the manifest, takes the place of the generated one of that name,
+and `build_sockets: false` leaves them all out.
+`inspect X.body --list` says where each socket rests.
 
 One such character is not a cast.
 The sections below make a file into a base that many people are declared on:
@@ -496,13 +507,21 @@ parts: [
     (name: "long-hair", slot: "hair", meshes: ["Hair"]),
     (name: "cropped-hair", slot: "hair", from: Some("guard-cropped.glb"), meshes: ["Hair"]),
     (name: "coat", slot: "torso", layer: 1, meshes: ["Coat"]),
-    (name: "boots", slot: "feet", layer: 1, materials: ["Leather", "Sole"]),
+    (name: "boots", slot: "feet", layer: 1, materials: ["Leather", "Sole"], covers: ["feet"]),
 ],
 ```
 
 A part names its meshes by their glTF mesh or node, or its materials, and what no part names is the body.
 Two parts in one slot are two choices, and a person wears one of them.
 `layer` is what it is worn over: 0 lies on the skin.
+
+`covers` names the skin the part hides, so a foot is not drawn inside its boot and does not poke through it in a stride.
+It needs a character with a trunk and limbs, whose skin the packer puts in the humanoid regions by its bones.
+The cook then cuts the skin where some part covers it:
+the waist, the hips with the thighs, the shins, the feet, the shoulders and the upper arms are each a piece,
+and a piece is drawn until everything worn covers all of it.
+A part that covers one shin and not the other hides neither.
+The head, the chest, the forearms and the hands are never cut off.
 
 A second head of hair or another outfit is usually a second export of the same character.
 `from` names that file, beside the manifest, and the part's meshes there.
@@ -705,10 +724,8 @@ and every part of every person is drawn in the game's own Bevy material.
 - The species are a first cut, and only as far from human as the canonical body's shapes reach.
 - Garments are for the library's people alone. A coat for a quadruped is a second wardrobe,
   and a character of your own wears the parts its files bring.
-- A part's `covers` hides none of a body of your own.
-  Its skin is one piece a material, not cut by region as the library's is, so the foot is drawn inside the boot.
-- A character of your own has the sockets its manifest or its file declares, and none are made from its skeleton's roles.
-  Name them as the library names its own, `socket_hand_grip_r` and the rest, and a game's gear finds them.
+- A generated socket is placed by rule, not by eye. The hips are the widest points of the pelvis and may not mirror each other;
+  declare the ones a game hangs things from where they must be exact.
 - Each cooked file holds its own maps. Ten people of one body are ten copies of its skin maps, on disk and in memory.
 - A dye changes a material's base colour. The iris of an eye is part of a map with the white round it, and takes no dye of its own.
 - A real export from Blender has not been through `pack-gltf`; the two test characters are generated.

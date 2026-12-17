@@ -3,7 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use ashlar_people::{BodyPack, CharacterSpec, GeneratedCharacter, HairClipMode};
+use ashlar_people::{BodyPack, CharacterSpec, GeneratedCharacter, HairClipMode, PackAbility};
 use ashlar_people_skin::{CanonicalSkinCache, MaterialSynthCatalog};
 use ashlar_people_wardrobe::{
     EquipmentLoadout, EquipmentRegistry, EquippedCharacter, WardrobeError, WardrobeSpec,
@@ -206,10 +206,10 @@ impl PeopleWorkshop {
     }
 
     /// Drops facial morph targets not requested by [`Self::detail`] / [`Self::shapes`]. A
-    /// pack that is not one of the library's people keeps every shape it has: they are its
-    /// own, not a face's the detail drops.
+    /// pack whose face is its own keeps every shape it has: they are not a generated
+    /// face's, which the detail drops.
     pub(crate) fn keep_expressions(&self, character: &mut GeneratedCharacter) {
-        if !self.pack.is_human() {
+        if !self.pack.has(PackAbility::GeneratedFace) {
             return;
         }
         let kept = |name: &str| {

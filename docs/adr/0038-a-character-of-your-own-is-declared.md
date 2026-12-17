@@ -110,5 +110,5 @@ A role on a pack grows as a game finds what it wants to vary, and nobody already
 - Reshaping is proportions and girth. A face is changed by the shape keys its file has, through a slider declared over them.
   Without them a longer or a wider head, and a share of an expression held at rest, tell two people of one model apart.
   They do not give one of them another nose.
-- The wardrobe's garments still fit the library's people only, and a part's `covers` hides no skin of a brought body.
-  Both need the brought body's skin cut by region, which is the next step if a game wants the library's clothes on its own characters.
+- The wardrobe's garments still fit the library's people only.
+  A brought body's skin is cut where its own parts cover it, and the wardrobe needs more than that: the measures its patterns are cut to.

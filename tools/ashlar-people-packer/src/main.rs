@@ -624,8 +624,34 @@ fn inspect_body(bytes: &[u8], list: bool) -> Result<()> {
         for bone in &body.bones {
             println!("bone {} {:?}", bone.name, bone.role);
         }
+        list_sockets(&body);
     }
     Ok(())
+}
+
+/// Prints where each socket of a cooked body rests, in metres from between its feet, the
+/// bone it hangs from and how far from that bone it is.
+fn list_sockets(body: &ashlar_people::cooked::CookedBody) {
+    for socket in &body.sockets {
+        let bone = usize::from(socket.bone);
+        let rest = body
+            .inverse_bindposes
+            .get(bone)
+            .map_or(glam::Mat4::IDENTITY, |inverse| {
+                glam::Mat4::from_cols_array(inverse).inverse()
+            });
+        let from = Vec3::from_array(socket.translation);
+        let at = rest.transform_point3(from);
+        println!(
+            "socket {} at [{:.3}, {:.3}, {:.3}], {:.3} m from `{}`",
+            socket.name,
+            at.x,
+            at.y,
+            at.z,
+            from.length(),
+            body.bones.get(bone).map_or("?", |bone| bone.name.as_str()),
+        );
+    }
 }
 
 /// Prints where each bone of a cooked body is in the poses asked for, and from the

@@ -13,7 +13,7 @@ use glam::{Quat, Vec3};
 use crate::{
     MAX_JOINTS,
     eval::normalize_weights,
-    pack::{BodyPack, BoneRole, BoneTemplate, EyeTemplate, LandmarkRule, TwistDriver},
+    pack::{BodyPack, BoneRole, BoneTemplate, EyeTemplate, LandmarkRule, PackAbility, TwistDriver},
 };
 
 /// Infer a semantic [`BoneRole`] from a bone name across HM08, UE Mannequin,
@@ -413,8 +413,8 @@ pub(crate) fn hero_rig(pack: &BodyPack) -> Option<HeroRig> {
     //    The offset is for a figure of 1.75 m, and is taken in proportion to the pack's.
     let figure = pack.figure_height();
     let size = if figure > 1e-4 { figure / 1.75 } else { 1.0 };
-    if let Some(head_idx) =
-        find_role(&bones, &BoneRole::Head).filter(|_| pack.eyes.is_some() || pack.is_human())
+    if let Some(head_idx) = find_role(&bones, &BoneRole::Head)
+        .filter(|_| pack.eyes.is_some() || pack.has(PackAbility::GeneratedFace))
     {
         let head_rot = bones[head_idx as usize].world_bind_rotation;
         let head_landmark = bones[head_idx as usize].head.clone();

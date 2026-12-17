@@ -1126,14 +1126,31 @@ impl BodyPack {
         Ok(worn)
     }
 
-    /// Whether the pack is a person the library's face, hair, garments and figure controls
-    /// are made for: it declares how its head and neck are swapped ([`Self::head_swap`]).
-    /// The canonical and synthetic packs do. A pack compiled from a glTF character does
-    /// not unless its manifest says so, and is cooked whole, with its own materials and
-    /// parts and no generated face, hair or clothes.
+    /// Whether the pack has `ability`: what a step of the cook asks of a body before it
+    /// works on it. No step asks where a pack came from.
     #[must_use]
-    pub const fn is_human(&self) -> bool {
-        self.head_swap.is_some()
+    pub fn has(&self, ability: PackAbility) -> bool {
+        match ability {
+            PackAbility::HumanoidRegions => self.has_humanoid_regions(),
+            PackAbility::HeadSeam
+            | PackAbility::FigureShapes
+            | PackAbility::GeneratedFace
+            | PackAbility::Measures => self.head_swap.is_some(),
+        }
+    }
+
+    /// `Ok` when the pack has `ability`, and otherwise what it lacks, in words a refusal
+    /// can end with.
+    ///
+    /// # Errors
+    ///
+    /// [`PackAbility::lacking`] of `ability` when the pack does not have it.
+    pub fn needs(&self, ability: PackAbility) -> Result<(), &'static str> {
+        if self.has(ability) {
+            Ok(())
+        } else {
+            Err(ability.lacking())
+        }
     }
 
     /// Whether every face of the body is in a region that is one of the 24 humanoid
@@ -1980,6 +1997,50 @@ impl SocketTemplate {
             parent_bone,
             origin,
             frame,
+        }
+    }
+}
+
+/// Something a step of the cook asks of a [`BodyPack`] before it works on it. A pack
+/// says what it has with [`BodyPack::has`], whether it is the library's own body or a
+/// character brought from a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PackAbility {
+    /// Every face of the skin is in one of the 24 humanoid [`BodyRegion`]s, so what is
+    /// worn can hide the skin under it and a socket can be placed on the surface.
+    HumanoidRegions,
+    /// The pack says where its head and neck leave its body ([`BodyPack::head_swap`]),
+    /// so a head can be cooked apart from the body and another put in its place.
+    HeadSeam,
+    /// The pack carries the shapes the library's figure controls move: weight, muscle,
+    /// age and the rest of a [`crate::Phenotype`], and the seeded asymmetry.
+    FigureShapes,
+    /// The pack's face is one the cook gives eyes, lashes, brows, teeth and grown hair,
+    /// and whose expressions a detail may leave out.
+    GeneratedFace,
+    /// The pack has the measures the wardrobe's patterns are cut to.
+    Measures,
+}
+
+impl PackAbility {
+    /// What a pack without this lacks, in words a refusal can end with.
+    #[must_use]
+    pub const fn lacking(self) -> &'static str {
+        match self {
+            Self::HumanoidRegions => {
+                "its skin is not in the humanoid regions: its skeleton has no pelvis, arms \
+                 and legs to give them, or its manifest names regions of its own"
+            }
+            Self::HeadSeam => {
+                "it does not say where its head and neck leave its body, so its head is \
+                 part of its body, which `cook_body` cooks whole"
+            }
+            Self::FigureShapes => "it does not carry the shapes of the library's figure",
+            Self::GeneratedFace => "its face is its own, with nothing generated on it",
+            Self::Measures => {
+                "it does not have the measures the wardrobe's garments are cut to; it wears \
+                 the parts its own pack declares"
+            }
         }
     }
 }

@@ -40,7 +40,7 @@ Reading a pack uses `ruzstd`; the `encode` feature adds `zstd` for writing one.
 
 - `BodyPack` is the archive: the mesh, its morphs, the sliders and regions it declares,
   a `BoneRole` for each bone, named sockets, and its own materials and maps.
-  `BodyPack::is_human` says whether it is one of the library's people or a character cooked whole.
+  `BodyPack::has` says what a pack has for the cook to work with, a `PackAbility` at a time.
 - `CharacterSpec` describes one person: a `Phenotype`, a `FaceSculptSpec`, a `BodySculptSpec`,
   an `AppearanceSpec`, a `RigProfile` and a `LodLevel`.
 - `GeneratedCharacter` is the result: a `BakedMesh`, a `FittedSkeleton`, a `SocketTable`

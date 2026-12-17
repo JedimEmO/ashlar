@@ -12,6 +12,11 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **The cook asks a pack what it has** (2026-12-17). A pack made before this is made again to get its sockets.
+  - Changed: `BodyPack::is_human` is gone. `BodyPack::has` and `needs` answer for one `PackAbility` at a time: `HumanoidRegions`, `HeadSeam`, `FigureShapes`, `GeneratedFace` and `Measures`. `cook_head` and `cook_garments` refuse a pack with what it lacks.
+  - Added: a part's `covers` hides the skin of a character from a file. The cook cuts the skin of a humanoid pack where a part covers it, each piece `Shown::Uncovered` and named after its material and its cut, such as `body_Skin_feet`.
+  - Added: `pack-gltf` gives a character with a trunk and limbs the seventeen standard sockets, from its bones' roles and its skin's regions. A socket of the file or the manifest keeps its place, and `build_sockets: false` leaves them out.
+  - Added: `inspect X.body --list` says where each socket rests.
 - **A character of your own is a base people are declared on** (2026-12-17, ADR 0038). A character cooked with nothing declared is cooked as before.
   - Added: `parts` in a glTF pack's manifest and `BodyPack::parts`: what of a character is put on and taken off, each a name, a slot, a layer and its meshes, from the character's own file or `from` another glTF of the same skeleton. `PeopleWorkshop::cook_parts` cooks each as a garment and `cook_body_wearing` cooks the body under what is worn. `cook-character` writes a `.garment` for every part and a `.person` recipe, and takes `--wear`.
   - Added: a garment carries the sways of what it is made of, and a person has the sways and the face's shapes of what they have on (`GarmentAsset::sways`).

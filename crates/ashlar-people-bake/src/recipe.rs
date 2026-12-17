@@ -6,7 +6,8 @@
 //! loads.
 
 use ashlar_people::{
-    BakedMesh, MaterialBinding, PackAlpha, PackPart, Recolor, SPECIES_PART_KEY,
+    BakedMesh, BodyRegion, BodyRegionMask, MaterialBinding, PackAlpha, PackPart, Recolor,
+    SPECIES_PART_KEY,
     cooked::{
         CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
         CookedMorph, CookedPart, CookedStandard, HAIR_MADE_ELSEWHERE, MaterialKind, PartRole,
@@ -854,6 +855,30 @@ const SMALL_PART_M: f32 = 0.15;
 /// A body's `triangles` by the material each is drawn in, `ids` holding a material a
 /// triangle, in the order the materials are first met; and which of the lists is the
 /// longest.
+/// The sets of regions a pack's own skin may be cut in, by the name each is called
+/// after: what a garment hides together, as the library's own skin is cut. The head, the
+/// chest and the hands are never cut off.
+const SKIN_CUTS: [(&str, BodyRegionMask); 6] = [
+    (
+        "waist",
+        BodyRegionMask(BodyRegion::Abdomen.bit().0 | BodyRegion::LowerBack.bit().0),
+    ),
+    (
+        "hips",
+        BodyRegionMask(BodyRegionMask::UPPER_LEGS.0 | BodyRegion::Pelvis.bit().0),
+    ),
+    ("shins", BodyRegionMask::LOWER_LEGS),
+    ("feet", BodyRegion::Feet.bit()),
+    (
+        "shoulders",
+        BodyRegionMask(BodyRegion::ShoulderL.bit().0 | BodyRegion::ShoulderR.bit().0),
+    ),
+    (
+        "arms",
+        BodyRegionMask(BodyRegion::UpperArmL.bit().0 | BodyRegion::UpperArmR.bit().0),
+    ),
+];
+
 fn triangles_by_material(ids: &[u16], triangles: usize) -> (Vec<(u16, Vec<usize>)>, usize) {
     let mut by_material: Vec<(u16, Vec<usize>)> = Vec::new();
     for triangle in 0..triangles {
@@ -898,15 +923,15 @@ pub(crate) enum Own<'a> {
 }
 
 impl PeopleWorkshop {
-    /// What `own` asks for of a pack that is not one of the library's people
-    /// ([`BodyPack::is_human`] is false), drawn in the pack's own materials. The body is
+    /// What `own` asks for of a pack cooked whole (one without
+    /// [`PackAbility::HeadSeam`]), drawn in the pack's own materials. The body is
     /// its skin a part a material, the largest the one that carries the shapes, and its
     /// other meshes after, each in its material. A part is the meshes it is made of.
     /// Nothing is generated: no skin maps, no mouth, eyes or hair.
     ///
     /// Each set carries the sways that move something in it.
     ///
-    /// [`BodyPack::is_human`]: ashlar_people::BodyPack::is_human
+    /// [`PackAbility::HeadSeam`]: ashlar_people::PackAbility::HeadSeam
     pub(crate) fn push_own(
         &self,
         drawn: &mut CookedDrawn,
@@ -985,8 +1010,28 @@ impl PeopleWorkshop {
         drawn.sways = swaying.finish();
     }
 
+    /// The pieces a pack's own skin is cut in beside the rest of it: each set of regions
+    /// of [`SKIN_CUTS`] that some part of the pack hides whole. A pack none of whose
+    /// parts covers anything, or whose skin is in no humanoid regions, is cut in none.
+    fn own_cuts(&self) -> Vec<(&'static str, BodyRegionMask)> {
+        if !self.pack.has_humanoid_regions() {
+            return Vec::new();
+        }
+        SKIN_CUTS
+            .iter()
+            .filter(|(_, mask)| {
+                self.pack
+                    .parts
+                    .iter()
+                    .any(|part| part.covers.0 & mask.0 == mask.0)
+            })
+            .copied()
+            .collect()
+    }
+
     /// The skin of a pack's own body: a part a material of its own mesh, the largest the
-    /// one that carries the shapes.
+    /// one that carries the shapes. Where a part of the pack hides regions of it, those
+    /// are parts of their own, shown until something worn covers them.
     fn push_own_skin(
         &self,
         drawn: &mut CookedDrawn,
@@ -1000,9 +1045,37 @@ impl PeopleWorkshop {
         let (by_material, largest) =
             triangles_by_material(&character.body_material_ids, body.indices.len() / 3);
         let shading = self.hair_of(character, &by_material, wears).shading();
+        // Each material's triangles, the rest of it first and then what is cut from it.
+        let cuts = self.own_cuts();
+        let cut_of = |triangle: usize| {
+            let region = character.body_regions.get(triangle)?;
+            cuts.iter().position(|(_, mask)| mask.contains(*region))
+        };
+        let mut pieces: Vec<(usize, u16, Option<usize>, Vec<usize>)> = Vec::new();
         for (at, (material, list)) in by_material.iter().enumerate() {
+            let rest: Vec<usize> = list
+                .iter()
+                .copied()
+                .filter(|triangle| cut_of(*triangle).is_none())
+                .collect();
+            if !rest.is_empty() || cuts.is_empty() {
+                pieces.push((at, *material, None, rest));
+            }
+            for cut in 0..cuts.len() {
+                let of_cut: Vec<usize> = list
+                    .iter()
+                    .copied()
+                    .filter(|triangle| cut_of(*triangle) == Some(cut))
+                    .collect();
+                if !of_cut.is_empty() {
+                    pieces.push((at, *material, Some(cut), of_cut));
+                }
+            }
+        }
+        for (at, material, cut, list) in &pieces {
             let mut piece = baked_piece(body, list);
-            let hair = self.is_hair(usize::from(*material));
+            let material = &material;
+            let hair = self.is_hair(usize::from(**material));
             if hair {
                 crate::mass::lit_as_a_mass(&mut piece);
             }
@@ -1012,7 +1085,7 @@ impl PeopleWorkshop {
                 .as_ref()
                 .filter(|_| !hair)
                 .and_then(|shading| shading.shade(&piece));
-            let role = if at == largest {
+            let role = if *at == largest && cut.is_none() {
                 PartRole::Body
             } else {
                 PartRole::Other
@@ -1024,13 +1097,17 @@ impl PeopleWorkshop {
                     .iter()
                     .any(|delta| delta.length_squared() > 1e-12)
             });
-            let own = self.pack.materials.get(usize::from(*material));
+            let own = self.pack.materials.get(usize::from(**material));
             if let Some(own) = own {
                 swaying.shape(&mut piece, &own.name);
             }
-            let name = own.map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
+            let mut name = own.map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
+            let shown = cut.map_or(Shown::Always, |cut| {
+                name = format!("{name}_{}", cuts[cut].0);
+                Shown::Uncovered(cuts[cut].1)
+            });
             let mesh_i = push_mesh(drawn, &piece, shade, Order::Cache);
-            let mat_i = self.push_pack_material(drawn, usize::from(*material), maps, equipped);
+            let mat_i = self.push_pack_material(drawn, usize::from(**material), maps, equipped);
             drawn.parts.push(CookedPart {
                 casts_shadows: self.own_part_casts_shadows(drawn, mat_i, &piece),
                 name,
@@ -1040,7 +1117,7 @@ impl PeopleWorkshop {
                 visible_to: None,
                 morph_weights: count16(piece.morph_targets.len()),
                 role,
-                shown: Shown::Always,
+                shown,
             });
         }
     }

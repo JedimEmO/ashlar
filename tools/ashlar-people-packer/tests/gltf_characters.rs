@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 
 use ashlar_people::{
     BodyRegion, BodyRegionMask, BoneGrowth, BoneRole, CharacterSpec, HeightPolicy, Looseness,
-    MorphCategory, PackSway, Recolor, SliderDef, SliderRule,
-    cooked::{CookedBody, CookedDrawn, CookedGarment, sway_of_shape},
+    MorphCategory, PackAbility, PackSway, Recolor, SliderDef, SliderRule, SocketId,
+    cooked::{CookedBody, CookedDrawn, CookedGarment, PartRole, Shown, sway_of_shape},
     decode_body_pack, encode_body_pack,
     eval::{GeneratedCharacter, generate_character},
 };
@@ -1236,6 +1236,10 @@ fn skinned_in_app(world: &mut World, person: Entity) -> Vec<(Vec3, Vec3, Vec<(us
         ) else {
             continue;
         };
+        // A piece of skin under something worn is there and not drawn.
+        if world.get::<Visibility>(entity) == Some(&Visibility::Hidden) {
+            continue;
+        }
         let meshes = world.resource::<Assets<bevy::mesh::Mesh>>();
         let mesh = meshes.get(&mesh.0).expect("the mesh is loaded");
         let Some(VertexAttributeValues::Float32x3(positions)) =
@@ -1353,17 +1357,23 @@ fn surfaces_hold(
     }
     let area = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).length() * 0.5;
     for (name, source) in &groups {
-        let part = drawn
+        // The part, and the pieces cut from it for what is worn to hide.
+        let cut = format!("{name}_");
+        let cooked: Vec<[Vec3; 3]> = drawn
             .parts
             .iter()
-            .find(|part| part.name == *name)
-            .unwrap_or_else(|| panic!("no cooked part `{name}`"));
-        let mesh = &drawn.meshes[part.mesh as usize];
-        let cooked: Vec<[Vec3; 3]> = mesh
-            .indices
-            .chunks(3)
-            .map(|t| [t[0], t[1], t[2]].map(|i| Vec3::from_array(mesh.positions[i as usize])))
+            .filter(|part| {
+                part.name == *name
+                    || (matches!(part.shown, Shown::Uncovered(_)) && part.name.starts_with(&cut))
+            })
+            .flat_map(|part| {
+                let mesh = &drawn.meshes[part.mesh as usize];
+                mesh.indices.chunks(3).map(|t| {
+                    [t[0], t[1], t[2]].map(|i| Vec3::from_array(mesh.positions[i as usize]))
+                })
+            })
             .collect();
+        assert!(!cooked.is_empty(), "no cooked part `{name}`");
         assert_eq!(
             cooked.len(),
             source.len(),
@@ -1592,7 +1602,7 @@ fn a_quadruped_from_a_z_up_scaled_armature_moves_in_the_app_as_its_gltf_skins_it
     );
 
     // What the pack kept.
-    assert!(!pack.is_human());
+    assert!(!pack.has(PackAbility::HeadSeam));
     assert_eq!(pack.bones.len(), 13);
     assert_eq!(pack.bones[11].role, Some(BoneRole::Tail(0)));
     assert!(
@@ -1684,7 +1694,7 @@ fn a_quadruped_from_a_z_up_scaled_armature_moves_in_the_app_as_its_gltf_skins_it
                 .cook_head(&spec, &spec, ashlar_people_bake::HairStyle::Bald, &[])
                 .map(|_| ())
         )
-        .contains("cooks whole")
+        .contains("where its head and neck leave its body")
     );
     assert!(
         refused(
@@ -1692,7 +1702,7 @@ fn a_quadruped_from_a_z_up_scaled_armature_moves_in_the_app_as_its_gltf_skins_it
                 .cook_garments(&spec, &ashlar_people_wardrobe::WardrobeSpec::default())
                 .map(|_| ())
         )
-        .contains("garments")
+        .contains("the measures the wardrobe's garments are cut to")
     );
 
     // The live shapes are driven by name.
@@ -1776,7 +1786,7 @@ fn a_stylized_mixamo_biped_cooked_taller_moves_in_the_app_as_its_gltf_skins_it()
         PersonLevel::Mid,
         &[0.0, 0.2, 0.5, 0.8],
     );
-    assert!(!pack.is_human());
+    assert!(!pack.has(PackAbility::HeadSeam));
     assert!(pack.has_humanoid_regions());
     // Not all chest: the head's front is the face, the feet are feet.
     let has = |region| pack.mesh.face_regions.contains(&region);
@@ -2293,7 +2303,22 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
     surfaces_hold(&character, &[0], &body.drawn, &placed);
     surfaces_hold(&character, &[1], &hat.drawn, &placed);
     surfaces_hold(&character, &[2], &boots.drawn, &placed);
-    assert_eq!(body.drawn.parts.len(), 1, "the body draws its skin alone");
+    // The boots cover the feet, so the skin of the feet is a piece of its own, shown
+    // until something worn covers it. Nothing covers the head, so the hat cuts nothing.
+    let pieces: Vec<(&str, Shown)> = body
+        .drawn
+        .parts
+        .iter()
+        .map(|part| (part.name.as_str(), part.shown))
+        .collect();
+    assert_eq!(
+        pieces,
+        [
+            ("body_Toon", Shown::Always),
+            ("body_Toon_feet", Shown::Uncovered(BodyRegion::Feet.bit())),
+        ]
+    );
+    assert_eq!(body.drawn.parts[0].role, PartRole::Body);
     assert_eq!((hat.drawn.parts.len(), boots.drawn.parts.len()), (1, 2));
     assert_eq!((hat.slot.as_str(), hat.layer_order), ("head", 1));
     assert_eq!((boots.slot.as_str(), boots.layer_order), ("feet", 0));
@@ -2307,7 +2332,7 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
     assert_eq!(hatted.fit(), body.fit());
     assert_eq!(
         hatted.drawn.parts.len(),
-        1,
+        2,
         "a part worn is not in the body"
     );
 
@@ -2417,6 +2442,35 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
         |app: &mut App, t: f32| held_to(app, person, t, &[(&character, &[0, 1, 2])], &placed);
     holds(&mut app, 0.2);
     assert!(draws(app.world_mut(), &hat_rest) && draws(app.world_mut(), &boots_rest));
+    // The skin of the feet, but for the ring it shares with the shins: hidden in boots.
+    let skin_of = |name: &str| -> Vec<Vec3> {
+        let part = body
+            .drawn
+            .parts
+            .iter()
+            .find(|part| part.name == name)
+            .expect("the piece");
+        body.drawn.meshes[part.mesh as usize]
+            .positions
+            .iter()
+            .map(|p| Vec3::from_array(*p))
+            .collect()
+    };
+    let rest_of_skin = skin_of("body_Toon");
+    let feet_rest: Vec<Vec3> = skin_of("body_Toon_feet")
+        .into_iter()
+        .filter(|p| {
+            rest_of_skin
+                .iter()
+                .chain(&boots_rest)
+                .all(|other| other.distance(*p) > 1e-3)
+        })
+        .collect();
+    assert!(feet_rest.len() > 8, "the feet have skin of their own");
+    assert!(
+        !draws(app.world_mut(), &feet_rest),
+        "the feet are hidden in the boots"
+    );
 
     // The hat's own shape is driven by name with the face's, and its sway swings it when
     // the head moves.
@@ -2481,6 +2535,10 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
     };
     wear(&mut app, vec![hat_file.clone()]);
     assert!(draws(app.world_mut(), &hat_rest) && !draws(app.world_mut(), &boots_rest));
+    assert!(
+        draws(app.world_mut(), &feet_rest),
+        "the feet are bare with the boots off"
+    );
     assert_eq!(shaped(&app).len(), 1);
     assert!(app.world().get::<Sways>(person).is_some());
     holds(&mut app, 0.5);
@@ -2495,6 +2553,7 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
     // And both go on again, in another order.
     wear(&mut app, vec![boots_file, hat_file]);
     assert!(draws(app.world_mut(), &hat_rest) && draws(app.world_mut(), &boots_rest));
+    assert!(!draws(app.world_mut(), &feet_rest));
     assert_eq!(shaped(&app).len(), 1);
     assert!(app.world().get::<Sways>(person).is_some());
     holds(&mut app, 0.2);
@@ -3494,4 +3553,93 @@ fn a_role_holds_shapes_of_any_pack_where_its_people_rest() {
     });
     let twice = twice.check(&pack).expect_err("refused").to_string();
     assert!(twice.contains("two draws"), "{twice}");
+}
+
+#[test]
+fn a_character_with_a_trunk_and_limbs_has_the_standard_sockets() {
+    let character = biped();
+    let bytes = glb(&character);
+    let manifest = GltfPackManifest {
+        name: Some("test-socketed".into()),
+        // One of its own under a standard name is kept where the manifest puts it.
+        sockets: vec![GltfSocketSpec {
+            name: "socket_head_crown".into(),
+            parent_bone: "mixamorig:Head".into(),
+            offset: [0.0, 0.5, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+        }],
+        ..GltfPackManifest::default()
+    };
+    let pack = compile_gltf_slice(&bytes, Some(&manifest), false).expect("pack-gltf");
+    let made = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+        .expect("the character is made");
+    let at = |bone: &str| {
+        let bone = format!("mixamorig:{bone}");
+        made.skeleton
+            .bones
+            .iter()
+            .find(|found| found.name == bone)
+            .unwrap_or_else(|| panic!("no bone {bone}"))
+            .world_position
+    };
+    let socket = |id: SocketId| {
+        made.sockets
+            .get(id)
+            .unwrap_or_else(|| panic!("no socket {}", id.node_name()))
+    };
+    // Every standard socket is there, each once.
+    for id in SocketId::ALL {
+        let named = pack
+            .sockets
+            .iter()
+            .filter(|s| s.name == id.node_name())
+            .count();
+        assert_eq!(named, 1, "{}", id.node_name());
+        let _ = socket(id);
+    }
+    // A grip is in its own hand, past the wrist and short of the fingertips, on the
+    // side its hand is on; its forward is to the front and its up across the arm.
+    for (id, hand, forearm) in [
+        (SocketId::HandGripR, "RightHand", "RightForeArm"),
+        (SocketId::HandGripL, "LeftHand", "LeftForeArm"),
+    ] {
+        let grip = socket(id);
+        let (wrist, elbow) = (at(hand), at(forearm));
+        let along = (wrist - elbow).normalize();
+        let out = (grip.world_translation - wrist).dot(along);
+        assert!(
+            (0.0..0.2).contains(&out) && grip.world_translation.distance(wrist) < 0.2,
+            "{} is {out} m past the wrist",
+            id.node_name()
+        );
+        assert_eq!(grip.world_translation.x > 0.0, wrist.x > 0.0);
+        let (forward, up) = (grip.world_rotation * Vec3::Z, grip.world_rotation * Vec3::Y);
+        assert!(forward.z > 0.9, "{} faces {forward}", id.node_name());
+        assert!(
+            up.dot(along).abs() < 0.1 && up.y > 0.0,
+            "{} is up {up}",
+            id.node_name()
+        );
+    }
+    // The back is behind the spine and the chest's emblem before it; the hips are either
+    // side of the pelvis; the manifest's crown is the manifest's.
+    let spine = at("Spine2");
+    assert!(socket(SocketId::BackPrimary).world_translation.z < spine.z);
+    assert!(socket(SocketId::ChestEmblem).world_translation.z > spine.z);
+    assert!(socket(SocketId::HipLeft).world_translation.x > at("Hips").x);
+    assert!(socket(SocketId::HipRight).world_translation.x < at("Hips").x);
+    let crown = socket(SocketId::HeadCrown).world_translation;
+    assert!(
+        (crown.y - (at("Head").y + 0.5)).abs() < 1e-3,
+        "the crown is at {crown}"
+    );
+
+    // Set off, a character has the sockets it brings and no others.
+    let bare = GltfPackManifest {
+        build_sockets: false,
+        ..manifest
+    };
+    let pack = compile_gltf_slice(&bytes, Some(&bare), false).expect("pack-gltf");
+    assert_eq!(pack.sockets.len(), 1);
 }

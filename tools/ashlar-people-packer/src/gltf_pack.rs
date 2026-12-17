@@ -36,7 +36,7 @@ use ashlar_people::{
     AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BodyRegionMask, BoneGrowth, BoneRole,
     BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, HairClipMode, HeadSwapSpec,
     HeightPolicy, LandmarkRule, MorphCategory, MorphTargetDef, PackAlpha, PackDye, PackImage,
-    PackMaterial, PackPart, PackSway, PbrFallback, RegionDef, SliderDef, SliderRule,
+    PackMaterial, PackPart, PackSway, PbrFallback, RegionDef, SliderDef, SliderRule, SocketId,
     SocketTemplate, TwistDriver, ensure_hero_rig, infer_bone_role, populate_standard_landmarks,
 };
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
@@ -89,6 +89,11 @@ pub struct GltfPackManifest {
     /// and girths of a body, about the bones whose roles are known. On unless set off;
     /// a slider the manifest declares under one of their names is kept in its place.
     pub build_sliders: bool,
+    /// Whether a character with a trunk and limbs is given the library's standard
+    /// sockets, placed from its skeleton's roles and its skin: a grip in each hand, the
+    /// back, the hips, the belt, the head and the rest. On unless set off; a socket the
+    /// file or the manifest declares under one of their names is kept in its place.
+    pub build_sockets: bool,
     /// Shape keys baked at build, as identity morphs, besides those a slider names. Every
     /// other shape key stays live.
     pub identity_morphs: Vec<String>,
@@ -117,6 +122,7 @@ impl Default for GltfPackManifest {
             parts: Vec::new(),
             dyes: BTreeMap::new(),
             build_sliders: true,
+            build_sockets: true,
             sockets: Vec::new(),
             landmarks: BTreeMap::new(),
             sliders: Vec::new(),
@@ -1082,7 +1088,7 @@ fn compile_gltf_document(
         ));
     }
     for spec in &cfg.sockets {
-        if seen_sockets.contains(&spec.name) {
+        if !seen_sockets.insert(spec.name.clone()) {
             continue;
         }
         let parent_bone = find_bone(&spec.parent_bone, &format!("socket `{}`", spec.name))?;
@@ -1099,6 +1105,21 @@ fn compile_gltf_document(
                 up_hint: Vec3::from_array(spec.up).normalize_or(Vec3::Y),
             },
         ));
+    }
+
+    if cfg.build_sockets && humanoid && cfg.regions.is_empty() {
+        let shape = Figure {
+            body,
+            quads: &quads,
+            regions: &face_regions,
+            roles: &roles,
+            skeleton: &skeleton,
+        };
+        for socket in standard_sockets(&shape) {
+            if seen_sockets.insert(socket.name.clone()) {
+                sockets.push(socket);
+            }
+        }
     }
 
     // 11. A capsule a bone, from the vertices it moves most.
@@ -2350,6 +2371,260 @@ pub fn build_sliders(bones: &[BoneTemplate]) -> Vec<SliderDef> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// A humanoid character as it rests, for placing sockets on: its skin, the humanoid
+/// region of each face, and its bones with their roles.
+struct Figure<'a> {
+    body: &'a [Vec3],
+    quads: &'a [[u32; 4]],
+    regions: &'a [BodyRegion],
+    roles: &'a [Option<BoneRole>],
+    skeleton: &'a Skeleton,
+}
+
+impl Figure<'_> {
+    fn bone(&self, wanted: &dyn Fn(&BoneRole) -> bool) -> Option<u16> {
+        self.roles
+            .iter()
+            .position(|role| role.as_ref().is_some_and(wanted))
+            .map(|bone| bone as u16)
+    }
+
+    /// The vertex of `region` furthest along `toward`, and `out` from it. A direction
+    /// with nothing sideways in it is looked along down the middle of the body, within
+    /// `middle` of it: the front of a chest is between the breasts, and the back of one
+    /// between the shoulder blades.
+    fn extreme(
+        &self,
+        region: BodyRegion,
+        toward: Vec3,
+        out: Vec3,
+        middle: f32,
+    ) -> Option<LandmarkRule> {
+        let furthest = |within: f32| {
+            let mut best: Option<(u32, f32)> = None;
+            for (quad, found) in self.quads.iter().zip(self.regions) {
+                if *found != region {
+                    continue;
+                }
+                for &vertex in quad {
+                    let at = self.body[vertex as usize];
+                    if at.x.abs() > within {
+                        continue;
+                    }
+                    let along = at.dot(toward);
+                    if best.is_none_or(|(_, most)| along > most) {
+                        best = Some((vertex, along));
+                    }
+                }
+            }
+            best
+        };
+        let centred = (toward.x.abs() < 1e-6).then(|| furthest(middle)).flatten();
+        centred
+            .or_else(|| furthest(f32::INFINITY))
+            .map(|(vertex, _)| LandmarkRule {
+                vertices: vec![vertex],
+                offset: out,
+            })
+    }
+
+    /// The grip of the hand `hand` at the end of the forearm `forearm`: in the palm,
+    /// between the wrist and where the fingers begin, and framed by the arm as it rests
+    /// so that a body resting with its arms down holds a thing as one resting with its
+    /// arms out does. Forward is across the palm to the front, and up is across the arm.
+    fn grip(&self, hand: u16, forearm: u16, unit: f32) -> (LandmarkRule, FrameRule) {
+        let wrist = self.skeleton.bind_position(usize::from(hand));
+        let fingers: Vec<Vec3> = (0..self.skeleton.parents.len())
+            .filter(|&bone| self.skeleton.parents[bone] == Some(hand))
+            .map(|bone| self.skeleton.bind_position(bone))
+            .collect();
+        let along =
+            (wrist - self.skeleton.bind_position(usize::from(forearm))).normalize_or(Vec3::X);
+        let palm = if fingers.is_empty() {
+            wrist + along * (0.05 * unit)
+        } else {
+            let roots = fingers.iter().sum::<Vec3>() / fingers.len() as f32;
+            wrist.lerp(roots, 0.6)
+        };
+        let forward = (Vec3::Z - along * along.dot(Vec3::Z)).normalize_or(Vec3::Z);
+        let mut up = along.cross(forward).normalize_or(Vec3::Y);
+        if up.y < 0.0 {
+            up = -up;
+        }
+        let origin = anchor_point(self.body, palm + (forward - up) * (0.02 * unit));
+        let mut forward_target = origin.clone();
+        forward_target.offset += forward;
+        (
+            origin,
+            FrameRule {
+                forward_target,
+                up_hint: up,
+            },
+        )
+    }
+}
+
+/// The library's standard sockets on a humanoid character from a file, where the
+/// library's own pack has them: by the regions of its skin and the roles of its bones. A
+/// socket whose bone or region the character lacks is left out.
+#[allow(clippy::too_many_lines, reason = "a table of seventeen sockets")]
+fn standard_sockets(figure: &Figure<'_>) -> Vec<SocketTemplate> {
+    use BodyRegion as Region;
+    use BoneRole as Role;
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for position in figure.body {
+        low = low.min(position.y);
+        high = high.max(position.y);
+    }
+    // The library's distances are a 1.7 m person's.
+    let unit = if high > low { (high - low) / 1.7 } else { 1.0 };
+    let facing = |origin: LandmarkRule, forward: Vec3| {
+        let mut forward_target = origin.clone();
+        forward_target.offset += forward;
+        (
+            origin,
+            FrameRule {
+                forward_target,
+                up_hint: Vec3::Y,
+            },
+        )
+    };
+    let on = |region: Region, toward: Vec3, out: Vec3, forward: Vec3| {
+        figure
+            .extreme(region, toward, out * unit, 0.015 * unit)
+            .map(|origin| facing(origin, forward))
+    };
+    let chest = (0..=u8::MAX)
+        .rev()
+        .find_map(|level| figure.bone(&|role| *role == Role::Spine(level)));
+    let pelvis = figure.bone(&|role| *role == Role::Pelvis);
+    let head = figure.bone(&|role| *role == Role::Head);
+    let hand = |hand: Role, forearm: Role| {
+        let hand = figure.bone(&|role| *role == hand)?;
+        let forearm = figure.bone(&|role| *role == forearm)?;
+        Some((hand, figure.grip(hand, forearm, unit)))
+    };
+    let shoulder = |role: Role, side: f32| {
+        let bone = figure.bone(&|found| *found == role)?;
+        let at = figure.skeleton.bind_position(usize::from(bone))
+            + Vec3::new(0.02 * side, 0.04, 0.0) * unit;
+        Some((bone, facing(anchor_point(figure.body, at), Vec3::Z)))
+    };
+    let back = on(
+        Region::UpperBack,
+        Vec3::new(0.0, 0.1, -1.0),
+        Vec3::new(0.0, 0.0, -0.02),
+        Vec3::NEG_Z,
+    );
+    let front = on(
+        Region::Chest,
+        Vec3::new(0.0, 0.1, 1.0),
+        Vec3::new(0.0, 0.0, 0.015),
+        Vec3::Z,
+    );
+    let placed: [(SocketId, Option<u16>, Option<(LandmarkRule, FrameRule)>); 13] = [
+        (
+            SocketId::ForearmShieldL,
+            figure.bone(&|role| *role == Role::LowerArmLeft),
+            on(
+                Region::ForearmL,
+                Vec3::new(0.8, 0.2, -0.4),
+                Vec3::new(0.02, 0.0, 0.0),
+                Vec3::X,
+            ),
+        ),
+        (
+            SocketId::ForearmShieldR,
+            figure.bone(&|role| *role == Role::LowerArmRight),
+            on(
+                Region::ForearmR,
+                Vec3::new(-0.8, 0.2, -0.4),
+                Vec3::new(-0.02, 0.0, 0.0),
+                Vec3::NEG_X,
+            ),
+        ),
+        (SocketId::BackPrimary, chest, back.clone()),
+        (SocketId::BackSecondary, chest, back.clone()),
+        (SocketId::BackPack, chest, back),
+        (
+            SocketId::HipLeft,
+            pelvis,
+            on(Region::Pelvis, Vec3::X, Vec3::new(0.02, 0.0, 0.0), Vec3::Z),
+        ),
+        (
+            SocketId::HipRight,
+            pelvis,
+            on(
+                Region::Pelvis,
+                Vec3::NEG_X,
+                Vec3::new(-0.02, 0.0, 0.0),
+                Vec3::Z,
+            ),
+        ),
+        (
+            SocketId::BeltFront,
+            pelvis,
+            on(
+                Region::Pelvis,
+                Vec3::new(0.0, 0.1, 1.0),
+                Vec3::new(0.0, 0.0, 0.015),
+                Vec3::Z,
+            ),
+        ),
+        (
+            SocketId::BeltBack,
+            pelvis,
+            on(
+                Region::Pelvis,
+                Vec3::new(0.0, 0.1, -1.0),
+                Vec3::new(0.0, 0.0, -0.015),
+                Vec3::NEG_Z,
+            ),
+        ),
+        (
+            SocketId::HeadCrown,
+            head,
+            on(Region::Scalp, Vec3::Y, Vec3::ZERO, Vec3::Z),
+        ),
+        (
+            SocketId::FaceVisor,
+            head,
+            on(Region::Face, Vec3::Z, Vec3::new(0.0, 0.01, 0.01), Vec3::Z),
+        ),
+        (SocketId::NeckPendant, chest, front.clone()),
+        (SocketId::ChestEmblem, chest, front),
+    ];
+    let mut sockets = Vec::new();
+    for (id, grip) in [
+        (
+            SocketId::HandGripR,
+            hand(Role::HandRight, Role::LowerArmRight),
+        ),
+        (
+            SocketId::HandGripL,
+            hand(Role::HandLeft, Role::LowerArmLeft),
+        ),
+    ] {
+        if let Some((bone, (origin, frame))) = grip {
+            sockets.push(SocketTemplate::standard(id, bone, origin, frame));
+        }
+    }
+    for (id, bone, place) in placed {
+        if let (Some(bone), Some((origin, frame))) = (bone, place) {
+            sockets.push(SocketTemplate::standard(id, bone, origin, frame));
+        }
+    }
+    for (id, place) in [
+        (SocketId::ShoulderL, shoulder(Role::UpperArmLeft, 1.0)),
+        (SocketId::ShoulderR, shoulder(Role::UpperArmRight, -1.0)),
+    ] {
+        if let Some((bone, (origin, frame))) = place {
+            sockets.push(SocketTemplate::standard(id, bone, origin, frame));
+        }
+    }
+    sockets
 }
 
 fn anchor_point(positions: &[Vec3], world: Vec3) -> LandmarkRule {

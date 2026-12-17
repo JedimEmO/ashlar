@@ -19,7 +19,7 @@ use crate::{
     material::{MaterialBinding, MaterialParam, PbrFallback},
     pack::{
         AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BoneRole, BoneTemplate, EyeTemplate,
-        HeightPolicy, MorphCategory, SliderRule, SocketId, TwistDriver,
+        HeightPolicy, MorphCategory, PackAbility, SliderRule, SocketId, TwistDriver,
     },
     reshape::Reshape,
     spec::{CharacterSpec, LodLevel, RigProfile},
@@ -388,9 +388,9 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec, rigging: &Rigging<'_>) -> Defor
         rigging.joint_weights,
     );
 
-    // 2. A slight, seeded asymmetry, on the library's own people only: a character from
-    //    another source is drawn as it was made.
-    if pack.is_human() && spec.phenotype.asymmetry > 1e-4 {
+    // 2. A slight, seeded asymmetry, where the figure's controls apply: a character
+    //    without them is drawn as it was made.
+    if pack.has(PackAbility::FigureShapes) && spec.phenotype.asymmetry > 1e-4 {
         apply_subtle_asymmetry(&mut deformed, spec.seed, spec.phenotype.asymmetry);
     }
 
@@ -403,7 +403,7 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec, rigging: &Rigging<'_>) -> Defor
         spec.phenotype.height_m,
     );
 
-    if pack.is_human() {
+    if pack.has(PackAbility::FigureShapes) {
         crate::figure::fit_missing_targets(pack, spec, &mut deformed);
     }
     DeformedRest {
@@ -1877,7 +1877,7 @@ fn fit_eye(tpl: &EyeTemplate, deformed: &[Vec3]) -> EyeAnchor {
 }
 
 /// The weight of each identity target: the pack's own sliders, the library's controls
-/// on a human pack ([`BodyPack::is_human`]), and the targets `spec` names directly.
+/// on a pack with [`PackAbility::FigureShapes`], and the targets `spec` names directly.
 fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<String, f32> {
     let mut map = BTreeMap::new();
 
@@ -1912,8 +1912,8 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
         }
     }
 
-    // 1 to 3. The library's own controls, on the targets its human packs carry.
-    if pack.is_human() {
+    // 1 to 3. The library's own controls, on the targets a pack with its figure carries.
+    if pack.has(PackAbility::FigureShapes) {
         human_identity_weights(&mut map, spec);
     }
 

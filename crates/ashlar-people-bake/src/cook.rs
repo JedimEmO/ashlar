@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ashlar_people::{
-    AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, HairClipMode, PackPart,
+    AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, HairClipMode, PackAbility, PackPart,
     cooked::{
         CookedAttach, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedGarment, CookedHead,
         CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedShapeTrack, CookedSocket,
@@ -259,8 +259,8 @@ impl PeopleWorkshop {
     /// glTF character's own animation, and plays bone for bone ([`onto_skeleton`]). Any
     /// other is retargeted onto the body's [`Rig`] ([`retarget_generic`]).
     ///
-    /// A body whose pack is not one of the library's people ([`BodyPack::is_human`] is
-    /// false) is cooked whole: its skin a part a material, in the pack's own materials and
+    /// A body whose pack does not say where its head leaves it (no
+    /// [`PackAbility::HeadSeam`]) is cooked whole: its skin a part a material, in the pack's own materials and
     /// maps, with its other parts, and no piece cut for a head or for garments to hide.
     ///
     /// # Errors
@@ -268,7 +268,7 @@ impl PeopleWorkshop {
     /// A [`CookError`] when the recipe does not evaluate, the skin does not cut, or a clip
     /// neither fits the skeleton nor has a rig to be retargeted onto.
     ///
-    /// [`BodyPack::is_human`]: ashlar_people::BodyPack::is_human
+    /// [`PackAbility::HeadSeam`]: ashlar_people::PackAbility::HeadSeam
     pub fn cook_body_with_clips(
         &self,
         spec: &CharacterSpec,
@@ -308,7 +308,7 @@ impl PeopleWorkshop {
         let envelope_hash = envelope_of(&equipped);
 
         let mut drawn = CookedDrawn::default();
-        let distant = if self.pack.is_human() {
+        let distant = if self.pack.has(PackAbility::HeadSeam) {
             self.push_body_skin(&mut drawn, &equipped, true, false);
             let distant = if self.detail.distant {
                 skin_pieces(
@@ -405,13 +405,12 @@ impl PeopleWorkshop {
         hair: HairStyle,
         clips: &[HairClipMode],
     ) -> Result<CookedHead, CookError> {
-        if !self.pack.is_human() {
-            return Err(refuse(
+        self.pack.needs(PackAbility::HeadSeam).map_err(|lacking| {
+            refuse(
                 &self.pack.name,
-                "it is not one of the library's people: its head is part of its body, which \
-                 `cook_body` cooks whole",
-            ));
-        }
+                format!("a head is not cooked of it: {lacking}"),
+            )
+        })?;
         let mut equipped = self.dress(body, &bare())?;
         let envelope_hash = envelope_of(&equipped);
         if head != body {
@@ -566,13 +565,12 @@ impl PeopleWorkshop {
         spec: &CharacterSpec,
         wardrobe: &WardrobeSpec,
     ) -> Result<Vec<CookedGarment>, CookError> {
-        if !self.pack.is_human() {
-            return Err(refuse(
+        self.pack.needs(PackAbility::Measures).map_err(|lacking| {
+            refuse(
                 &self.pack.name,
-                "garments are fitted to the library's people; this pack is cooked whole, with \
-                 no pieces of skin for a garment to hide",
-            ));
-        }
+                format!("no garment is cut for it: {lacking}"),
+            )
+        })?;
         let equipped = self.dress(spec, wardrobe)?;
         if self.detail.cloth
             && let Some(sim) = equipped.simulated_cloth.first()
