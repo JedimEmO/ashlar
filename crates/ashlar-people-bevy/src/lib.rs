@@ -551,11 +551,14 @@ pub struct PersonAnimation {
     /// How much of the clip's own turn of the head the look takes off, from 0 to 1. At 0
     /// the head is turned by `look` from wherever the clip has it, and a clip that stands
     /// with the trunk turned aside looks past what it is asked to look at. At 1 the face
-    /// comes round to `look` from the way the person faces, whichever way the clip turns
-    /// the trunk and the head: the head follows over a moment, and the eyes make up at
-    /// once what it has not turned and what it cannot. A [`PersonDrive`] that looks at a
-    /// point sets it to how far its look has taken hold. It asks a measured skeleton
-    /// with a head; without one it changes nothing.
+    /// comes round to `look` from the way the person faces, whichever way the clip
+    /// stands them. The head takes off the turn a clip holds, its stance, and leaves the
+    /// quick part of what the clip does with the head, a nod or the swing of a blow; the
+    /// eyes make up at once what the head has not turned and what it cannot. A pose
+    /// that turns the face further from ahead than a neck answers, a roll or somebody
+    /// lying down, is looked from as at 0. A [`PersonDrive`] that looks at a point sets
+    /// it to how far its look has taken hold. It asks a measured skeleton with a head;
+    /// without one it changes nothing.
     pub look_over_clip: f32,
     /// Active full-face `ARKit` expression preset.
     pub expression: ExpressionPreset,
@@ -887,6 +890,9 @@ pub(crate) struct PoseMemory {
     /// The look the head has turned to, following [`PersonAnimation::look`] over
     /// [`HEAD_LOOK_SMOOTH`]; `None` until they are posed near.
     head_look: Option<Vec2>,
+    /// The turn their clip holds the face at, which follows what the clip does with it
+    /// over [`STANCE_SMOOTH`]; `None` while no look is over the clip.
+    stance: Option<Vec2>,
     /// Whether they were posed last time and have not been hidden since.
     posed: bool,
     /// The clip they were in when last posed; `None` at rest.
@@ -907,6 +913,19 @@ pub(crate) struct PoseMemory {
 /// How long the head takes to come round to a new look, seconds: the time constant it
 /// follows [`PersonAnimation::look`] by. The eyes go at once.
 const HEAD_LOOK_SMOOTH: f32 = 0.14;
+
+/// How long a clip holds the face turned before the turn is its stance, seconds: the
+/// time constant a look over the clip follows the clip's turn by. A look takes a stance
+/// off the head. A turn that is over sooner, the swing of a blow or a nod, is the
+/// clip's own to make: a head that answered it would trail it, and swing the other way
+/// when it was over.
+const STANCE_SMOOTH: f32 = 0.6;
+
+/// How far a clip turns a face from ahead and a look over the clip still answers all of
+/// the turn, radians, and how far it turns it before the look answers none of it. Past
+/// the second somebody is rolling, lying down or turned away, and no neck brings the
+/// face round.
+const STANCE_ANSWERED: (f32, f32) = (0.9, 1.4);
 
 /// Over how many seconds a change of clip made with no [`Leaving`], a cut, is blended
 /// away from the pose the person was in.
@@ -947,15 +966,18 @@ fn turn(pose: &mut anim::Pose, index: Option<usize>, over: Quat) {
 
 /// How far `pose` has the face turned from the way the person faces, to their left and
 /// downward, in radians: the turn of the trunk and the neck together with the head's own.
-/// `None` on a skeleton with no head, or a pose that is not of it.
+/// It is what a look can answer of the turn, all of it up to the first of
+/// [`STANCE_ANSWERED`] from ahead and none past the second. `None` on a skeleton with no
+/// head, or a pose that is not of it.
 fn face_turn(rig: &anim::Rig, pose: &anim::Pose) -> Option<Vec2> {
     let head = rig.head.filter(|_| pose.rotations.len() >= rig.len())?;
     // A person faces `+Z`, and their left is `+X`.
     let faces = pose.world(rig, head) * Vec3::Z;
-    Some(Vec2::new(
-        faces.x.atan2(faces.z),
-        -faces.y.clamp(-1.0, 1.0).asin(),
-    ))
+    let from_ahead = faces.z.clamp(-1.0, 1.0).acos();
+    let past = ((from_ahead - STANCE_ANSWERED.0) / (STANCE_ANSWERED.1 - STANCE_ANSWERED.0))
+        .clamp(0.0, 1.0);
+    let answered = 1.0 - past * past * (3.0 - 2.0 * past);
+    Some(Vec2::new(faces.x.atan2(faces.z), -faces.y.clamp(-1.0, 1.0).asin()) * answered)
 }
 
 /// Where the ground under a foot at `at` is, for a person whose root is at height `y`:
@@ -1015,9 +1037,11 @@ fn reach(
 ///   the head has not turned yet, so they rest on what is looked at: on one part of it
 ///   and then another, as eyes go about a face. Eyes with no bones are turned by the
 ///   body's [`EyeShapes`], and the lids follow by the skin's shapes of the same names.
-///   With [`PersonAnimation::look_over_clip`] the turn the clip gives the head is taken
-///   off the look first, so the face comes round to it from a stance that is turned
-///   aside.
+///   With [`PersonAnimation::look_over_clip`] the turn the clip holds the face at is
+///   taken off the look first, so the face comes round to it from a stance that is
+///   turned aside. The stance follows the clip over [`STANCE_SMOOTH`], so a quick turn
+///   is left to the clip, and a pose past [`STANCE_ANSWERED`] from ahead is not
+///   answered.
 /// - Each person blinks on a clock of their own while their animation plays, every 3 to
 ///   4.6 s, so a crowd does not blink together; with the clock held, as a still holds it,
 ///   the blinks go by the animation's time.
@@ -1074,6 +1098,11 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
     } else {
         1.0
     };
+    let stance_alpha = if dt > 0.0 {
+        1.0 - (-dt / STANCE_SMOOTH).exp()
+    } else {
+        1.0
+    };
 
     for (
         (person, ch, root),
@@ -1117,6 +1146,7 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             if hidden {
                 memory.posed = false;
                 memory.head_look = None;
+                memory.stance = None;
             }
             if let Some(feet) = feet.as_mut() {
                 feet.lock.reset();
@@ -1303,23 +1333,31 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         }
 
         // A look that is over the clip brings the face round to where it points, so what
-        // the clip has turned the head by is taken off it. The head follows over a
-        // moment, so it keeps the quick part of what the clip does with it, and the eyes
-        // make up the rest at once.
+        // the clip has turned the face by is taken off it. The head takes off the turn
+        // the clip holds, its stance, and leaves the clip the quick part of what it does
+        // with the head. The eyes make up the rest at once.
         let over_clip = anim.look_over_clip.clamp(0.0, 1.0);
         let clip_turn = rig
             .filter(|_| near && over_clip > 0.0)
             .and_then(|rig| face_turn(&rig.0, &s.pose))
-            .unwrap_or(Vec2::ZERO);
-        let asked = anim.look - clip_turn * over_clip;
+            .unwrap_or(Vec2::ZERO)
+            * over_clip;
+        let stance = if near && over_clip > 0.0 {
+            let stance = memory.stance.get_or_insert(clip_turn);
+            *stance = stance.lerp(clip_turn, stance_alpha);
+            *stance
+        } else {
+            memory.stance = None;
+            Vec2::ZERO
+        };
         let head_look = if near {
             let wanted = if over_clip > 0.0 {
-                asked.clamp(
+                (anim.look - stance).clamp(
                     Vec2::new(-drive::HEAD_TURN, -drive::HEAD_TIP),
                     Vec2::new(drive::HEAD_TURN, drive::HEAD_TIP),
                 )
             } else {
-                asked
+                anim.look
             };
             let look = memory.head_look.get_or_insert(wanted);
             *look = look.lerp(wanted, look_alpha);
@@ -1332,9 +1370,9 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         let eye_look = if !near {
             Vec2::ZERO
         } else if anim.look == Vec2::ZERO && over_clip <= 0.0 {
-            asked - head_look
+            anim.look - head_look
         } else {
-            asked - head_look + gaze::rests(entity_unit_hash(person, 3), t)
+            anim.look - clip_turn - head_look + gaze::rests(entity_unit_hash(person, 3), t)
         };
 
         let mut lid_follow = anim::EyeLidFollow::default();
@@ -2099,29 +2137,35 @@ mod tests {
         );
     }
 
-    /// A person with a neck and a head on the skeleton of `cooked`, held in a clip that
-    /// stands with the trunk turned `aside` to their left, and asked to look by `look`.
-    /// Gives where their face points in their own space after three seconds.
-    fn faces_from_a_stance_turned(aside: f32, look: Vec2, over_clip: f32) -> Vec3 {
+    /// A person with a neck and a head, in a clip whose poses stand with the trunk
+    /// turned by each of `stances` to their left, a thirtieth of a second apart. They
+    /// are asked to look by `look` and held at each of `steps` in turn, a pose of the
+    /// clip for a number of frames. Gives where their face points in their own space at
+    /// the end.
+    fn faces_after(stances: &[f32], steps: &[(usize, u32)], look: Vec2, over_clip: f32) -> Vec3 {
         use ashlar_people::cooked::CookedClip;
 
         let along = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
             * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
         let (cooked, [neck, head]) = skeleton_resting(along);
         let rig = anim::Rig::from_cooked(&cooked).expect("a whole skeleton");
-        let mut stance = anim::Pose::bind(&rig);
-        stance.set_world(&rig, rig.pelvis, Quat::from_rotation_y(aside));
-        let poses = 2;
+        let rotations = stances
+            .iter()
+            .flat_map(|aside| {
+                let mut stance = anim::Pose::bind(&rig);
+                stance.set_world(&rig, rig.pelvis, Quat::from_rotation_y(*aside));
+                stance.rotations
+            })
+            .map(|turn| turn.to_array())
+            .collect();
         let clips = anim::MotionBank::from_cooked_clips(&[CookedClip {
             name: "bladed".into(),
             duration: 1.0,
             speed: 0.0,
             looped: true,
             bones: u16::try_from(cooked.len()).expect("a few bones"),
-            rotations: (0..poses)
-                .flat_map(|_| stance.rotations.iter().map(Quat::to_array))
-                .collect(),
-            pelvis_offsets: vec![[0.0; 3]; poses],
+            rotations,
+            pelvis_offsets: vec![[0.0; 3]; stances.len()],
             travel: Vec::new(),
             contacts: Vec::new(),
             shapes: Vec::new(),
@@ -2149,38 +2193,48 @@ mod tests {
             joint(&mut world, "neck_01", neck),
             joint(&mut world, "head", head),
         );
-        world.spawn((
-            Transform::default(),
-            AshlarPerson {
-                bone_entities: [
-                    ("neck_01".to_owned(), neck_bone),
-                    ("head".to_owned(), head_bone),
-                ]
-                .into_iter()
-                .collect(),
-                socket_entities: BTreeMap::new(),
-                body_entity: Entity::PLACEHOLDER,
-                eyelash_entity: None,
-                morph_names: Vec::new(),
-                shaped_parts: Vec::new(),
-            },
-            PersonClips(Arc::new(clips)),
-            PersonAnimation {
-                playing: false,
-                clip: Some("bladed".into()),
-                look,
-                look_over_clip: over_clip,
-                ..default()
-            },
-            PersonRig(rig),
-        ));
-        for _ in 0..180 {
+        let person = world
+            .spawn((
+                Transform::default(),
+                AshlarPerson {
+                    bone_entities: [
+                        ("neck_01".to_owned(), neck_bone),
+                        ("head".to_owned(), head_bone),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    socket_entities: BTreeMap::new(),
+                    body_entity: Entity::PLACEHOLDER,
+                    eyelash_entity: None,
+                    morph_names: Vec::new(),
+                    shaped_parts: Vec::new(),
+                },
+                PersonClips(Arc::new(clips)),
+                PersonAnimation {
+                    playing: false,
+                    clip: Some("bladed".into()),
+                    look,
+                    look_over_clip: over_clip,
+                    ..default()
+                },
+                PersonRig(rig),
+            ))
+            .id();
+        let mut aside = 0.0;
+        for &(pose, frames) in steps {
+            aside = stances[pose];
             world
-                .resource_mut::<Time>()
-                .advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
-            world
-                .run_system_once(animate_people::<LevelGround>)
-                .expect("the system runs");
+                .get_mut::<PersonAnimation>(person)
+                .expect("the person")
+                .time = pose as f32 / anim::FRAMES_PER_SECOND;
+            for _ in 0..frames {
+                world
+                    .resource_mut::<Time>()
+                    .advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+                world
+                    .run_system_once(animate_people::<LevelGround>)
+                    .expect("the system runs");
+            }
         }
         // The chest stands as the clip turned it, and the neck and the head as they were
         // turned on it.
@@ -2192,6 +2246,16 @@ mod tests {
         stands * along.inverse() * Vec3::Z
     }
 
+    /// The same person held three seconds in a stance with the trunk turned `aside`.
+    fn faces_from_a_stance_turned(aside: f32, look: Vec2, over_clip: f32) -> Vec3 {
+        faces_after(&[aside, aside], &[(0, 180)], look, over_clip)
+    }
+
+    /// How far to the person's left a direction in their own space points, radians.
+    fn aside_of(faces: Vec3) -> f32 {
+        faces.x.atan2(faces.z)
+    }
+
     #[test]
     fn a_look_over_the_clip_brings_the_face_round_from_a_stance_turned_aside() {
         // A stance with the trunk 0.4 rad to the person's right, as one who stands
@@ -2201,7 +2265,7 @@ mod tests {
 
         let offset = faces_from_a_stance_turned(-0.4, look, 0.0);
         assert!(
-            (offset.x.atan2(offset.z) + 0.2).abs() < 0.03,
+            (aside_of(offset) + 0.2).abs() < 0.03,
             "a look that is an offset is added to the clip's turn, and looks past: {offset}"
         );
         let over = faces_from_a_stance_turned(-0.4, look, 1.0);
@@ -2212,7 +2276,7 @@ mod tests {
         // Half over the clip takes half of the clip's turn off.
         let half = faces_from_a_stance_turned(-0.4, look, 0.5);
         assert!(
-            half.x.atan2(half.z).abs() < 0.03,
+            aside_of(half).abs() < 0.03,
             "half over the clip faces {half}"
         );
         // A stance that is not turned is looked from as it was.
@@ -2221,6 +2285,39 @@ mod tests {
             straight.angle_between(wanted) < 0.03,
             "from a stance that faces ahead: {straight}"
         );
+    }
+
+    #[test]
+    fn a_look_over_the_clip_leaves_the_clip_a_quick_turn_of_the_head() {
+        // Somebody who stands square and looks ahead, and a blow that swings them
+        // 0.5 rad aside. A tenth of a second in, the head has gone with the swing.
+        let swung = faces_after(&[0.0, 0.5], &[(0, 120), (1, 6)], Vec2::ZERO, 1.0);
+        assert!(
+            aside_of(swung) > 0.4,
+            "a head that answered the swing would trail it: {swung}"
+        );
+        // Back from it, the head is where it was, and has not swung the other way.
+        let back = faces_after(&[0.0, 0.5], &[(0, 120), (1, 6), (0, 1)], Vec2::ZERO, 1.0);
+        assert!(aside_of(back).abs() < 0.1, "after the swing: {back}");
+        // Held there four seconds the turn is a stance, and the face comes back round.
+        let held = faces_after(&[0.0, 0.5], &[(0, 120), (1, 240)], Vec2::ZERO, 1.0);
+        assert!(aside_of(held).abs() < 0.03, "a turn that is held: {held}");
+    }
+
+    #[test]
+    fn a_look_over_the_clip_leaves_a_pose_no_neck_answers() {
+        // Turned 2.5 rad from ahead, as somebody is halfway through a roll. The look is
+        // the offset from the clip it would be at 0, and the head is not wrung round.
+        let look = Vec2::new(0.2, 0.0);
+        let away = faces_from_a_stance_turned(2.5, look, 1.0);
+        let offset = faces_from_a_stance_turned(2.5, look, 0.0);
+        assert!(
+            away.angle_between(offset) < 0.03,
+            "over the clip {away}, as an offset {offset}"
+        );
+        // A turn a neck does answer is answered in full.
+        let near = faces_from_a_stance_turned(0.8, look, 1.0);
+        assert!((aside_of(near) - 0.2).abs() < 0.03, "0.8 rad aside: {near}");
     }
 
     #[test]
