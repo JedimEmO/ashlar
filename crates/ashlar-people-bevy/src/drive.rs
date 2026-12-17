@@ -269,10 +269,18 @@ impl Plugin for DrivePlugin {
 /// the point is far off or behind them.
 #[must_use]
 pub fn head_turn(feet: Vec3, eyes: f32, facing: Quat, look: LookAt) -> Vec2 {
+    let (turn, hold) = turn_to(feet, eyes, facing, look);
+    turn * hold
+}
+
+/// The turn that brings a head all the way round to `look`, as [`head_turn`] has it, and
+/// how far the look has taken hold of the person, from 0 to 1: all of it near and before
+/// them, none of it far off or behind.
+fn turn_to(feet: Vec3, eyes: f32, facing: Quat, look: LookAt) -> (Vec2, f32) {
     let to = facing.inverse() * (look.at - (feet + Vec3::Y * eyes));
     let distance = to.length();
     if !distance.is_finite() || distance < 0.2 {
-        return Vec2::ZERO;
+        return (Vec2::ZERO, 0.0);
     }
     let near = if distance <= look.near {
         1.0
@@ -287,16 +295,21 @@ pub fn head_turn(feet: Vec3, eyes: f32, facing: Quat, look: LookAt) -> Vec2 {
     let reach = ((LOOK_ASIDE - aside.abs()) / (LOOK_ASIDE - HEAD_TURN)).clamp(0.0, 1.0);
     let weight = near * near * (3.0 - 2.0 * near) * reach;
     let down = -(to.y / distance).clamp(-1.0, 1.0).asin();
-    Vec2::new(
-        aside.clamp(-HEAD_TURN, HEAD_TURN),
-        down.clamp(-HEAD_TIP, HEAD_TIP),
-    ) * weight
+    (
+        Vec2::new(
+            aside.clamp(-HEAD_TURN, HEAD_TURN),
+            down.clamp(-HEAD_TIP, HEAD_TIP),
+        ),
+        weight,
+    )
 }
 
 /// Puts each driven person where their drive has them, and in its clip. One who was
 /// drawn last frame, stands a stride from it and is driven up or down by a step's height
 /// goes up or down to it at [`STEP_RATE`]. Their head turns to the look from the eyes of
-/// their [`PersonBuild`].
+/// their [`PersonBuild`], and since the look is at a point, the face comes round to it
+/// whichever way their clip turns them: [`PersonAnimation::look_over_clip`] is how far
+/// the look has taken hold.
 ///
 /// A value is written only when it differs from what is there, so a person standing
 /// still marks nothing as changed; any difference at all is written.
@@ -341,11 +354,15 @@ fn apply_drives(
             continue;
         };
         let eyes = PersonBuild::or_person(build).eyes;
-        let look = drive
+        let (turn, hold) = drive
             .look
-            .map_or(Vec2::ZERO, |look| head_turn(at, eyes, facing, look));
+            .map_or((Vec2::ZERO, 0.0), |look| turn_to(at, eyes, facing, look));
+        let look = turn * hold;
         if animation.look != look {
             animation.look = look;
+        }
+        if animation.look_over_clip.to_bits() != hold.to_bits() {
+            animation.look_over_clip = hold;
         }
         let (clip, time) = match &drive.motion {
             Motion::Rest => (None, None),
@@ -461,6 +478,17 @@ mod tests {
             .run_system_once(apply_drives)
             .expect("the system runs");
         let look = |person: Entity| world.get::<PersonAnimation>(person).expect("posed").look;
+        let hold = |person: Entity| {
+            world
+                .get::<PersonAnimation>(person)
+                .expect("posed")
+                .look_over_clip
+        };
+        assert!(
+            (hold(tall) - 1.0).abs() < 1e-6,
+            "a look at a point before them has all of them: {}",
+            hold(tall)
+        );
         assert!(look(child).y < -0.3, "up: {}", look(child));
         assert!(look(tall).y.abs() < 1e-5, "level: {}", look(tall));
         assert!(

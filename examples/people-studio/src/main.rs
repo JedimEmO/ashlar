@@ -725,6 +725,7 @@ fn apply_baked_payload(
         time: 0.0,
         leaving: None,
         look: Vec2::ZERO,
+        look_over_clip: 0.0,
         expression: state.expression,
     });
     state.current_root = Some(spawned.root);
