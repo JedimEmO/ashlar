@@ -1018,6 +1018,7 @@ fn compile_gltf_document(
             .collect();
         (cfg.regions.clone(), legacy, ids)
     } else if humanoid {
+        let waist = waist_line(body, &roles, &skeleton);
         let regions: Vec<BodyRegion> = quads
             .iter()
             .map(|q| {
@@ -1028,6 +1029,7 @@ fn compile_gltf_document(
                     &joint_weights,
                     &roles,
                     &skeleton,
+                    waist,
                 )
             })
             .collect();
@@ -1448,9 +1450,35 @@ fn read_brought<'a>(
     Ok(out)
 }
 
+/// The height of the waist of a body with a trunk, as the wardrobe draws the line its
+/// garments are hemmed and belted at: 45 parts in a hundred of the way from the pelvis
+/// to the first bone of the spine, and between 51 and 60 parts in a hundred of the way
+/// up the body. `None` for a skeleton without those two bones.
+fn waist_line(body: &[Vec3], roles: &[Option<BoneRole>], skeleton: &Skeleton) -> Option<f32> {
+    let at = |wanted: BoneRole| {
+        roles
+            .iter()
+            .position(|role| role.as_ref() == Some(&wanted))
+            .map(|bone| skeleton.bind_position(bone).y)
+    };
+    let (pelvis, spine) = (at(BoneRole::Pelvis)?, at(BoneRole::Spine(0))?);
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for position in body {
+        low = low.min(position.y);
+        high = high.max(position.y);
+    }
+    let height = high - low;
+    (height > 0.0)
+        .then(|| (pelvis + (spine - pelvis) * 0.45).clamp(low + 0.51 * height, low + 0.60 * height))
+}
+
 /// The humanoid region of a face: that of the bone moving its corners most, or of the
 /// nearest bone above it that has one. The front of the head is the face and its back the
 /// scalp; the front of the torso is the chest and the abdomen, its back the back.
+///
+/// The hips end at `waist`. Skin above it that the pelvis or a thigh moves is the
+/// abdomen's or the lower back's: on a skeleton whose pelvis sits high it is what a
+/// tunic hemmed at the waist covers, and what trousers do not.
 fn face_region(
     corners: &[u32],
     positions: &[Vec3],
@@ -1458,6 +1486,7 @@ fn face_region(
     weights: &[[f32; 4]],
     roles: &[Option<BoneRole>],
     skeleton: &Skeleton,
+    waist: Option<f32>,
 ) -> BodyRegion {
     let mut weight_of: BTreeMap<u16, f32> = BTreeMap::new();
     let mut centre = Vec3::ZERO;
@@ -1508,7 +1537,15 @@ fn face_region(
             _ => None,
         };
         if let Some(region) = found {
-            return region;
+            let hips = matches!(
+                region,
+                BodyRegion::Pelvis | BodyRegion::ThighL | BodyRegion::ThighR
+            );
+            return if hips && waist.is_some_and(|waist| centre.y > waist) {
+                side(BodyRegion::Abdomen, BodyRegion::LowerBack)
+            } else {
+                region
+            };
         }
         match skeleton.parents[bone] {
             Some(parent) => bone = usize::from(parent),

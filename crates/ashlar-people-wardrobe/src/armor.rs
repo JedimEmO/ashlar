@@ -110,7 +110,7 @@ pub fn fit_rigid_plate(
 }
 
 fn resolve_bone_alias(skeleton: &FittedSkeleton, name: &str) -> u16 {
-    if let Some(idx) = skeleton.find_bone(name) {
+    if let Some(idx) = skeleton.find_standard(name) {
         return idx;
     }
     let aliases: &[&str] = match name {
@@ -123,5 +123,5 @@ fn resolve_bone_alias(skeleton: &FittedSkeleton, name: &str) -> u16 {
         "neck" => &["neck_01", "neck"],
         _ => &[],
     };
-    skeleton.find_any_bone(aliases).unwrap_or(0)
+    skeleton.find_any_standard(aliases).unwrap_or(0)
 }

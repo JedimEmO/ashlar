@@ -117,6 +117,12 @@ enum Command {
         /// each slot. Every part is cooked either way, so a game can change what is worn.
         #[arg(long = "wear")]
         wears: Vec<String>,
+        /// A garment of the library's wardrobe to cut for it, as `SLOT=STYLE`: `torso`,
+        /// `legs`, `belt`, `footwear`, `cloak`, `armor` or `hands`, and a style of that
+        /// slot such as `torso=Tunic`. The body must have the measures a garment is cut
+        /// to. Give it once for each garment.
+        #[arg(long = "garb")]
+        garbs: Vec<String>,
         /// The character as a RON `CharacterSpec`: its height, the pack's sliders and its
         /// dyes. `--height`, `--slider` and `--dye` then change what it says.
         #[arg(long)]
@@ -217,6 +223,7 @@ struct CookAsk<'a> {
     height: Option<f32>,
     detail: CookDetail,
     wears: &'a [String],
+    garbs: &'a [String],
     spec: Option<&'a Path>,
     sliders: &'a [String],
     dyes: &'a [String],
@@ -343,7 +350,47 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
         .iter()
         .map(|part| part.name.as_str())
         .collect();
-    write_person(&workshop, &spec, &worn, &parts, &imported, ask.out)
+    let garb = asked_garb(ask.garbs)?;
+    write_person(
+        &workshop,
+        &spec,
+        &worn,
+        &parts,
+        garb.as_ref(),
+        &imported,
+        ask.out,
+    )
+}
+
+/// The wardrobe `garbs` asks for, each `SLOT=STYLE`, over nothing worn. `None` when
+/// nothing is asked for.
+fn asked_garb(garbs: &[String]) -> Result<Option<ashlar_people_wardrobe::WardrobeSpec>> {
+    if garbs.is_empty() {
+        return Ok(None);
+    }
+    let mut wardrobe = ashlar_people_wardrobe::WardrobeSpec::nothing();
+    for garb in garbs {
+        let (slot, style) = garb
+            .split_once('=')
+            .with_context(|| format!("`--garb {garb}` is not SLOT=STYLE"))?;
+        let unknown = |error: ron::error::SpannedError| {
+            anyhow::anyhow!("`{style}` is no style of the slot `{slot}`: {error}")
+        };
+        match slot {
+            "torso" => wardrobe.torso = ron::from_str(style).map_err(unknown)?,
+            "legs" => wardrobe.legs = ron::from_str(style).map_err(unknown)?,
+            "belt" => wardrobe.belt = ron::from_str(style).map_err(unknown)?,
+            "footwear" => wardrobe.footwear = ron::from_str(style).map_err(unknown)?,
+            "cloak" => wardrobe.cloak = ron::from_str(style).map_err(unknown)?,
+            "armor" => wardrobe.armor = ron::from_str(style).map_err(unknown)?,
+            "hands" => wardrobe.hands = ron::from_str(style).map_err(unknown)?,
+            _ => bail!(
+                "`{slot}` is no slot of the wardrobe: torso, legs, belt, footwear, cloak, \
+                 armor or hands"
+            ),
+        }
+    }
+    Ok(Some(wardrobe))
 }
 
 /// Writes one person of the workshop's pack: their body at `out`, wearing `worn`, and
@@ -354,6 +401,7 @@ fn write_person(
     spec: &ashlar_people::CharacterSpec,
     worn: &[&str],
     parts: &[&str],
+    garb: Option<&ashlar_people_wardrobe::WardrobeSpec>,
     imported: &[ashlar_people_bake::ImportedClip],
     out: &Path,
 ) -> Result<()> {
@@ -372,7 +420,7 @@ fn write_person(
             .collect::<Vec<_>>(),
         out.display()
     );
-    if workshop.pack().parts.is_empty() {
+    if workshop.pack().parts.is_empty() && garb.is_none() {
         return Ok(());
     }
 
@@ -399,10 +447,30 @@ fn write_person(
             path.display()
         );
     }
+    // The library's garments cut for this body, worn over its own parts.
+    let mut garments: Vec<String> = worn.iter().map(|part| file_of(part)).collect();
+    if let Some(garb) = garb {
+        for mut garment in workshop.cook_garments(spec, garb)? {
+            let more = share_maps(&mut garment.drawn, dir)?;
+            shared = (shared.0 + more.0, shared.1 + more.1);
+            let file = file_of(&garment.slot);
+            let path = dir.join(&file);
+            fs::write(&path, garment.to_bytes()?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!(
+                "  garb {}: {} pieces, covering {:?}, into {}",
+                garment.slot,
+                garment.drawn.parts.len(),
+                garment.covers,
+                path.display()
+            );
+            garments.push(file);
+        }
+    }
     let recipe = ashlar_people::cooked::PersonRecipe {
         body: body_file.to_owned(),
         head: None,
-        garments: worn.iter().map(|part| file_of(part)).collect(),
+        garments,
     };
     let path = dir.join(format!(
         "{stem}.{}",
@@ -530,7 +598,7 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
         let out = ask
             .out
             .join(format!("{name}.{}", ashlar_people::cooked::BODY_EXTENSION));
-        write_person(&workshop, &cast.spec, &worn, &worn, &imported, &out)?;
+        write_person(&workshop, &cast.spec, &worn, &worn, None, &imported, &out)?;
     }
     Ok(())
 }
@@ -903,6 +971,7 @@ fn main() -> Result<()> {
             height,
             detail,
             wears,
+            garbs,
             spec,
             sliders,
             dyes,
@@ -914,6 +983,7 @@ fn main() -> Result<()> {
             height,
             detail,
             wears: &wears,
+            garbs: &garbs,
             spec: spec.as_deref(),
             sliders: &sliders,
             dyes: &dyes,

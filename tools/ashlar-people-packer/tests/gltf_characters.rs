@@ -1677,7 +1677,7 @@ fn a_quadruped_from_a_z_up_scaled_armature_moves_in_the_app_as_its_gltf_skins_it
             .any(|s| s.name == "socket_tail_tip" && s.id.is_none())
     );
     assert!(!body.distant.is_empty(), "pieces for further off");
-    // Its head is its body's, and the wardrobe's garments are cut for the library's people.
+    // Its head is its body's, and the wardrobe's garments are cut for a trunk and limbs.
     let workshop = PeopleWorkshop::new(
         pack.clone(),
         PeopleDetail {
@@ -2303,31 +2303,40 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
     surfaces_hold(&character, &[0], &body.drawn, &placed);
     surfaces_hold(&character, &[1], &hat.drawn, &placed);
     surfaces_hold(&character, &[2], &boots.drawn, &placed);
-    // The boots cover the feet, so the skin of the feet is a piece of its own, shown
-    // until something worn covers it. Nothing covers the head, so the hat cuts nothing.
-    let pieces: Vec<(&str, Shown)> = body
+    // The wardrobe can dress this body, so its skin is cut wherever a garment may cover
+    // it: each cut is a piece of its own, shown until something worn covers it. The
+    // boots cover the feet.
+    let pieces: Vec<&str> = body
         .drawn
         .parts
         .iter()
-        .map(|part| (part.name.as_str(), part.shown))
+        .map(|part| part.name.as_str())
         .collect();
     assert_eq!(
         pieces,
         [
-            ("body_Toon", Shown::Always),
-            ("body_Toon_feet", Shown::Uncovered(BodyRegion::Feet.bit())),
+            "body_Toon",
+            "body_Toon_waist",
+            "body_Toon_hips",
+            "body_Toon_shins",
+            "body_Toon_feet",
+            "body_Toon_shoulders",
+            "body_Toon_arms",
         ]
     );
+    assert_eq!(body.drawn.parts[0].shown, Shown::Always);
+    assert_eq!(
+        body.drawn.parts[4].shown,
+        Shown::Uncovered(BodyRegion::Feet.bit())
+    );
     assert_eq!(body.drawn.parts[0].role, PartRole::Body);
-    // Far off the feet are a piece too, shown as they are near, and the rest another.
+    // Far off each cut is a piece too, shown as it is near, and the rest another.
     let far = PeopleWorkshop::new(pack.clone(), PeopleDetail::STREET)
         .cook_body_wearing(&spec, &[], &[], &walk)
         .expect("the body cooks for the street");
     let far_shown: Vec<Shown> = far.distant.iter().map(|piece| piece.shown).collect();
-    assert_eq!(
-        far_shown,
-        [Shown::Always, Shown::Uncovered(BodyRegion::Feet.bit())]
-    );
+    let near_shown: Vec<Shown> = body.drawn.parts.iter().map(|part| part.shown).collect();
+    assert_eq!(far_shown, near_shown);
     for piece in &far.distant {
         assert!(piece.levels.iter().all(|level| !level.indices.is_empty()));
     }
@@ -2344,7 +2353,7 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
     assert_eq!(hatted.fit(), body.fit());
     assert_eq!(
         hatted.drawn.parts.len(),
-        2,
+        7,
         "a part worn is not in the body"
     );
 
@@ -2468,7 +2477,13 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
             .map(|p| Vec3::from_array(*p))
             .collect()
     };
-    let rest_of_skin = skin_of("body_Toon");
+    let rest_of_skin: Vec<Vec3> = body
+        .drawn
+        .parts
+        .iter()
+        .filter(|part| part.name != "body_Toon_feet")
+        .flat_map(|part| skin_of(&part.name))
+        .collect();
     let feet_rest: Vec<Vec3> = skin_of("body_Toon_feet")
         .into_iter()
         .filter(|p| {
@@ -3654,6 +3669,97 @@ fn a_character_with_a_trunk_and_limbs_has_the_standard_sockets() {
     };
     let pack = compile_gltf_slice(&bytes, Some(&bare), false).expect("pack-gltf");
     assert_eq!(pack.sockets.len(), 1);
+}
+
+#[test]
+fn a_character_with_a_trunk_and_limbs_wears_what_the_wardrobe_cuts() {
+    use ashlar_people_wardrobe::{TorsoStyle, WardrobeSpec};
+
+    let character = biped();
+    let manifest = GltfPackManifest {
+        name: Some("test-garbed".into()),
+        ..GltfPackManifest::default()
+    };
+    let pack = compile_gltf_slice(&glb(&character), Some(&manifest), false).expect("pack-gltf");
+    // No bone of it has a name of the library's; the pattern finds each by its role.
+    assert!(pack.has(PackAbility::Measures) && !pack.has(PackAbility::HeadSeam));
+    let made = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+        .expect("the character is made");
+    for (theirs, ours) in [
+        ("pelvis", "Hips"),
+        ("spine_01", "Spine"),
+        ("spine_03", "Spine2"),
+        ("upperarm_l", "LeftArm"),
+        ("lowerarm_r", "RightForeArm"),
+        ("thigh_l", "LeftUpLeg"),
+        ("calf_r", "RightLeg"),
+    ] {
+        let found = made.skeleton.find_standard(theirs).expect("a bone");
+        assert_eq!(
+            made.skeleton.bones[usize::from(found)].name,
+            format!("mixamorig:{ours}")
+        );
+    }
+    assert_eq!(made.skeleton.find_standard("thumb_01_l"), None);
+
+    let workshop = PeopleWorkshop::new(
+        pack,
+        PeopleDetail {
+            skin: 64,
+            ..PeopleDetail::STREET
+        },
+    );
+    let spec = CharacterSpec::default();
+    let body = workshop
+        .cook_body_wearing(&spec, &[], &[], &[])
+        .expect("the body cooks");
+    let wardrobe = WardrobeSpec {
+        torso: TorsoStyle::Tunic,
+        ..WardrobeSpec::nothing()
+    };
+    let garments = workshop
+        .cook_garments(&spec, &wardrobe)
+        .expect("the tunic is cut");
+    let [tunic] = garments.as_slice() else {
+        panic!("one garment, not {}", garments.len());
+    };
+    assert_eq!(tunic.slot, "torso");
+    assert_eq!(tunic.fits, body.fit());
+    let waist = BodyRegion::Abdomen.bit().with(BodyRegion::LowerBack);
+    assert_eq!(tunic.covers.0 & waist.0, waist.0);
+
+    // The cloth lies outside the skin it covers: round the trunk, no vertex of the waist
+    // stands further out than the cloth beside it.
+    let vertices = |drawn: &CookedDrawn, wanted: &dyn Fn(&str) -> bool| -> Vec<Vec3> {
+        drawn
+            .parts
+            .iter()
+            .filter(|part| wanted(&part.name))
+            .flat_map(|part| drawn.meshes[part.mesh as usize].positions.iter())
+            .map(|&p| Vec3::from(p))
+            .collect()
+    };
+    let skin = vertices(&body.drawn, &|name| name.ends_with("_waist"));
+    let cloth = vertices(&tunic.drawn, &|_| true);
+    assert!(skin.len() > 8 && cloth.len() > 100);
+    let round = |p: Vec3| (p.x.atan2(p.z), p.x.hypot(p.z));
+    for &at in &skin {
+        let (angle, radius) = round(at);
+        let beside = cloth
+            .iter()
+            .filter(|p| (p.y - at.y).abs() < 0.03)
+            .map(|&p| round(p))
+            .filter(|(other, _)| {
+                let apart = (other - angle).rem_euclid(std::f32::consts::TAU);
+                apart.min(std::f32::consts::TAU - apart) < 0.25
+            })
+            .map(|(_, radius)| radius)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            beside > radius,
+            "skin at {at} is {radius} m out and the cloth beside it {beside} m"
+        );
+    }
 }
 
 #[test]

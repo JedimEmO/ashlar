@@ -1132,10 +1132,18 @@ impl BodyPack {
     pub fn has(&self, ability: PackAbility) -> bool {
         match ability {
             PackAbility::HumanoidRegions => self.has_humanoid_regions(),
-            PackAbility::HeadSeam
-            | PackAbility::FigureShapes
-            | PackAbility::GeneratedFace
-            | PackAbility::Measures => self.head_swap.is_some(),
+            PackAbility::HeadSeam | PackAbility::FigureShapes | PackAbility::GeneratedFace => {
+                self.head_swap.is_some()
+            }
+            PackAbility::Measures => {
+                self.head_swap.is_some()
+                    || (self.has_humanoid_regions()
+                        && MEASURED_BY.iter().all(|role| {
+                            self.bones
+                                .iter()
+                                .any(|bone| bone.role.as_ref() == Some(role))
+                        }))
+            }
         }
     }
 
@@ -2001,6 +2009,28 @@ impl SocketTemplate {
     }
 }
 
+/// The bones the wardrobe measures a body by and skins a garment to.
+const MEASURED_BY: [BoneRole; 18] = [
+    BoneRole::Pelvis,
+    BoneRole::Spine(0),
+    BoneRole::Spine(2),
+    BoneRole::Neck(0),
+    BoneRole::Head,
+    BoneRole::UpperArmLeft,
+    BoneRole::UpperArmRight,
+    BoneRole::LowerArmLeft,
+    BoneRole::LowerArmRight,
+    BoneRole::HandLeft,
+    BoneRole::HandRight,
+    BoneRole::ThighLeft,
+    BoneRole::ThighRight,
+    BoneRole::CalfLeft,
+    BoneRole::CalfRight,
+    BoneRole::FootLeft,
+    BoneRole::FootRight,
+    BoneRole::Spine(1),
+];
+
 /// Something a step of the cook asks of a [`BodyPack`] before it works on it. A pack
 /// says what it has with [`BodyPack::has`], whether it is the library's own body or a
 /// character brought from a file.
@@ -2018,7 +2048,9 @@ pub enum PackAbility {
     /// The pack's face is one the cook gives eyes, lashes, brows, teeth and grown hair,
     /// and whose expressions a detail may leave out.
     GeneratedFace,
-    /// The pack has the measures the wardrobe's patterns are cut to.
+    /// The pack has the measures the wardrobe's patterns are cut to: its skin in the
+    /// humanoid regions, and a pelvis, a spine, a neck, a head, arms and legs among its
+    /// bones' roles, whatever the bones are called.
     Measures,
 }
 
@@ -2038,8 +2070,9 @@ impl PackAbility {
             Self::FigureShapes => "it does not carry the shapes of the library's figure",
             Self::GeneratedFace => "its face is its own, with nothing generated on it",
             Self::Measures => {
-                "it does not have the measures the wardrobe's garments are cut to; it wears \
-                 the parts its own pack declares"
+                "it does not have the measures the wardrobe's garments are cut to, a skin in \
+                 the humanoid regions on a skeleton with a trunk and limbs; it wears the \
+                 parts its own pack declares"
             }
         }
     }

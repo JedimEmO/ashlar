@@ -398,11 +398,12 @@ A Z-up export or an armature scaled by a hundredth comes out in metres with Y up
 An optional manifest, passed with `--manifest`, declares sliders, sockets, which materials are skin or hair,
 what hangs loose, what the character wears and the colours it can be given.
 
-Such a character gets no generated face or hair, and none of the wardrobe's garments.
 No step of the cook asks where a pack came from. Each asks for what it needs, a `PackAbility`:
 a head is cooked apart from a body that says where its neck leaves it,
 and the wardrobe cuts for a body that has the measures its patterns are made to.
-A file brings neither yet, so `cook_head` and `cook_garments` refuse it, and the error names what the pack lacks.
+A character with a trunk and limbs has the measures, so it wears the wardrobe's garments.
+No file says where its neck leaves it yet, so such a character gets no generated face or hair:
+`cook_head` refuses it, and the error names what the pack lacks.
 With no parts declared it is cooked whole, and a game spawns it with a `PersonBody` on the entity and no recipe.
 
 A character with a trunk and limbs gets the library's seventeen sockets:
@@ -547,6 +548,35 @@ A part keeps the shapes of the face that move it and the sways that swing it.
 A body is cooked under the hair it wears, since the skin under cards is shaded by them.
 Hair put on at runtime lies on skin shaded for the first, which differs a little along the parting.
 Cook a body for each head of hair where that shows.
+
+### The wardrobe on it
+
+The parts a character brings are the clothes its maker gave it.
+The wardrobe's garments are cut to a body's measures instead, so one coat fits every build of every base.
+
+A pattern asks for the bones it measures between by the part each plays, the pelvis, the last bone of the spine, a forearm,
+and not by a name. A pack has the measures, `PackAbility::Measures`, when its skin is in the humanoid regions
+and its bones have those roles: a pelvis, three bones of spine, a neck, a head, and both arms and legs down to the hands and feet.
+`pack-gltf` gives a rig with a trunk and limbs both.
+
+`cook-character` takes a garment for a slot with `--garb`:
+
+```sh
+cargo run --release -p ashlar-people-packer -- \
+    cook-character --pack out/guard.bodypack --clip guard.glb --loop idle --detail street \
+    --wear cropped-hair --garb torso=Gambeson --garb legs=TailoredTrousers --garb footwear=LeatherBoots \
+    --out out/guard.body
+```
+
+The slots are `torso`, `legs`, `belt`, `footwear`, `cloak`, `armor` and `hands`, and a style is named as `WardrobeSpec` names it.
+Each becomes a `.garment` beside the body, `guard.torso.garment` and the rest, and the recipe wears them with the parts.
+In code it is `cook_garments` with a `WardrobeSpec`; `WardrobeSpec::nothing()` is the one to build up from, a garment at a time.
+
+Any garment may be put on such a body, so its skin is cut in all six pieces whether a part of its own covers them or not.
+A garment hides the pieces it covers, as it does on the library's people.
+
+A skirt is simulated cloth at the `portrait` detail, and `cook_garments` refuses simulated cloth.
+Cook what wears a tunic, a coat or a dress at a detail whose `cloth` is off, such as `street`, where the skirt follows the bones.
 
 ### Its colours
 
@@ -751,8 +781,10 @@ and every part of every person is drawn in the game's own Bevy material.
 - A village routes all its residents on one navigator.
   A dwarf and an ogre in one village cannot each walk ways derived for them.
 - The species are a first cut, and only as far from human as the canonical body's shapes reach.
-- Garments are for the library's people alone. A coat for a quadruped is a second wardrobe,
-  and a character of your own wears the parts its files bring.
+- Garments are for a body with a trunk and limbs. A coat for a quadruped is a second wardrobe.
+- On a character of your own the wardrobe is tried on two bodies: a generated one in the tests, and one real export by eye,
+  in a tunic over bare legs and in a gambeson, trousers, boots, a belt and gloves. The cloaks, the armour and the other styles are not.
+  A skirt that follows the bones rides up over the thighs of somebody sitting, since nothing drapes it.
 - A generated socket is placed by rule, not by eye. The hips are the widest points of the pelvis and may not mirror each other;
   declare the ones a game hangs things from where they must be exact.
 - A map is shared when its texels are the same. A skin colour drawn for one person is a map of her own,

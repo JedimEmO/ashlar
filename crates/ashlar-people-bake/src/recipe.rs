@@ -1010,20 +1010,24 @@ impl PeopleWorkshop {
         drawn.sways = swaying.finish();
     }
 
-    /// The pieces a pack's own skin is cut in beside the rest of it: each set of regions
-    /// of [`SKIN_CUTS`] that some part of the pack hides whole. A pack none of whose
-    /// parts covers anything, or whose skin is in no humanoid regions, is cut in none.
+    /// The pieces a pack's own skin is cut in beside the rest of it. A pack the wardrobe
+    /// can dress is cut in every set of [`SKIN_CUTS`], since any garment may be put on
+    /// it. Another is cut in each set that some part of its own hides whole, and a pack
+    /// whose skin is in no humanoid regions in none.
     fn own_cuts(&self) -> Vec<(&'static str, BodyRegionMask)> {
         if !self.pack.has_humanoid_regions() {
             return Vec::new();
         }
+        let dressed = self.pack.has(ashlar_people::PackAbility::Measures);
         SKIN_CUTS
             .iter()
             .filter(|(_, mask)| {
-                self.pack
-                    .parts
-                    .iter()
-                    .any(|part| part.covers.0 & mask.0 == mask.0)
+                dressed
+                    || self
+                        .pack
+                        .parts
+                        .iter()
+                        .any(|part| part.covers.0 & mask.0 == mask.0)
             })
             .copied()
             .collect()

@@ -12,6 +12,12 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **The wardrobe dresses a character of your own** (2026-12-17). A pack made before this is made again to get its waist. The library's own people are cooked again: their skirts and hems move by up to 28 mm where the skin stood outside them.
+  - Changed: `PackAbility::Measures` is had by any pack with its skin in the humanoid regions and a pelvis, three bones of spine, a neck, a head, arms and legs among its bones' roles. `cook_garments` cuts for it. The skin of such a pack is cut in all six pieces.
+  - Added: `FittedSkeleton::find_standard` and `find_any_standard` find the bone that plays the part a library bone's name stands for, whatever the skeleton calls it. The patterns, the armour, the gauntlets and the pauldrons ask through them.
+  - Changed: `pack-gltf` ends the hips of a humanoid character at the waist the patterns hem at. Skin above it that the pelvis or a thigh moves is the abdomen's or the lower back's.
+  - Fixed: a skirt lay inside the seat of a body fuller than its cutting block, and its top rows hung from the pelvis where the skin under them followed a thigh. A skirt now stands at least 10 mm off the seat and the thighs, moves with the skin where it lies within 40 mm of it, and the hem at the waist clears the skin there.
+  - Added: `cook-character --garb SLOT=STYLE` cooks a garment of the wardrobe for the character, and `WardrobeSpec::nothing()` is a wardrobe with every slot empty.
 - **The cook asks a pack what it has** (2026-12-17). A pack made before this is made again to get its sockets.
   - Changed: `BodyPack::is_human` is gone. `BodyPack::has` and `needs` answer for one `PackAbility` at a time: `HumanoidRegions`, `HeadSeam`, `FigureShapes`, `GeneratedFace` and `Measures`. `cook_head` and `cook_garments` refuse a pack with what it lacks.
   - Added: a part's `covers` hides the skin of a character from a file. The cook cuts the skin of a humanoid pack where a part covers it, each piece `Shown::Uncovered` and named after its material and its cut, such as `body_Skin_feet`.

@@ -109,6 +109,15 @@ impl RaySurface {
         (depth > 0.0 && depth < limit).then_some(depth)
     }
 
+    /// How far from `origin` along `dir` the surface reaches at its furthest, within
+    /// `limit`: the outermost of its crossings, where [`Self::radius`] is the first. Two
+    /// thighs seen from between them are crossed twice each, and a skirt hangs outside
+    /// the last.
+    pub(crate) fn reach(&self, origin: Vec3, dir: Vec3, limit: f32) -> Option<f32> {
+        self.radius(origin + dir * limit, -dir, limit)
+            .map(|inward| limit - inward)
+    }
+
     pub(crate) fn radius(&self, origin: Vec3, dir: Vec3, limit: f32) -> Option<f32> {
         if self.tris.is_empty() || limit <= 0.0 {
             return None;

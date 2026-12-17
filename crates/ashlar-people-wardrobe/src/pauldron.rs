@@ -162,7 +162,7 @@ impl ShoulderFit {
             scale: profile.height / 1.75,
             joints: [
                 joint,
-                profile.skeleton.find_bone(clavicle).unwrap_or(joint),
+                profile.skeleton.find_standard(clavicle).unwrap_or(joint),
                 0,
                 0,
             ],

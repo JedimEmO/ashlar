@@ -529,6 +529,8 @@ struct Cut<'a, 'b> {
     neck_width: f32,
     neck_depth: f32,
     spine: [u16; 4],
+    /// The skin of the trunk and of the seat under it.
+    trunk: RaySurface,
 }
 
 impl<'a, 'b> Cut<'a, 'b> {
@@ -565,6 +567,29 @@ impl<'a, 'b> Cut<'a, 'b> {
                 profile.bone(&["spine_02"]),
                 profile.bone(&["spine_03", "chest"]),
             ],
+            trunk: RaySurface::new(
+                profile,
+                BodyRegionMask::TORSO.union(BodyRegionMask::UPPER_LEGS),
+            ),
+        }
+    }
+
+    /// `p` on the hem at the waist, moved out where the skin stands outside the cutting
+    /// block there: a block is an ellipse, and a seat is squarer than one.
+    fn hemmed(&self, p: Vec3) -> Vec3 {
+        let centre = Vec3::new(0., p.y, self.sections[0].center_z);
+        let out = (p - centre).with_y(0.);
+        let Some(skin) = out
+            .try_normalize()
+            .and_then(|out| self.trunk.reach(centre, out, 0.6 * self.scale))
+        else {
+            return p;
+        };
+        let short = skin + SKIRT_CLEARANCE * self.scale - out.length();
+        if short > 0. {
+            p + out.normalize() * short
+        } else {
+            p
         }
     }
 
@@ -604,7 +629,10 @@ impl<'a, 'b> Cut<'a, 'b> {
         let level = (v / pit_v).min(1.0) * 3.0;
         let i = (level as usize).min(2);
         let ease = self.scale * self.pattern.ease_m;
-        let lower = self.sections[i].point(theta, ease);
+        let mut lower = self.sections[i].point(theta, ease);
+        if i == 0 {
+            lower = self.hemmed(lower);
+        }
         let upper = self.sections[i + 1].point(theta, ease);
         let chest = lower.lerp(upper, level - i as f32);
         self.body_point(chest.lerp(neck, t))
@@ -878,7 +906,7 @@ impl<'a, 'b> Cut<'a, 'b> {
 
     fn waist_point(&self, theta: f32, surface: Option<&RaySurface>) -> Vec3 {
         let section = &self.sections[0];
-        let mut p = section.point(theta, self.pattern.ease_m * self.scale);
+        let mut p = self.hemmed(section.point(theta, self.pattern.ease_m * self.scale));
         if let Some(surface) = surface {
             let center = Vec3::new(0., self.waist, section.center_z);
             let dir = (p - center).normalize_or(Vec3::Z);
@@ -945,6 +973,9 @@ impl<'a, 'b> Cut<'a, 'b> {
             },
             FittingSkin::garment,
         );
+        // The seat and the thighs themselves. Where a body is fullest between the waist
+        // and the seat, the rings above are measured too narrow for it.
+        let body = RaySurface::new(self.profile, BodyRegionMask::UPPER_LEGS);
         for row in 0..=ROWS {
             let v = row as f32 / ROWS as f32;
             let mut curr = [0; COLS + 2];
@@ -1012,11 +1043,29 @@ impl<'a, 'b> Cut<'a, 'b> {
                     }
                 }
                 let mut pt = self.body_point(position);
-                guide.fit(
-                    &mut pt,
-                    0.012 * self.scale,
-                    ((self.waist - y) / (0.14 * self.scale)).clamp(0.0, 1.0),
-                );
+                // Whatever the pattern made of it, the cloth is nowhere inside the body
+                // it is cut for. Where it lies close on the skin it moves as that skin
+                // does, or a thigh that swings comes through cloth hung from the pelvis.
+                let centre = Vec3::new(0., pt.p.y, seat.center_z);
+                let out = (pt.p - centre).with_y(0.);
+                let mut close = 0.0_f32;
+                // The first row is the bodice's hem, and stays on it.
+                if let Some(skin) = out
+                    .try_normalize()
+                    .filter(|_| row > 0)
+                    .and_then(|out| body.reach(centre, out, 0.6 * self.scale))
+                {
+                    let gap = out.length() - skin;
+                    let short = SKIRT_CLEARANCE * self.scale - gap;
+                    if short > 0. {
+                        pt.p += out.normalize() * short;
+                    }
+                    close = 1.
+                        - ((gap.max(0.) / self.scale - SKIRT_CLEARANCE) / SKIRT_LOOSE)
+                            .clamp(0., 1.);
+                }
+                let hung = ((self.waist - y) / (0.14 * self.scale)).clamp(0.0, 1.0);
+                guide.fit(&mut pt, 0.012 * self.scale, hung.max(close));
                 curr[col] =
                     panels.vertex(pt, Vec2::new(u * uv_width, v * hem / (0.52 * self.scale)));
                 let pin = 0.17 + 0.83 * (1.0 - v).powi(3);
@@ -1140,6 +1189,12 @@ const BOARD: [f32; 2] = [0.40, 0.60];
 const POCKET_U: [f32; 2] = [0.11, 0.26];
 /// See [`POCKET_U`].
 const POCKET_V: [f32; 2] = [0.60, 0.71];
+/// The least a skirt stands off the seat and the thighs under it, in metres at 1.75 m.
+const SKIRT_CLEARANCE: f32 = 0.010;
+/// How much further off the skin a skirt hangs free of it, in metres at 1.75 m. Nearer
+/// than this it takes more of the skin's weights the closer it lies.
+const SKIRT_LOOSE: f32 = 0.030;
+
 /// How much darker a pocket's bag is than the cloth it is sewn on, so it reads.
 const POCKET_SHADE: f32 = 0.8;
 

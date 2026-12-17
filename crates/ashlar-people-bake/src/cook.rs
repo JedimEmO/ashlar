@@ -9,7 +9,7 @@
 //! cooked on the same body, dressed in the whole wardrobe so each is cut in the company
 //! it will be worn in, and split a slot at a time.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use ashlar_people::{
     AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, HairClipMode, PackAbility, PackPart,
@@ -797,19 +797,7 @@ fn build_cooked_skeleton(
 
 /// A wardrobe with nothing in any slot.
 fn bare() -> WardrobeSpec {
-    WardrobeSpec {
-        torso: ashlar_people_wardrobe::TorsoStyle::None,
-        legs: ashlar_people_wardrobe::LegStyle::None,
-        belt: ashlar_people_wardrobe::BeltStyle::None,
-        footwear: ashlar_people_wardrobe::FootwearStyle::None,
-        cloak: ashlar_people_wardrobe::CloakStyle::None,
-        armor: ashlar_people_wardrobe::ArmorStyle::None,
-        hands: ashlar_people_wardrobe::HandStyle::None,
-        pouch: None,
-        hat: None,
-        custom_slots: BTreeMap::new(),
-        ..WardrobeSpec::default()
-    }
+    WardrobeSpec::nothing()
 }
 
 fn slots_of(equipped: &EquippedCharacter) -> Result<HashMap<&str, EquipmentSlot>, CookError> {

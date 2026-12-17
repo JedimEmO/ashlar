@@ -371,12 +371,12 @@ impl<'a> BodyProfile<'a> {
 
     /// Look up a bone index using canonical aliases.
     pub fn bone(&self, names: &[&str]) -> u16 {
-        self.skeleton.find_any_bone(names).unwrap_or(0)
+        self.skeleton.find_any_standard(names).unwrap_or(0)
     }
 
     /// Look up a bone's world position or fall back to a height-scaled default.
     pub fn bone_pos(&self, names: &[&str], fallback_norm: Vec3) -> Vec3 {
-        if let Some(idx) = self.skeleton.find_any_bone(names)
+        if let Some(idx) = self.skeleton.find_any_standard(names)
             && let Some(b) = self.skeleton.bones.get(idx as usize)
         {
             return b.world_position;
@@ -555,8 +555,14 @@ pub(crate) struct Section {
 }
 
 impl Section {
+    /// The trunk at `y`. The tops of the thighs are part of it: on a body whose legs
+    /// are skinned high, they are the skin a waist seam lies on.
     pub(crate) fn measure(profile: &BodyProfile<'_>, y: f32) -> Self {
-        Self::from_regions(profile, y, BodyRegionMask::TORSO.with(BodyRegion::Pelvis))
+        Self::from_regions(
+            profile,
+            y,
+            BodyRegionMask::TORSO.union(BodyRegionMask::UPPER_LEGS),
+        )
     }
     pub(crate) fn from_regions(profile: &BodyProfile<'_>, y: f32, mask: BodyRegionMask) -> Self {
         let mut width = 0.0_f32;
@@ -826,7 +832,7 @@ pub(crate) fn build_belt_panels(
         "hand_r",
     ]
     .iter()
-    .filter_map(|name| profile.skeleton.find_any_bone(&[name]))
+    .filter_map(|name| profile.skeleton.find_any_standard(&[name]))
     .collect();
     let fit = support.and_then(|mesh| {
         crate::band::BandFit::measure_where(

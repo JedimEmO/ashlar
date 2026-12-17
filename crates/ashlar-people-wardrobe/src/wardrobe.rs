@@ -834,6 +834,25 @@ impl Default for WardrobeSpec {
 }
 
 impl WardrobeSpec {
+    /// Nothing worn in any slot, with the default dyes: what a wardrobe is built up from
+    /// a garment at a time.
+    #[must_use]
+    pub fn nothing() -> Self {
+        Self {
+            torso: TorsoStyle::None,
+            legs: LegStyle::None,
+            belt: BeltStyle::None,
+            footwear: FootwearStyle::None,
+            cloak: CloakStyle::None,
+            armor: ArmorStyle::None,
+            hands: HandStyle::None,
+            pouch: None,
+            hat: None,
+            custom_slots: BTreeMap::new(),
+            ..Self::default()
+        }
+    }
+
     /// Whether the active footwear recipe has a calf shaft (honouring `custom_slots`).
     #[must_use]
     pub fn has_shafted_footwear(&self) -> bool {

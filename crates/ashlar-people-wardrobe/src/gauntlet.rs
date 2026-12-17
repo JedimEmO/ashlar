@@ -163,7 +163,7 @@ fn add_plates(
 ) {
     let scale = profile.height / 1.75;
     let [Some(wrist), Some(first), Some(last)] =
-        joints.map(|n| profile.skeleton.find_any_bone(&[n]))
+        joints.map(|n| profile.skeleton.find_any_standard(&[n]))
     else {
         return;
     };

@@ -143,6 +143,27 @@ impl FittedSkeleton {
         None
     }
 
+    /// The bone that plays the part the library's bone called `name` plays: the one with
+    /// the role that name stands for, such as the last bone of the spine for `spine_03`
+    /// or the left forearm for `lowerarm_l`, whatever this skeleton calls it. A name
+    /// that stands for no single bone, a finger's or a twist bone's, is looked up as it
+    /// is spelt.
+    pub fn find_standard(&self, name: &str) -> Option<u16> {
+        let role = crate::hero_rig::infer_bone_role(name).filter(|role| {
+            !matches!(
+                role,
+                BoneRole::Root | BoneRole::Twist | BoneRole::Finger { .. } | BoneRole::Custom(_)
+            )
+        });
+        role.and_then(|role| self.find_role(&role))
+            .or_else(|| self.find_bone(name))
+    }
+
+    /// The first of `candidates` that [`Self::find_standard`] finds.
+    pub fn find_any_standard(&self, candidates: &[&str]) -> Option<u16> {
+        candidates.iter().find_map(|name| self.find_standard(name))
+    }
+
     /// Return all inverse bind matrices in bone order.
     pub fn inverse_bind_matrices(&self) -> Vec<Mat4> {
         self.bones.iter().map(|b| b.inverse_bind_matrix).collect()

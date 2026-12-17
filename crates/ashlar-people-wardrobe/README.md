@@ -55,9 +55,9 @@ The content step. It links `ashlar-people`, and no Bevy, no file IO and no solid
 
 ## What it is not
 
-The patterns are fitted to the library's people.
-A character that is not one of them, a quadruped or a creature packed from Blender,
-is cooked whole and wears nothing from here.
+The patterns are cut to the measures of a body with a trunk and limbs, whose bones they find by their roles.
+The library's people have them, and so does a rigged character packed from a file.
+A quadruped or a creature does not, and wears nothing from here.
 
 It also makes no textures. A garment names its material, and `ashlar-people-skin` bakes it.
 
@@ -65,4 +65,4 @@ It also makes no textures. A garment names its material, and `ashlar-people-skin
 
 - [People](../../docs/guide/people.md), the guide.
 - [ADR 0025](../../docs/adr/0025-bodies-and-what-they-wear.md) for bodies and garments as separate files.
-- [ADR 0034](../../docs/adr/0034-unified-metahuman-foundation.md) for why garments are for the library's people alone.
+- [ADR 0034](../../docs/adr/0034-unified-metahuman-foundation.md) for the library's body the patterns were first cut to.
