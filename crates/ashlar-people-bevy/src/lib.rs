@@ -69,6 +69,7 @@ mod person_build;
 pub mod presence;
 #[cfg(feature = "preview")]
 pub mod preview;
+mod shapes;
 mod skins;
 mod sway;
 
@@ -366,6 +367,7 @@ impl Plugin for AshlarPeoplePlugin {
             LevelsPlugin,
             PresencePlugin,
             skins::FirstFrameSkinsPlugin,
+            shapes::LastFrameShapesPlugin,
             MaterialPlugin::<SkinMaterial>::default(),
             MaterialPlugin::<HairMaterial>::default(),
             MaterialPlugin::<EyeMaterial>::default(),
