@@ -302,6 +302,7 @@ impl PeopleWorkshop {
         for name in wears {
             self.part(name)?;
         }
+        self.check_dyes(spec)?;
         let equipped = self.dress(spec, &bare())?;
         let (bones, inverse_bindposes, sockets, rig) = build_cooked_skeleton(&equipped);
         let envelope_hash = envelope_of(&equipped);
@@ -616,6 +617,14 @@ impl PeopleWorkshop {
         Ok(garments)
     }
 
+    /// Refuses a colour `spec` gives the character that the pack cannot take: see
+    /// [`BodyPack::check_dyes`](ashlar_people::BodyPack::check_dyes).
+    fn check_dyes(&self, spec: &CharacterSpec) -> Result<(), CookError> {
+        self.pack
+            .check_dyes(&spec.dyes)
+            .map_err(|wrong| refuse(&self.pack.name, wrong.to_string()))
+    }
+
     /// The part of the pack called `name`.
     fn part(&self, name: &str) -> Result<&PackPart, CookError> {
         self.pack.part(name).ok_or_else(|| {
@@ -666,6 +675,7 @@ impl PeopleWorkshop {
         if parts.is_empty() {
             return Ok(Vec::new());
         }
+        self.check_dyes(spec)?;
         let equipped = self.dress(spec, &bare())?;
         let (bones, inverse_bindposes, sockets, _) = build_cooked_skeleton(&equipped);
         let fits = fit_of(&bones, &inverse_bindposes, sockets, envelope_of(&equipped));

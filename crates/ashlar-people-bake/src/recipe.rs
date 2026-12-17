@@ -6,7 +6,7 @@
 //! loads.
 
 use ashlar_people::{
-    BakedMesh, MaterialBinding, PackAlpha, PackPart, SPECIES_PART_KEY,
+    BakedMesh, MaterialBinding, PackAlpha, PackPart, Recolor, SPECIES_PART_KEY,
     cooked::{
         CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
         CookedMorph, CookedPart, CookedStandard, HAIR_MADE_ELSEWHERE, MaterialKind, PartRole,
@@ -871,6 +871,19 @@ fn triangles_by_material(ids: &[u16], triangles: usize) -> (Vec<(u16, Vec<usize>
     (by_material, largest)
 }
 
+/// What the pack's own materials are made of while one set is drawn: the image each of
+/// the pack's images became in the set, once it is put in, and what the character's dyes
+/// do to each material.
+struct OwnMaps<'a> {
+    /// The images put in as they are, by their place in the pack.
+    images: Vec<Option<u32>>,
+    /// The colour maps put in dyed: which image, the colour it was multiplied by and
+    /// the dye's shift, as bits, then the image it became and what the dyed map is to
+    /// be multiplied by.
+    dyed: Vec<((u32, [u32; 6]), (u32, f32))>,
+    recolors: &'a [Option<Recolor>],
+}
+
 /// Which of a pack's own surfaces are drawn into one set.
 #[derive(Clone, Copy)]
 pub(crate) enum Own<'a> {
@@ -901,7 +914,18 @@ impl PeopleWorkshop {
         own: Own<'_>,
     ) {
         let character = &equipped.character;
-        let mut maps = vec![None; self.pack.images.len()];
+        let recolors = self.pack.recolors(
+            &character.spec.dyes,
+            match own {
+                Own::Body { .. } => None,
+                Own::Part(part) => Some(part),
+            },
+        );
+        let mut maps = OwnMaps {
+            images: vec![None; self.pack.images.len()],
+            dyed: Vec::new(),
+            recolors: &recolors,
+        };
         let mut swaying = crate::sway::Swaying::new(&self.pack.sways, &character.skeleton.bones);
         if let Own::Body { wears } = own {
             self.push_own_skin(drawn, equipped, wears, &mut maps, &mut swaying);
@@ -968,7 +992,7 @@ impl PeopleWorkshop {
         drawn: &mut CookedDrawn,
         equipped: &EquippedCharacter,
         wears: &[&str],
-        maps: &mut [Option<u32>],
+        maps: &mut OwnMaps<'_>,
         swaying: &mut crate::sway::Swaying<'_>,
     ) {
         let character = &equipped.character;
@@ -1087,11 +1111,54 @@ impl PeopleWorkshop {
 
     /// The pack's material `index` in `drawn`, its maps put in once each: `maps` holds the
     /// image each of the pack's images became.
+    /// The colour the pack's `material` is drawn in under the character's dye, and its
+    /// colour map. A colour is dyed as it is; a map is dyed texel by texel, and how much
+    /// lighter the dye makes it goes to the colour it is multiplied by.
+    fn dyed_colour(
+        &self,
+        drawn: &mut CookedDrawn,
+        maps: &mut OwnMaps<'_>,
+        material: &ashlar_people::PackMaterial,
+        recolor: &Recolor,
+        role: TextureRole,
+    ) -> ([f32; 4], Option<u32>) {
+        let [red, green, blue, alpha] = material.base_color;
+        let colour_map = material
+            .base_color_map
+            .and_then(|slot| Some((slot, self.pack.images.get(slot as usize)?)));
+        let Some((slot, image)) = colour_map else {
+            let [red, green, blue] = recolor.of([red, green, blue]);
+            return ([red, green, blue, alpha], None);
+        };
+        let [toward_red, toward_green, toward_blue] = recolor.shift;
+        let key = (
+            slot,
+            [red, green, blue, toward_red, toward_green, toward_blue].map(f32::to_bits),
+        );
+        let known = maps.dyed.iter().find(|(known, _)| *known == key);
+        let (at, most) = if let Some((_, known)) = known {
+            *known
+        } else {
+            let (data, most) = dyed_map(image, [red, green, blue], recolor);
+            let rgba = ashlar_people_skin::RgbaImage {
+                width: image.width,
+                height: image.height,
+                is_srgb: image.srgb,
+                data,
+            };
+            let at = push_image(drawn, rgba_to_cooked(&rgba, role, wrap_of(image)));
+            maps.dyed.push((key, (at, most)));
+            (at, most)
+        };
+        let lit = recolor.gain * most;
+        ([lit, lit, lit, alpha], Some(at))
+    }
+
     fn push_pack_material(
         &self,
         drawn: &mut CookedDrawn,
         index: usize,
-        maps: &mut [Option<u32>],
+        maps: &mut OwnMaps<'_>,
         equipped: &EquippedCharacter,
     ) -> u32 {
         let Some(material) = self.pack.materials.get(index) else {
@@ -1103,9 +1170,13 @@ impl PeopleWorkshop {
                 },
             );
         };
-        let mut map = |slot: Option<u32>, role: TextureRole| -> Option<u32> {
-            let image = self.pack.images.get(slot? as usize)?;
-            let at = maps.get_mut(slot? as usize)?;
+        let pack = &self.pack;
+        let map = |drawn: &mut CookedDrawn,
+                   maps: &mut OwnMaps<'_>,
+                   slot: Option<u32>,
+                   role: TextureRole| {
+            let image = pack.images.get(slot? as usize)?;
+            let at = maps.images.get_mut(slot? as usize)?;
             if at.is_none() {
                 let rgba = ashlar_people_skin::RgbaImage {
                     width: image.width,
@@ -1113,11 +1184,10 @@ impl PeopleWorkshop {
                     is_srgb: image.srgb,
                     data: image.rgba.clone(),
                 };
-                let wrap = crate::maps::TextureWrap {
-                    repeat_u: image.repeat_u,
-                    repeat_v: image.repeat_v,
-                };
-                *at = Some(push_image(drawn, rgba_to_cooked(&rgba, role, wrap)));
+                *at = Some(push_image(
+                    drawn,
+                    rgba_to_cooked(&rgba, role, wrap_of(image)),
+                ));
             }
             *at
         };
@@ -1125,19 +1195,37 @@ impl PeopleWorkshop {
             PackAlpha::Mask(_) => TextureRole::Cutout,
             _ => TextureRole::Color,
         };
+        let recolor = maps.recolors.get(index).copied().flatten();
+        let [red, green, blue, _] = material.base_color;
+        let (dyed, base_color_texture) = match recolor {
+            Some(recolor) => self.dyed_colour(drawn, maps, material, &recolor, color_role),
+            None => (
+                material.base_color,
+                map(drawn, maps, material.base_color_map, color_role),
+            ),
+        };
+        // What follows the material's colour, such as the pigment of its hair, follows
+        // the dye by as much as it changed the material on average.
+        let ratio = recolor.map_or([1.0; 3], |recolor| recolor.ratio);
+        let pigment = [red * ratio[0], green * ratio[1], blue * ratio[2]];
         let base = CookedStandard {
-            base_color: material.base_color,
-            base_color_texture: map(material.base_color_map, color_role),
-            normal_map_texture: map(material.normal_map, TextureRole::Normal),
-            metallic_roughness_texture: map(material.metallic_roughness_map, TextureRole::Data),
-            occlusion_texture: map(material.occlusion_map, TextureRole::Data),
+            base_color: dyed,
+            base_color_texture,
+            normal_map_texture: map(drawn, maps, material.normal_map, TextureRole::Normal),
+            metallic_roughness_texture: map(
+                drawn,
+                maps,
+                material.metallic_roughness_map,
+                TextureRole::Data,
+            ),
+            occlusion_texture: map(drawn, maps, material.occlusion_map, TextureRole::Data),
             emissive: [
                 material.emissive[0],
                 material.emissive[1],
                 material.emissive[2],
                 1.0,
             ],
-            emissive_texture: map(material.emissive_map, TextureRole::Color),
+            emissive_texture: map(drawn, maps, material.emissive_map, TextureRole::Color),
             metallic: material.metallic,
             perceptual_roughness: material.roughness,
             alpha: match material.alpha {
@@ -1157,8 +1245,10 @@ impl PeopleWorkshop {
             }
         } else if material.hair {
             // The hair shader over the pack's own cards. Their roots are as dark as the
-            // map has them, and their pigment is the colour they are drawn in.
-            let [red, green, blue, _] = material.base_color;
+            // map has them, and their pigment is the colour they are drawn in: no more
+            // than white, however far a dye lightens a dark map, since the pigment is how
+            // much light passes through the outer strands.
+            let [red, green, blue] = pigment.map(|channel| channel.min(1.0));
             MaterialKind::Hair {
                 params: [OWN_HAIR_ANISOTROPY, 0.5, 0.0, 0.2],
                 tint: [red, green, blue, HAIR_MADE_ELSEWHERE],
@@ -1170,7 +1260,7 @@ impl PeopleWorkshop {
             // The highlight is stretched across the strands only by a material that asks
             // for it, and it is the pigment's colour, as on hair made here: the standard
             // material's white sheen turns dark hair grey.
-            let [red, green, blue, _] = material.base_color;
+            let [red, green, blue] = pigment;
             CookedStandard {
                 anisotropy_strength: OWN_HAIR_ANISOTROPY,
                 reflectance: 0.4,
@@ -1182,6 +1272,73 @@ impl PeopleWorkshop {
         };
         push_material(drawn, CookedMaterial { kind, base })
     }
+}
+
+/// How a pack's image repeats.
+fn wrap_of(image: &ashlar_people::PackImage) -> crate::maps::TextureWrap {
+    crate::maps::TextureWrap {
+        repeat_u: image.repeat_u,
+        repeat_v: image.repeat_v,
+    }
+}
+
+/// Linear light as a byte of sRGB, through a table as fine as the darkest steps of sRGB.
+static WRITTEN: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    (0..=u16::MAX)
+        .map(|at| crate::maps::linear_to_srgb(f32::from(at) / f32::from(u16::MAX)))
+        .collect()
+});
+
+/// The texels of the colour map `image` dyed by `recolor`, and what the dyed map is to
+/// be multiplied by: each texel times `factor`, the colour the material multiplies its
+/// map by, in the tint the dye asks for and as light as it was, then all of them divided
+/// by the most any channel came to, so the lightest fills the map's range. How much
+/// lighter the dye makes the material is left to the colour the map is multiplied by,
+/// so a dark map dyed pale keeps the steps it was painted in.
+fn dyed_map(
+    image: &ashlar_people::PackImage,
+    factor: [f32; 3],
+    recolor: &Recolor,
+) -> (Vec<u8>, f32) {
+    let read = |byte: u8| {
+        if image.srgb {
+            crate::maps::srgb_to_linear(byte)
+        } else {
+            f32::from(byte) / 255.0
+        }
+    };
+    let shifted = |texel: &[u8]| {
+        recolor.shifted(std::array::from_fn(|channel| {
+            read(texel[channel]) * factor[channel]
+        }))
+    };
+    let most = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|texel| shifted(texel))
+        .fold(0.0f32, f32::max);
+    let mut data = image.rgba.clone();
+    if most <= 0.0 {
+        // A black map stays black.
+        return (data, 1.0);
+    }
+    let write = |value: f32| {
+        let value = (value / most).clamp(0.0, 1.0);
+        if image.srgb {
+            WRITTEN[(value * f32::from(u16::MAX)).round() as usize]
+        } else {
+            (value * 255.0).round() as u8
+        }
+    };
+    for texel in data.as_chunks_mut::<4>().0 {
+        let colour = shifted(texel);
+        for (byte, value) in texel.iter_mut().zip(colour) {
+            *byte = write(value);
+        }
+    }
+    (data, most)
 }
 
 /// The tint of the highlight on hair of the linear `pigment`: dark hair shines less, and

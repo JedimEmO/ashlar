@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 
 use ashlar_people::{
-    BodyRegion, BoneRole, CharacterSpec, HeightPolicy, Looseness, MorphCategory, PackSway,
+    BodyRegion, BoneRole, CharacterSpec, HeightPolicy, Looseness, MorphCategory, PackSway, Recolor,
     SliderDef, SliderRule,
     cooked::{CookedBody, CookedDrawn, CookedGarment, sway_of_shape},
     decode_body_pack, encode_body_pack,
@@ -2744,4 +2744,151 @@ fn a_part_is_read_from_another_file_of_the_same_skeleton() {
     });
     let bone = refused(&[("cap.glb", &stranger)], &|_| {});
     assert!(bone.contains("Skull"), "{bone}");
+}
+
+/// For each part of the body of `spec` and of its parts `worn`, cooked: its name, the
+/// colour it is drawn in, which is its material's colour times its map where the map is
+/// one colour all over, and how much of the character it covers.
+fn drawn_colours(
+    workshop: &PeopleWorkshop,
+    spec: &CharacterSpec,
+    worn: &[&str],
+) -> Vec<(String, Vec3, f32)> {
+    let body = workshop
+        .cook_body_wearing(spec, &[], &[], &[])
+        .expect("the body cooks");
+    let garments = workshop.cook_parts(spec, worn).expect("the parts cook");
+    std::iter::once(&body.drawn)
+        .chain(garments.iter().map(|garment| &garment.drawn))
+        .flat_map(|drawn| {
+            drawn.parts.iter().map(|part| {
+                let mesh = &drawn.meshes[part.mesh as usize];
+                let area: f32 = mesh
+                    .indices
+                    .chunks(3)
+                    .map(|t| {
+                        let [a, b, c] = [t[0], t[1], t[2]]
+                            .map(|i| Vec3::from_array(mesh.positions[i as usize]));
+                        (b - a).cross(c - a).length() * 0.5
+                    })
+                    .sum();
+                let material = &drawn.materials[part.material as usize].base;
+                let [red, green, blue, _] = material.base_color;
+                let map = material.base_color_texture.map_or(Vec3::ONE, |at| {
+                    let image = &drawn.images[at as usize];
+                    assert!(image.srgb, "a colour map");
+                    Vec3::from_array(std::array::from_fn(|channel| {
+                        let written = f32::from(image.data[channel]) / 255.0;
+                        if written <= 0.04045 {
+                            written / 12.92
+                        } else {
+                            ((written + 0.055) / 1.055).powf(2.4)
+                        }
+                    }))
+                });
+                (part.name.clone(), Vec3::new(red, green, blue) * map, area)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_character_is_dyed_by_the_names_its_pack_gives_its_colours() {
+    let character = dressed_biped();
+    let bytes = glb(&character);
+    let mut manifest = dressed_manifest();
+    manifest.dyes.insert(
+        "cloth".into(),
+        vec!["Felt".into(), "Leather".into(), "Rubber".into()],
+    );
+    let pack = compile_gltf_slice(&bytes, Some(&manifest), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+    assert_eq!(pack.dyes.len(), 1, "a pack keeps its dyes");
+
+    let workshop = PeopleWorkshop::new(pack.clone(), PeopleDetail::STREET);
+    let cooked = |spec: &CharacterSpec| drawn_colours(&workshop, spec, &["hat", "boots"]);
+    let of = |parts: &[(String, Vec3, f32)], name: &str| {
+        let (_, colour, area) = parts
+            .iter()
+            .find(|(part, ..)| part == name)
+            .unwrap_or_else(|| panic!("no part `{name}`"));
+        (*colour, *area)
+    };
+    let light = |colour: Vec3| Recolor::luminance(colour.to_array());
+    let plain = cooked(&CharacterSpec::default());
+    let texel = ((12.0f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let (was_leather, was_rubber) = (of(&plain, "Boots").0, of(&plain, "Boots_1").0);
+    assert!(
+        (was_rubber.x / texel - 1.0).abs() < 1e-3,
+        "the soles' map is read"
+    );
+
+    // A dye makes what is worn together the colour asked for: the hat by itself, and the
+    // boots' leather and their soles together, each in the tint asked for and as much
+    // lighter than the other as it was made. The soles have a map, which is dyed with
+    // them.
+    let green = Vec3::new(0.05, 0.3, 0.1);
+    let mut spec = CharacterSpec::default();
+    spec.dyes.insert("cloth".into(), green.to_array());
+    let dyed = cooked(&spec);
+    let (felt, _) = of(&dyed, "Hat");
+    assert!(felt.distance(green) < 1e-3, "the felt is {felt}");
+    let ((leather, leather_area), (rubber, rubber_area)) =
+        (of(&dyed, "Boots"), of(&dyed, "Boots_1"));
+    let mean = (leather * leather_area + rubber * rubber_area) / (leather_area + rubber_area);
+    assert!(
+        mean.distance(green) < 2e-3,
+        "the boots are {mean} on average"
+    );
+    let kept = (light(leather) / light(rubber)) / (light(was_leather) / light(was_rubber));
+    assert!(
+        (kept - 1.0).abs() < 0.02,
+        "the leather is {kept} as light against the soles"
+    );
+    for (name, colour) in [("leather", leather), ("soles", rubber)] {
+        let tint = colour / light(colour) - green / light(green);
+        assert!(tint.length() < 0.02, "the {name} are {tint} off the green");
+    }
+    // What the dye does not name is as it was.
+    assert_eq!(of(&dyed, "body_Toon"), of(&plain, "body_Toon"));
+
+    // A material is dyed by its own name in place of the dye it is in, and the rest of
+    // the dye stays as the dye made it.
+    let tan = Vec3::new(0.4, 0.25, 0.1);
+    spec.dyes.insert("Leather".into(), tan.to_array());
+    let dyed = cooked(&spec);
+    assert!(of(&dyed, "Boots").0.distance(tan) < 1e-3);
+    assert!(of(&dyed, "Boots_1").0.distance(rubber) < 1e-6);
+    assert!(of(&dyed, "Hat").0.distance(felt) < 1e-6);
+
+    // A material asked for the colour it was made in is left as it was made.
+    let mut same = CharacterSpec::default();
+    same.dyes.insert("Rubber".into(), was_rubber.to_array());
+    same.dyes.insert("Leather".into(), was_leather.to_array());
+    let dyed = cooked(&same);
+    assert!(of(&dyed, "Boots_1").0.distance(was_rubber) < 1e-4);
+    assert!(of(&dyed, "Boots").0.distance(was_leather) < 1e-5);
+
+    // A name that is no dye and no material is refused, with those the pack has.
+    spec.dyes.insert("silk".into(), [1.0, 0.0, 0.0]);
+    let refused = workshop
+        .cook_parts(&spec, &["hat"])
+        .expect_err("no silk")
+        .to_string();
+    assert!(
+        refused.contains("silk") && refused.contains("cloth") && refused.contains("Felt"),
+        "{refused}"
+    );
+    let refused = workshop
+        .cook_body_wearing(&spec, &[], &[], &[])
+        .expect_err("no silk")
+        .to_string();
+    assert!(refused.contains("silk"), "{refused}");
+    // A dye of a material the pack does not have is refused when the pack is made.
+    manifest.dyes.insert("silk".into(), vec!["Silk".into()]);
+    let unknown = format!(
+        "{:#}",
+        compile_gltf_slice(&bytes, Some(&manifest), false).expect_err("no silk")
+    );
+    assert!(unknown.contains("Silk"), "{unknown}");
 }

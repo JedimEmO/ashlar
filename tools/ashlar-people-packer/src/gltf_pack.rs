@@ -35,9 +35,9 @@ use anyhow::{Context, Result, bail};
 use ashlar_people::{
     AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BodyRegionMask, BoneRole,
     BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, HairClipMode, HeadSwapSpec,
-    HeightPolicy, LandmarkRule, MorphCategory, MorphTargetDef, PackAlpha, PackImage, PackMaterial,
-    PackPart, PackSway, PbrFallback, RegionDef, SliderDef, SliderRule, SocketTemplate, TwistDriver,
-    ensure_hero_rig, infer_bone_role, populate_standard_landmarks,
+    HeightPolicy, LandmarkRule, MorphCategory, MorphTargetDef, PackAlpha, PackDye, PackImage,
+    PackMaterial, PackPart, PackSway, PbrFallback, RegionDef, SliderDef, SliderRule,
+    SocketTemplate, TwistDriver, ensure_hero_rig, infer_bone_role, populate_standard_landmarks,
 };
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,9 @@ pub struct GltfPackManifest {
     /// boots. Each names the glTF meshes or materials it is made of. What no part names
     /// is the body.
     pub parts: Vec<GltfPartSpec>,
+    /// The colours of the character a declaration sets by name: each name, such as
+    /// `hair` or `dress`, and the glTF materials it dyes together.
+    pub dyes: BTreeMap<String, Vec<String>>,
     /// Pack-declared named sockets (in addition to any `socket_*` empty nodes in the glTF).
     pub sockets: Vec<GltfSocketSpec>,
     /// Pack-declared named landmarks (in addition to bone-derived landmarks).
@@ -107,6 +110,7 @@ impl Default for GltfPackManifest {
             hair_materials: Vec::new(),
             sways: Vec::new(),
             parts: Vec::new(),
+            dyes: BTreeMap::new(),
             sockets: Vec::new(),
             landmarks: BTreeMap::new(),
             sliders: Vec::new(),
@@ -1181,6 +1185,14 @@ fn compile_gltf_document(
         images,
         sways: cfg.sways.clone(),
         parts,
+        dyes: cfg
+            .dyes
+            .iter()
+            .map(|(name, materials)| PackDye {
+                name: name.clone(),
+                materials: materials.clone(),
+            })
+            .collect(),
     };
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {

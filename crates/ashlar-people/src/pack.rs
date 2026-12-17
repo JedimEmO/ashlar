@@ -330,12 +330,115 @@ pub struct PackMaterial {
     pub uv_transform: [f32; 6],
 }
 
+/// A colour of a pack's own that a character is given by name: some of its materials,
+/// dyed together.
+///
+/// A [`CharacterSpec`](crate::CharacterSpec) names a dye and the colour its surfaces are
+/// to be on average. Each of its materials is scaled by the same amount, so a hem stays
+/// as much lighter than its cloth as it was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackDye {
+    /// Its name, such as `hair`, `skin` or `dress`.
+    pub name: String,
+    /// The materials it colours, by name.
+    pub materials: Vec<String>,
+}
+
 #[allow(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's `skip_serializing_if` passes the field by reference"
 )]
 const fn covers_nothing(covers: &BodyRegionMask) -> bool {
     covers.is_empty()
+}
+
+/// The most a dye lightens a material: a pale colour asked of a dark map brightens it
+/// this many times and no more.
+const MOST_DYE: f32 = 64.0;
+
+/// What a dye does to the colours of one material: see [`BodyPack::recolors`].
+///
+/// Every colour of the material keeps its lightness against the rest and its tint
+/// against the rest, and their average moves to the colour asked for. A colour is given
+/// the difference between the tint asked for and the tint the material was made in, by
+/// as much as the colour is light, and is then made lighter or darker by one amount.
+/// Scaling red, green and blue each by its own amount comes to the same average, and
+/// turns a wine cloth with a little green in it blotched when it is dyed green.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Recolor {
+    /// How many times lighter every colour of the material becomes.
+    pub gain: f32,
+    /// What is added to a colour for each unit of its luminance, before the gain: the
+    /// tint asked for less the tint the material was made in. It adds no luminance.
+    pub shift: [f32; 3],
+    /// How much of red, green and blue the material has on average after the dye,
+    /// against before: what a colour that follows the material's, such as the highlight
+    /// of its hair, is multiplied by.
+    pub ratio: [f32; 3],
+}
+
+impl Recolor {
+    /// How light a linear colour is.
+    #[must_use]
+    pub fn luminance(colour: [f32; 3]) -> f32 {
+        0.2126 * colour[0] + 0.7152 * colour[1] + 0.0722 * colour[2]
+    }
+
+    /// What takes surfaces that are `made` on average to `wanted`, both linear. None
+    /// when `made` is black, which has no tint to change and nothing to make lighter.
+    fn between(made: [f32; 3], wanted: [f32; 3]) -> Option<Self> {
+        let (was, light) = (Self::luminance(made), Self::luminance(wanted));
+        if was <= 1e-6 {
+            return None;
+        }
+        let shift = if light > 0.0 {
+            std::array::from_fn(|channel| wanted[channel] / light - made[channel] / was)
+        } else {
+            [0.0; 3]
+        };
+        Some(Self {
+            gain: (light / was).min(MOST_DYE),
+            shift,
+            ratio: [1.0; 3],
+        })
+    }
+
+    /// This for one material, which is `own` on average as it was made.
+    fn for_one(mut self, own: [f32; 3]) -> Self {
+        let dyed = self.of(own);
+        self.ratio = std::array::from_fn(|channel| {
+            if own[channel] > 1e-4 {
+                dyed[channel] / own[channel]
+            } else {
+                1.0
+            }
+        });
+        self
+    }
+
+    /// The linear `colour` in the tint asked for and as light as it was: [`Self::of`]
+    /// before the gain. A map is dyed with this, and the gain goes to the colour the
+    /// map is multiplied by.
+    #[must_use]
+    pub fn shifted(&self, colour: [f32; 3]) -> [f32; 3] {
+        let light = Self::luminance(colour);
+        let shifted: [f32; 3] =
+            std::array::from_fn(|channel| (colour[channel] + light * self.shift[channel]).max(0.0));
+        // A colour with less of a channel than the shift takes away has none of it, and
+        // is as light as it was all the same.
+        let now = Self::luminance(shifted);
+        if now > light && now > 0.0 {
+            shifted.map(|channel| channel * light / now)
+        } else {
+            shifted
+        }
+    }
+
+    /// The linear `colour` of the material as the dye leaves it.
+    #[must_use]
+    pub fn of(&self, colour: [f32; 3]) -> [f32; 3] {
+        self.shifted(colour).map(|channel| channel * self.gain)
+    }
 }
 
 /// The texture transform that leaves UVs as they are.
@@ -390,6 +493,25 @@ pub struct PackImage {
     pub rgba: Vec<u8>,
 }
 
+impl PackImage {
+    /// The texel at `u`, `v`, the nearest one, repeating or held at the edge as the image
+    /// is. `None` for an image with no texels.
+    fn texel(&self, u: f32, v: f32) -> Option<&[u8]> {
+        let wrap = |value: f32, repeat: bool, size: u32| {
+            let value = if repeat {
+                value.rem_euclid(1.0)
+            } else {
+                value.clamp(0.0, 1.0)
+            };
+            ((value * size as f32) as u32).min(size.saturating_sub(1)) as usize
+        };
+        let at = (wrap(v, self.repeat_v, self.height) * self.width as usize
+            + wrap(u, self.repeat_u, self.width))
+            * 4;
+        self.rgba.get(at..at + 4)
+    }
+}
+
 /// Complete canonical parametric character pack loaded from a `.bodypack`.
 #[derive(Clone, Debug)]
 pub struct BodyPack {
@@ -432,6 +554,9 @@ pub struct BodyPack {
     /// What of the pack's own is put on and taken off: a head of hair, a dress, a pair of
     /// boots. Empty for a pack that is all one body.
     pub parts: Vec<PackPart>,
+    /// The colours of the pack's own that a character is given by name: its hair, its
+    /// skin, a dress. Empty for a pack whose materials are dyed by their own names only.
+    pub dyes: Vec<PackDye>,
 }
 
 /// Something of a pack's own that a character puts on and takes off: a head of hair, a
@@ -620,6 +745,267 @@ impl BodyPack {
         Ok(())
     }
 
+    /// Checks that each dye has a name of its own and colours materials the pack has.
+    fn validate_dyes(&self) -> Result<(), PackError> {
+        for (at, dye) in self.dyes.iter().enumerate() {
+            let wrong = |why: String| {
+                Err(PackError::Malformed(format!(
+                    "the dye `{}` {why}",
+                    dye.name
+                )))
+            };
+            if dye.name.is_empty() {
+                return wrong("needs a name".into());
+            }
+            if self.dyes[..at].iter().any(|other| other.name == dye.name) {
+                return wrong("shares its name with another".into());
+            }
+            if dye.materials.is_empty() {
+                return wrong("colours nothing".into());
+            }
+            if let Some(lost) = dye.materials.iter().find(|name| {
+                !self
+                    .materials
+                    .iter()
+                    .any(|material| material.name == **name)
+            }) {
+                return wrong(format!("colours `{lost}`, which is no material"));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the dyes of a character do to each of the pack's materials, on its body or
+    /// on the part `part`: for each name in `dyes`, a dye of the pack or one of its
+    /// materials, the linear colour the surfaces drawn in it are to be on average. A
+    /// material no dye colours has none.
+    ///
+    /// The average is taken over the faces drawn in the material, by their area: the
+    /// base colour map read across each, times the material's own colour, and where the
+    /// material is cut out or blended, by how much of the face is there. It is taken
+    /// over what is worn together: the body with what no part is made of, or one part.
+    /// There each material of a dye comes to the tint asked for, and the materials are
+    /// together as light as the colour asked for, each as light against the others as it
+    /// was made: a hem stays lighter than its cloth, and two heads of hair in one dye
+    /// each come to the colour asked. A dye named after a material colours that material
+    /// in place of the pack's dyes, whatever dye it is also in.
+    ///
+    /// A black material takes no dye, and a name [`Self::check_dyes`] refuses colours
+    /// nothing.
+    #[must_use]
+    pub fn recolors(
+        &self,
+        dyes: &BTreeMap<String, [f32; 3]>,
+        part: Option<&PackPart>,
+    ) -> Vec<Option<Recolor>> {
+        let mut recolors = vec![None; self.materials.len()];
+        if dyes.is_empty() {
+            return recolors;
+        }
+        let means = self.material_means(part);
+        let mean = |(sum, weight): ([f64; 3], f64)| {
+            (weight > 0.0).then(|| sum.map(|channel| (channel / weight) as f32))
+        };
+        // The pack's dyes first, then those named after one material.
+        for by_material in [false, true] {
+            for (name, wanted) in dyes {
+                let materials = self.dyed_by(name, by_material);
+                let mut all = ([0.0f64; 3], 0.0f64);
+                for &material in &materials {
+                    let (of, by) = means[material];
+                    all.1 += by;
+                    for (sum, of) in all.0.iter_mut().zip(of) {
+                        *sum += of;
+                    }
+                }
+                let Some(together) = mean(all).and_then(|made| Recolor::between(made, *wanted))
+                else {
+                    // None of them is drawn here, or what is drawn is black.
+                    continue;
+                };
+                for &material in &materials {
+                    let Some(own) = mean(means[material]) else {
+                        continue;
+                    };
+                    // Its own tint to the tint asked for, and as much lighter as all of
+                    // the dye is made.
+                    let shift = Recolor::between(own, *wanted).map_or([0.0; 3], |own| own.shift);
+                    recolors[material] = Some(Recolor { shift, ..together }.for_one(own));
+                }
+            }
+        }
+        recolors
+    }
+
+    /// The colour each of the pack's materials is on average as it was made, on its
+    /// body or on the part `part`: what a dye of that material is asked for in place of.
+    /// None for a material nothing there is drawn in.
+    #[must_use]
+    pub fn made_colors(&self, part: Option<&PackPart>) -> Vec<Option<[f32; 3]>> {
+        self.material_means(part)
+            .into_iter()
+            .map(|(sum, weight)| {
+                (weight > 0.0).then(|| sum.map(|channel| (channel / weight) as f32))
+            })
+            .collect()
+    }
+
+    /// The materials `name` dyes: those of the pack's dye of that name, or with
+    /// `by_material` the materials of that name when no dye has it.
+    fn dyed_by(&self, name: &str, by_material: bool) -> Vec<usize> {
+        let of = |names: &[String]| -> Vec<usize> {
+            (0..self.materials.len())
+                .filter(|&at| names.contains(&self.materials[at].name))
+                .collect()
+        };
+        match self.dyes.iter().find(|dye| dye.name == name) {
+            Some(dye) if !by_material => of(&dye.materials),
+            None if by_material => of(&[name.to_owned()]),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Checks the colours a character is given: each name is a dye or a material of the
+    /// pack, and each colour is one.
+    ///
+    /// # Errors
+    ///
+    /// [`PackError::Malformed`] for a name that is neither a dye nor a material of the
+    /// pack, and for a colour that is not a number or is below nought.
+    pub fn check_dyes(&self, dyes: &BTreeMap<String, [f32; 3]>) -> Result<(), PackError> {
+        for (name, wanted) in dyes {
+            if wanted
+                .iter()
+                .any(|channel| !channel.is_finite() || *channel < 0.0)
+            {
+                return Err(PackError::Malformed(format!(
+                    "the dye `{name}` is given a colour that is no colour: {wanted:?}"
+                )));
+            }
+            if self.dyed_by(name, false).is_empty() && self.dyed_by(name, true).is_empty() {
+                let mut known: Vec<&str> = self.dyes.iter().map(|dye| dye.name.as_str()).collect();
+                for material in &self.materials {
+                    if !known.contains(&material.name.as_str()) {
+                        known.push(&material.name);
+                    }
+                }
+                return Err(PackError::Malformed(format!(
+                    "`{name}` is no dye and no material of the pack `{}`, which has: {}",
+                    self.name,
+                    if known.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        known.join(", ")
+                    }
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// For each material, the sum of the colours of the surfaces drawn in it on `part`,
+    /// or with none on the body and what no part is made of, and what they were weighed
+    /// by: see [`Self::recolors`].
+    fn material_means(&self, part: Option<&PackPart>) -> Vec<([f64; 3], f64)> {
+        let mesh = &self.mesh;
+        let mut means = vec![([0.0f64; 3], 0.0f64); self.materials.len()];
+        let own = mesh
+            .quads
+            .iter()
+            .zip(&mesh.face_uvs)
+            .zip(&mesh.face_materials)
+            .filter(|_| part.is_none())
+            .map(|((quad, uvs), material)| (quad, uvs, usize::from(*material)));
+        let worn = |aux: &&AuxSubmeshTemplate| match (part, self.part_of(&aux.name)) {
+            (None, of) => of.is_none(),
+            (Some(part), Some(of)) => part.name == of.name,
+            (Some(_), None) => false,
+        };
+        let aux = self.aux_submeshes.iter().filter(worn).flat_map(|aux| {
+            let material = aux.material.map_or(usize::MAX, usize::from);
+            aux.quads
+                .iter()
+                .zip(&aux.face_uvs)
+                .map(move |(quad, uvs)| (quad, uvs, material))
+        });
+        let decode: Vec<f32> = (0..256)
+            .map(|byte| {
+                let c = byte as f32 / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            })
+            .collect();
+        for (quad, uvs, at) in own.chain(aux) {
+            let (Some(material), Some(mean)) = (self.materials.get(at), means.get_mut(at)) else {
+                continue;
+            };
+            let corner = |k: usize| mesh.positions.get(quad[k] as usize).copied();
+            let (Some(first), Some(second), Some(third), Some(fourth)) =
+                (corner(0), corner(1), corner(2), corner(3))
+            else {
+                continue;
+            };
+            let area = f64::from((third - first).cross(fourth - second).length() * 0.5);
+            if area <= 0.0 {
+                continue;
+            }
+            let factor = material.base_color;
+            let image = material
+                .base_color_map
+                .and_then(|map| self.images.get(map as usize));
+            let Some(image) = image.filter(|image| image.width > 0 && image.height > 0) else {
+                for (sum, of) in mean.0.iter_mut().zip(factor) {
+                    *sum += f64::from(of) * area;
+                }
+                mean.1 += area;
+                continue;
+            };
+            let laid_at = |k: usize| {
+                mesh.uv_pool
+                    .get(uvs[k] as usize)
+                    .copied()
+                    .unwrap_or_default()
+            };
+            let corners = [laid_at(0), laid_at(1), laid_at(2), laid_at(3)];
+            let laid = material.uv_transform;
+            // The face read at its middle and midway to each corner.
+            for (along, across) in [
+                (0.5, 0.5),
+                (0.25, 0.25),
+                (0.75, 0.25),
+                (0.75, 0.75),
+                (0.25, 0.75),
+            ] {
+                let at = corners[0]
+                    .lerp(corners[1], along)
+                    .lerp(corners[3].lerp(corners[2], along), across);
+                let u = laid[0] * at.x + laid[2] * at.y + laid[4];
+                let v = laid[1] * at.x + laid[3] * at.y + laid[5];
+                let Some(texel) = image.texel(u, v) else {
+                    continue;
+                };
+                let seen = match material.alpha {
+                    PackAlpha::Opaque => 1.0,
+                    PackAlpha::Mask(_) | PackAlpha::Blend => f32::from(texel[3]) / 255.0,
+                };
+                let weight = f64::from(seen) * area / 5.0;
+                for channel in 0..3 {
+                    let read = if image.srgb {
+                        decode[usize::from(texel[channel])]
+                    } else {
+                        f32::from(texel[channel]) / 255.0
+                    };
+                    mean.0[channel] += f64::from(read * factor[channel]) * weight;
+                }
+                mean.1 += weight;
+            }
+        }
+        means
+    }
+
     /// The part the auxiliary submesh called `mesh` belongs to, if it is one that is put
     /// on and taken off.
     #[must_use]
@@ -750,6 +1136,7 @@ impl BodyPack {
     pub fn validate(&self) -> Result<(), PackError> {
         self.validate_sways()?;
         self.validate_parts()?;
+        self.validate_dyes()?;
         let m = &self.mesh;
         let v_count = m.positions.len();
         let q_count = m.quads.len();
@@ -1584,6 +1971,8 @@ struct PackManifestV3 {
     sways: Vec<PackSway>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parts: Vec<PackPart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dyes: Vec<PackDye>,
     /// Whether the table ends with a normal a vertex, and then a colour a vertex. A pack
     /// written before it had either says nothing and reads as it did.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1831,6 +2220,7 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
             .collect(),
         sways: pack.sways.clone(),
         parts: pack.parts.clone(),
+        dyes: pack.dyes.clone(),
         vertex_normals: !pack.mesh.normals.is_empty(),
         vertex_colors: !pack.mesh.colors.is_empty(),
     };
@@ -2153,6 +2543,7 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         images,
         sways: manifest.sways,
         parts: manifest.parts,
+        dyes: manifest.dyes,
     })
 }
 
@@ -2570,6 +2961,7 @@ fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         images: Vec::new(),
         sways: Vec::new(),
         parts: Vec::new(),
+        dyes: Vec::new(),
     })
 }
 

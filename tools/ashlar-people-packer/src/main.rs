@@ -117,6 +117,19 @@ enum Command {
         /// each slot. Every part is cooked either way, so a game can change what is worn.
         #[arg(long = "wear")]
         wears: Vec<String>,
+        /// The character as a RON `CharacterSpec`: its height, the pack's sliders and its
+        /// dyes. `--height`, `--slider` and `--dye` then change what it says.
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// A slider of the pack and its value, as `NAME=VALUE`. Given more than once for
+        /// more sliders.
+        #[arg(long = "slider")]
+        sliders: Vec<String>,
+        /// A colour of the character, as `NAME=COLOUR`: a dye the pack declares or one of
+        /// its materials, and the colour its surfaces are to be on average, as `#rrggbb`
+        /// or as three linear numbers `r,g,b`. Given more than once for more colours.
+        #[arg(long = "dye")]
+        dyes: Vec<String>,
         /// Output `.body` path.
         #[arg(short, long)]
         out: PathBuf,
@@ -199,7 +212,68 @@ struct CookAsk<'a> {
     height: Option<f32>,
     detail: CookDetail,
     wears: &'a [String],
+    spec: Option<&'a Path>,
+    sliders: &'a [String],
+    dyes: &'a [String],
     out: &'a Path,
+}
+
+/// The character `ask` describes: its spec file or the default, then its height, its
+/// sliders and its dyes.
+fn asked_spec(ask: &CookAsk<'_>) -> Result<ashlar_people::CharacterSpec> {
+    let mut spec = match ask.spec {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("reading the spec {}", path.display()))?;
+            ron::from_str(&text).with_context(|| format!("parsing the spec {}", path.display()))?
+        }
+        None => ashlar_people::CharacterSpec::default(),
+    };
+    if let Some(height) = ask.height {
+        spec.phenotype.height_m = height;
+    }
+    for slider in ask.sliders {
+        let (name, value) = slider
+            .split_once('=')
+            .with_context(|| format!("the slider `{slider}` is not NAME=VALUE"))?;
+        let value: f32 = value.trim().parse().with_context(|| {
+            format!("the slider `{name}` is given `{value}`, which is no number")
+        })?;
+        spec.sliders.insert(name.trim().to_owned(), value);
+    }
+    for dye in ask.dyes {
+        let (name, colour) = dye
+            .split_once('=')
+            .with_context(|| format!("the dye `{dye}` is not NAME=COLOUR"))?;
+        spec.dyes
+            .insert(name.trim().to_owned(), colour_of(colour.trim())?);
+    }
+    Ok(spec)
+}
+
+/// A colour written `#rrggbb`, as a screen shows it, or as three linear numbers `r,g,b`:
+/// linear either way.
+fn colour_of(text: &str) -> Result<[f32; 3]> {
+    if let Some(hex) = text.strip_prefix('#') {
+        let value = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6);
+        let value = value.with_context(|| format!("`{text}` is not a colour as #rrggbb"))?;
+        return Ok([16, 8, 0].map(|shift| {
+            let c = ((value >> shift) & 0xff) as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }));
+    }
+    let channels: Vec<f32> = text
+        .split(',')
+        .map(|channel| channel.trim().parse())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("`{text}` is not a colour as #rrggbb or as r,g,b"))?;
+    <[f32; 3]>::try_from(channels)
+        .ok()
+        .with_context(|| format!("`{text}` is not three numbers"))
 }
 
 /// The clips of each of `clips`, a glTF's or a BVH's, those named in `looped` looping.
@@ -241,18 +315,15 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
         pack,
         clips,
         looped,
-        height,
         detail,
         wears,
         out,
+        ..
     } = *ask;
     let bytes = fs::read(pack).with_context(|| format!("reading {}", pack.display()))?;
     let body_pack = decode_body_pack(&bytes)?;
     let imported = read_clips(clips, looped)?;
-    let mut spec = ashlar_people::CharacterSpec::default();
-    if let Some(height) = height {
-        spec.phenotype.height_m = height;
-    }
+    let spec = asked_spec(ask)?;
     let detail = match detail {
         CookDetail::Street => PeopleDetail::STREET,
         CookDetail::Portrait => PeopleDetail::PORTRAIT,
@@ -563,6 +634,53 @@ fn inspect_pack(bytes: &[u8], list: bool) -> Result<()> {
             part.meshes.len()
         );
     }
+    // The colour each material is on average where it is first drawn: on the body, or
+    // on the first part that has it.
+    let mut made = pack.made_colors(None);
+    for part in &pack.parts {
+        for (made, on_part) in made.iter_mut().zip(pack.made_colors(Some(part))) {
+            *made = made.or(on_part);
+        }
+    }
+    for (material, made) in pack.materials.iter().zip(made) {
+        let drawn = if material.skin {
+            "skin"
+        } else if material.hair {
+            "hair"
+        } else {
+            "standard"
+        };
+        let made = made.map_or_else(
+            || "not drawn".to_owned(),
+            |[red, green, blue]| {
+                let byte = |channel: f32| {
+                    let channel = channel.clamp(0.0, 1.0);
+                    let written = if channel <= 0.003_130_8 {
+                        channel * 12.92
+                    } else {
+                        1.055 * channel.powf(1.0 / 2.4) - 0.055
+                    };
+                    (written * 255.0).round() as u8
+                };
+                format!(
+                    "#{:02x}{:02x}{:02x} on average",
+                    byte(red),
+                    byte(green),
+                    byte(blue)
+                )
+            },
+        );
+        println!("material {:16} drawn as {drawn:8} {made}", material.name);
+    }
+    for dye in &pack.dyes {
+        println!("dye {:21} colours {}", dye.name, dye.materials.join(", "));
+    }
+    for slider in &pack.sliders {
+        println!(
+            "slider {:18} from {} to {}, {} when not given",
+            slider.name, slider.min, slider.max, slider.default
+        );
+    }
     if list {
         for morph in &pack.morphs {
             println!("morph {:?} {}", morph.category, morph.name);
@@ -615,6 +733,9 @@ fn main() -> Result<()> {
             height,
             detail,
             wears,
+            spec,
+            sliders,
+            dyes,
             out,
         } => cook_character(&CookAsk {
             pack: &pack,
@@ -623,6 +744,9 @@ fn main() -> Result<()> {
             height,
             detail,
             wears: &wears,
+            spec: spec.as_deref(),
+            sliders: &sliders,
+            dyes: &dyes,
             out: &out,
         })?,
         Command::UpgradePack {
@@ -1593,6 +1717,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         images: Vec::new(),
         sways: Vec::new(),
         parts: Vec::new(),
+        dyes: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack.validate()?;

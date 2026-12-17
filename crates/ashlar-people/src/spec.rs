@@ -310,6 +310,13 @@ pub struct CharacterSpec {
     pub sculpt_overrides: BTreeMap<String, f32>,
     /// Skin, eye, and hair appearance controls.
     pub appearance: AppearanceSpec,
+    /// The colours of a character whose pack has materials of its own: for each name, a
+    /// dye its pack declares (`hair`, `dress`) or one of its materials, the linear colour
+    /// its surfaces are to be on average. See
+    /// [`BodyPack::recolors`](crate::BodyPack::recolors). The library's own people are
+    /// coloured by [`Self::appearance`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dyes: BTreeMap<String, [f32; 3]>,
     /// Skeleton preset.
     #[serde(default)]
     pub rig: RigProfile,
@@ -332,6 +339,7 @@ impl Default for CharacterSpec {
             sliders: BTreeMap::new(),
             sculpt_overrides: BTreeMap::new(),
             appearance: AppearanceSpec::default(),
+            dyes: BTreeMap::new(),
             rig: RigProfile::GameStandard,
             lod: LodLevel::Lod1Gameplay,
             species: None,
@@ -579,6 +587,7 @@ impl CharacterSpec {
             body_sculpt: BodySculptSpec::default(),
             sliders: BTreeMap::new(),
             sculpt_overrides: BTreeMap::new(),
+            dyes: BTreeMap::new(),
             appearance: AppearanceSpec {
                 melanin,
                 hemoglobin,
