@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ashlar_people::{
-    AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, HairClipMode,
+    AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, HairClipMode, PackPart,
     cooked::{
         CookedAttach, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedGarment, CookedHead,
         CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedShapeTrack, CookedSocket,
@@ -34,7 +34,7 @@ use thiserror::Error;
 use crate::{
     PeopleWorkshop,
     distant::{hair_as_cards, part_pieces, skin_pieces},
-    recipe::{Baked, Order, push_image, push_mesh},
+    recipe::{Baked, Order, Own, push_image, push_mesh},
 };
 
 /// Every region of the skin.
@@ -275,6 +275,33 @@ impl PeopleWorkshop {
         takes: &[(Retarget, &Motion)],
         clips_in: &[ImportedClip],
     ) -> Result<CookedBody, CookError> {
+        self.cook_body_wearing(spec, &[], takes, clips_in)
+    }
+
+    /// [`Self::cook_body_with_clips`], for a body that will wear the pack's own parts
+    /// `wears` ([`BodyPack::parts`]).
+    ///
+    /// The body is the same whatever it wears, but for one thing the cook does to its
+    /// skin: where hair made as cards lies close over it, it is put in the hair's shade.
+    /// Which hair is the hair of the parts named here. [`Self::cook_parts`] cooks the
+    /// parts themselves.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::cook_body_with_clips`] gives, and a [`CookError`] for a name that is
+    /// no part of the pack.
+    ///
+    /// [`BodyPack::parts`]: ashlar_people::BodyPack::parts
+    pub fn cook_body_wearing(
+        &self,
+        spec: &CharacterSpec,
+        wears: &[&str],
+        takes: &[(Retarget, &Motion)],
+        clips_in: &[ImportedClip],
+    ) -> Result<CookedBody, CookError> {
+        for name in wears {
+            self.part(name)?;
+        }
         let equipped = self.dress(spec, &bare())?;
         let (bones, inverse_bindposes, sockets, rig) = build_cooked_skeleton(&equipped);
         let envelope_hash = envelope_of(&equipped);
@@ -301,7 +328,7 @@ impl PeopleWorkshop {
             // Its parts are drawn at every distance of the street level: which are small
             // enough to leave out the library tells by its own names, and a pack's hair
             // called `cards` has no shell under it to stand in.
-            self.push_own_body(&mut drawn, &equipped);
+            self.push_own(&mut drawn, &equipped, Own::Body { wears });
             if self.detail.distant {
                 part_pieces(&drawn, &inverse_bindposes, |_| true, false)
             } else {
@@ -582,6 +609,89 @@ impl PeopleWorkshop {
                 bones: bone_count,
                 covers: worn.covers,
                 hair: worn.hair,
+                drawn,
+                distant,
+            });
+        }
+        Ok(garments)
+    }
+
+    /// The part of the pack called `name`.
+    fn part(&self, name: &str) -> Result<&PackPart, CookError> {
+        self.pack.part(name).ok_or_else(|| {
+            let has: Vec<&str> = self
+                .pack
+                .parts
+                .iter()
+                .map(|part| part.name.as_str())
+                .collect();
+            refuse(
+                name,
+                if has.is_empty() {
+                    format!("the pack `{}` has no parts", self.pack.name)
+                } else {
+                    format!(
+                        "it is no part of the pack `{}`, whose parts are {}",
+                        self.pack.name,
+                        has.join(", ")
+                    )
+                },
+            )
+        })
+    }
+
+    /// Cooks the pack's own parts `names` ([`BodyPack::parts`]) for the body `spec`
+    /// describes, a garment each, in the order named: a head of hair, a dress, a pair of
+    /// boots that came with the character and that it puts on and takes off.
+    ///
+    /// Each fits the body [`Self::cook_body`] makes of the same `spec`, whatever that
+    /// body was cooked to wear. A part is drawn in the pack's own materials and carries
+    /// the shapes of the face that move it and the sways that swing it.
+    ///
+    /// # Errors
+    ///
+    /// A [`CookError`] when the recipe does not evaluate, or for a name that is no part
+    /// of the pack.
+    ///
+    /// [`BodyPack::parts`]: ashlar_people::BodyPack::parts
+    pub fn cook_parts(
+        &self,
+        spec: &CharacterSpec,
+        names: &[&str],
+    ) -> Result<Vec<CookedGarment>, CookError> {
+        let parts = names
+            .iter()
+            .map(|name| self.part(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let equipped = self.dress(spec, &bare())?;
+        let (bones, inverse_bindposes, sockets, _) = build_cooked_skeleton(&equipped);
+        let fits = fit_of(&bones, &inverse_bindposes, sockets, envelope_of(&equipped));
+        let bone_count = u16::try_from(bones.len()).unwrap_or(u16::MAX);
+        let mut garments = Vec::with_capacity(parts.len());
+        for part in parts {
+            let mut drawn = CookedDrawn::default();
+            self.push_own(&mut drawn, &equipped, Own::Part(part));
+            if drawn.parts.is_empty() {
+                return Err(refuse(&part.name, "none of its meshes has a triangle"));
+            }
+            // Far off it is drawn where it was made, as it is in a body cooked whole: it
+            // was made to lie on this body, and is not stood off it as a tailored
+            // garment is.
+            let distant = if self.detail.distant {
+                part_pieces(&drawn, &inverse_bindposes, |_| true, false)
+            } else {
+                Vec::new()
+            };
+            garments.push(CookedGarment {
+                slot: part.slot.clone(),
+                layer_order: part.layer,
+                fits,
+                bones: bone_count,
+                covers: part.covers,
+                hair: part.hair,
                 drawn,
                 distant,
             });

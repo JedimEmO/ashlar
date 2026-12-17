@@ -177,6 +177,8 @@ pub struct GarmentAsset {
     pub(crate) parts: Vec<Drawable>,
     /// The garment past street detail.
     pub(crate) distant: Vec<CookedDistant>,
+    /// What of it hangs loose and swings, as cooked: its bones are the body's it fits.
+    pub(crate) sways: Vec<ashlar_people::cooked::CookedSway>,
 }
 
 impl GarmentAsset {
@@ -502,6 +504,7 @@ impl AssetLoader for GarmentLoader {
         let garment = CookedGarment::from_bytes(&bytes)?;
         let of = Of::Garment(garment.slot.clone());
         Ok(GarmentAsset {
+            sways: garment.drawn.sways.clone(),
             parts: drawables(garment.drawn, context, self.materials.as_ref(), &of),
             slot: garment.slot,
             fits: garment.fits,

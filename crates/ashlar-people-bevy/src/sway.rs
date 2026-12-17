@@ -69,6 +69,19 @@ impl Sways {
         (!sways.is_empty()).then_some(Self(sways))
     }
 
+    /// These sways and those of `more` that have another name, `None` for none at all:
+    /// what a body swings, and what the things it wears do.
+    #[must_use]
+    pub fn with(body: Option<&Self>, more: Option<Self>) -> Option<Self> {
+        let mut sways = body.map(|sways| sways.0.clone()).unwrap_or_default();
+        for sway in more.into_iter().flat_map(|more| more.0) {
+            if !sways.iter().any(|held| held.name == sway.name) {
+                sways.push(sway);
+            }
+        }
+        (!sways.is_empty()).then_some(Self(sways))
+    }
+
     /// Which of the sways is called `name`.
     pub(crate) fn named(&self, name: &str) -> Option<usize> {
         self.0.iter().position(|sway| sway.name == name)

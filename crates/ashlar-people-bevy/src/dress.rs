@@ -382,6 +382,11 @@ pub(crate) struct Wearing {
     /// The outfit as it was last put on: each garment, and the entities it spawned,
     /// none for one that was refused.
     worn: Vec<(AssetId<GarmentAsset>, Vec<Entity>)>,
+    /// The parts of what is worn that have shapes, and the names of their shapes: hair
+    /// and clothes that came with a character of its own, moved by its face and swung.
+    worn_shaped: Vec<(Entity, Vec<String>)>,
+    /// The names of the sways of what is worn.
+    worn_sways: Vec<String>,
     /// What was spawned under the root with the body: the skeleton's roots, the skinned
     /// parts and the merged meshes. Taking the person away despawns these and what they
     /// wear, and nothing the game put there.
@@ -927,6 +932,7 @@ fn put_on(
             commands.entity(entity).try_despawn();
         }
     }
+    shape_and_sway(commands, wearing, garments, person, merging.bodies);
     let cut = hair_cut(
         wearing.shown.iter().filter_map(|(_, shown)| match shown {
             Shown::Hair(clip) => Some(*clip),
@@ -974,6 +980,82 @@ fn put_on(
             }
         }
     }
+}
+
+/// Gives `person` the shapes and the sways of what they now wear: each part of a garment
+/// that has shapes takes the weights of the face's shapes and of the sways of the same
+/// names, and what a garment swings is swung with what the body does.
+///
+/// The library's own garments have neither. The hair and the clothes a character of its
+/// own came with do.
+fn shape_and_sway(
+    commands: &mut Commands,
+    wearing: &mut Wearing,
+    garments: &Assets<GarmentAsset>,
+    person: Entity,
+    bodies: &Assets<BodyAsset>,
+) {
+    let mut shaped = Vec::new();
+    let mut swung = Vec::new();
+    for (id, entities) in &wearing.worn {
+        let Some(garment) = garments.get(*id) else {
+            continue;
+        };
+        if entities.is_empty() {
+            continue;
+        }
+        for (entity, drawable) in entities.iter().zip(&garment.parts) {
+            if drawable.part.morph_weights > 0 && !drawable.shapes.is_empty() {
+                shaped.push((*entity, drawable.shapes.clone()));
+            }
+        }
+        for sway in &garment.sways {
+            if !swung
+                .iter()
+                .any(|held: &ashlar_people::cooked::CookedSway| held.name == sway.name)
+            {
+                swung.push(sway.clone());
+            }
+        }
+    }
+    // A change of clothes that changes neither leaves the person as they are: marking
+    // them changed puts what swings back at rest and starts their pose afresh.
+    let names: Vec<String> = swung.iter().map(|sway| sway.name.clone()).collect();
+    let same_shapes = shaped
+        .iter()
+        .map(|(entity, _)| entity)
+        .eq(wearing.worn_shaped.iter().map(|(entity, _)| entity));
+    if same_shapes && names == wearing.worn_sways {
+        return;
+    }
+    wearing.worn_sways = names;
+    let gone: Vec<Entity> = std::mem::replace(&mut wearing.worn_shaped, shaped.clone())
+        .into_iter()
+        .map(|(entity, _)| entity)
+        .collect();
+    let body = bodies.get(wearing.body);
+    let sways = crate::Sways::with(
+        body.and_then(|body| body.sways.as_ref()),
+        body.and_then(|body| crate::Sways::of(&swung, &body.bones)),
+    );
+    commands
+        .entity(person)
+        .queue(move |mut person: EntityWorldMut| {
+            if let Some(mut known) = person.get_mut::<AshlarPerson>() {
+                known
+                    .shaped_parts
+                    .retain(|(entity, _)| !gone.contains(entity));
+                known.shaped_parts.extend(shaped);
+            }
+            match sways {
+                Some(sways) => {
+                    person.insert(sways);
+                }
+                None => {
+                    person.remove::<crate::Sways>();
+                }
+            }
+        });
 }
 
 /// The merged meshes of a person wearing `worn`, which fit them, with what that covers
@@ -1181,6 +1263,8 @@ fn spawn_body(
         fit: body.fit(),
         shown,
         worn: Vec::new(),
+        worn_shaped: Vec::new(),
+        worn_sways: Vec::new(),
         spawned,
         levels,
         body: body_id,
@@ -1371,6 +1455,9 @@ pub(crate) fn swap_heads(
         person.eyelash_entity = drawn.lashes;
         person.morph_names.clone_from(&head.morph_names);
         person.shaped_parts.clone_from(&drawn.shaped);
+        person
+            .shaped_parts
+            .extend(wearing.worn_shaped.iter().cloned());
         wearing.shown.extend(drawn.shown.iter().copied());
         wearing.head_parts = drawn.parts;
         wearing.drawn_head = wanted;

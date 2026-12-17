@@ -33,11 +33,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use ashlar_people::{
-    AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BoneRole, BoneTemplate,
-    CanonicalMesh, ColliderTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule,
-    MorphCategory, MorphTargetDef, PackAlpha, PackImage, PackMaterial, PackSway, PbrFallback,
-    RegionDef, SliderDef, SliderRule, SocketTemplate, TwistDriver, ensure_hero_rig,
-    infer_bone_role, populate_standard_landmarks,
+    AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BodyRegionMask, BoneRole,
+    BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, HairClipMode, HeadSwapSpec,
+    HeightPolicy, LandmarkRule, MorphCategory, MorphTargetDef, PackAlpha, PackImage, PackMaterial,
+    PackPart, PackSway, PbrFallback, RegionDef, SliderDef, SliderRule, SocketTemplate, TwistDriver,
+    ensure_hero_rig, infer_bone_role, populate_standard_landmarks,
 };
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,10 @@ pub struct GltfPackManifest {
     /// What of the character hangs loose and swings behind a bone: hair, a hem, soft
     /// flesh. Each names the glTF materials it moves and the bone it hangs from.
     pub sways: Vec<PackSway>,
+    /// What of the character is put on and taken off: a head of hair, a dress, a pair of
+    /// boots. Each names the glTF meshes or materials it is made of. What no part names
+    /// is the body.
+    pub parts: Vec<GltfPartSpec>,
     /// Pack-declared named sockets (in addition to any `socket_*` empty nodes in the glTF).
     pub sockets: Vec<GltfSocketSpec>,
     /// Pack-declared named landmarks (in addition to bone-derived landmarks).
@@ -102,6 +106,7 @@ impl Default for GltfPackManifest {
             skin_materials: Vec::new(),
             hair_materials: Vec::new(),
             sways: Vec::new(),
+            parts: Vec::new(),
             sockets: Vec::new(),
             landmarks: BTreeMap::new(),
             sliders: Vec::new(),
@@ -111,6 +116,33 @@ impl Default for GltfPackManifest {
             hero_rig: false,
         }
     }
+}
+
+/// A part in a `.bodypack.ron` manifest: something of the character that is put on and
+/// taken off. The cook writes it as a garment and leaves it out of the body.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GltfPartSpec {
+    /// Its name, which names its file: lower-case letters, digits and hyphens.
+    pub name: String,
+    /// The slot it is worn in, such as `hair`, `torso` or `feet`.
+    pub slot: String,
+    /// What it is worn over: 0 lies on the skin, and a larger number is worn over a
+    /// smaller.
+    #[serde(default)]
+    pub layer: u8,
+    /// The glTF meshes it is made of, by the name of the mesh or of its node.
+    #[serde(default)]
+    pub meshes: Vec<String>,
+    /// The glTF materials it is made of, by name: every surface drawn in one, on any
+    /// mesh but the body's own.
+    #[serde(default)]
+    pub materials: Vec<String>,
+    /// The regions of the body's skin it hides, by name, such as `feet` or `shin_l`.
+    #[serde(default)]
+    pub covers: Vec<String>,
+    /// How it clips the hair under it.
+    #[serde(default)]
+    pub hair: HairClipMode,
 }
 
 /// A twist bone's driver in a `.bodypack.ron` manifest.
@@ -615,6 +647,8 @@ fn compile_gltf_document(
 
     // 6. The other meshes as parts sharing the pack's vertices, each joined on its own.
     let mut aux_submeshes = Vec::new();
+    // The glTF mesh and node each came from, and the material it is drawn in.
+    let mut aux_sources: Vec<([Option<String>; 2], String)> = Vec::new();
     for (node, prims) in ordered.iter().zip(&read).skip(1) {
         let aux_name = node
             .name()
@@ -633,6 +667,13 @@ fn compile_gltf_document(
                 format!("{aux_name}_{pi}")
             };
             let material = &materials.list[usize::from(prim.material)];
+            aux_sources.push((
+                [
+                    node.name().map(str::to_owned),
+                    node.mesh().and_then(|m| m.name().map(str::to_owned)),
+                ],
+                prim.material_name.clone(),
+            ));
             aux_submeshes.push(AuxSubmeshTemplate {
                 name: part_name,
                 material_key: format!("pack:{}", prim.material),
@@ -977,6 +1018,7 @@ fn compile_gltf_document(
         free_m: hs.free_m,
     });
 
+    let parts = parts_of(cfg, &aux_submeshes, &aux_sources, &face_material_names)?;
     let (materials_list, images) = materials.finish();
     let mut pack = BodyPack {
         name: cfg
@@ -1016,6 +1058,7 @@ fn compile_gltf_document(
         materials: materials_list,
         images,
         sways: cfg.sways.clone(),
+        parts,
     };
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {
@@ -1023,6 +1066,82 @@ fn compile_gltf_document(
     }
     pack.validate().context("validating compiled glTF pack")?;
     Ok(pack)
+}
+
+/// The parts the manifest declares, each made of the submeshes its meshes and materials
+/// name. `sources` has, for each of `aux`, the names of the glTF node and mesh it came
+/// from and of the material it is drawn in; `body_materials` are the materials of the
+/// body's own mesh, a face each.
+fn parts_of(
+    cfg: &GltfPackManifest,
+    aux: &[AuxSubmeshTemplate],
+    sources: &[([Option<String>; 2], String)],
+    body_materials: &[String],
+) -> Result<Vec<PackPart>> {
+    let mut parts = Vec::with_capacity(cfg.parts.len());
+    for spec in &cfg.parts {
+        if let Some(own) = spec
+            .materials
+            .iter()
+            .find(|name| body_materials.contains(name))
+        {
+            bail!(
+                "part `{}` names the material `{own}`, which the body's own mesh is drawn in; \
+                 a part is made of other meshes than the body's",
+                spec.name
+            );
+        }
+        let named = |(from, material): &([Option<String>; 2], String)| {
+            from.iter().flatten().any(|name| spec.meshes.contains(name))
+                || spec.materials.contains(material)
+        };
+        let meshes: Vec<String> = aux
+            .iter()
+            .zip(sources)
+            .filter(|(_, source)| named(source))
+            .map(|(aux, _)| aux.name.clone())
+            .collect();
+        for mesh in &spec.meshes {
+            if !sources
+                .iter()
+                .any(|(from, _)| from.iter().flatten().any(|name| name == mesh))
+            {
+                bail!(
+                    "part `{}` names the mesh `{mesh}`, which the glTF does not have beside \
+                     the body's own",
+                    spec.name
+                );
+            }
+        }
+        for material in &spec.materials {
+            if !sources.iter().any(|(_, drawn)| drawn == material) {
+                bail!(
+                    "part `{}` names the material `{material}`, which no mesh beside the \
+                     body's own is drawn in",
+                    spec.name
+                );
+            }
+        }
+        let mut covers = BodyRegionMask::NONE;
+        for region in &spec.covers {
+            let Some(region) = BodyRegion::from_name(region) else {
+                bail!(
+                    "part `{}` covers `{region}`, which is no region of a body",
+                    spec.name
+                );
+            };
+            covers = covers.with(region);
+        }
+        parts.push(PackPart {
+            name: spec.name.clone(),
+            slot: spec.slot.clone(),
+            layer: spec.layer,
+            meshes,
+            covers,
+            hair: spec.hair,
+        });
+    }
+    Ok(parts)
 }
 
 /// The humanoid region of a face: that of the bone moving its corners most, or of the

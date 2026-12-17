@@ -1174,6 +1174,7 @@ pub fn build_synthetic_pack() -> BodyPack {
         materials: Vec::new(),
         images: Vec::new(),
         sways: Vec::new(),
+        parts: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack

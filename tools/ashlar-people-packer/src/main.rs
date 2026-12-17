@@ -87,8 +87,12 @@ enum Command {
         hero_rig: bool,
     },
     /// Cook a `.bodypack` into a `.body` with clips read from `.glb`, `.gltf` or `.bvh`
-    /// files: a character compiled by `pack-gltf` cooked whole with its own animations,
-    /// which a game spawns with `PersonBody`.
+    /// files: a character compiled by `pack-gltf` cooked with its own animations, which
+    /// a game spawns with `PersonBody`.
+    ///
+    /// A pack with parts is cooked as a body, a `.garment` for each part and a `.person`
+    /// that names the body and what it wears, all beside the body and named after it. A
+    /// game spawns that with `PersonFile`.
     CookCharacter {
         /// The `.bodypack` to cook.
         #[arg(long)]
@@ -108,6 +112,11 @@ enum Command {
         /// `portrait` for one who fills the frame, every part casting and no far pieces.
         #[arg(long, value_enum, default_value_t = CookDetail::Street)]
         detail: CookDetail,
+        /// A part the character wears, by its name in the pack. Given more than once for
+        /// more parts. With none given, it wears the first part the pack declares for
+        /// each slot. Every part is cooked either way, so a game can change what is worn.
+        #[arg(long = "wear")]
+        wears: Vec<String>,
         /// Output `.body` path.
         #[arg(short, long)]
         out: PathBuf,
@@ -182,18 +191,23 @@ enum CookDetail {
     Portrait,
 }
 
-/// Cooks the pack at `pack` with the clips in `clips` into a `.body` at `out`.
-fn cook_character(
-    pack: &Path,
-    clips: &[PathBuf],
-    looped: &[String],
+/// What `cook-character` is asked for.
+struct CookAsk<'a> {
+    pack: &'a Path,
+    clips: &'a [PathBuf],
+    looped: &'a [String],
     height: Option<f32>,
     detail: CookDetail,
-    out: &Path,
-) -> Result<()> {
-    use ashlar_people_bake::{ImportedClip, PeopleDetail, PeopleWorkshop};
-    let bytes = fs::read(pack).with_context(|| format!("reading {}", pack.display()))?;
-    let body_pack = decode_body_pack(&bytes)?;
+    wears: &'a [String],
+    out: &'a Path,
+}
+
+/// The clips of each of `clips`, a glTF's or a BVH's, those named in `looped` looping.
+fn read_clips(
+    clips: &[PathBuf],
+    looped: &[String],
+) -> Result<Vec<ashlar_people_bake::ImportedClip>> {
+    use ashlar_people_bake::ImportedClip;
     let mut imported = Vec::new();
     for path in clips {
         let read = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -216,6 +230,25 @@ fn cook_character(
             clip,
         }));
     }
+    Ok(imported)
+}
+
+/// Cooks the pack `ask` names with its clips into a `.body`, and its parts into a
+/// `.garment` each and a `.person` beside the body.
+fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
+    use ashlar_people_bake::{PeopleDetail, PeopleWorkshop};
+    let CookAsk {
+        pack,
+        clips,
+        looped,
+        height,
+        detail,
+        wears,
+        out,
+    } = *ask;
+    let bytes = fs::read(pack).with_context(|| format!("reading {}", pack.display()))?;
+    let body_pack = decode_body_pack(&bytes)?;
+    let imported = read_clips(clips, looped)?;
     let mut spec = ashlar_people::CharacterSpec::default();
     if let Some(height) = height {
         spec.phenotype.height_m = height;
@@ -225,7 +258,13 @@ fn cook_character(
         CookDetail::Portrait => PeopleDetail::PORTRAIT,
     };
     let workshop = PeopleWorkshop::new(body_pack, detail);
-    let body = workshop.cook_body_with_clips(&spec, &[], &imported)?;
+    let worn: Vec<&str> = workshop
+        .pack()
+        .worn(wears)?
+        .into_iter()
+        .map(|part| part.name.as_str())
+        .collect();
+    let body = workshop.cook_body_wearing(&spec, &worn, &[], &imported)?;
     fs::write(out, body.to_bytes()?).with_context(|| format!("writing {}", out.display()))?;
     println!(
         "Cooked {} with {} bones, {} parts and the clips {:?} into {}",
@@ -238,6 +277,49 @@ fn cook_character(
             .collect::<Vec<_>>(),
         out.display()
     );
+    let parts: Vec<&str> = workshop
+        .pack()
+        .parts
+        .iter()
+        .map(|part| part.name.as_str())
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+
+    // Its parts beside it, and a recipe that names the body and what it wears.
+    let (Some(stem), Some(body_file)) = (
+        out.file_stem().and_then(|stem| stem.to_str()),
+        out.file_name().and_then(|name| name.to_str()),
+    ) else {
+        bail!("{} has no name to call its parts after", out.display());
+    };
+    let dir = out.parent().unwrap_or_else(|| Path::new("."));
+    let file_of =
+        |part: &str| format!("{stem}.{part}.{}", ashlar_people::cooked::GARMENT_EXTENSION);
+    for (part, garment) in parts.iter().zip(workshop.cook_parts(&spec, &parts)?) {
+        let path = dir.join(file_of(part));
+        fs::write(&path, garment.to_bytes()?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        println!(
+            "  part {part}: worn in `{}`, {} pieces, {} sways, into {}",
+            garment.slot,
+            garment.drawn.parts.len(),
+            garment.drawn.sways.len(),
+            path.display()
+        );
+    }
+    let recipe = ashlar_people::cooked::PersonRecipe {
+        body: body_file.to_owned(),
+        head: None,
+        garments: worn.iter().map(|part| file_of(part)).collect(),
+    };
+    let path = dir.join(format!(
+        "{stem}.{}",
+        ashlar_people::cooked::PERSON_EXTENSION
+    ));
+    fs::write(&path, recipe.to_bytes()?).with_context(|| format!("writing {}", path.display()))?;
+    println!("  wearing {} in {}", worn.join(", "), path.display());
     Ok(())
 }
 
@@ -472,6 +554,15 @@ fn inspect_pack(bytes: &[u8], list: bool) -> Result<()> {
     println!("Landmarks:  {}", pack.landmarks.len());
     println!("Has Eyes:   {}", pack.eyes.is_some());
     println!("Aux Meshes: {}", pack.aux_submeshes.len());
+    for part in &pack.parts {
+        println!(
+            "part {:20} worn in `{}` over layer {}: {} meshes",
+            part.name,
+            part.slot,
+            part.layer,
+            part.meshes.len()
+        );
+    }
     if list {
         for morph in &pack.morphs {
             println!("morph {:?} {}", morph.category, morph.name);
@@ -523,8 +614,17 @@ fn main() -> Result<()> {
             looped,
             height,
             detail,
+            wears,
             out,
-        } => cook_character(&pack, &clips, &looped, height, detail, &out)?,
+        } => cook_character(&CookAsk {
+            pack: &pack,
+            clips: &clips,
+            looped: &looped,
+            height,
+            detail,
+            wears: &wears,
+            out: &out,
+        })?,
         Command::UpgradePack {
             input,
             out,
@@ -1492,6 +1592,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         materials: Vec::new(),
         images: Vec::new(),
         sways: Vec::new(),
+        parts: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack.validate()?;

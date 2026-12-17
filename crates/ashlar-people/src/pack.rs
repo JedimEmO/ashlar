@@ -29,7 +29,7 @@ use thiserror::Error;
 use crate::{
     MAX_JOINTS,
     hero_rig::infer_bone_role,
-    mask::{BodyRegion, MAX_REGIONS, RegionDef},
+    mask::{BodyRegion, BodyRegionMask, HairClipMode, MAX_REGIONS, RegionDef},
     material::PbrFallback,
 };
 
@@ -330,6 +330,14 @@ pub struct PackMaterial {
     pub uv_transform: [f32; 6],
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes the field by reference"
+)]
+const fn covers_nothing(covers: &BodyRegionMask) -> bool {
+    covers.is_empty()
+}
+
 /// The texture transform that leaves UVs as they are.
 #[must_use]
 pub const fn uv_identity() -> [f32; 6] {
@@ -421,6 +429,36 @@ pub struct BodyPack {
     /// What of the pack's own surfaces hangs loose and swings behind the bone it hangs
     /// from. Empty for a pack none of whose surfaces do.
     pub sways: Vec<PackSway>,
+    /// What of the pack's own is put on and taken off: a head of hair, a dress, a pair of
+    /// boots. Empty for a pack that is all one body.
+    pub parts: Vec<PackPart>,
+}
+
+/// Something of a pack's own that a character puts on and takes off: a head of hair, a
+/// dress, a pair of boots.
+///
+/// It is made of some of the pack's auxiliary submeshes, and it is not part of the body
+/// the pack cooks: the cook writes it as a garment, which fits every body cooked from
+/// the pack with the same sliders, and a character wears it or does not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackPart {
+    /// Its name, which names its file: lower-case letters, digits and hyphens.
+    pub name: String,
+    /// The slot it is worn in, such as `hair`, `torso` or `feet`. The pack says what its
+    /// slots are; a character wears at most one part in each.
+    pub slot: String,
+    /// What it is worn over: 0 lies on the skin, and a larger number is worn over a
+    /// smaller.
+    #[serde(default)]
+    pub layer: u8,
+    /// The auxiliary submeshes it is made of, by name.
+    pub meshes: Vec<String>,
+    /// The regions of the body's skin it hides.
+    #[serde(default, skip_serializing_if = "covers_nothing")]
+    pub covers: BodyRegionMask,
+    /// How it clips the hair under it.
+    #[serde(default)]
+    pub hair: HairClipMode,
 }
 
 /// Something of a pack's own surfaces that hangs loose: a head of hair, the hem of a
@@ -542,6 +580,104 @@ impl BodyPack {
         Ok(())
     }
 
+    /// Checks that each part has a name a file can carry and a slot, that no two share a
+    /// name, and that each is made of submeshes the pack has and no other part is made of.
+    fn validate_parts(&self) -> Result<(), PackError> {
+        let mut taken: BTreeMap<&str, &str> = BTreeMap::new();
+        for (at, part) in self.parts.iter().enumerate() {
+            let wrong = |why: String| {
+                Err(PackError::Malformed(format!(
+                    "the part `{}` {why}",
+                    part.name
+                )))
+            };
+            let named = !part.name.is_empty()
+                && part
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            if !named {
+                return wrong("needs a name of lower-case letters, digits and hyphens".into());
+            }
+            if part.slot.is_empty() {
+                return wrong("is worn in no slot".into());
+            }
+            if self.parts[..at].iter().any(|other| other.name == part.name) {
+                return wrong("shares its name with another".into());
+            }
+            if part.meshes.is_empty() {
+                return wrong("is made of nothing".into());
+            }
+            for mesh in &part.meshes {
+                if !self.aux_submeshes.iter().any(|aux| aux.name == *mesh) {
+                    return wrong(format!("is made of `{mesh}`, which the pack does not have"));
+                }
+                if let Some(other) = taken.insert(mesh, &part.name) {
+                    return wrong(format!("is made of `{mesh}`, which `{other}` is made of"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The part the auxiliary submesh called `mesh` belongs to, if it is one that is put
+    /// on and taken off.
+    #[must_use]
+    pub fn part_of(&self, mesh: &str) -> Option<&PackPart> {
+        self.parts
+            .iter()
+            .find(|part| part.meshes.iter().any(|name| name == mesh))
+    }
+
+    /// The part called `name`.
+    #[must_use]
+    pub fn part(&self, name: &str) -> Option<&PackPart> {
+        self.parts.iter().find(|part| part.name == name)
+    }
+
+    /// The parts a character of this pack wears: those called `asked`, or with none
+    /// asked for the first the pack declares for each slot. They come in the order they
+    /// are put on, what lies on the skin first.
+    ///
+    /// # Errors
+    ///
+    /// [`PackError::Malformed`] for a name that is no part of the pack, and for two parts
+    /// worn in one slot.
+    pub fn worn<S: AsRef<str>>(&self, asked: &[S]) -> Result<Vec<&PackPart>, PackError> {
+        let mut worn: Vec<&PackPart> = Vec::new();
+        if asked.is_empty() {
+            for part in &self.parts {
+                if !worn.iter().any(|other| other.slot == part.slot) {
+                    worn.push(part);
+                }
+            }
+        }
+        for name in asked {
+            let name = name.as_ref();
+            let Some(part) = self.part(name) else {
+                let known: Vec<&str> = self.parts.iter().map(|part| part.name.as_str()).collect();
+                return Err(PackError::Malformed(format!(
+                    "`{name}` is no part of the pack `{}`, whose parts are: {}",
+                    self.name,
+                    if known.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        known.join(", ")
+                    }
+                )));
+            };
+            if let Some(other) = worn.iter().find(|other| other.slot == part.slot) {
+                return Err(PackError::Malformed(format!(
+                    "`{name}` and `{}` are both worn in the slot `{}`",
+                    other.name, part.slot
+                )));
+            }
+            worn.push(part);
+        }
+        worn.sort_by_key(|part| part.layer);
+        Ok(worn)
+    }
+
     /// Whether the pack is a person the library's face, hair, garments and figure controls
     /// are made for: it declares how its head and neck are swapped ([`Self::head_swap`]).
     /// The canonical and synthetic packs do. A pack compiled from a glTF character does
@@ -613,6 +749,7 @@ impl BodyPack {
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), PackError> {
         self.validate_sways()?;
+        self.validate_parts()?;
         let m = &self.mesh;
         let v_count = m.positions.len();
         let q_count = m.quads.len();
@@ -1445,6 +1582,8 @@ struct PackManifestV3 {
     images: Vec<ImageMetaV3>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sways: Vec<PackSway>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<PackPart>,
     /// Whether the table ends with a normal a vertex, and then a colour a vertex. A pack
     /// written before it had either says nothing and reads as it did.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1691,6 +1830,7 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
             })
             .collect(),
         sways: pack.sways.clone(),
+        parts: pack.parts.clone(),
         vertex_normals: !pack.mesh.normals.is_empty(),
         vertex_colors: !pack.mesh.colors.is_empty(),
     };
@@ -2012,6 +2152,7 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         materials: manifest.materials,
         images,
         sways: manifest.sways,
+        parts: manifest.parts,
     })
 }
 
@@ -2428,6 +2569,7 @@ fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         materials: Vec::new(),
         images: Vec::new(),
         sways: Vec::new(),
+        parts: Vec::new(),
     })
 }
 

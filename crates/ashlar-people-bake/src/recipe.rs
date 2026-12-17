@@ -6,7 +6,7 @@
 //! loads.
 
 use ashlar_people::{
-    BakedMesh, MaterialBinding, PackAlpha, SPECIES_PART_KEY,
+    BakedMesh, MaterialBinding, PackAlpha, PackPart, SPECIES_PART_KEY,
     cooked::{
         CookedAlpha, CookedAttach, CookedDrawn, CookedImage, CookedMaterial, CookedMesh,
         CookedMorph, CookedPart, CookedStandard, HAIR_MADE_ELSEWHERE, MaterialKind, PartRole,
@@ -871,66 +871,51 @@ fn triangles_by_material(ids: &[u16], triangles: usize) -> (Vec<(u16, Vec<usize>
     (by_material, largest)
 }
 
+/// Which of a pack's own surfaces are drawn into one set.
+#[derive(Clone, Copy)]
+pub(crate) enum Own<'a> {
+    /// The body: its skin, and every other mesh no part is made of.
+    Body {
+        /// The names of the parts the body is cooked to wear. Its skin is in the shade
+        /// of their hair, and of the hair that is no part's.
+        wears: &'a [&'a str],
+    },
+    /// One part: the meshes it is made of.
+    Part(&'a PackPart),
+}
+
 impl PeopleWorkshop {
-    /// The body of a pack that is not one of the library's people ([`BodyPack::is_human`]
-    /// is false), drawn whole in its own materials: its skin a part a material, the
-    /// largest the one that carries the shapes, and its other parts after, each in its
-    /// material. Nothing is generated for it: no skin maps, no mouth, eyes or hair.
+    /// What `own` asks for of a pack that is not one of the library's people
+    /// ([`BodyPack::is_human`] is false), drawn in the pack's own materials. The body is
+    /// its skin a part a material, the largest the one that carries the shapes, and its
+    /// other meshes after, each in its material. A part is the meshes it is made of.
+    /// Nothing is generated: no skin maps, no mouth, eyes or hair.
+    ///
+    /// Each set carries the sways that move something in it.
     ///
     /// [`BodyPack::is_human`]: ashlar_people::BodyPack::is_human
-    pub(crate) fn push_own_body(&self, drawn: &mut CookedDrawn, equipped: &EquippedCharacter) {
+    pub(crate) fn push_own(
+        &self,
+        drawn: &mut CookedDrawn,
+        equipped: &EquippedCharacter,
+        own: Own<'_>,
+    ) {
         let character = &equipped.character;
-        let body = &character.body_mesh;
-        let (by_material, largest) =
-            triangles_by_material(&character.body_material_ids, body.indices.len() / 3);
         let mut maps = vec![None; self.pack.images.len()];
         let mut swaying = crate::sway::Swaying::new(&self.pack.sways, &character.skeleton.bones);
-        let shading = self.hair_of(character, &by_material).shading();
-        for (at, (material, list)) in by_material.iter().enumerate() {
-            let mut piece = baked_piece(body, list);
-            let hair = self.is_hair(usize::from(*material));
-            if hair {
-                crate::mass::lit_as_a_mass(&mut piece);
-            }
-            // Skin the hair lies close over is in its shade. Skin is the body's own
-            // mesh: an eye or a collar near a lock is not the scalp it grows from.
-            let shade = shading
-                .as_ref()
-                .filter(|_| !hair)
-                .and_then(|shading| shading.shade(&piece));
-            let role = if at == largest {
-                PartRole::Body
-            } else {
-                PartRole::Other
-            };
-            // Each piece keeps the shapes that move it.
-            piece.morph_targets.retain(|morph| {
-                morph
-                    .position_deltas
-                    .iter()
-                    .any(|delta| delta.length_squared() > 1e-12)
-            });
-            let own = self.pack.materials.get(usize::from(*material));
-            if let Some(own) = own {
-                swaying.shape(&mut piece, &own.name);
-            }
-            let name = own.map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
-            let mesh_i = push_mesh(drawn, &piece, shade, Order::Cache);
-            let mat_i = self.push_pack_material(drawn, usize::from(*material), &mut maps, equipped);
-            drawn.parts.push(CookedPart {
-                casts_shadows: self.own_part_casts_shadows(drawn, mat_i, &piece),
-                name,
-                mesh: mesh_i,
-                material: mat_i,
-                attach: CookedAttach::Skin,
-                visible_to: None,
-                morph_weights: count16(piece.morph_targets.len()),
-                role,
-                shown: Shown::Always,
-            });
+        if let Own::Body { wears } = own {
+            self.push_own_skin(drawn, equipped, wears, &mut maps, &mut swaying);
         }
         for aux in &character.aux_meshes {
             if aux.positions.is_empty() || aux.indices.is_empty() {
+                continue;
+            }
+            let part = self.pack.part_of(&aux.name);
+            let ours = match own {
+                Own::Body { .. } => part.is_none(),
+                Own::Part(wanted) => part.is_some_and(|part| part.name == wanted.name),
+            };
+            if !ours {
                 continue;
             }
             let of_pack = pack_material_index(&aux.material);
@@ -976,12 +961,74 @@ impl PeopleWorkshop {
         drawn.sways = swaying.finish();
     }
 
+    /// The skin of a pack's own body: a part a material of its own mesh, the largest the
+    /// one that carries the shapes.
+    fn push_own_skin(
+        &self,
+        drawn: &mut CookedDrawn,
+        equipped: &EquippedCharacter,
+        wears: &[&str],
+        maps: &mut [Option<u32>],
+        swaying: &mut crate::sway::Swaying<'_>,
+    ) {
+        let character = &equipped.character;
+        let body = &character.body_mesh;
+        let (by_material, largest) =
+            triangles_by_material(&character.body_material_ids, body.indices.len() / 3);
+        let shading = self.hair_of(character, &by_material, wears).shading();
+        for (at, (material, list)) in by_material.iter().enumerate() {
+            let mut piece = baked_piece(body, list);
+            let hair = self.is_hair(usize::from(*material));
+            if hair {
+                crate::mass::lit_as_a_mass(&mut piece);
+            }
+            // Skin the hair lies close over is in its shade. Skin is the body's own
+            // mesh: an eye or a collar near a lock is not the scalp it grows from.
+            let shade = shading
+                .as_ref()
+                .filter(|_| !hair)
+                .and_then(|shading| shading.shade(&piece));
+            let role = if at == largest {
+                PartRole::Body
+            } else {
+                PartRole::Other
+            };
+            // Each piece keeps the shapes that move it.
+            piece.morph_targets.retain(|morph| {
+                morph
+                    .position_deltas
+                    .iter()
+                    .any(|delta| delta.length_squared() > 1e-12)
+            });
+            let own = self.pack.materials.get(usize::from(*material));
+            if let Some(own) = own {
+                swaying.shape(&mut piece, &own.name);
+            }
+            let name = own.map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
+            let mesh_i = push_mesh(drawn, &piece, shade, Order::Cache);
+            let mat_i = self.push_pack_material(drawn, usize::from(*material), maps, equipped);
+            drawn.parts.push(CookedPart {
+                casts_shadows: self.own_part_casts_shadows(drawn, mat_i, &piece),
+                name,
+                mesh: mesh_i,
+                material: mat_i,
+                attach: CookedAttach::Skin,
+                visible_to: None,
+                morph_weights: count16(piece.morph_targets.len()),
+                role,
+                shown: Shown::Always,
+            });
+        }
+    }
+
     /// The hair of a head made elsewhere on `character`, whose body's triangles are
-    /// `by_material`: what of its body and of its other parts is in a hair material.
+    /// `by_material`: what of its body and of its other meshes is in a hair material, of
+    /// the meshes no part is made of and of the parts `wears` names.
     fn hair_of(
         &self,
         character: &ashlar_people::GeneratedCharacter,
         by_material: &[(u16, Vec<usize>)],
+        wears: &[&str],
     ) -> crate::shade::Hair {
         let mut hair = crate::shade::Hair::default();
         for (material, list) in by_material {
@@ -990,7 +1037,11 @@ impl PeopleWorkshop {
             }
         }
         for aux in &character.aux_meshes {
-            if pack_material_index(&aux.material).is_some_and(|index| self.is_hair(index)) {
+            let worn = self
+                .pack
+                .part_of(&aux.name)
+                .is_none_or(|part| wears.contains(&part.name.as_str()));
+            if worn && pack_material_index(&aux.material).is_some_and(|index| self.is_hair(index)) {
                 hair.add_all(aux);
             }
         }

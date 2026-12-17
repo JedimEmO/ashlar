@@ -25,17 +25,21 @@
 use std::path::{Path, PathBuf};
 
 use ashlar_people::{
-    BoneRole, CharacterSpec, HeightPolicy, MorphCategory, SliderDef, SliderRule,
-    cooked::CookedBody, decode_body_pack, encode_body_pack,
+    BodyRegion, BoneRole, CharacterSpec, HeightPolicy, Looseness, MorphCategory, PackSway,
+    SliderDef, SliderRule,
+    cooked::{CookedBody, CookedDrawn, CookedGarment, sway_of_shape},
+    decode_body_pack, encode_body_pack,
 };
 use ashlar_people_anim::from_gltf;
 use ashlar_people_bake::{ImportedClip, PeopleDetail, PeopleWorkshop};
 use ashlar_people_bevy::{
-    AnimatePlugin, AshlarPerson, ClothMaterial, DressPlugin, EyeMaterial, HairMaterial,
-    PersonAnimation, PersonBody, PersonFace, PersonLevel, PersonSpawned, SkinMaterial,
-    socket_named,
+    AnimatePlugin, AshlarPerson, ClothMaterial, DressPlugin, EyeMaterial, GarmentAsset,
+    HairMaterial, Outfit, PersonAnimation, PersonBody, PersonFace, PersonLevel, PersonSpawned,
+    SkinMaterial, Sways, socket_named,
 };
-use ashlar_people_packer::gltf_pack::{GltfPackManifest, GltfSocketSpec, compile_gltf_slice};
+use ashlar_people_packer::gltf_pack::{
+    GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice,
+};
 use bevy::{
     mesh::{
         VertexAttributeValues,
@@ -1300,12 +1304,26 @@ fn weights_apart(source: &[(usize, f32)], drawn: &[(usize, f32)]) -> f32 {
 /// meshes and materials, the part made of it has as many triangles and as much area, and
 /// each of its triangles faces the way the source's normals there do.
 fn surface_holds(character: &Character, body: &CookedBody, placed: &dyn Fn(Vec3) -> Vec3) {
+    let every: Vec<usize> = (0..character.meshes.len()).collect();
+    surfaces_hold(character, &every, &body.drawn, placed);
+}
+
+/// As [`surface_holds`], of those of the source's meshes that `drawn` was made from.
+fn surfaces_hold(
+    character: &Character,
+    of: &[usize],
+    drawn: &CookedDrawn,
+    placed: &dyn Fn(Vec3) -> Vec3,
+) {
     let armature = character.armature();
     let turn = character.armature.1;
     // The source's triangles by the cooked part they become: the first mesh's a part a
     // material, the others a part each primitive.
     let mut groups: Vec<(String, Vec<[(Vec3, Vec3); 3]>)> = Vec::new();
     for (m, mesh) in character.meshes.iter().enumerate() {
+        if !of.contains(&m) {
+            continue;
+        }
         for (p, prim) in mesh.prims.iter().enumerate() {
             let name = if m == 0 {
                 format!("body_{}", character.materials[prim.material].0)
@@ -1331,13 +1349,12 @@ fn surface_holds(character: &Character, body: &CookedBody, placed: &dyn Fn(Vec3)
     }
     let area = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).length() * 0.5;
     for (name, source) in &groups {
-        let part = body
-            .drawn
+        let part = drawn
             .parts
             .iter()
             .find(|part| part.name == *name)
             .unwrap_or_else(|| panic!("no cooked part `{name}`"));
-        let mesh = &body.drawn.meshes[part.mesh as usize];
+        let mesh = &drawn.meshes[part.mesh as usize];
         let cooked: Vec<[Vec3; 3]> = mesh
             .indices
             .chunks(3)
@@ -1999,4 +2016,483 @@ fn a_mesh_under_a_mirroring_node_faces_the_way_it_is_drawn() {
             "it faces +z as it is drawn, not -z as its indices alone wind"
         );
     }
+}
+
+/// The biped with a hat and boots of its own, each a mesh beside its body's: the hat in
+/// felt, with a shape that lifts it, and the boots in leather with soles of rubber.
+fn dressed_biped() -> Character {
+    let mut character = biped();
+    let armature = character.armature();
+    let to_arm = armature.inverse();
+    let turn = character.armature.1;
+    // Tubes in the scene's metres, each round a bone and placed off where it rests.
+    let tubes = |character: &Character,
+                 material: usize,
+                 shapes: usize,
+                 tubes: &[(&str, Vec3, Vec3, f32)]| {
+        let mut prim = Prim {
+            material,
+            morphs: vec![Vec::new(); shapes],
+            ..Prim::default()
+        };
+        for &(bone, from, to, radius) in tubes {
+            let bone = character
+                .joints
+                .iter()
+                .position(|joint| joint.name == format!("mixamorig:{bone}"))
+                .expect("a bone of the biped");
+            let at = armature.transform_point3(character.joints[bone].at);
+            let first = prim.positions.len();
+            tube(
+                &mut prim,
+                (at + from, at + to),
+                radius,
+                bone,
+                None,
+                None,
+                shapes,
+            );
+            for v in first..prim.positions.len() {
+                prim.positions[v] = to_arm.transform_point3(prim.positions[v]);
+                prim.normals[v] = (turn.inverse() * prim.normals[v]).normalize();
+            }
+        }
+        prim
+    };
+    let up = |metres: f32| Vec3::new(0.0, metres, 0.0);
+    // Clear of the top of the head, so no vertex of the hat rests where one of the body does.
+    let mut hat = tubes(&character, 1, 1, &[("Head", up(0.16), up(0.23), 0.1)]);
+    // Its shape lifts all of it a centimetre.
+    let lift = to_arm.transform_vector3(up(0.01));
+    hat.morphs[0].iter_mut().for_each(|delta| *delta = lift);
+    let shafts = tubes(
+        &character,
+        2,
+        0,
+        &[
+            ("LeftLeg", up(-0.2), up(-0.05), 0.055),
+            ("RightLeg", up(-0.2), up(-0.05), 0.055),
+        ],
+    );
+    let under = |z: f32| Vec3::new(0.0, -0.045, z);
+    let soles = tubes(
+        &character,
+        3,
+        0,
+        &[
+            ("LeftFoot", under(-0.02), under(0.1), 0.02),
+            ("RightFoot", under(-0.02), under(0.1), 0.02),
+        ],
+    );
+    let skin: Vec<usize> = (0..character.joints.len()).collect();
+    character.meshes.push(Mesh {
+        name: "Hat".into(),
+        skin: skin.clone(),
+        prims: vec![hat],
+        morph_names: vec!["Tip".into()],
+    });
+    character.meshes.push(Mesh {
+        name: "Boots".into(),
+        skin,
+        prims: vec![shafts, soles],
+        morph_names: Vec::new(),
+    });
+    character.materials.extend([
+        ("Felt".into(), [0.2, 0.3, 0.2, 1.0], None),
+        ("Leather".into(), [0.3, 0.2, 0.1, 1.0], None),
+        ("Rubber".into(), [0.05, 0.05, 0.05, 1.0], None),
+    ]);
+    character
+}
+
+/// The manifest that makes the hat and the boots of [`dressed_biped`] parts: the hat named
+/// by its material, the boots by their mesh, and the hat hung loose from the head.
+fn dressed_manifest() -> GltfPackManifest {
+    GltfPackManifest {
+        name: Some("test-dressed".into()),
+        parts: vec![
+            GltfPartSpec {
+                name: "hat".into(),
+                slot: "head".into(),
+                layer: 1,
+                materials: vec!["Felt".into()],
+                ..GltfPartSpec::default()
+            },
+            GltfPartSpec {
+                name: "boots".into(),
+                slot: "feet".into(),
+                meshes: vec!["Boots".into()],
+                covers: vec!["feet".into()],
+                ..GltfPartSpec::default()
+            },
+        ],
+        // All of the hat hangs loose: it is held ten metres above the head.
+        sways: vec![PackSway {
+            name: "brim".into(),
+            materials: vec!["Felt".into()],
+            bone: "mixamorig:Head".into(),
+            loose: Looseness::Hanging {
+                top: 10.0,
+                drop: 0.5,
+            },
+            rate: 2.0,
+            damping: 0.4,
+            reach: 0.05,
+        }],
+        ..GltfPackManifest::default()
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one character through the pack, the cook and a change of clothes in the app"
+)]
+fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
+    let character = dressed_biped();
+    let bytes = glb(&character);
+    let pack = compile_gltf_slice(&bytes, Some(&dressed_manifest()), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+
+    // A part is the submeshes its mesh or its material names, and a pack keeps it.
+    let part = |name: &str| pack.part(name).expect("the part is declared");
+    assert_eq!(pack.parts.len(), 2);
+    assert_eq!(part("hat").meshes, ["Hat"]);
+    assert_eq!((part("hat").slot.as_str(), part("hat").layer), ("head", 1));
+    assert_eq!(part("boots").meshes, ["Boots", "Boots_1"]);
+    assert!(part("boots").covers.contains(BodyRegion::Feet));
+    assert_eq!(
+        pack.part_of("Boots_1").map(|p| p.name.as_str()),
+        Some("boots")
+    );
+    // With nothing asked for a character wears the first part of each slot, what lies
+    // on the skin first; a part that is not the pack's and two in one slot are refused.
+    let worn = |asked: &[&str]| {
+        pack.worn(asked).map(|parts| {
+            parts
+                .into_iter()
+                .map(|part| part.name.as_str())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(worn(&[]).expect("the first of each slot"), ["boots", "hat"]);
+    assert_eq!(worn(&["hat"]).expect("the hat alone"), ["hat"]);
+    let no_cape = worn(&["cape"]).expect_err("no cape").to_string();
+    assert!(
+        no_cape.contains("cape") && no_cape.contains("hat, boots"),
+        "{no_cape}"
+    );
+
+    let clips = from_gltf(&bytes, 30.0).expect("the clip reads");
+    let walk = [ImportedClip {
+        clip: clips[0].clone(),
+        looped: true,
+    }];
+    let detail = PeopleDetail {
+        skin: 64,
+        ..PeopleDetail::STREET
+    };
+    let workshop = PeopleWorkshop::new(pack.clone(), detail);
+    let spec = CharacterSpec::default();
+    let body = workshop
+        .cook_body_wearing(&spec, &[], &[], &walk)
+        .expect("the body cooks");
+    let garments = workshop
+        .cook_parts(&spec, &["hat", "boots"])
+        .expect("the parts cook");
+    let [hat, boots] = garments.as_slice() else {
+        panic!("a garment a part, not {}", garments.len());
+    };
+
+    // The body is the body alone, each part is its own meshes whole, and each fits it.
+    let (low, _) = character.body_span();
+    let placed = |p: Vec3| p - Vec3::Y * low;
+    surfaces_hold(&character, &[0], &body.drawn, &placed);
+    surfaces_hold(&character, &[1], &hat.drawn, &placed);
+    surfaces_hold(&character, &[2], &boots.drawn, &placed);
+    assert_eq!(body.drawn.parts.len(), 1, "the body draws its skin alone");
+    assert_eq!((hat.drawn.parts.len(), boots.drawn.parts.len()), (1, 2));
+    assert_eq!((hat.slot.as_str(), hat.layer_order), ("head", 1));
+    assert_eq!((boots.slot.as_str(), boots.layer_order), ("feet", 0));
+    assert!(boots.covers.contains(BodyRegion::Feet) && hat.covers.is_empty());
+    assert_eq!((hat.fits, boots.fits), (body.fit(), body.fit()));
+    // What is worn does not change what fits: a body cooked wearing its hat is the same
+    // body to a garment.
+    let hatted = workshop
+        .cook_body_wearing(&spec, &["hat"], &[], &walk)
+        .expect("the body cooks");
+    assert_eq!(hatted.fit(), body.fit());
+    assert_eq!(
+        hatted.drawn.parts.len(),
+        1,
+        "a part worn is not in the body"
+    );
+
+    // What swings goes with the part it is of: the hat holds its sway and the shapes of
+    // it, after its own shape, and the body and the boots hold none.
+    assert!(body.drawn.sways.is_empty() && boots.drawn.sways.is_empty());
+    assert_eq!(hat.drawn.sways.len(), 1);
+    assert_eq!(hat.drawn.sways[0].name, "brim");
+    let hat_shapes: Vec<&str> = hat.drawn.meshes[hat.drawn.parts[0].mesh as usize]
+        .morphs
+        .iter()
+        .map(|morph| morph.name.as_str())
+        .collect();
+    assert_eq!(hat_shapes[0], "Tip");
+    assert_eq!(
+        hat_shapes
+            .iter()
+            .filter(|name| sway_of_shape(name).is_some())
+            .count(),
+        4
+    );
+
+    // A part the pack does not have is refused, by the names of those it has.
+    let refused = |err: ashlar_people_bake::CookError| err.to_string();
+    let unknown = refused(workshop.cook_parts(&spec, &["cape"]).expect_err("no cape"));
+    assert!(
+        unknown.contains("cape") && unknown.contains("hat") && unknown.contains("boots"),
+        "{unknown}"
+    );
+    let unknown = refused(
+        workshop
+            .cook_body_wearing(&spec, &["cape"], &[], &[])
+            .expect_err("no cape"),
+    );
+    assert!(unknown.contains("cape"), "{unknown}");
+
+    // In the app, from files, as a game holds them.
+    let directory = scratch("dressed");
+    let write = |name: &str, bytes: Vec<u8>| {
+        std::fs::write(directory.join(name), bytes).expect("writes");
+    };
+    write("character.body", body.to_bytes().expect("the body encodes"));
+    for (name, garment) in [("hat", hat), ("boots", boots)] {
+        let file = garment.to_bytes().expect("the garment encodes");
+        // The file holds its shapes at the file's own precision, and all else as cooked.
+        let read = CookedGarment::from_bytes(&file).expect("the garment decodes");
+        assert_eq!(
+            (read.slot.as_str(), read.layer_order, read.fits, read.covers),
+            (
+                garment.slot.as_str(),
+                garment.layer_order,
+                garment.fits,
+                garment.covers
+            )
+        );
+        assert_eq!(read.drawn.sways, garment.drawn.sways);
+        assert_eq!(read.drawn.parts, garment.drawn.parts);
+        surfaces_hold(
+            &character,
+            &[if name == "hat" { 1 } else { 2 }],
+            &read.drawn,
+            &placed,
+        );
+        write(&format!("character.{name}.garment"), file);
+    }
+    let mut app = app(&directory);
+    let server = app.world().resource::<AssetServer>().clone();
+    let worn =
+        |name: &str| -> Handle<GarmentAsset> { server.load(format!("character.{name}.garment")) };
+    let (hat_file, boots_file) = (worn("hat"), worn("boots"));
+    let person = app
+        .world_mut()
+        .spawn((
+            PersonBody(server.load("character.body")),
+            Outfit(vec![hat_file.clone(), boots_file.clone()]),
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    run_until(&mut app, |world| {
+        world.get::<PersonSpawned>(person).is_some()
+    });
+    app.world_mut()
+        .entity_mut(person)
+        .insert(Visibility::Hidden);
+    app.update();
+
+    // Where each of the source's meshes rests and is skinned, and whether the app draws
+    // any of one.
+    let at_rest = |mesh: usize| -> Vec<Vec3> {
+        let armature = character.armature();
+        character.meshes[mesh]
+            .prims
+            .iter()
+            .flat_map(|prim| &prim.positions)
+            .map(|p| placed(armature.transform_point3(*p)))
+            .collect()
+    };
+    let (hat_rest, boots_rest) = (at_rest(1), at_rest(2));
+    let draws = |world: &mut World, rest: &[Vec3]| {
+        skinned_in_app(world, person)
+            .iter()
+            .any(|(at, _, _)| rest.iter().any(|p| p.distance(*at) < 1e-4))
+    };
+    let rest: Vec<Vec3> = character.at_rest().into_iter().map(placed).collect();
+    let influences: Vec<Vec<(usize, f32)>> = character
+        .meshes
+        .iter()
+        .flat_map(|m| &m.prims)
+        .flat_map(|p| &p.influences)
+        .cloned()
+        .collect();
+    // Everything drawn is where the source skins it, the body and what is worn alike.
+    // The frame is next to no time long, so the pose is the clip's at that time and
+    // nothing of the frames before.
+    let frames = |app: &mut App, seconds: f32| {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f32(seconds),
+        ));
+    };
+    let holds = |app: &mut App, t: f32| {
+        frames(app, 1e-6);
+        {
+            let mut entity = app.world_mut().entity_mut(person);
+            entity.insert((
+                Visibility::Inherited,
+                InheritedVisibility::VISIBLE,
+                PersonLevel::Street,
+            ));
+            let mut animation = entity.get_mut::<PersonAnimation>().expect("animated");
+            animation.playing = false;
+            animation.clip = Some("walk".into());
+            animation.time = t;
+        }
+        app.update();
+        let source: Vec<Vec3> = character.skinned(t).into_iter().map(placed).collect();
+        let mut worst = 0.0f32;
+        let mut at_worst = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        for (at_rest, now, weights) in &skinned_in_app(app.world_mut(), person) {
+            let nearest = (0..rest.len())
+                .filter(|&i| rest[i].distance(*at_rest) < 1e-4)
+                .min_by(|&a, &b| {
+                    weights_apart(&influences[a], weights)
+                        .total_cmp(&weights_apart(&influences[b], weights))
+                })
+                .unwrap_or_else(|| panic!("no source vertex rests at {at_rest}"));
+            if now.distance(source[nearest]) > worst {
+                worst = now.distance(source[nearest]);
+                at_worst = (*at_rest, *now, source[nearest]);
+            }
+        }
+        assert!(
+            worst < MILLIMETRE,
+            "at {t} s a vertex is {:.3} mm from where the source skins it: {at_worst:?}",
+            worst * 1000.0
+        );
+    };
+    holds(&mut app, 0.2);
+    assert!(draws(app.world_mut(), &hat_rest) && draws(app.world_mut(), &boots_rest));
+
+    // The hat's own shape is driven by name with the face's, and its sway swings it when
+    // the head moves.
+    let weights = |app: &App, entity| match app.world().get::<MeshMorphWeights>(entity) {
+        Some(MeshMorphWeights::Value { weights }) => weights.clone(),
+        _ => Vec::new(),
+    };
+    let shaped = |app: &App| {
+        app.world()
+            .get::<AshlarPerson>(person)
+            .expect("spawned")
+            .shaped_parts
+            .clone()
+    };
+    let [(hat_entity, names)] = shaped(&app).try_into().expect("one shaped part, the hat");
+    assert_eq!(names, hat_shapes);
+    assert!(app.world().get::<Sways>(person).is_some(), "the hat swings");
+    app.world_mut()
+        .entity_mut(person)
+        .insert(PersonFace(vec![("Tip".into(), 0.6)]));
+    app.update();
+    assert!((weights(&app, hat_entity)[0] - 0.6).abs() < 1e-6);
+    // Carried a metre a second at sixty frames a second, then stopped dead: the hat goes
+    // on, and comes to rest again.
+    frames(&mut app, 1.0 / 60.0);
+    let mut at = 0.0;
+    let mut swung = Vec::new();
+    for frame in 0..240 {
+        if frame < 30 {
+            at += 1.0 / 60.0;
+        }
+        app.world_mut()
+            .entity_mut(person)
+            .insert(Transform::from_xyz(at, 0.0, 0.0));
+        app.update();
+        swung.push(
+            weights(&app, hat_entity)[1..]
+                .iter()
+                .fold(0.0f32, |most, weight| most.max(weight.abs())),
+        );
+    }
+    let most = swung.iter().copied().fold(0.0, f32::max);
+    assert!(
+        most > 0.01 && most <= 0.05,
+        "the hat was left {most} m from where it rests, and reaches 0.05 m"
+    );
+    let last = swung[swung.len() - 1];
+    assert!(last < 1e-3, "the hat is still {last} m from where it rests");
+    // Put back where they stood and hidden once, so no foot is held where they walked.
+    app.world_mut()
+        .entity_mut(person)
+        .insert((Transform::default(), Visibility::Hidden));
+    app.update();
+
+    // The boots come off and the hat stays, swinging.
+    let wear = |app: &mut App, outfit: Vec<Handle<GarmentAsset>>| {
+        frames(app, 1e-6);
+        app.world_mut().entity_mut(person).insert(Outfit(outfit));
+        for _ in 0..3 {
+            app.update();
+        }
+    };
+    wear(&mut app, vec![hat_file.clone()]);
+    assert!(draws(app.world_mut(), &hat_rest) && !draws(app.world_mut(), &boots_rest));
+    assert_eq!(shaped(&app).len(), 1);
+    assert!(app.world().get::<Sways>(person).is_some());
+    holds(&mut app, 0.5);
+
+    // With the hat off nothing of the person has a shape or swings.
+    wear(&mut app, Vec::new());
+    assert!(!draws(app.world_mut(), &hat_rest) && !draws(app.world_mut(), &boots_rest));
+    assert_eq!(shaped(&app), Vec::new());
+    assert!(app.world().get::<Sways>(person).is_none());
+    holds(&mut app, 0.8);
+
+    // And both go on again, in another order.
+    wear(&mut app, vec![boots_file, hat_file]);
+    assert!(draws(app.world_mut(), &hat_rest) && draws(app.world_mut(), &boots_rest));
+    assert_eq!(shaped(&app).len(), 1);
+    assert!(app.world().get::<Sways>(person).is_some());
+    holds(&mut app, 0.2);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_part_is_made_of_what_the_character_has_beside_its_body() {
+    let bytes = glb(&dressed_biped());
+    let refused = |edit: &dyn Fn(&mut GltfPackManifest)| {
+        let mut manifest = dressed_manifest();
+        edit(&mut manifest);
+        format!(
+            "{:#}",
+            compile_gltf_slice(&bytes, Some(&manifest), false).expect_err("refused")
+        )
+    };
+    // The body's own material is the body.
+    let own = refused(&|m| m.parts[0].materials = vec!["Toon".into()]);
+    assert!(own.contains("hat") && own.contains("Toon"), "{own}");
+    let mesh = refused(&|m| m.parts[1].meshes = vec!["Cape".into()]);
+    assert!(mesh.contains("boots") && mesh.contains("Cape"), "{mesh}");
+    let material = refused(&|m| m.parts[0].materials = vec!["Silk".into()]);
+    assert!(material.contains("Silk"), "{material}");
+    let region = refused(&|m| m.parts[1].covers = vec!["tail".into()]);
+    assert!(region.contains("tail"), "{region}");
+    // One mesh is of one part, and a part has a name of its own that can name a file.
+    let twice = refused(&|m| m.parts[0].meshes = vec!["Boots".into()]);
+    assert!(twice.contains("Boots"), "{twice}");
+    let same = refused(&|m| m.parts[1].name = "hat".into());
+    assert!(same.contains("hat"), "{same}");
+    let name = refused(&|m| m.parts[0].name = "Top Hat".into());
+    assert!(name.contains("Top Hat"), "{name}");
 }

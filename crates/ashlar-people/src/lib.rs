@@ -51,7 +51,7 @@ pub use pack::{
     BODY_PACK_VERSION, BodyPack, BoneRole, BoneTemplate, CanonicalMesh, ColliderTemplate,
     EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, Looseness,
     MAX_BODYPACK_BYTES, MorphCategory, MorphTargetDef, PackAlpha, PackError, PackImage,
-    PackMaterial, PackSway, SliderDef, SliderRule, SocketId, SocketTemplate, SparseDelta,
+    PackMaterial, PackPart, PackSway, SliderDef, SliderRule, SocketId, SocketTemplate, SparseDelta,
     TwistDriver, decode_body_pack, encode_body_pack, populate_standard_landmarks, upgrade_v2_to_v3,
     uv_identity,
 };
