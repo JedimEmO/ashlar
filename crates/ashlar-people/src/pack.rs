@@ -591,6 +591,107 @@ pub struct BodyPack {
     /// The colours of the pack's own that a character is given by name: its hair, its
     /// skin, a dress. Empty for a pack whose materials are dyed by their own names only.
     pub dyes: Vec<PackDye>,
+    /// What of the pack follows the person a [`CharacterSpec`](crate::CharacterSpec)
+    /// describes: a slider their weight moves, a dye their hair's colour sets. Empty for
+    /// a pack that takes only what a spec names.
+    pub traits: Vec<PackTrait>,
+}
+
+/// A measure of a person that a pack's slider can follow: a field of
+/// [`Phenotype`](crate::Phenotype), in that field's own unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PersonMeasure {
+    /// Standing height, in metres.
+    Height,
+    /// Slender to heavy, from -1 to 1.
+    Weight,
+    /// Lean to muscular, from -1 to 1.
+    Muscle,
+    /// Age, in years.
+    Age,
+    /// Masculine to feminine, from -1 to 1.
+    Sex,
+    /// Shoulder breadth, from -1 to 1.
+    ShoulderWidth,
+    /// Hip breadth, from -1 to 1.
+    HipWidth,
+}
+
+impl PersonMeasure {
+    /// The measure as `spec` has it.
+    #[must_use]
+    pub const fn of(self, spec: &crate::CharacterSpec) -> f32 {
+        let person = &spec.phenotype;
+        match self {
+            Self::Height => person.height_m,
+            Self::Weight => person.weight,
+            Self::Muscle => person.muscle,
+            Self::Age => person.age,
+            Self::Sex => person.sex,
+            Self::ShoulderWidth => person.shoulder_width,
+            Self::HipWidth => person.hip_width,
+        }
+    }
+}
+
+/// A colour of a person that a pack's dye can follow: one
+/// [`AppearanceSpec`](crate::AppearanceSpec) gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PersonColour {
+    /// The skin, as its melanin and its blood make it.
+    Skin,
+    /// The hair.
+    Hair,
+    /// The iris.
+    Eyes,
+}
+
+impl PersonColour {
+    /// The colour as `spec` has it, linear.
+    #[must_use]
+    pub fn of(self, spec: &crate::CharacterSpec) -> [f32; 3] {
+        match self {
+            Self::Skin => {
+                let [r, g, b, _] = spec.appearance.skin_albedo_linear();
+                [r, g, b]
+            }
+            Self::Hair => spec.appearance.hair_color,
+            Self::Eyes => spec.appearance.eye_color,
+        }
+    }
+}
+
+/// Something of a pack that follows the person a spec describes, so that a person
+/// described once, by their height, their weight and their colouring, is that person on
+/// any pack. What a spec names itself, in its sliders or its dyes, is taken as named and
+/// follows nothing.
+///
+/// A pack as it was made is the person [`CharacterSpec::default`](crate::CharacterSpec)
+/// describes: a trait moves a slider or sets a dye only as far as a person differs from
+/// that one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PackTrait {
+    /// A slider follows a measure: where the measure is `from[0]` the slider is moved by
+    /// `to[0]`, where it is `from[1]` by `to[1]`, between them in proportion and past
+    /// them no further. Several traits of one slider add up, onto the slider's default.
+    Slider {
+        /// The measure followed.
+        follows: PersonMeasure,
+        /// The slider moved, one of [`BodyPack::sliders`].
+        slider: String,
+        /// The measure where the slider is moved by each end of `to`.
+        from: [f32; 2],
+        /// How far the slider is moved at each end of `from`.
+        to: [f32; 2],
+    },
+    /// A dye follows a colour: its surfaces come to that colour on average, for a person
+    /// whose colour is not the default's.
+    Dye {
+        /// The colour followed.
+        follows: PersonColour,
+        /// The dye set, one of [`BodyPack::dyes`].
+        dye: String,
+    },
 }
 
 /// Something of a pack's own that a character puts on and takes off: a head of hair, a
@@ -805,6 +906,114 @@ impl BodyPack {
             }
         }
         Ok(())
+    }
+
+    /// Checks that each trait moves a slider or sets a dye the pack has, a slider over
+    /// a range of its measure and a dye from one colour.
+    fn validate_traits(&self) -> Result<(), PackError> {
+        let mut dyed: Vec<&str> = Vec::new();
+        for trait_ in &self.traits {
+            match trait_ {
+                PackTrait::Slider {
+                    follows,
+                    slider,
+                    from,
+                    to,
+                } => {
+                    let wrong = |why: String| {
+                        Err(PackError::Malformed(format!(
+                            "the trait that moves `{slider}` by {follows:?} {why}"
+                        )))
+                    };
+                    if !self.sliders.iter().any(|own| own.name == *slider) {
+                        return wrong("moves no slider of the pack".into());
+                    }
+                    if from.iter().chain(to).any(|value| !value.is_finite()) {
+                        return wrong("has an end that is no number".into());
+                    }
+                    if (from[1] - from[0]).abs() < 1e-6 {
+                        return wrong(format!("runs from {} to {}, no range", from[0], from[1]));
+                    }
+                }
+                PackTrait::Dye { follows, dye } => {
+                    let wrong = |why: &str| {
+                        Err(PackError::Malformed(format!(
+                            "the trait that sets `{dye}` by {follows:?} {why}"
+                        )))
+                    };
+                    if !self.dyes.iter().any(|own| own.name == *dye) {
+                        return wrong("sets no dye of the pack");
+                    }
+                    if dyed.contains(&dye.as_str()) {
+                        return wrong("sets a dye another trait sets");
+                    }
+                    dyed.push(dye);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where `slider` stands for the person `spec` describes: as the spec names it, or
+    /// else at its default moved by the traits that follow the person
+    /// ([`Self::traits`]). Within the slider's own range.
+    #[must_use]
+    pub fn slider_value(&self, slider: &SliderDef, spec: &crate::CharacterSpec) -> f32 {
+        let named = spec
+            .sliders
+            .get(slider.name.as_str())
+            .copied()
+            .filter(|value| value.is_finite());
+        let value = named.unwrap_or_else(|| {
+            let followed: f32 = self
+                .traits
+                .iter()
+                .filter_map(|trait_| match trait_ {
+                    PackTrait::Slider {
+                        follows,
+                        slider: moved,
+                        from,
+                        to,
+                    } if *moved == slider.name => {
+                        let along =
+                            ((follows.of(spec) - from[0]) / (from[1] - from[0])).clamp(0.0, 1.0);
+                        Some(to[0] + (to[1] - to[0]) * along)
+                    }
+                    _ => None,
+                })
+                .sum();
+            slider.default + followed
+        });
+        value.clamp(slider.min, slider.max)
+    }
+
+    /// The colours the person `spec` describes has on this pack: those the spec names,
+    /// and for a dye it does not name the colour the dye follows ([`Self::traits`]).
+    ///
+    /// The pack as it was made is the person a spec describes when it says nothing, so
+    /// a colour that is as [`CharacterSpec::default`](crate::CharacterSpec) has it dyes
+    /// nothing.
+    #[must_use]
+    pub fn dyes_of(&self, spec: &crate::CharacterSpec) -> BTreeMap<String, [f32; 3]> {
+        let mut dyes = spec.dyes.clone();
+        if self.traits.is_empty() {
+            return dyes;
+        }
+        let nobody = crate::CharacterSpec::default();
+        for trait_ in &self.traits {
+            let PackTrait::Dye { follows, dye } = trait_ else {
+                continue;
+            };
+            let (theirs, made) = (follows.of(spec), follows.of(&nobody));
+            let differs = theirs
+                .iter()
+                .zip(made)
+                .any(|(theirs, made)| (theirs - made).abs() > 1e-6);
+            if differs && !dyes.contains_key(dye) {
+                dyes.insert(dye.clone(), theirs);
+            }
+        }
+        dyes
     }
 
     /// Checks that each dye has a name of its own and colours materials the pack has.
@@ -1230,6 +1439,7 @@ impl BodyPack {
         self.validate_sways()?;
         self.validate_parts()?;
         self.validate_dyes()?;
+        self.validate_traits()?;
         self.validate_reshapes()?;
         let m = &self.mesh;
         let v_count = m.positions.len();
@@ -2139,6 +2349,8 @@ struct PackManifestV3 {
     parts: Vec<PackPart>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dyes: Vec<PackDye>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    traits: Vec<PackTrait>,
     /// Whether the table ends with a normal a vertex, and then a colour a vertex. A pack
     /// written before it had either says nothing and reads as it did.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2387,6 +2599,7 @@ fn serialize_v3_payload(pack: &BodyPack) -> Result<Vec<u8>, PackError> {
         sways: pack.sways.clone(),
         parts: pack.parts.clone(),
         dyes: pack.dyes.clone(),
+        traits: pack.traits.clone(),
         vertex_normals: !pack.mesh.normals.is_empty(),
         vertex_colors: !pack.mesh.colors.is_empty(),
     };
@@ -2710,6 +2923,7 @@ fn deserialize_v3_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         sways: manifest.sways,
         parts: manifest.parts,
         dyes: manifest.dyes,
+        traits: manifest.traits,
     })
 }
 
@@ -3128,6 +3342,7 @@ fn deserialize_v2_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
         sways: Vec::new(),
         parts: Vec::new(),
         dyes: Vec::new(),
+        traits: Vec::new(),
     })
 }
 

@@ -752,6 +752,7 @@ pub fn default_studio_role_table() -> RoleTable {
                 }),
             },
             stoop_bias: 0.0,
+            ..RoleProfile::default()
         });
     }
     table

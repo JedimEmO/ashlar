@@ -993,7 +993,7 @@ impl PeopleWorkshop {
     ) {
         let character = &equipped.character;
         let recolors = self.pack.recolors(
-            &character.spec.dyes,
+            &self.pack.dyes_of(&character.spec),
             match own {
                 Own::Body { .. } | Own::Head { .. } => None,
                 Own::Part(part) => Some(part),

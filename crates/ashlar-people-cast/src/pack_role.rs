@@ -1,17 +1,18 @@
-//! Roles cast on a pack by the names it declares.
+//! What a role draws by the names a pack declares.
 //!
-//! A [`RoleProfile`](crate::RoleProfile) describes the library's own people: their
-//! faces, their hair and a wardrobe cut for them. A character a game brings has none of
-//! those. Its pack says what can be changed about it by name, its sliders, its shapes,
-//! its dyes and the parts it wears, and a [`PackRole`] draws each of them from a seed.
+//! A [`RoleProfile`] describes people: how tall, how old, how heavy, what
+//! colouring, what hair and what wardrobe. A pack says what else can be changed about
+//! its character by name, its sliders, its shapes, its dyes and the parts it wears, and
+//! a role draws each of those from the same seed.
 
 use std::{collections::BTreeMap, fmt};
 
-use ashlar_people::{BodyPack, CharacterSpec};
-use ashlar_people_anim::Gait;
+use ashlar_people::{BodyPack, PackAbility};
+use ashlar_people_skin::HairStyle;
+use ashlar_people_wardrobe::WardrobeSpec;
 use serde::{Deserialize, Serialize};
 
-use crate::{Dice, RoleId, build_gait, lerp_range, mix};
+use crate::{CastPerson, Dice, RoleId, RoleProfile, RoleTable, lerp_range, mix};
 
 /// The values a slider of the pack is drawn from.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,54 +59,13 @@ pub struct ShapeDraw {
 /// What is worn in a slot of the pack.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WearDraw {
-    /// The parts a draw picks from, by their names in the pack.
+    /// The parts a draw picks from, by their names in the pack. None, with `bare` at 1,
+    /// for a slot nobody wears anything in.
+    #[serde(default)]
     pub parts: Vec<String>,
     /// The chance that nothing is worn in the slot, from 0 to 1.
     #[serde(default)]
     pub bare: f32,
-}
-
-/// One role cast on a pack: what its people's builds, faces, colours and clothes are
-/// drawn from.
-///
-/// Every draw is fixed by the seed, the role's key and the name of what is drawn, so
-/// adding a slider, a shape, a dye or a slot to a role changes nothing else of anybody
-/// already cast.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PackRole {
-    /// Stable role identifier.
-    pub id: RoleId,
-    /// The sliders drawn, by name. A slider not named rests.
-    #[serde(default)]
-    pub sliders: BTreeMap<String, SliderDraw>,
-    /// The shapes held where a face rests. A shape not named is not held.
-    #[serde(default)]
-    pub shapes: Vec<ShapeDraw>,
-    /// The colours drawn, by the name of a dye or of a material. One not named is as
-    /// the pack made it.
-    #[serde(default)]
-    pub dyes: BTreeMap<String, DyeDraw>,
-    /// What is worn, by slot. A slot not named wears the first part the pack declares
-    /// for it.
-    #[serde(default)]
-    pub wears: BTreeMap<String, WearDraw>,
-    /// Extra gait stoop bias (e.g. field labour).
-    #[serde(default)]
-    pub stoop_bias: f32,
-}
-
-/// One person cast from a [`PackRole`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PackPerson {
-    /// Stable string role identifier.
-    pub role: RoleId,
-    /// Their build, their resting face and their colours: the pack's sliders, the shapes
-    /// held and the dyes.
-    pub spec: CharacterSpec,
-    /// The parts they wear, by name, what lies on the skin first.
-    pub wears: Vec<String>,
-    /// How they move.
-    pub gait: Gait,
 }
 
 /// A role that names something its pack does not have, or draws from nothing.
@@ -120,31 +80,13 @@ impl fmt::Display for CastError {
 
 impl std::error::Error for CastError {}
 
-/// Collection of [`PackRole`]s for one pack, serializable as RON or JSON.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PackRoleTable {
-    /// Roles keyed by their stable [`RoleId`].
-    pub roles: BTreeMap<RoleId, PackRole>,
-}
-
-impl PackRoleTable {
-    /// Insert or replace a [`PackRole`] in this table.
-    pub fn insert(&mut self, role: PackRole) {
-        self.roles.insert(role.id.clone(), role);
-    }
-
-    /// Look up a role by string key.
-    #[must_use]
-    pub fn get(&self, role: &str) -> Option<&PackRole> {
-        self.roles.get(&RoleId(role.to_owned()))
-    }
-
+impl RoleTable {
     /// Deterministically cast one person of `role` on `pack` from `seed`.
     ///
     /// # Errors
     ///
-    /// [`CastError`] for a role the table lacks, and as [`PackRole::cast`].
-    pub fn cast(&self, seed: u64, role: &str, pack: &BodyPack) -> Result<PackPerson, CastError> {
+    /// [`CastError`] for a role the table lacks, and as [`RoleProfile::cast_on`].
+    pub fn cast_on(&self, seed: u64, role: &str, pack: &BodyPack) -> Result<CastPerson, CastError> {
         let Some(found) = self.get(role) else {
             let known: Vec<&str> = self.roles.keys().map(RoleId::as_str).collect();
             return Err(CastError(format!(
@@ -152,7 +94,7 @@ impl PackRoleTable {
                 listed(&known)
             )));
         };
-        found.cast(seed, pack)
+        found.cast_on(seed, pack)
     }
 }
 
@@ -164,7 +106,7 @@ fn listed(names: &[&str]) -> String {
     }
 }
 
-impl PackRole {
+impl RoleProfile {
     /// Checks the role against `pack`: every slider, dye, slot and part it names is the
     /// pack's, and every draw has something to draw from.
     ///
@@ -327,20 +269,34 @@ impl PackRole {
         Ok(())
     }
 
-    /// Deterministically cast one [`PackPerson`] on `pack` from `seed`.
+    /// Deterministically cast one [`CastPerson`] on `pack` from `seed`.
+    ///
+    /// They are who [`Self::cast`] gives from the same seed, whatever the pack: the same
+    /// height, weight, age and colouring, which the pack shows as far as it can
+    /// ([`BodyPack::traits`]). Then what the role draws by the pack's own names is drawn:
+    /// its sliders, the shapes held, its dyes and the parts worn.
+    ///
+    /// What a pack cannot do is left out. Hair is grown only on a pack with
+    /// [`PackAbility::GeneratedFace`], so elsewhere the person is [`HairStyle::Bald`] and
+    /// their hair is a part they wear. The wardrobe is cut only for a pack with
+    /// [`PackAbility::Measures`], so elsewhere it is [`WardrobeSpec::nothing`].
     ///
     /// # Errors
     ///
     /// As [`Self::check`].
-    pub fn cast(&self, seed: u64, pack: &BodyPack) -> Result<PackPerson, CastError> {
+    pub fn cast_on(&self, seed: u64, pack: &BodyPack) -> Result<CastPerson, CastError> {
         self.check(pack)?;
         let dice = |what: &str, name: &str| {
             Dice::from_key(seed, &format!("{}/{what}/{name}", self.id.as_str()))
         };
-        let mut spec = CharacterSpec {
-            seed,
-            ..CharacterSpec::default()
-        };
+        let mut person = self.cast(seed);
+        if !pack.has(PackAbility::GeneratedFace) {
+            person.hair = HairStyle::Bald;
+        }
+        if !pack.has(PackAbility::Measures) {
+            person.wardrobe = WardrobeSpec::nothing();
+        }
+        let spec = &mut person.spec;
         for (name, draw) in &self.sliders {
             let mut dice = dice("slider", name);
             let t = if draw.centred {
@@ -404,12 +360,7 @@ impl PackRole {
         }
         wears.sort_by_key(|(layer, _)| *layer);
 
-        let gait = build_gait(&spec, self.stoop_bias, seed, &mut dice("gait", ""));
-        Ok(PackPerson {
-            role: self.id.clone(),
-            spec,
-            wears: wears.into_iter().map(|(_, name)| name).collect(),
-            gait,
-        })
+        person.wears = wears.into_iter().map(|(_, name)| name).collect();
+        Ok(person)
     }
 }

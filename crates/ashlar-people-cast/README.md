@@ -24,22 +24,21 @@ so a third game adds a blacksmith without touching a library crate.
 A person is drawn from their seed and the FNV-1a hash of their role's key.
 Adding a role to a table, or reordering it, changes nobody already cast.
 
-## A character of your own
+## On a pack
 
-A `RoleProfile` describes the library's people: ages, ancestries, hair styles and wardrobe presets.
-A character a game brings has none of those.
-Its pack declares sliders, shapes, dyes and parts, and a `PackRole` draws each of them by name:
+`cast` gives a person on no pack in particular. `cast_on` gives the same person on the pack you name:
 
 ```rust,ignore
-use ashlar_people_cast::PackRoleTable;
-
-let table: PackRoleTable = ron::from_str(&text)?;
-let guard = table.cast(42, "guard", &pack)?;
+let guard = table.cast_on(42, "guard", &pack)?;
 let worn: Vec<&str> = guard.wears.iter().map(String::as_str).collect();
 let body = workshop.cook_body_wearing(&guard.spec, &worn, &[], &clips)?;
 ```
 
-Every draw is fixed by the seed, the role's key and the name of what is drawn,
+The pack may be the library's or a character a game brings.
+A brought character shows a person through the traits its pack declares, and a role says nothing about them.
+A role may also draw what one pack declares by name: its sliders, shapes, dyes and the parts worn in its slots.
+
+Every draw by name is fixed by the seed, the role's key and that name,
 so a role gains a slider or a dye without changing anybody already cast.
 A role that names something the pack lacks is an error that lists what the pack has.
 [Casting people on it](../../docs/guide/people.md#casting-people-on-it) in the guide has a table written out.
@@ -49,7 +48,6 @@ A role that names something the pack lacks is an error that lists what the pack 
 The content step.
 It links `ashlar-people`, `ashlar-people-anim`, `ashlar-people-skin` and `ashlar-people-wardrobe`,
 because a cast person is described in their types.
-A person cast on a pack needs only the first two.
 It links no Bevy, and a game does not link it.
 
 ## The types to know
@@ -58,20 +56,20 @@ It links no Bevy, and a game does not link it.
   `RoleTable::cast` gives a `CastPerson`, or `None` for a role the table lacks.
 - `RoleProfile` is one role: its range of ages, heights and builds, a `SexPolicy`, an `AncestryMix`,
   the hair its people wear, and an `OutfitRule` with its presets, dyes and `HatRule`.
-  `RoleProfile::cast` casts from the profile alone.
-- `CastPerson` is the result: a `CharacterSpec`, a `HairStyle`, a `WardrobeSpec` and a `Gait`.
+  It may also hold `SliderDraw`s, `ShapeDraw`s, `DyeDraw`s and `WearDraw`s by a pack's names.
+  A field left out of a file is as `RoleProfile::default()` has it.
+  `RoleProfile::cast` casts from the profile alone, and `cast_on` on a pack.
+- `CastPerson` is the result: a `CharacterSpec`, a `HairStyle`, a `WardrobeSpec`, the parts worn and a `Gait`.
   The cook takes it from there.
-- `PackRoleTable` holds `PackRole`s for one pack, and `PackRoleTable::cast` gives a `PackPerson`:
-  a `CharacterSpec`, the parts worn and a `Gait`.
-  A `PackRole` is `SliderDraw`s, `ShapeDraw`s, `DyeDraw`s and `WearDraw`s by the pack's names.
+- `CastError` says what a role names that its pack lacks.
 
 ## What it is not
 
 It makes no meshes and no files.
 A `CastPerson` is a description, and `ashlar-people-bake` cooks it.
 
-A `RoleTable`'s people are human.
-A `PackRoleTable` casts whatever its pack is, by the names the pack declares.
+It does not know what a pack's slider does.
+The pack declares what follows a person, and a role draws a name only where a game asks for it.
 
 ## Where to read more
 

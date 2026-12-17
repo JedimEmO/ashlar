@@ -52,9 +52,9 @@ pub use pack::{
     BODY_PACK_VERSION, BodyPack, BoneGrowth, BoneRole, BoneTemplate, CanonicalMesh,
     ColliderTemplate, EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, Looseness,
     MAX_BODYPACK_BYTES, MorphCategory, MorphTargetDef, PackAbility, PackAlpha, PackDye, PackError,
-    PackImage, PackMaterial, PackPart, PackSway, Recolor, SliderDef, SliderRule, SocketId,
-    SocketTemplate, SparseDelta, TwistDriver, decode_body_pack, encode_body_pack,
-    populate_standard_landmarks, upgrade_v2_to_v3, uv_identity,
+    PackImage, PackMaterial, PackPart, PackSway, PackTrait, PersonColour, PersonMeasure, Recolor,
+    SliderDef, SliderRule, SocketId, SocketTemplate, SparseDelta, TwistDriver, decode_body_pack,
+    encode_body_pack, populate_standard_landmarks, upgrade_v2_to_v3, uv_identity,
 };
 pub use spec::{
     AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec,

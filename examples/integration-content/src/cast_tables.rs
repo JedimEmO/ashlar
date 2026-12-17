@@ -292,6 +292,7 @@ pub fn station_role_table() -> RoleTable {
                 hat: None,
             },
             stoop_bias: 0.0,
+            ..RoleProfile::default()
         });
     }
     table
@@ -437,6 +438,7 @@ fn hamlet_profile(role: Role) -> RoleProfile {
         greying: [0.5, 1.0],
         outfit: hamlet_outfit(role),
         stoop_bias: if role == Role::Farmer { 0.03 } else { 0.0 },
+        ..RoleProfile::default()
     }
 }
 

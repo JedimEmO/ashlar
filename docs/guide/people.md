@@ -716,17 +716,30 @@ which is what the command calls.
 ### Casting people on it
 
 A spec is one person, and a village wants forty.
-`ashlar-people-cast` draws people from a seed and a role, as [Casting a population](#casting-a-population) says for the library's own.
-A `PackRole` is a role on a pack of your own.
-It names the pack's sliders, shapes, dyes and slots, and what each is drawn from:
+`ashlar-people-cast` draws people from a seed and a role, as [Casting a population](#casting-a-population) says.
+A role is a `RoleProfile` whatever it is cast on, and `cast_on` casts it on a pack:
+
+```rust
+let table: RoleTable = ron::from_str(&text)?;
+let ada = table.cast_on(1, "guard", &pack)?;
+```
+
+Ada is the person the role gives from that seed on any pack: as tall, as old, as heavy, of the same colouring.
+How much of that shows is up to the pack, and [The person it follows](#the-person-it-follows) below says how a pack declares it.
+What a pack cannot do is left out.
+No hair is grown on a character with a face of its own, so `ada.hair` is `Bald` and her hair is a part she wears.
+The wardrobe is cut for a character with a trunk and limbs, and for no other.
+
+A role also draws what the pack declares by name: its sliders, shapes, dyes and slots.
 
 ```ron
 (roles: {
     "guard": (
         id: "guard",
+        age_range: (25.0, 50.0),
+        outfit: (presets: [Gambeson], primary_palette: [(0.012, 0.069, 0.040), (0.018, 0.037, 0.112)]),
         sliders: {
             "build.size": (range: (-0.8, 0.8), centred: true),
-            "build.weight": (range: (-0.5, 1.0)),
             "build.head_width": (range: (-0.9, 0.9), centred: true),
         },
         shapes: [
@@ -734,24 +747,26 @@ It names the pack's sliders, shapes, dyes and slots, and what each is drawn from
             (shapes: ["browDownLeft", "browDownRight"], range: (0.0, 0.3)),
         ],
         dyes: {
-            "hair": Of(colours: [(0.02, 0.007, 0.005), (0.16, 0.023, 0.006), (0.58, 0.42, 0.19)], blend: 0.4),
-            "brows": As("hair"),
-            "coat": Of(colours: [(0.012, 0.069, 0.040), (0.018, 0.037, 0.112)]),
+            "scarf": Of(colours: [(0.30, 0.02, 0.02), (0.02, 0.05, 0.30)], blend: 0.4),
+            "cuffs": As("scarf"),
         },
         wears: {
             "hair": (parts: ["long-hair", "cropped-hair"]),
-            "torso": (parts: ["coat"], bare: 0.2),
+            "neck": (parts: ["scarf"], bare: 0.2),
+            "feet": (bare: 1.0),
         },
     ),
 })
 ```
 
+A field the role leaves out is as `RoleProfile::default()` has it, so a role says only what sets its people apart.
 A slider is drawn from its range, toward the middle when it is `centred`.
 A draw of `shapes` holds every shape it names at one share where the face rests, so a pair of brows moves together.
 A dye is one of its colours, linear, and `blend` lets a draw lie part of the way to another of them.
-`As("hair")` gives a dye the colour drawn for another, for brows that match.
+`As("scarf")` gives a dye the colour drawn for another.
 A slot wears one of its parts, or nothing with the chance `bare`.
-A slot the role does not name wears the first part the pack declares for it.
+A slot the role does not name wears the first part the pack declares for it,
+so `"feet": (bare: 1.0)` takes the character's own boots off for the wardrobe's.
 
 `cook-cast` cooks a person for each name, role and seed:
 
@@ -761,13 +776,44 @@ cargo run --release -p ashlar-people-packer -- \
     --person ada=guard:1 --person bea=guard:2 --out out/watch
 ```
 
-It writes `ada.body`, a `.garment` for each part she wears and `ada.person`, and prints what was drawn for her.
-In a content step `PackRoleTable::cast` gives the same person, a `PackPerson`:
-a `CharacterSpec`, the parts worn and a `Gait`.
+It writes `ada.body`, a `.garment` for each part she wears and each garment of her wardrobe, and `ada.person`.
+It prints who she is and what was drawn for her.
 
-Every draw is fixed by the seed, the role's key and the name of what is drawn.
+Every draw by a pack's name is fixed by the seed, the role's key and that name.
 So adding a slider, a shape, a dye or a slot to a role changes nothing else of anybody already cast.
 A role that names something the pack lacks is refused before anyone is cooked, with what the pack has in its place.
+
+### The person it follows
+
+A role describes a person: a weight, an age, a colour of hair.
+A character of your own has sliders and dyes with names of its own, and nothing ties the one to the other.
+So the pack says what follows what, in `traits`:
+
+```ron
+traits: [
+    Dye(follows: Hair, dye: "hair"),
+    Dye(follows: Hair, dye: "brows"),
+    Dye(follows: Skin, dye: "skin"),
+    Slider(follows: Age, slider: "face.aged", from: (40.0, 80.0), to: (0.0, 1.0)),
+],
+```
+
+A dye takes the person's colour: `Skin`, `Hair` or `Eyes`.
+A slider is moved by a measure: `Height`, `Weight`, `Muscle`, `Age`, `Sex`, `ShoulderWidth` or `HipWidth`.
+Where the measure is `from.0` the slider is moved by `to.0`, where it is `from.1` by `to.1`,
+in proportion between them and no further past them.
+Several traits of one slider add up.
+
+The character as you made it is the person a spec describes when it says nothing.
+So a trait moves a slider only as far as a person differs from that one,
+and a dye is left alone for a person whose colour is the default's.
+A character cooked from an empty spec is the character you exported.
+
+The build sliders follow without a word in the manifest:
+`build.weight` the weight, `build.muscle` the muscle, `build.shoulders` and `build.hips` the two breadths.
+Declare a trait for one of those sliders and yours is used in its place.
+
+A spec that names a slider or a dye itself is taken as named, and no trait moves it.
 
 ### What a cast weighs
 
@@ -812,6 +858,8 @@ and every part of every person is drawn in the game's own Bevy material.
   A dwarf and an ogre in one village cannot each walk ways derived for them.
 - The species are a first cut, and only as far from human as the canonical body's shapes reach.
 - Garments are for a body with a trunk and limbs. A coat for a quadruped is a second wardrobe.
+- A character's hair in a person's colour is the average of its cards in that colour. Fair hair reads lighter on cards than the library's grown hair does.
+- Nothing follows a person's sex or age unless the manifest declares it: the build sliders have no shape for either.
 - `cook-cast` cooks a body for every person. A cast that shares a body among those of one build is not built.
 - What swings on a head cooked apart, and is no part, does not swing: a head's file carries no sways.
 - On a character of your own the wardrobe is tried on two bodies: a generated one in the tests, and one real export by eye,

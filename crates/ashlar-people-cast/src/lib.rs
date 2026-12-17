@@ -9,9 +9,9 @@
 //! A person is drawn from their seed and the FNV-1a hash of their role's key, so adding
 //! or reordering roles in a table changes nobody already cast.
 //!
-//! A [`RoleTable`] casts the library's own people. A [`PackRoleTable`] casts people on
-//! any pack, a character a game brings among them, by the names the pack declares: its
-//! sliders, its dyes and the parts it wears.
+//! A role casts on any pack, the library's own or a character a game brings
+//! ([`RoleProfile::cast_on`]). The person is the same on each, and a role also draws
+//! what a pack declares by name: its sliders, its dyes and the parts it wears.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -24,9 +24,7 @@ use ashlar_people_wardrobe::{
 use serde::{Deserialize, Serialize};
 
 mod pack_role;
-pub use pack_role::{
-    CastError, DyeDraw, PackPerson, PackRole, PackRoleTable, ShapeDraw, SliderDraw, WearDraw,
-};
+pub use pack_role::{CastError, DyeDraw, ShapeDraw, SliderDraw, WearDraw};
 
 /// Open-schema string identifier for a population role (e.g. `"farmer"`, `"officer"`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -114,7 +112,9 @@ pub struct HatRule {
 /// Declarative outfit & palette rule for a [`RoleProfile`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OutfitRule {
-    /// Candidate [`OutfitPreset`]s to pick from.
+    /// Candidate [`OutfitPreset`]s to pick from. With none, nothing of the wardrobe is
+    /// worn: the people of such a role wear parts of their pack.
+    #[serde(default)]
     pub presets: Vec<OutfitPreset>,
     /// Disable cloaks for crowd performance (individual cloaks can be layered later).
     #[serde(default = "default_true")]
@@ -160,6 +160,28 @@ pub struct OutfitRule {
     pub hat: Option<HatRule>,
 }
 
+impl Default for OutfitRule {
+    fn default() -> Self {
+        Self {
+            presets: Vec::new(),
+            disable_cloak: true,
+            primary_palette: Vec::new(),
+            secondary_palette: Vec::new(),
+            coat_palette: Vec::new(),
+            skirt_dye_chance: 0.0,
+            fixed_trim: None,
+            trim_from_primary: false,
+            dress_fabric: None,
+            leather_tan_range: None,
+            metal_override: None,
+            wear_range: default_wear_range(),
+            ankle_boots: AnkleBootsPolicy::default(),
+            bare_hands: false,
+            hat: None,
+        }
+    }
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -169,7 +191,11 @@ const fn default_wear_range() -> [f32; 2] {
 }
 
 /// Complete data-driven casting profile for one role.
+///
+/// A field left out of a file is as [`RoleProfile::default`] has it, so a role says only
+/// what sets its people apart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoleProfile {
     /// Stable role identifier.
     pub id: RoleId,
@@ -215,8 +241,51 @@ pub struct RoleProfile {
     /// Outfit & palette rules.
     pub outfit: OutfitRule,
     /// Extra gait stoop bias (e.g. field labour).
-    #[serde(default)]
     pub stoop_bias: f32,
+    /// The pack's sliders drawn, by name. A slider not named stands where the pack puts
+    /// it for the person.
+    pub sliders: BTreeMap<String, SliderDraw>,
+    /// The pack's shapes held where a face rests. A shape not named is not held.
+    pub shapes: Vec<ShapeDraw>,
+    /// The colours drawn, by the name of a dye or of a material of the pack. One not
+    /// named is as the pack has it for the person.
+    pub dyes: BTreeMap<String, DyeDraw>,
+    /// The parts of the pack worn, by slot. A slot not named wears the first part the
+    /// pack declares for it.
+    pub wears: BTreeMap<String, WearDraw>,
+}
+
+impl Default for RoleProfile {
+    /// Grown people of any sex and ancestry, of middling build, with no hair cut for
+    /// them and nothing of the wardrobe on.
+    fn default() -> Self {
+        Self {
+            id: RoleId::from("person"),
+            sex: SexPolicy::Any,
+            female_height_m: 1.64,
+            male_height_m: 1.77,
+            age_range: [18.0, 65.0],
+            muscle_range: [-0.3, 0.3],
+            weight_range: [-0.5, 0.5],
+            weight_spread: true,
+            ancestry: AncestryMix::Cosmopolitan,
+            base_skin_roughness: 0.5,
+            max_skin_roughness: 0.62,
+            hair_feminine: Vec::new(),
+            hair_masculine: Vec::new(),
+            bald_age: 45.0,
+            bald_chance: 0.0,
+            beards_masculine: Vec::new(),
+            dark_hair_melanin: 0.55,
+            greying: [0.0, 1.0],
+            outfit: OutfitRule::default(),
+            stoop_bias: 0.0,
+            sliders: BTreeMap::new(),
+            shapes: Vec::new(),
+            dyes: BTreeMap::new(),
+            wears: BTreeMap::new(),
+        }
+    }
 }
 
 /// One cast person produced from a [`RoleTable`] + [`RoleId`].
@@ -230,6 +299,10 @@ pub struct CastPerson {
     pub hair: HairStyle,
     /// What they wear.
     pub wardrobe: WardrobeSpec,
+    /// The parts of their pack they wear, by name, what lies on the skin first. Empty
+    /// for a person cast on no pack.
+    #[serde(default)]
+    pub wears: Vec<String>,
     /// How they move.
     pub gait: Gait,
 }
@@ -313,6 +386,7 @@ impl RoleProfile {
             spec,
             hair,
             wardrobe,
+            wears: Vec::new(),
             gait,
         }
     }
@@ -385,7 +459,10 @@ fn apply_colouring(
 }
 
 fn build_outfit(rule: &OutfitRule, feminine: bool, dice: &mut Dice) -> WardrobeSpec {
-    let preset = pick_or(&rule.presets, OutfitPreset::Commoner, dice);
+    if rule.presets.is_empty() {
+        return WardrobeSpec::nothing();
+    }
+    let preset = rule.presets[dice.pick(rule.presets.len())];
     let mut wardrobe = preset.build();
     if rule.disable_cloak {
         wardrobe.cloak = CloakStyle::None;
@@ -587,6 +664,7 @@ mod tests {
                 }),
             },
             stoop_bias: 0.03,
+            ..RoleProfile::default()
         });
         table.insert(RoleProfile {
             id: RoleId::from("technician"),
@@ -625,6 +703,7 @@ mod tests {
                 hat: None,
             },
             stoop_bias: 0.0,
+            ..RoleProfile::default()
         });
         table.insert(RoleProfile {
             id: RoleId::from("engineer"),
@@ -635,6 +714,38 @@ mod tests {
             ..table.get("technician").expect("technician").clone()
         });
         table
+    }
+
+    #[test]
+    fn a_role_is_the_same_person_on_the_library_s_pack_as_on_none() {
+        let pack = ashlar_people::build_synthetic_pack();
+        let table = sample_role_table();
+        for seed in 0..16 {
+            let on = table.cast_on(seed, "worker", &pack).expect("cast");
+            assert_eq!(Some(on), table.cast(seed, "worker"));
+        }
+        // A role that draws what the pack does not have is refused by that name.
+        let mut role = table.get("worker").expect("the role").clone();
+        role.wears.insert("hair".into(), WearDraw::default());
+        let refused = role.cast_on(0, &pack).expect_err("refused").to_string();
+        assert!(refused.contains("hair"), "{refused}");
+        assert!(table.cast_on(0, "nobody", &pack).is_err());
+    }
+
+    #[test]
+    fn a_role_says_only_what_sets_its_people_apart() {
+        let role: RoleProfile =
+            ron::from_str(r#"(id: "elder", age_range: (60.0, 80.0))"#).expect("a short role");
+        assert_eq!(
+            role,
+            RoleProfile {
+                id: RoleId::from("elder"),
+                age_range: [60.0, 80.0],
+                ..RoleProfile::default()
+            }
+        );
+        // With no outfit to pick from, nothing of the wardrobe is worn.
+        assert_eq!(role.cast(3).wardrobe, WardrobeSpec::nothing());
     }
 
     #[test]

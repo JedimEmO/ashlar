@@ -36,8 +36,9 @@ use ashlar_people::{
     AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BodyRegionMask, BoneGrowth, BoneRole,
     BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, HairClipMode, HeadSwapSpec,
     HeightPolicy, LandmarkRule, MorphCategory, MorphTargetDef, PackAlpha, PackDye, PackImage,
-    PackMaterial, PackPart, PackSway, PbrFallback, RegionDef, SliderDef, SliderRule, SocketId,
-    SocketTemplate, TwistDriver, ensure_hero_rig, infer_bone_role, populate_standard_landmarks,
+    PackMaterial, PackPart, PackSway, PackTrait, PbrFallback, RegionDef, SliderDef, SliderRule,
+    SocketId, SocketTemplate, TwistDriver, ensure_hero_rig, infer_bone_role,
+    populate_standard_landmarks,
 };
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,11 @@ pub struct GltfPackManifest {
     /// The colours of the character a declaration sets by name: each name, such as
     /// `hair` or `dress`, and the glTF materials it dyes together.
     pub dyes: BTreeMap<String, Vec<String>>,
+    /// What of the character follows the person a declaration describes: a slider their
+    /// weight or their age moves, a dye their hair's colour sets. A person described
+    /// once is then that person on this character as on any other. With
+    /// [`Self::build_sliders`] on, those of [`build_traits`] are added.
+    pub traits: Vec<PackTrait>,
     /// Pack-declared named sockets (in addition to any `socket_*` empty nodes in the glTF).
     pub sockets: Vec<GltfSocketSpec>,
     /// Pack-declared named landmarks (in addition to bone-derived landmarks).
@@ -121,6 +127,7 @@ impl Default for GltfPackManifest {
             sways: Vec::new(),
             parts: Vec::new(),
             dyes: BTreeMap::new(),
+            traits: Vec::new(),
             build_sliders: true,
             build_sockets: true,
             sockets: Vec::new(),
@@ -1202,6 +1209,10 @@ fn compile_gltf_document(
                 .filter(|built| !cfg.sliders.iter().any(|own| own.name == built.name)),
         );
     }
+    let mut traits = cfg.traits.clone();
+    if cfg.build_sliders {
+        traits.extend(build_traits(&sliders, &cfg.traits));
+    }
     let mut pack = BodyPack {
         name: cfg
             .name
@@ -1249,6 +1260,7 @@ fn compile_gltf_document(
                 materials: materials.clone(),
             })
             .collect(),
+        traits,
     };
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {
@@ -2307,6 +2319,40 @@ fn reshape_slider(name: &str, grown: &[Grown<'_>]) -> Option<SliderDef> {
         default: 0.0,
         rule: SliderRule::Reshape { bones },
     })
+}
+
+/// What of [`build_sliders`] follows the person a declaration describes: their weight,
+/// their muscle, and how broad their shoulders and their hips are, each over the whole
+/// of its slider. The character as it was made is the person a declaration describes
+/// when it says nothing, so each slider rests where that person's measure is. One of
+/// `sliders` that a trait of `declared` already moves is left to the manifest.
+#[must_use]
+pub fn build_traits(sliders: &[SliderDef], declared: &[PackTrait]) -> Vec<PackTrait> {
+    use ashlar_people::PersonMeasure;
+    let nobody = ashlar_people::CharacterSpec::default();
+    [
+        (PersonMeasure::Weight, "build.weight"),
+        (PersonMeasure::Muscle, "build.muscle"),
+        (PersonMeasure::ShoulderWidth, "build.shoulders"),
+        (PersonMeasure::HipWidth, "build.hips"),
+    ]
+    .into_iter()
+    .filter(|(_, name)| sliders.iter().any(|slider| slider.name == *name))
+    .filter(|(_, name)| {
+        !declared
+            .iter()
+            .any(|own| matches!(own, PackTrait::Slider { slider, .. } if slider == name))
+    })
+    .map(|(follows, name)| {
+        let rests = follows.of(&nobody);
+        PackTrait::Slider {
+            follows,
+            slider: name.to_owned(),
+            from: [-1.0, 1.0],
+            to: [-1.0 - rests, 1.0 - rests],
+        }
+    })
+    .collect()
 }
 
 /// The sliders every character with a trunk and limbs can have, whatever shapes its

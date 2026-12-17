@@ -39,7 +39,7 @@ use ashlar_people_bevy::{
     SkinMaterial, Sways, socket_named,
 };
 use ashlar_people_cast::{
-    DyeDraw, PackRole, PackRoleTable, RoleId, ShapeDraw, SliderDraw, WearDraw,
+    DyeDraw, RoleId, RoleProfile, RoleTable, ShapeDraw, SliderDraw, WearDraw,
 };
 use ashlar_people_packer::gltf_pack::{
     GltfHeadSwapSpec, GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice,
@@ -3318,7 +3318,7 @@ fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
     let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
 
     // A role as a game writes it: the names are the pack's own.
-    let table: PackRoleTable = ron::from_str(
+    let table: RoleTable = ron::from_str(
         r#"(roles: {
             "walker": (
                 id: "walker",
@@ -3339,7 +3339,11 @@ fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
     let colours = [[0.3, 0.02, 0.02], [0.02, 0.2, 0.05], [0.02, 0.05, 0.3]];
 
     // A seed is a person, and the same person each time.
-    let cast = |seed: u64| table.cast(seed, "walker", &pack).expect("a person is cast");
+    let cast = |seed: u64| {
+        table
+            .cast_on(seed, "walker", &pack)
+            .expect("a person is cast")
+    };
     assert_eq!(cast(7), cast(7));
     let (mut hats, mut caps, mut bare) = (0, 0, 0);
     let mut legs = Vec::new();
@@ -3395,7 +3399,7 @@ fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
         },
     );
     for seed in 0..16 {
-        let (was, now) = (cast(seed), more.cast(seed, &pack).expect("cast"));
+        let (was, now) = (cast(seed), more.cast_on(seed, &pack).expect("cast"));
         assert_eq!(
             now.spec.sliders["build.legs"],
             was.spec.sliders["build.legs"]
@@ -3418,14 +3422,14 @@ fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
     );
     let between = (0..32)
         .filter(|seed| {
-            let cloth = blended.cast(*seed, &pack).expect("cast").spec.dyes["cloth"];
+            let cloth = blended.cast_on(*seed, &pack).expect("cast").spec.dyes["cloth"];
             !colours.contains(&cloth)
         })
         .count();
     assert!(between > 12, "{between} of 32 lie between two colours");
 
     // A role that names what the pack lacks is refused, with what the pack has.
-    let refused = |edit: &dyn Fn(&mut PackRole)| {
+    let refused = |edit: &dyn Fn(&mut RoleProfile)| {
         let mut wrong = role.clone();
         edit(&mut wrong);
         wrong.check(&pack).expect_err("refused").to_string()
@@ -3489,7 +3493,7 @@ fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
         "{part}"
     );
     let missing = table
-        .cast(1, "rider", &pack)
+        .cast_on(1, "rider", &pack)
         .expect_err("no such role")
         .to_string();
     assert!(
@@ -3513,6 +3517,140 @@ fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pack through its build, its dyes, a role and a refusal"
+)]
+fn a_person_described_once_is_that_person_on_a_character_of_your_own() {
+    use ashlar_people::{PackTrait, PersonColour, PersonMeasure};
+    let character = dressed_biped();
+    let mut manifest = dressed_manifest();
+    manifest.name = Some("test-followed".into());
+    manifest
+        .dyes
+        .insert("fur".into(), vec!["Felt".into(), "Rubber".into()]);
+    // The hat and the boots are this character's hair, and its legs follow its age.
+    manifest.traits = vec![
+        PackTrait::Dye {
+            follows: PersonColour::Hair,
+            dye: "fur".into(),
+        },
+        PackTrait::Slider {
+            follows: PersonMeasure::Age,
+            slider: "build.legs".into(),
+            from: [10.0, 20.0],
+            to: [-0.5, 0.0],
+        },
+    ];
+    let pack = compile_gltf_slice(&glb(&character), Some(&manifest), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+    // The build's own sliders follow a person without a word in the manifest.
+    assert!(pack.traits.iter().any(|followed| matches!(
+        followed,
+        PackTrait::Slider { follows: PersonMeasure::Weight, slider, .. } if slider == "build.weight"
+    )));
+
+    let made = |spec: &CharacterSpec| {
+        generate_character(&pack, spec, BodyRegionMask::NONE)
+            .expect("made")
+            .body_mesh
+            .positions
+    };
+    let breadth =
+        |points: &[Vec3]| points.iter().map(|p| p.z.abs()).sum::<f32>() / points.len() as f32;
+    let top = |points: &[Vec3]| points.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+    let plain = CharacterSpec::default();
+    let mut heavy = plain.clone();
+    heavy.phenotype.weight = 1.0;
+    let mut slight = plain.clone();
+    slight.phenotype.weight = -1.0;
+    assert!(
+        breadth(&made(&heavy)) > breadth(&made(&plain)) * 1.05
+            && breadth(&made(&slight)) < breadth(&made(&plain)) * 0.97,
+        "heavy {} m, plain {} m, slight {} m deep",
+        breadth(&made(&heavy)),
+        breadth(&made(&plain)),
+        breadth(&made(&slight))
+    );
+    // Weight is the slider, no more: a spec that names the slider is taken as named.
+    let mut named = plain.clone();
+    named.sliders.insert("build.weight".into(), 1.0);
+    assert_eq!(made(&heavy), made(&named));
+    let mut held = heavy.clone();
+    held.sliders.insert("build.weight".into(), 0.0);
+    assert_eq!(made(&held), made(&plain));
+    // A child's legs are short, a grown person's as made, and nobody's longer for age.
+    let mut child = plain.clone();
+    child.phenotype.age = 10.0;
+    let mut old = plain.clone();
+    old.phenotype.age = 80.0;
+    assert!(top(&made(&child)) < top(&made(&plain)) - 0.02);
+    assert_eq!(made(&old), made(&plain));
+
+    // Their hair's colour is the dye's, unless the spec names the dye. The character as
+    // it was made is the person a spec describes when it says nothing.
+    assert!(pack.dyes_of(&plain).is_empty());
+    let mut red = plain.clone();
+    red.appearance.hair_color = [0.28, 0.13, 0.05];
+    assert_eq!(pack.dyes_of(&red)["fur"], [0.28, 0.13, 0.05]);
+    red.dyes.insert("fur".into(), [0.1, 0.1, 0.1]);
+    assert_eq!(pack.dyes_of(&red)["fur"], [0.1, 0.1, 0.1]);
+    let workshop = PeopleWorkshop::new(
+        pack.clone(),
+        PeopleDetail {
+            skin: 64,
+            ..PeopleDetail::STREET
+        },
+    );
+    let mut fair = plain.clone();
+    fair.appearance.hair_color = [0.50, 0.42, 0.26];
+    let mut dark = plain.clone();
+    dark.appearance.hair_color = [0.02, 0.018, 0.016];
+    let felt = |spec: &CharacterSpec| {
+        let hat = workshop
+            .cook_parts(spec, &["hat"])
+            .expect("the hat cooks")
+            .remove(0);
+        let part = &hat.drawn.parts[0];
+        hat.drawn.materials[part.material as usize].base.base_color
+    };
+    assert!(felt(&fair)[0] > felt(&dark)[0] * 4.0);
+
+    // One role, written for nobody's pack, casts the same person here as on no pack.
+    let role: RoleProfile = ron::from_str(r#"(id: "anyone", age_range: (30.0, 40.0))"#)
+        .expect("a role names only what sets its people apart");
+    for seed in 0..8 {
+        let (here, nowhere) = (role.cast_on(seed, &pack).expect("cast"), role.cast(seed));
+        assert_eq!(here.spec, nowhere.spec);
+        assert_eq!(here.gait, nowhere.gait);
+        assert!((30.0..=40.0).contains(&here.spec.phenotype.age));
+        // No hair is grown on a face of its own, and it wears its pack's first parts.
+        assert_eq!(here.hair, ashlar_people_bake::HairStyle::Bald);
+        assert_eq!(here.wears, ["boots", "hat"]);
+        assert_eq!(
+            here.wardrobe,
+            ashlar_people_wardrobe::WardrobeSpec::nothing()
+        );
+    }
+
+    // A trait that moves nothing of the pack is refused by name.
+    manifest.traits.push(PackTrait::Slider {
+        follows: PersonMeasure::Sex,
+        slider: "build.bust".into(),
+        from: [-1.0, 1.0],
+        to: [-1.0, 1.0],
+    });
+    let refused = format!(
+        "{:#}",
+        compile_gltf_slice(&glb(&character), Some(&manifest), false).expect_err("refused")
+    );
+    assert!(
+        refused.contains("build.bust") && refused.contains("no slider"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_role_holds_shapes_of_any_pack_where_its_people_rest() {
     // A quadruped is no person of the library's, and has shapes of its own.
     let bytes = glb(&quadruped());
@@ -3522,7 +3660,7 @@ fn a_role_holds_shapes_of_any_pack_where_its_people_rest() {
     };
     let pack = compile_gltf_slice(&bytes, Some(&manifest), false).expect("pack-gltf");
     let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
-    let role: PackRole = ron::from_str(
+    let role: RoleProfile = ron::from_str(
         r#"(id: "herd", shapes: [(shapes: ["Breathe", "Belly"], range: (0.2, 0.8))])"#,
     )
     .expect("a role");
@@ -3530,7 +3668,7 @@ fn a_role_holds_shapes_of_any_pack_where_its_people_rest() {
     // One draw is given to every shape of it, and differs from one animal to the next.
     let mut seen = Vec::new();
     for seed in 0..24 {
-        let animal = role.cast(seed, &pack).expect("cast");
+        let animal = role.cast_on(seed, &pack).expect("cast");
         let (breathe, belly) = (
             animal.spec.sculpt_overrides["Breathe"],
             animal.spec.sculpt_overrides["Belly"],
@@ -3552,7 +3690,7 @@ fn a_role_holds_shapes_of_any_pack_where_its_people_rest() {
         generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE).expect("made");
     let held = generate_character(
         &pack,
-        &role.cast(3, &pack).expect("cast").spec,
+        &role.cast_on(3, &pack).expect("cast").spec,
         BodyRegionMask::NONE,
     )
     .expect("made");

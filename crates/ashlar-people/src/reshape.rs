@@ -9,10 +9,7 @@
 
 use glam::{Mat3, Vec3};
 
-use crate::{
-    pack::{BoneRole, BoneTemplate, SliderDef, SliderRule},
-    spec::CharacterSpec,
-};
+use crate::pack::{BoneRole, BoneTemplate, SliderDef, SliderRule};
 
 /// The least a piece is scaled to along any of its axes, however far sliders shrink it.
 const LEAST: f32 = 0.1;
@@ -129,13 +126,13 @@ fn stretch(head: Vec3, tail: Vec3, growth: Vec3) -> Mat3 {
     Mat3::IDENTITY + grown(along, growth.x) + grown(across, growth.y) + grown(through, growth.z)
 }
 
-/// What the reshape sliders of `sliders`, as they stand in `spec`, add to the length, the
+/// What the reshape sliders of `sliders`, each where `stands` puts it, add to the length, the
 /// width and the depth of the piece about each of `bones`, and which bones are pieces of
 /// their own. None when no slider reshapes.
 fn grown(
     bones: &[BoneTemplate],
     sliders: &[SliderDef],
-    spec: &CharacterSpec,
+    stands: &dyn Fn(&SliderDef) -> f32,
 ) -> Option<(Vec<Vec3>, Vec<bool>)> {
     let mut growth = vec![Vec3::ZERO; bones.len()];
     let mut own: Vec<bool> = bones
@@ -146,13 +143,7 @@ fn grown(
         let SliderRule::Reshape { bones: grown } = &slider.rule else {
             continue;
         };
-        let value = spec
-            .sliders
-            .get(slider.name.as_str())
-            .copied()
-            .filter(|value| value.is_finite())
-            .unwrap_or(slider.default)
-            .clamp(slider.min, slider.max);
+        let value = stands(slider);
         for grows in grown {
             let Some(at) = bones.iter().position(|bone| bone.name == grows.bone) else {
                 continue;
@@ -171,8 +162,8 @@ fn grown(
 }
 
 /// Reshapes `positions`, the pack's vertices at its own size, as the reshape sliders of
-/// `sliders` stand in `spec`: each vertex goes where the pieces of `bones` it is skinned
-/// to take it, by its weights. None, and nothing moved, when no slider reshapes.
+/// `sliders` stand, each where `stands` puts it: each vertex goes where the pieces of
+/// `bones` it is skinned to take it, by its weights. None, and nothing moved, when no slider reshapes.
 ///
 /// A piece is a bone and the bones under it that are no piece of their own. A bone is a
 /// piece of its own when its role is of the trunk or a limb, or when any reshape slider
@@ -181,12 +172,12 @@ fn grown(
 pub(crate) fn reshape(
     bones: &[BoneTemplate],
     sliders: &[SliderDef],
-    spec: &CharacterSpec,
+    stands: &dyn Fn(&SliderDef) -> f32,
     positions: &mut [Vec3],
     joint_indices: &[[u16; 4]],
     joint_weights: &[[f32; 4]],
 ) -> Option<Reshape> {
-    let (growth, own) = grown(bones, sliders, spec)?;
+    let (growth, own) = grown(bones, sliders, stands)?;
 
     let rest: Vec<(Vec3, Vec3)> = bones
         .iter()

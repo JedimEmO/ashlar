@@ -373,6 +373,7 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
         &PersonAsk {
             spec: &spec,
             head: head.as_ref(),
+            hair: ashlar_people_skin::HairStyle::Bald,
             worn: &worn,
             parts: &parts,
             garb: garb.as_ref(),
@@ -388,6 +389,8 @@ struct PersonAsk<'a> {
     spec: &'a ashlar_people::CharacterSpec,
     /// Whose head they have, where it is not their own.
     head: Option<&'a ashlar_people::CharacterSpec>,
+    /// How their hair is cut, where the pack grows it.
+    hair: ashlar_people_skin::HairStyle,
     /// The parts of the pack they wear.
     worn: &'a [&'a str],
     /// The parts of the pack cooked for them.
@@ -428,8 +431,8 @@ fn asked_garb(garbs: &[String]) -> Result<Option<ashlar_people_wardrobe::Wardrob
 }
 
 /// The head of `person`, where the workshop's pack says where its head leaves its body:
-/// their own, or that of the person they are given the head of. A generated head is
-/// cooked bald, and a pack's own in the shade of the hair they wear.
+/// their own, or that of the person they are given the head of. A generated head has
+/// the hair they are cast with, and a pack's own is in the shade of the hair they wear.
 fn cooked_head(
     workshop: &ashlar_people_bake::PeopleWorkshop,
     person: &PersonAsk<'_>,
@@ -448,12 +451,7 @@ fn cooked_head(
     }
     let theirs = person.head.unwrap_or(person.spec);
     Ok(Some(if pack.has(PackAbility::GeneratedFace) {
-        workshop.cook_head(
-            person.spec,
-            theirs,
-            ashlar_people_bake::HairStyle::Bald,
-            &[],
-        )?
+        workshop.cook_head(person.spec, theirs, person.hair, &[])?
     } else {
         workshop.cook_head_wearing(person.spec, theirs, person.worn)?
     }))
@@ -621,7 +619,7 @@ struct CastAsk {
     /// The `.bodypack` to cook.
     #[arg(long)]
     pack: PathBuf,
-    /// The roles, a RON `PackRoleTable`.
+    /// The roles, a RON `RoleTable`.
     #[arg(long)]
     roles: PathBuf,
     /// A person, as `NAME=ROLE:SEED`. Given more than once for more people.
@@ -664,12 +662,12 @@ fn shown(colour: [f32; 3]) -> String {
 /// Cooks every person `ask` names, cast on its pack from its table of roles.
 fn cook_cast(ask: &CastAsk) -> Result<()> {
     use ashlar_people_bake::PeopleWorkshop;
-    use ashlar_people_cast::PackRoleTable;
+    use ashlar_people_cast::RoleTable;
     let bytes = fs::read(&ask.pack).with_context(|| format!("reading {}", ask.pack.display()))?;
     let body_pack = decode_body_pack(&bytes)?;
     let text = fs::read_to_string(&ask.roles)
         .with_context(|| format!("reading the roles {}", ask.roles.display()))?;
-    let table: PackRoleTable = ron::from_str(&text)
+    let table: RoleTable = ron::from_str(&text)
         .with_context(|| format!("parsing the roles {}", ask.roles.display()))?;
     for role in table.roles.values() {
         role.check(&body_pack)?;
@@ -688,7 +686,7 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
         let Some((name, role, seed)) = asked else {
             bail!("the person `{person}` is not NAME=ROLE:SEED, with a whole number for a seed");
         };
-        let cast = table.cast(seed, role, workshop.pack())?;
+        let cast = table.cast_on(seed, role, workshop.pack())?;
         println!("{name}: `{role}` from seed {seed}");
         for (slider, value) in &cast.spec.sliders {
             println!("  {slider} {value:+.2}");
@@ -696,7 +694,12 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
         for (shape, held) in &cast.spec.sculpt_overrides {
             println!("  {shape} held at {held:+.2}");
         }
-        for (dye, colour) in &cast.spec.dyes {
+        let person = &cast.spec.phenotype;
+        println!(
+            "  {:.0} years, {:.2} m, weight {:+.2}, muscle {:+.2}",
+            person.age, person.height_m, person.weight, person.muscle
+        );
+        for (dye, colour) in &workshop.pack().dyes_of(&cast.spec) {
             println!("  {dye} {}", shown(*colour));
         }
         let worn: Vec<&str> = cast.wears.iter().map(String::as_str).collect();
@@ -708,9 +711,11 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
             &PersonAsk {
                 spec: &cast.spec,
                 head: None,
+                hair: cast.hair,
                 worn: &worn,
                 parts: &worn,
-                garb: None,
+                garb: (cast.wardrobe != ashlar_people_wardrobe::WardrobeSpec::nothing())
+                    .then_some(&cast.wardrobe),
             },
             &imported,
             &out,
@@ -2077,6 +2082,7 @@ fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
         sways: Vec::new(),
         parts: Vec::new(),
         dyes: Vec::new(),
+        traits: Vec::new(),
     };
     populate_standard_landmarks(&mut pack);
     pack.validate()?;

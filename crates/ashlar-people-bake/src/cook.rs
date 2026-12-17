@@ -722,7 +722,7 @@ impl PeopleWorkshop {
     /// [`BodyPack::check_dyes`](ashlar_people::BodyPack::check_dyes).
     fn check_dyes(&self, spec: &CharacterSpec) -> Result<(), CookError> {
         self.pack
-            .check_dyes(&spec.dyes)
+            .check_dyes(&self.pack.dyes_of(spec))
             .map_err(|wrong| refuse(&self.pack.name, wrong.to_string()))
     }
 

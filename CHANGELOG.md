@@ -12,6 +12,14 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **One role casts on any pack** (2026-12-17).
+  - Added: a pack declares what of it follows a person, in `BodyPack::traits`. `PackTrait::Slider` moves a slider by a `PersonMeasure`, and `PackTrait::Dye` sets a dye from a `PersonColour`. `BodyPack::slider_value` and `dyes_of` give where a slider stands and what a person's colours are. A pack as it was made is the default person, so an empty spec cooks as before.
+  - Added: `traits` in a glTF pack's manifest, and `build_traits`: `build.weight`, `build.muscle`, `build.shoulders` and `build.hips` follow a person's weight, muscle and breadths without a declaration. A spec with a weight or a muscle of its own now changes a character that has those sliders.
+  - Added: `RoleProfile::cast_on` and `RoleTable::cast_on` cast a role on a pack. `RoleProfile` holds the draws by a pack's names, `sliders`, `shapes`, `dyes` and `wears`, and `CastPerson` holds the parts worn.
+  - Changed: a role that draws a pack's names is a `RoleProfile` like any other, and its people have a drawn height, weight, age and colouring.
+  - Changed: every field of a `RoleProfile` has a default, so a role in a file names only what differs. A `RoleProfile` built in code needs `..RoleProfile::default()`.
+  - Changed: an `OutfitRule` with no presets wears nothing of the wardrobe. It picked `Commoner`.
+  - Changed: `cook-cast` reads a `RoleTable`, cuts the wardrobe a role gives, grows the hair a role gives where the pack grows hair, and prints who each person is.
 - **A character of your own has a head of its own** (2026-12-17). A character whose manifest declares no `head_swap` is cooked as before.
   - Added: `head_swap: Some(())` in a glTF pack's manifest cooks a character with a trunk and limbs as a body and a head. `PeopleWorkshop::cook_head_wearing` cooks the head in the pack's own materials: the skin of the head and the neck, and the meshes only the head's bones move. `cook_body_wearing` leaves them out of the body. `cook-character` writes the `.head` and names it in the recipe.
   - Added: `cook-character --head-spec FILE` puts another person's head on the body, and `PeopleWorkshop::cook_parts_under` cuts the pack's parts under that head.
@@ -38,7 +46,7 @@ been released yet, so this section is the whole story so far.
   - Added: `dyes` in a manifest, `BodyPack::dyes` and `CharacterSpec::dyes`: a named colour, or a material by its name, is given the colour its surfaces are to be on average. `BodyPack::recolors` and `Recolor` are how a material gets there, and `BodyPack::made_colors` is what each was made in.
   - Added: `SliderRule::Reshape` and `BoneGrowth`: a slider that grows and shrinks pieces of the body about their bones, with skin, hair and clothes following by their skin weights. `pack-gltf` generates sixteen from the roles of the bones, `build.size` to `build.muscle` (`build_sliders`), unless the manifest sets `build_sliders: false`.
   - Added: `cook-character --spec FILE`, `--slider NAME=VALUE` and `--dye NAME=COLOUR`; `inspect X.bodypack` lists a pack's parts, its materials with the colour each was made in, its dyes and its sliders.
-  - Added: `ashlar-people-cast` casts people on any pack by the names it declares: `PackRole`, `PackRoleTable`, `SliderDraw`, `ShapeDraw`, `DyeDraw`, `WearDraw`, `PackPerson` and `CastError`. A `ShapeDraw` holds a share of the pack's shapes where a face rests, so two faces of one model differ. Every draw has dice of its own, so a role can grow without changing anybody already cast. `cook-cast` cooks a list of `NAME=ROLE:SEED` from a table.
+  - Added: `ashlar-people-cast` casts people on any pack by the names it declares: `SliderDraw`, `ShapeDraw`, `DyeDraw`, `WearDraw` and `CastError`, drawn by a `RoleProfile`. A `ShapeDraw` holds a share of the pack's shapes where a face rests, so two faces of one model differ. Every draw has dice of its own, so a role can grow without changing anybody already cast. `cook-cast` cooks a list of `NAME=ROLE:SEED` from a table.
   - Changed: a `CharacterSpec` read from a file takes the default for a field it leaves out.
   - Changed: a `CharacterSpec` and a `BodyPack` written out field by field need the new fields, `dyes` on both and `parts` on the pack. A `match` on `SliderRule` needs the new arm.
 - **A character of your own, drawn as its file draws it** (2026-12-17). Changes to what existing games draw first.

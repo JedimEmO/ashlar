@@ -403,7 +403,7 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec, rigging: &Rigging<'_>) -> Defor
     let reshape = crate::reshape::reshape(
         rigging.bones,
         &pack.sliders,
-        spec,
+        &|slider| pack.slider_value(slider, spec),
         &mut deformed,
         rigging.joint_indices,
         rigging.joint_weights,
@@ -1904,15 +1904,7 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
 
     // 0. Pack-declared open-schema sliders (`pack.sliders` + `spec.sliders`).
     for slider in &pack.sliders {
-        let raw = spec
-            .sliders
-            .get(slider.name.as_str())
-            .copied()
-            .unwrap_or(slider.default);
-        if !raw.is_finite() {
-            continue;
-        }
-        let val = raw.clamp(slider.min, slider.max);
+        let val = pack.slider_value(slider, spec);
         match &slider.rule {
             SliderRule::Direct { target, bias } => {
                 let w = val + *bias;

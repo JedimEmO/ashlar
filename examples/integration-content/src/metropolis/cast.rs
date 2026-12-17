@@ -188,6 +188,7 @@ pub fn role_table() -> RoleTable {
                 hat: None,
             },
             stoop_bias: 0.0,
+            ..RoleProfile::default()
         });
     }
     table

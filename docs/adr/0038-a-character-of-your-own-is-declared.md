@@ -85,19 +85,26 @@ They are on unless the manifest sets them off, since a slider at rest moves noth
 We did not map the library's own controls, `phenotype.weight` and the rest, onto these sliders.
 A game that cooks a brought character from a seeded spec gets the character it had, and names `build.weight` when it wants it.
 
-### A role draws the names
+### One role, and the pack says what follows it
 
 `ashlar-people-cast` cast the library's people only: a `RoleProfile` is ages, ancestries, hair styles and wardrobe presets.
-None of those is a thing a brought character has.
+A brought character has sliders and dyes under names of its own.
+For a while it had a second kind of role, which drew those names and nothing else.
+Two kinds of role meant two casts, and a game that moved its people to a brought base rewrote every role.
 
-A `PackRole` draws what a pack declares, by name: a range for a slider, colours for a dye, parts for a slot,
+There is one role now. `RoleProfile::cast_on` casts it on any pack, and the person is the same on each.
+The pack ties the person to its own names in `traits`: a slider follows a measure, a dye follows a colour.
+A pack as it was made is the default person, so a trait moves nothing for a spec that says nothing.
+The build sliders the packer makes come with their traits, since the packer knows what each one is.
+
+A role may still draw a pack's names: a range for a slider, colours for a dye, parts for a slot,
 and a range for a share of a shape held where the face rests.
-It knows no pack, so one type serves every character a game brings.
-`PackRoleTable::cast` gives a spec, the parts worn and a gait, and `cook-cast` cooks a list of people from a table.
+Each of those draws has dice of its own, from the seed, the role's key and the name of what is drawn.
+The person is drawn from one stream, so a role grows by names without changing anybody already cast.
 
-Each draw has dice of its own, from the seed, the role's key and the name of what is drawn.
-A `RoleProfile` draws from one stream, so a new field there would change everyone after it.
-A role on a pack grows as a game finds what it wants to vary, and nobody already cast may change when it does.
+What a pack cannot do is left out, not refused: hair is grown only on a generated face,
+and the wardrobe is cut only where the body has the measures.
+A name the pack lacks is refused, because a role that names it was written for a pack that has it.
 
 ## Consequences
 
