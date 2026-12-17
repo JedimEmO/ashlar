@@ -488,6 +488,9 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
         for (slider, value) in &cast.spec.sliders {
             println!("  {slider} {value:+.2}");
         }
+        for (shape, held) in &cast.spec.sculpt_overrides {
+            println!("  {shape} held at {held:+.2}");
+        }
         for (dye, colour) in &cast.spec.dyes {
             println!("  {dye} {}", shown(*colour));
         }

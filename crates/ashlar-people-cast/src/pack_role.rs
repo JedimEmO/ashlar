@@ -2,8 +2,8 @@
 //!
 //! A [`RoleProfile`](crate::RoleProfile) describes the library's own people: their
 //! faces, their hair and a wardrobe cut for them. A character a game brings has none of
-//! those. Its pack says what can be changed about it by name, its sliders, its dyes and
-//! the parts it wears, and a [`PackRole`] draws each of them from a seed.
+//! those. Its pack says what can be changed about it by name, its sliders, its shapes,
+//! its dyes and the parts it wears, and a [`PackRole`] draws each of them from a seed.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -40,6 +40,21 @@ pub enum DyeDraw {
     As(String),
 }
 
+/// How far shapes of the pack are held where a face rests: a share of an expression that
+/// a person keeps, so two faces of one model differ. One draw is given to every shape
+/// named, so a pair, a left brow and a right, moves together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShapeDraw {
+    /// The shapes, by their names in the pack.
+    pub shapes: Vec<String>,
+    /// The least and the most they are held at. Below nought a shape is held the other
+    /// way.
+    pub range: [f32; 2],
+    /// Whether draws favour the middle of the range.
+    #[serde(default)]
+    pub centred: bool,
+}
+
 /// What is worn in a slot of the pack.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WearDraw {
@@ -50,11 +65,12 @@ pub struct WearDraw {
     pub bare: f32,
 }
 
-/// One role cast on a pack: what its people's builds, colours and clothes are drawn from.
+/// One role cast on a pack: what its people's builds, faces, colours and clothes are
+/// drawn from.
 ///
 /// Every draw is fixed by the seed, the role's key and the name of what is drawn, so
-/// adding a slider, a dye or a slot to a role changes nothing else of anybody already
-/// cast.
+/// adding a slider, a shape, a dye or a slot to a role changes nothing else of anybody
+/// already cast.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PackRole {
     /// Stable role identifier.
@@ -62,6 +78,9 @@ pub struct PackRole {
     /// The sliders drawn, by name. A slider not named rests.
     #[serde(default)]
     pub sliders: BTreeMap<String, SliderDraw>,
+    /// The shapes held where a face rests. A shape not named is not held.
+    #[serde(default)]
+    pub shapes: Vec<ShapeDraw>,
     /// The colours drawn, by the name of a dye or of a material. One not named is as
     /// the pack made it.
     #[serde(default)]
@@ -80,7 +99,8 @@ pub struct PackRole {
 pub struct PackPerson {
     /// Stable string role identifier.
     pub role: RoleId,
-    /// Their build and colours: the pack's sliders and dyes.
+    /// Their build, their resting face and their colours: the pack's sliders, the shapes
+    /// held and the dyes.
     pub spec: CharacterSpec,
     /// The parts they wear, by name, what lies on the skin first.
     pub wears: Vec<String>,
@@ -152,6 +172,14 @@ impl PackRole {
     ///
     /// [`CastError`] naming what is wrong and what the pack has in its place.
     pub fn check(&self, pack: &BodyPack) -> Result<(), CastError> {
+        self.check_sliders(pack)?;
+        self.check_shapes(pack)?;
+        self.check_dyes(pack)?;
+        self.check_wears(pack)
+    }
+
+    /// The sliders drawn are the pack's, each from a range.
+    fn check_sliders(&self, pack: &BodyPack) -> Result<(), CastError> {
         let role = self.id.as_str();
         for (name, draw) in &self.sliders {
             if !pack.sliders.iter().any(|slider| slider.name == *name) {
@@ -171,6 +199,51 @@ impl PackRole {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// The shapes held are the pack's, each in one draw and from a range.
+    fn check_shapes(&self, pack: &BodyPack) -> Result<(), CastError> {
+        let role = self.id.as_str();
+        let mut held: Vec<&str> = Vec::new();
+        for draw in &self.shapes {
+            let [least, most] = draw.range;
+            if !least.is_finite() || !most.is_finite() || least > most {
+                return Err(CastError(format!(
+                    "the role `{role}` holds the shapes {:?} from {least} to {most}, which is \
+                     no range",
+                    draw.shapes
+                )));
+            }
+            if draw.shapes.is_empty() {
+                return Err(CastError(format!(
+                    "the role `{role}` has a draw from {least} to {most} that holds no shape"
+                )));
+            }
+            for name in &draw.shapes {
+                if !pack.morphs.iter().any(|morph| morph.name == *name) {
+                    let known: Vec<&str> = pack.morphs.iter().map(|m| m.name.as_str()).collect();
+                    return Err(CastError(format!(
+                        "the role `{role}` holds the shape `{name}`, which the pack `{}` does \
+                         not have. Its shapes are: {}",
+                        pack.name,
+                        listed(&known)
+                    )));
+                }
+                if held.contains(&name.as_str()) {
+                    return Err(CastError(format!(
+                        "the role `{role}` holds the shape `{name}` in two draws"
+                    )));
+                }
+                held.push(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// The colours drawn are for dyes or materials of the pack, and each is a colour.
+    fn check_dyes(&self, pack: &BodyPack) -> Result<(), CastError> {
+        let role = self.id.as_str();
         for (name, draw) in &self.dyes {
             let colours = match draw {
                 DyeDraw::Of { colours, .. } => {
@@ -197,6 +270,12 @@ impl PackRole {
                     .map_err(|error| CastError(format!("the role `{role}`: {error}")))?;
             }
         }
+        Ok(())
+    }
+
+    /// The slots dressed and the parts worn in them are the pack's.
+    fn check_wears(&self, pack: &BodyPack) -> Result<(), CastError> {
+        let role = self.id.as_str();
         for (slot, draw) in &self.wears {
             if !pack.parts.iter().any(|part| part.slot == *slot) {
                 let mut known: Vec<&str> = Vec::new();
@@ -270,6 +349,18 @@ impl PackRole {
                 dice.unit()
             };
             spec.sliders.insert(name.clone(), lerp_range(draw.range, t));
+        }
+        for draw in &self.shapes {
+            let mut dice = dice("shape", &draw.shapes.join("+"));
+            let t = if draw.centred {
+                0.5 + 0.5 * dice.spread()
+            } else {
+                dice.unit()
+            };
+            let held = lerp_range(draw.range, t);
+            for name in &draw.shapes {
+                spec.sculpt_overrides.insert(name.clone(), held);
+            }
         }
         for (name, draw) in &self.dyes {
             if let DyeDraw::Of { colours, blend } = draw {

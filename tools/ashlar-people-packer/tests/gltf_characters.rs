@@ -38,7 +38,9 @@ use ashlar_people_bevy::{
     HairMaterial, Outfit, PersonAnimation, PersonBody, PersonFace, PersonLevel, PersonSpawned,
     SkinMaterial, Sways, socket_named,
 };
-use ashlar_people_cast::{DyeDraw, PackRole, PackRoleTable, RoleId, SliderDraw, WearDraw};
+use ashlar_people_cast::{
+    DyeDraw, PackRole, PackRoleTable, RoleId, ShapeDraw, SliderDraw, WearDraw,
+};
 use ashlar_people_packer::gltf_pack::{
     GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice, compile_gltf_slices,
 };
@@ -2926,6 +2928,8 @@ fn a_character_with_a_trunk_and_limbs_is_reshaped_about_its_bones() {
         "build.chest",
         "build.waist",
         "build.head",
+        "build.head_length",
+        "build.head_width",
         "build.hands",
         "build.feet",
         "build.weight",
@@ -2999,6 +3003,29 @@ fn a_character_with_a_trunk_and_limbs_is_reshaped_about_its_bones() {
     };
     let grew = tall(&large) / tall(&plain);
     assert!((grew - 1.08).abs() < 1e-4, "it is {grew} as tall");
+
+    // A wider head is wider and no taller, and nothing below it has moved.
+    let wide = made(&[("build.head_width", 1.0)]);
+    let head = index(&plain, "Head");
+    let span = |made: &GeneratedCharacter, axis: usize| {
+        let (mut least, mut most) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (vertex, position) in made.body_mesh.positions.iter().enumerate() {
+            if made.body_mesh.joint_indices[vertex][0] == head
+                && made.body_mesh.joint_weights[vertex][0] > 0.99
+            {
+                least = least.min(position[axis]);
+                most = most.max(position[axis]);
+            }
+        }
+        most - least
+    };
+    let (across, up) = (
+        span(&wide, 0) / span(&plain, 0),
+        span(&wide, 1) / span(&plain, 1),
+    );
+    assert!((across - 1.07).abs() < 1e-3, "the head is {across} as wide");
+    assert!((up - 1.0).abs() < 1e-3, "the head is {up} as tall");
+    assert_eq!(at(&wide, "Neck"), at(&plain, "Neck"));
 
     // Longer legs: the thigh and the calf are each a share longer, the foot is the foot
     // it was and stands on the ground, and all above the hips is carried up as it was.
@@ -3396,4 +3423,75 @@ fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
         .cook_parts(&person.spec, &worn)
         .expect("the parts cook");
     assert_eq!(garments.len(), worn.len());
+}
+
+#[test]
+fn a_role_holds_shapes_of_any_pack_where_its_people_rest() {
+    // A quadruped is no person of the library's, and has shapes of its own.
+    let bytes = glb(&quadruped());
+    let manifest = GltfPackManifest {
+        name: Some("test-quadruped".into()),
+        ..GltfPackManifest::default()
+    };
+    let pack = compile_gltf_slice(&bytes, Some(&manifest), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+    let role: PackRole = ron::from_str(
+        r#"(id: "herd", shapes: [(shapes: ["Breathe", "Belly"], range: (0.2, 0.8))])"#,
+    )
+    .expect("a role");
+
+    // One draw is given to every shape of it, and differs from one animal to the next.
+    let mut seen = Vec::new();
+    for seed in 0..24 {
+        let animal = role.cast(seed, &pack).expect("cast");
+        let (breathe, belly) = (
+            animal.spec.sculpt_overrides["Breathe"],
+            animal.spec.sculpt_overrides["Belly"],
+        );
+        assert_eq!(breathe.to_bits(), belly.to_bits());
+        assert!((0.2..=0.8).contains(&breathe));
+        assert!(animal.wears.is_empty() && animal.spec.dyes.is_empty());
+        seen.push(breathe);
+    }
+    let (least, most) = seen
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(least, most), held| {
+            (least.min(*held), most.max(*held))
+        });
+    assert!(least < 0.3 && most > 0.7, "held from {least} to {most}");
+
+    // The shape is in the body the animal rests in.
+    let plain =
+        generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE).expect("made");
+    let held = generate_character(
+        &pack,
+        &role.cast(3, &pack).expect("cast").spec,
+        BodyRegionMask::NONE,
+    )
+    .expect("made");
+    let moved = plain
+        .body_mesh
+        .positions
+        .iter()
+        .zip(&held.body_mesh.positions)
+        .filter(|(was, now)| was.distance(**now) > 1e-4)
+        .count();
+    assert!(moved > 0, "the shapes move the resting body");
+
+    // A shape the pack lacks, and one held twice, are refused.
+    let mut wrong = role.clone();
+    wrong.shapes[0].shapes.push("Snarl".into());
+    let lacking = wrong.check(&pack).expect_err("refused").to_string();
+    assert!(
+        lacking.contains("Snarl") && lacking.contains("Breathe"),
+        "{lacking}"
+    );
+    let mut twice = role.clone();
+    twice.shapes.push(ShapeDraw {
+        shapes: vec!["Belly".into()],
+        range: [0.0, 1.0],
+        centred: false,
+    });
+    let twice = twice.check(&pack).expect_err("refused").to_string();
+    assert!(twice.contains("two draws"), "{twice}");
 }

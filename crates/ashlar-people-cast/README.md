@@ -28,7 +28,7 @@ Adding a role to a table, or reordering it, changes nobody already cast.
 
 A `RoleProfile` describes the library's people: ages, ancestries, hair styles and wardrobe presets.
 A character a game brings has none of those.
-Its pack declares sliders, dyes and parts, and a `PackRole` draws each of them by name:
+Its pack declares sliders, shapes, dyes and parts, and a `PackRole` draws each of them by name:
 
 ```rust,ignore
 use ashlar_people_cast::PackRoleTable;
@@ -63,7 +63,7 @@ It links no Bevy, and a game does not link it.
   The cook takes it from there.
 - `PackRoleTable` holds `PackRole`s for one pack, and `PackRoleTable::cast` gives a `PackPerson`:
   a `CharacterSpec`, the parts worn and a `Gait`.
-  A `PackRole` is `SliderDraw`s, `DyeDraw`s and `WearDraw`s by the pack's names.
+  A `PackRole` is `SliderDraw`s, `ShapeDraw`s, `DyeDraw`s and `WearDraw`s by the pack's names.
 
 ## What it is not
 

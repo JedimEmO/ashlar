@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 mod pack_role;
 pub use pack_role::{
-    CastError, DyeDraw, PackPerson, PackRole, PackRoleTable, SliderDraw, WearDraw,
+    CastError, DyeDraw, PackPerson, PackRole, PackRoleTable, ShapeDraw, SliderDraw, WearDraw,
 };
 
 /// Open-schema string identifier for a population role (e.g. `"farmer"`, `"officer"`).

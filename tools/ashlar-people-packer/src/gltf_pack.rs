@@ -2243,7 +2243,8 @@ fn reshape_slider(name: &str, grown: &[Grown<'_>]) -> Option<SliderDef> {
 /// `build.legs`, `build.arms`, `build.torso` and `build.neck` are lengths.
 /// `build.shoulders` and `build.hips` are the widths of the frame, `build.chest` and
 /// `build.waist` the trunk about its upper and lower spine, and `build.head`,
-/// `build.hands` and `build.feet` sizes. `build.weight` is girth all over, most about the
+/// `build.hands` and `build.feet` sizes. `build.head_length` and `build.head_width` are
+/// the shape of the head, and of the face with it. `build.weight` is girth all over, most about the
 /// trunk and the thighs, and `build.muscle` is girth about the limbs, the chest and the
 /// neck.
 #[must_use]
@@ -2317,6 +2318,8 @@ pub fn build_sliders(bones: &[BoneTemplate]) -> Vec<SliderDef> {
             ],
         ),
         slider("build.head", &[(&head, whole(0.08))]),
+        slider("build.head_length", &[(&head, long(0.07))]),
+        slider("build.head_width", &[(&head, [0.0, 0.07, 0.0])]),
         slider("build.hands", &[(&hands, whole(0.10))]),
         slider("build.feet", &[(&feet, whole(0.10))]),
         slider(

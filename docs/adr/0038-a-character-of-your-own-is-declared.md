@@ -79,7 +79,7 @@ and a part cooked for a reshaped body fits it.
 The skeleton is placed from the pieces and not from the vertices.
 A pack's bone follows the vertex nearest its joint, and on a thicker limb that vertex moves off the joint.
 
-`pack-gltf` generates fourteen such sliders from the roles of the bones, `build.size` to `build.muscle`.
+`pack-gltf` generates sixteen such sliders from the roles of the bones, `build.size` to `build.muscle`.
 They are on unless the manifest sets them off, since a slider at rest moves nothing.
 
 We did not map the library's own controls, `phenotype.weight` and the rest, onto these sliders.
@@ -90,7 +90,8 @@ A game that cooks a brought character from a seeded spec gets the character it h
 `ashlar-people-cast` cast the library's people only: a `RoleProfile` is ages, ancestries, hair styles and wardrobe presets.
 None of those is a thing a brought character has.
 
-A `PackRole` draws what a pack declares, by name: a range for a slider, colours for a dye, parts for a slot.
+A `PackRole` draws what a pack declares, by name: a range for a slider, colours for a dye, parts for a slot,
+and a range for a share of a shape held where the face rests.
 It knows no pack, so one type serves every character a game brings.
 `PackRoleTable::cast` gives a spec, the parts worn and a gait, and `cook-cast` cooks a list of people from a table.
 
@@ -107,5 +108,7 @@ A role on a pack grows as a game finds what it wants to vary, and nobody already
   Ten people of one base hold its skin maps ten times. Sharing maps between files is not built, and a large cast will need it.
 - A body is cooked under the hair it wears, and hair changed at runtime lies on skin shaded for the first.
 - Reshaping is proportions and girth. A face is changed by the shape keys its file has, through a slider declared over them.
+  Without them a longer or a wider head, and a share of an expression held at rest, tell two people of one model apart.
+  They do not give one of them another nose.
 - The wardrobe's garments still fit the library's people only, and a part's `covers` hides no skin of a brought body.
   Both need the brought body's skin cut by region, which is the next step if a game wants the library's clothes on its own characters.

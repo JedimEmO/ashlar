@@ -577,6 +577,7 @@ Its skeleton is what every such character has, so a body is reshaped there.
 | `build.shoulders`, `build.hips` | The widths of the frame. |
 | `build.chest`, `build.waist` | The trunk about its upper and its lower spine. |
 | `build.head`, `build.hands`, `build.feet` | Sizes. |
+| `build.head_length`, `build.head_width` | The shape of the head, and of the face with it. |
 | `build.weight` | Girth all over, most about the trunk and the thighs. |
 | `build.muscle` | Girth about the limbs, the chest and the neck. |
 
@@ -595,6 +596,11 @@ Clips play on it at its own size: longer legs take longer strides.
 This may seem a poor stand-in for sculpted shapes, and for a face it is.
 A slider changes proportions and girth; it does not make a jaw or a nose.
 Where the file has shape keys for those, declare a slider over them in the manifest's `sliders`, and they are baked at the cook.
+
+A file with no such keys still has the shapes its face moves in, and a share of one can be held where the face rests.
+`sculpt_overrides` in a spec does that: `{"cheekPuff": 0.4, "jawForward": -0.2}` is a fuller face with a smaller chin.
+With a longer or a wider head it is enough that two people of one model are not taken for twins.
+Keep the shares small. A brow held far down is a mood, and no longer a face.
 
 A slider of your own grows whatever bones you name, a tail or a pair of ears:
 
@@ -632,7 +638,7 @@ which is what the command calls.
 A spec is one person, and a village wants forty.
 `ashlar-people-cast` draws people from a seed and a role, as [Casting a population](#casting-a-population) says for the library's own.
 A `PackRole` is a role on a pack of your own.
-It names the pack's sliders, dyes and slots, and what each is drawn from:
+It names the pack's sliders, shapes, dyes and slots, and what each is drawn from:
 
 ```ron
 (roles: {
@@ -641,7 +647,12 @@ It names the pack's sliders, dyes and slots, and what each is drawn from:
         sliders: {
             "build.size": (range: (-0.8, 0.8), centred: true),
             "build.weight": (range: (-0.5, 1.0)),
+            "build.head_width": (range: (-0.9, 0.9), centred: true),
         },
+        shapes: [
+            (shapes: ["cheekPuff"], range: (-0.4, 0.4), centred: true),
+            (shapes: ["browDownLeft", "browDownRight"], range: (0.0, 0.3)),
+        ],
         dyes: {
             "hair": Of(colours: [(0.02, 0.007, 0.005), (0.16, 0.023, 0.006), (0.58, 0.42, 0.19)], blend: 0.4),
             "brows": As("hair"),
@@ -656,6 +667,7 @@ It names the pack's sliders, dyes and slots, and what each is drawn from:
 ```
 
 A slider is drawn from its range, toward the middle when it is `centred`.
+A draw of `shapes` holds every shape it names at one share where the face rests, so a pair of brows moves together.
 A dye is one of its colours, linear, and `blend` lets a draw lie part of the way to another of them.
 `As("hair")` gives a dye the colour drawn for another, for brows that match.
 A slot wears one of its parts, or nothing with the chance `bare`.
@@ -674,7 +686,7 @@ In a content step `PackRoleTable::cast` gives the same person, a `PackPerson`:
 a `CharacterSpec`, the parts worn and a `Gait`.
 
 Every draw is fixed by the seed, the role's key and the name of what is drawn.
-So adding a slider, a dye or a slot to a role changes nothing else of anybody already cast.
+So adding a slider, a shape, a dye or a slot to a role changes nothing else of anybody already cast.
 A role that names something the pack lacks is refused before anyone is cooked, with what the pack has in its place.
 
 ## A person in a material of your own
