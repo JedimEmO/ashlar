@@ -38,6 +38,7 @@ use ashlar_people_bevy::{
     HairMaterial, Outfit, PersonAnimation, PersonBody, PersonFace, PersonLevel, PersonSpawned,
     SkinMaterial, Sways, socket_named,
 };
+use ashlar_people_cast::{DyeDraw, PackRole, PackRoleTable, RoleId, SliderDraw, WearDraw};
 use ashlar_people_packer::gltf_pack::{
     GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice, compile_gltf_slices,
 };
@@ -2915,6 +2916,7 @@ fn a_character_with_a_trunk_and_limbs_is_reshaped_about_its_bones() {
         .map(|slider| slider.name.as_str())
         .collect();
     for wanted in [
+        "build.size",
         "build.legs",
         "build.arms",
         "build.torso",
@@ -2968,6 +2970,35 @@ fn a_character_with_a_trunk_and_limbs_is_reshaped_about_its_bones() {
     let rested = made(&[("build.legs", 0.0), ("build.weight", 0.0)]);
     assert_eq!(rested.body_mesh.positions, plain.body_mesh.positions);
     assert_eq!(at(&rested, "LeftFoot"), at(&plain, "LeftFoot"));
+
+    // A larger body is larger all over by one share, and stands on the ground.
+    let large = made(&[("build.size", 1.0)]);
+    let across =
+        |made: &GeneratedCharacter, from: &str, to: &str| at(made, from).distance(at(made, to));
+    for (from, to) in [
+        ("LeftUpLeg", "LeftLeg"),
+        ("Hips", "Head"),
+        ("LeftHand", "RightHand"),
+        ("LeftFoot", "LeftToeBase"),
+    ] {
+        let grew = across(&large, from, to) / across(&plain, from, to);
+        assert!(
+            (grew - 1.08).abs() < 1e-4,
+            "{from} to {to} is {grew} as far"
+        );
+    }
+    assert!(
+        lowest(&large).abs() < 1e-5,
+        "larger, it stands on the ground"
+    );
+    let tall = |made: &GeneratedCharacter| {
+        made.body_mesh
+            .positions
+            .iter()
+            .fold(f32::NEG_INFINITY, |high, position| high.max(position.y))
+    };
+    let grew = tall(&large) / tall(&plain);
+    assert!((grew - 1.08).abs() < 1e-4, "it is {grew} as tall");
 
     // Longer legs: the thigh and the calf are each a share longer, the foot is the foot
     // it was and stands on the ground, and all above the hips is carried up as it was.
@@ -3145,4 +3176,224 @@ fn a_declaration_names_only_what_differs_from_the_default() {
             }],
         }
     );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one role through its draws, its refusals and the cook"
+)]
+fn people_are_cast_on_a_character_by_the_names_its_pack_declares() {
+    let character = dressed_biped();
+    let capped = capped_biped();
+    let (bytes, cap_bytes) = (glb(&character), glb(&capped));
+    let mut manifest = dressed_manifest();
+    manifest.parts.push(GltfPartSpec {
+        name: "cap".into(),
+        slot: "head".into(),
+        layer: 1,
+        from: Some("cap.glb".into()),
+        meshes: vec!["Hat".into()],
+        ..GltfPartSpec::default()
+    });
+    manifest
+        .dyes
+        .insert("cloth".into(), vec!["Felt".into(), "Rubber".into()]);
+    let others: [(&str, &[u8]); 1] = [("cap.glb", &cap_bytes)];
+    let pack = compile_gltf_slices(&bytes, &others, Some(&manifest), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+
+    // A role as a game writes it: the names are the pack's own.
+    let table: PackRoleTable = ron::from_str(
+        r#"(roles: {
+            "walker": (
+                id: "walker",
+                sliders: {
+                    "build.legs": (range: (-0.5, 0.5)),
+                    "build.weight": (range: (-1.0, 1.0), centred: true),
+                },
+                dyes: {
+                    "cloth": Of(colours: [(0.3, 0.02, 0.02), (0.02, 0.2, 0.05), (0.02, 0.05, 0.3)]),
+                    "Leather": As("cloth"),
+                },
+                wears: {"head": (parts: ["hat", "cap"], bare: 0.25)},
+            ),
+        })"#,
+    )
+    .expect("a table of one role");
+    let role = table.get("walker").expect("the role");
+    let colours = [[0.3, 0.02, 0.02], [0.02, 0.2, 0.05], [0.02, 0.05, 0.3]];
+
+    // A seed is a person, and the same person each time.
+    let cast = |seed: u64| table.cast(seed, "walker", &pack).expect("a person is cast");
+    assert_eq!(cast(7), cast(7));
+    let (mut hats, mut caps, mut bare) = (0, 0, 0);
+    let mut legs = Vec::new();
+    for seed in 0..96 {
+        let person = cast(seed);
+        let leg = person.spec.sliders["build.legs"];
+        let weight = person.spec.sliders["build.weight"];
+        assert!((-0.5..=0.5).contains(&leg) && (-1.0..=1.0).contains(&weight));
+        legs.push(leg);
+        // A colour with no blend is one of those written, and the leather is the cloth's.
+        let cloth = person.spec.dyes["cloth"];
+        assert!(colours.contains(&cloth), "{cloth:?}");
+        assert_eq!(person.spec.dyes["Leather"], cloth);
+        // The feet are no slot of the role, so they wear the pack's first part for them,
+        // and what lies on the skin comes first.
+        assert_eq!(person.wears[0], "boots");
+        match person.wears.get(1).map(String::as_str) {
+            Some("hat") => hats += 1,
+            Some("cap") => caps += 1,
+            None => bare += 1,
+            other => panic!("on the head: {other:?}"),
+        }
+    }
+    assert!(hats > 20 && caps > 20 && bare > 8, "{hats} {caps} {bare}");
+    let (least, most) = legs
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(least, most), leg| {
+            (least.min(*leg), most.max(*leg))
+        });
+    assert!(least < -0.4 && most > 0.4, "legs from {least} to {most}");
+
+    // Something more drawn for the role changes nothing else of anybody.
+    let mut more = role.clone();
+    more.sliders.insert(
+        "build.arms".into(),
+        SliderDraw {
+            range: [-1.0, 1.0],
+            centred: false,
+        },
+    );
+    more.dyes.insert(
+        "Felt".into(),
+        DyeDraw::Of {
+            colours: vec![[0.5; 3]],
+            blend: 0.0,
+        },
+    );
+    more.wears.insert(
+        "feet".into(),
+        WearDraw {
+            parts: vec!["boots".into()],
+            bare: 1.0,
+        },
+    );
+    for seed in 0..16 {
+        let (was, now) = (cast(seed), more.cast(seed, &pack).expect("cast"));
+        assert_eq!(
+            now.spec.sliders["build.legs"],
+            was.spec.sliders["build.legs"]
+        );
+        assert_eq!(now.spec.dyes["cloth"], was.spec.dyes["cloth"]);
+        assert_eq!(now.gait, was.gait);
+        // Nobody wears boots now, and the head is as it was.
+        assert!(!now.wears.contains(&"boots".to_owned()));
+        assert_eq!(now.wears.first(), was.wears.get(1));
+    }
+
+    // A blend draws between two of the colours.
+    let mut blended = role.clone();
+    blended.dyes.insert(
+        "cloth".into(),
+        DyeDraw::Of {
+            colours: colours.to_vec(),
+            blend: 1.0,
+        },
+    );
+    let between = (0..32)
+        .filter(|seed| {
+            let cloth = blended.cast(*seed, &pack).expect("cast").spec.dyes["cloth"];
+            !colours.contains(&cloth)
+        })
+        .count();
+    assert!(between > 12, "{between} of 32 lie between two colours");
+
+    // A role that names what the pack lacks is refused, with what the pack has.
+    let refused = |edit: &dyn Fn(&mut PackRole)| {
+        let mut wrong = role.clone();
+        edit(&mut wrong);
+        wrong.check(&pack).expect_err("refused").to_string()
+    };
+    let slider = refused(&|role| {
+        role.sliders.insert(
+            "build.wings".into(),
+            SliderDraw {
+                range: [0.0, 1.0],
+                centred: false,
+            },
+        );
+    });
+    assert!(
+        slider.contains("build.wings") && slider.contains("build.legs"),
+        "{slider}"
+    );
+    let dye = refused(&|role| {
+        role.dyes.insert(
+            "scales".into(),
+            DyeDraw::Of {
+                colours: vec![[0.1; 3]],
+                blend: 0.0,
+            },
+        );
+    });
+    assert!(dye.contains("scales") && dye.contains("cloth"), "{dye}");
+    let colour = refused(&|role| {
+        role.dyes.insert(
+            "cloth".into(),
+            DyeDraw::Of {
+                colours: vec![[0.1; 3], [0.2, -0.5, 0.1], [0.3; 3]],
+                blend: 0.0,
+            },
+        );
+    });
+    assert!(colour.contains("no colour"), "{colour}");
+    let other = refused(&|role| {
+        role.dyes.insert("Felt".into(), DyeDraw::As("fur".into()));
+    });
+    assert!(other.contains("fur"), "{other}");
+    let slot = refused(&|role| {
+        role.wears.insert(
+            "feet".into(),
+            WearDraw {
+                parts: vec!["hat".into()],
+                bare: 0.0,
+            },
+        );
+    });
+    assert!(slot.contains("`hat`") && slot.contains("head"), "{slot}");
+    let part = refused(&|role| {
+        role.wears
+            .get_mut("head")
+            .expect("head")
+            .parts
+            .push("crown".into());
+    });
+    assert!(
+        part.contains("crown") && part.contains("hat, cap"),
+        "{part}"
+    );
+    let missing = table
+        .cast(1, "rider", &pack)
+        .expect_err("no such role")
+        .to_string();
+    assert!(
+        missing.contains("rider") && missing.contains("walker"),
+        "{missing}"
+    );
+    assert_eq!(role.id, RoleId::from("walker"));
+
+    // A person cast is a person cooked: the body, and what they wear cut for it.
+    let workshop = PeopleWorkshop::new(pack.clone(), PeopleDetail::STREET);
+    let person = cast(3);
+    let worn: Vec<&str> = person.wears.iter().map(String::as_str).collect();
+    let body = workshop
+        .cook_body_wearing(&person.spec, &worn, &[], &[])
+        .expect("the body cooks");
+    assert_ne!(body.drawn.parts.len(), 0, "the body has its skin");
+    let garments = workshop
+        .cook_parts(&person.spec, &worn)
+        .expect("the parts cook");
+    assert_eq!(garments.len(), worn.len());
 }

@@ -1,7 +1,7 @@
 # ADR 0038: A character of your own is declared
 
 Status: accepted, 2026-12-17.
-Parts, dyes and reshape sliders are built, and proved on generated characters and on one licensed character a game brought.
+Parts, dyes, reshape sliders and roles are built, and proved on generated characters and on one licensed character a game brought.
 Garments from the wardrobe on such a character are not built.
 
 ## Context
@@ -79,15 +79,29 @@ and a part cooked for a reshaped body fits it.
 The skeleton is placed from the pieces and not from the vertices.
 A pack's bone follows the vertex nearest its joint, and on a thicker limb that vertex moves off the joint.
 
-`pack-gltf` generates thirteen such sliders from the roles of the bones, `build.legs` to `build.muscle`.
+`pack-gltf` generates fourteen such sliders from the roles of the bones, `build.size` to `build.muscle`.
 They are on unless the manifest sets them off, since a slider at rest moves nothing.
 
 We did not map the library's own controls, `phenotype.weight` and the rest, onto these sliders.
 A game that cooks a brought character from a seeded spec gets the character it had, and names `build.weight` when it wants it.
 
+### A role draws the names
+
+`ashlar-people-cast` cast the library's people only: a `RoleProfile` is ages, ancestries, hair styles and wardrobe presets.
+None of those is a thing a brought character has.
+
+A `PackRole` draws what a pack declares, by name: a range for a slider, colours for a dye, parts for a slot.
+It knows no pack, so one type serves every character a game brings.
+`PackRoleTable::cast` gives a spec, the parts worn and a gait, and `cook-cast` cooks a list of people from a table.
+
+Each draw has dice of its own, from the seed, the role's key and the name of what is drawn.
+A `RoleProfile` draws from one stream, so a new field there would change everyone after it.
+A role on a pack grows as a game finds what it wants to vary, and nobody already cast may change when it does.
+
 ## Consequences
 
-- A game declares many people on one brought base: what each wears, its colours and its build, in a spec or on the command line.
+- A game declares many people on one brought base: what each wears, its colours and its build, in a spec or on the command line,
+  or cast from a role and a seed.
 - A character cooked with nothing declared is cooked as before. A pack made before this has no parts, dyes or build sliders until it is made again.
 - Each person is a body and its garments, each file with its own maps.
   Ten people of one base hold its skin maps ten times. Sharing maps between files is not built, and a large cast will need it.

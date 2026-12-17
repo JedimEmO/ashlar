@@ -8,6 +8,10 @@
 //!
 //! A person is drawn from their seed and the FNV-1a hash of their role's key, so adding
 //! or reordering roles in a table changes nobody already cast.
+//!
+//! A [`RoleTable`] casts the library's own people. A [`PackRoleTable`] casts people on
+//! any pack, a character a game brings among them, by the names the pack declares: its
+//! sliders, its dyes and the parts it wears.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -18,6 +22,11 @@ use ashlar_people_wardrobe::{
     BootPattern, BrimHatPattern, CloakStyle, HandStyle, MetalKind, OutfitPreset, WardrobeSpec,
 };
 use serde::{Deserialize, Serialize};
+
+mod pack_role;
+pub use pack_role::{
+    CastError, DyeDraw, PackPerson, PackRole, PackRoleTable, SliderDraw, WearDraw,
+};
 
 /// Open-schema string identifier for a population role (e.g. `"farmer"`, `"officer"`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

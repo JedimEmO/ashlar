@@ -134,6 +134,11 @@ enum Command {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Cook people cast on a `.bodypack` from a table of roles: for each a `.body`, a
+    /// `.garment` for each part they wear and a `.person`, named after the person, in
+    /// one directory. A role draws the pack's sliders, its dyes and what is worn from a
+    /// seed, so a table and a list of seeds is a crowd on one character.
+    CookCast(CastAsk),
     /// Upgrade a legacy `.bodypack` v2 archive to `.bodypack` v3 (optionally adding `HeroRig` bones).
     UpgradePack {
         /// Existing `.bodypack` file.
@@ -307,35 +312,52 @@ fn read_clips(
     Ok(imported)
 }
 
+impl CookDetail {
+    const fn detail(self) -> ashlar_people_bake::PeopleDetail {
+        match self {
+            Self::Street => ashlar_people_bake::PeopleDetail::STREET,
+            Self::Portrait => ashlar_people_bake::PeopleDetail::PORTRAIT,
+        }
+    }
+}
+
 /// Cooks the pack `ask` names with its clips into a `.body`, and its parts into a
 /// `.garment` each and a `.person` beside the body.
 fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
-    use ashlar_people_bake::{PeopleDetail, PeopleWorkshop};
-    let CookAsk {
-        pack,
-        clips,
-        looped,
-        detail,
-        wears,
-        out,
-        ..
-    } = *ask;
-    let bytes = fs::read(pack).with_context(|| format!("reading {}", pack.display()))?;
+    use ashlar_people_bake::PeopleWorkshop;
+    let bytes = fs::read(ask.pack).with_context(|| format!("reading {}", ask.pack.display()))?;
     let body_pack = decode_body_pack(&bytes)?;
-    let imported = read_clips(clips, looped)?;
+    let imported = read_clips(ask.clips, ask.looped)?;
     let spec = asked_spec(ask)?;
-    let detail = match detail {
-        CookDetail::Street => PeopleDetail::STREET,
-        CookDetail::Portrait => PeopleDetail::PORTRAIT,
-    };
-    let workshop = PeopleWorkshop::new(body_pack, detail);
+    let workshop = PeopleWorkshop::new(body_pack, ask.detail.detail());
     let worn: Vec<&str> = workshop
         .pack()
-        .worn(wears)?
+        .worn(ask.wears)?
         .into_iter()
         .map(|part| part.name.as_str())
         .collect();
-    let body = workshop.cook_body_wearing(&spec, &worn, &[], &imported)?;
+    // Every part is cooked, so a game can change what is worn.
+    let parts: Vec<&str> = workshop
+        .pack()
+        .parts
+        .iter()
+        .map(|part| part.name.as_str())
+        .collect();
+    write_person(&workshop, &spec, &worn, &parts, &imported, ask.out)
+}
+
+/// Writes one person of the workshop's pack: their body at `out`, wearing `worn`, and
+/// where the pack has parts a `.garment` for each of `parts` and a `.person` that names
+/// the body and what is worn, beside the body and named after it.
+fn write_person(
+    workshop: &ashlar_people_bake::PeopleWorkshop,
+    spec: &ashlar_people::CharacterSpec,
+    worn: &[&str],
+    parts: &[&str],
+    imported: &[ashlar_people_bake::ImportedClip],
+    out: &Path,
+) -> Result<()> {
+    let body = workshop.cook_body_wearing(spec, worn, &[], imported)?;
     fs::write(out, body.to_bytes()?).with_context(|| format!("writing {}", out.display()))?;
     println!(
         "Cooked {} with {} bones, {} parts and the clips {:?} into {}",
@@ -348,13 +370,7 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
             .collect::<Vec<_>>(),
         out.display()
     );
-    let parts: Vec<&str> = workshop
-        .pack()
-        .parts
-        .iter()
-        .map(|part| part.name.as_str())
-        .collect();
-    if parts.is_empty() {
+    if workshop.pack().parts.is_empty() {
         return Ok(());
     }
 
@@ -368,7 +384,7 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
     let dir = out.parent().unwrap_or_else(|| Path::new("."));
     let file_of =
         |part: &str| format!("{stem}.{part}.{}", ashlar_people::cooked::GARMENT_EXTENSION);
-    for (part, garment) in parts.iter().zip(workshop.cook_parts(&spec, &parts)?) {
+    for (part, garment) in parts.iter().zip(workshop.cook_parts(spec, parts)?) {
         let path = dir.join(file_of(part));
         fs::write(&path, garment.to_bytes()?)
             .with_context(|| format!("writing {}", path.display()))?;
@@ -391,6 +407,96 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
     ));
     fs::write(&path, recipe.to_bytes()?).with_context(|| format!("writing {}", path.display()))?;
     println!("  wearing {} in {}", worn.join(", "), path.display());
+    Ok(())
+}
+
+/// What `cook-cast` is asked for.
+#[derive(clap::Args)]
+struct CastAsk {
+    /// The `.bodypack` to cook.
+    #[arg(long)]
+    pack: PathBuf,
+    /// The roles, a RON `PackRoleTable`.
+    #[arg(long)]
+    roles: PathBuf,
+    /// A person, as `NAME=ROLE:SEED`. Given more than once for more people.
+    #[arg(long = "person")]
+    people: Vec<String>,
+    /// A file of clips, as for `cook-character`. Every person is cooked with them.
+    #[arg(long = "clip")]
+    clips: Vec<PathBuf>,
+    /// The name of a clip that loops. Given more than once for more clips.
+    #[arg(long = "loop")]
+    looped: Vec<String>,
+    /// How much of each is cooked, as for `cook-character`.
+    #[arg(long, value_enum, default_value_t = CookDetail::Street)]
+    detail: CookDetail,
+    /// The directory the people are written to.
+    #[arg(short, long)]
+    out: PathBuf,
+}
+
+/// A colour as a screen shows it, `#rrggbb`, for a linear one.
+fn shown(colour: [f32; 3]) -> String {
+    let [r, g, b] = colour.map(|c| {
+        let c = c.clamp(0.0, 1.0);
+        let c = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a channel from nought to one"
+        )]
+        let byte = (c * 255.0).round() as u8;
+        byte
+    });
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Cooks every person `ask` names, cast on its pack from its table of roles.
+fn cook_cast(ask: &CastAsk) -> Result<()> {
+    use ashlar_people_bake::PeopleWorkshop;
+    use ashlar_people_cast::PackRoleTable;
+    let bytes = fs::read(&ask.pack).with_context(|| format!("reading {}", ask.pack.display()))?;
+    let body_pack = decode_body_pack(&bytes)?;
+    let text = fs::read_to_string(&ask.roles)
+        .with_context(|| format!("reading the roles {}", ask.roles.display()))?;
+    let table: PackRoleTable = ron::from_str(&text)
+        .with_context(|| format!("parsing the roles {}", ask.roles.display()))?;
+    for role in table.roles.values() {
+        role.check(&body_pack)?;
+    }
+    if ask.people.is_empty() {
+        bail!("nobody to cook: name each person with --person NAME=ROLE:SEED");
+    }
+    let imported = read_clips(&ask.clips, &ask.looped)?;
+    let workshop = PeopleWorkshop::new(body_pack, ask.detail.detail());
+    fs::create_dir_all(&ask.out).with_context(|| format!("making {}", ask.out.display()))?;
+    for person in &ask.people {
+        let asked = person.split_once('=').and_then(|(name, cast)| {
+            let (role, seed) = cast.rsplit_once(':')?;
+            Some((name.trim(), role.trim(), seed.trim().parse::<u64>().ok()?))
+        });
+        let Some((name, role, seed)) = asked else {
+            bail!("the person `{person}` is not NAME=ROLE:SEED, with a whole number for a seed");
+        };
+        let cast = table.cast(seed, role, workshop.pack())?;
+        println!("{name}: `{role}` from seed {seed}");
+        for (slider, value) in &cast.spec.sliders {
+            println!("  {slider} {value:+.2}");
+        }
+        for (dye, colour) in &cast.spec.dyes {
+            println!("  {dye} {}", shown(*colour));
+        }
+        let worn: Vec<&str> = cast.wears.iter().map(String::as_str).collect();
+        let out = ask
+            .out
+            .join(format!("{name}.{}", ashlar_people::cooked::BODY_EXTENSION));
+        write_person(&workshop, &cast.spec, &worn, &worn, &imported, &out)?;
+    }
     Ok(())
 }
 
@@ -749,6 +855,7 @@ fn main() -> Result<()> {
             dyes: &dyes,
             out: &out,
         })?,
+        Command::CookCast(ask) => cook_cast(&ask)?,
         Command::UpgradePack {
             input,
             out,

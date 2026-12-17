@@ -17,6 +17,7 @@ ron.workspace = true
 ashlar-people = { workspace = true, features = ["encode"] }
 ashlar-people-anim.workspace = true
 ashlar-people-bake.workspace = true
+ashlar-people-cast.workspace = true
 ashlar-people-wardrobe.workspace = true
 ashlar-people-gltf.workspace = true
 ashlar-people-skin.workspace = true

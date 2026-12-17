@@ -404,7 +404,8 @@ With no parts declared it is cooked whole, and a game spawns it with a `PersonBo
 
 One such character is not a cast.
 The sections below make a file into a base that many people are declared on:
-[what it wears](#what-it-wears), [its colours](#its-colours) and [its build](#its-build).
+[what it wears](#what-it-wears), [its colours](#its-colours) and [its build](#its-build),
+and then how one is [declared](#declaring-a-person-on-it) or [cast by the dozen](#casting-people-on-it).
 
 At runtime it gets what its skeleton supports.
 With two arms and two legs it has a rig, and so foot lock, reach and gaze.
@@ -571,6 +572,7 @@ Its skeleton is what every such character has, so a body is reshaped there.
 
 | Slider | What it changes |
 | --- | --- |
+| `build.size` | The whole body, larger or smaller in the same proportions. |
 | `build.legs`, `build.arms`, `build.torso`, `build.neck` | Lengths. |
 | `build.shoulders`, `build.hips` | The widths of the frame. |
 | `build.chest`, `build.waist` | The trunk about its upper and its lower spine. |
@@ -624,6 +626,56 @@ A person is also a file, a `CharacterSpec` in RON with only what differs from th
 `cook-character --spec red.ron` cooks it, and `--height`, `--slider` and `--dye` then change what it says.
 In a content step the same spec goes to `PeopleWorkshop::cook_body_wearing` and `cook_parts`,
 which is what the command calls.
+
+### Casting people on it
+
+A spec is one person, and a village wants forty.
+`ashlar-people-cast` draws people from a seed and a role, as [Casting a population](#casting-a-population) says for the library's own.
+A `PackRole` is a role on a pack of your own.
+It names the pack's sliders, dyes and slots, and what each is drawn from:
+
+```ron
+(roles: {
+    "guard": (
+        id: "guard",
+        sliders: {
+            "build.size": (range: (-0.8, 0.8), centred: true),
+            "build.weight": (range: (-0.5, 1.0)),
+        },
+        dyes: {
+            "hair": Of(colours: [(0.02, 0.007, 0.005), (0.16, 0.023, 0.006), (0.58, 0.42, 0.19)], blend: 0.4),
+            "brows": As("hair"),
+            "coat": Of(colours: [(0.012, 0.069, 0.040), (0.018, 0.037, 0.112)]),
+        },
+        wears: {
+            "hair": (parts: ["long-hair", "cropped-hair"]),
+            "torso": (parts: ["coat"], bare: 0.2),
+        },
+    ),
+})
+```
+
+A slider is drawn from its range, toward the middle when it is `centred`.
+A dye is one of its colours, linear, and `blend` lets a draw lie part of the way to another of them.
+`As("hair")` gives a dye the colour drawn for another, for brows that match.
+A slot wears one of its parts, or nothing with the chance `bare`.
+A slot the role does not name wears the first part the pack declares for it.
+
+`cook-cast` cooks a person for each name, role and seed:
+
+```sh
+cargo run --release -p ashlar-people-packer -- \
+    cook-cast --pack out/guard.bodypack --roles guards.ron --clip guard.glb --loop idle \
+    --person ada=guard:1 --person bea=guard:2 --out out/watch
+```
+
+It writes `ada.body`, a `.garment` for each part she wears and `ada.person`, and prints what was drawn for her.
+In a content step `PackRoleTable::cast` gives the same person, a `PackPerson`:
+a `CharacterSpec`, the parts worn and a `Gait`.
+
+Every draw is fixed by the seed, the role's key and the name of what is drawn.
+So adding a slider, a dye or a slot to a role changes nothing else of anybody already cast.
+A role that names something the pack lacks is refused before anyone is cooked, with what the pack has in its place.
 
 ## A person in a material of your own
 

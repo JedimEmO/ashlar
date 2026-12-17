@@ -2239,6 +2239,7 @@ fn reshape_slider(name: &str, grown: &[Grown<'_>]) -> Option<SliderDef> {
 /// are known, from `-1.0` to `1.0` and at rest at nought. A slider none of whose bones
 /// the skeleton has is left out.
 ///
+/// `build.size` is the whole body, larger or smaller in the same proportions.
 /// `build.legs`, `build.arms`, `build.torso` and `build.neck` are lengths.
 /// `build.shoulders` and `build.hips` are the widths of the frame, `build.chest` and
 /// `build.waist` the trunk about its upper and lower spine, and `build.head`,
@@ -2299,6 +2300,22 @@ pub fn build_sliders(bones: &[BoneTemplate]) -> Vec<SliderDef> {
         slider("build.hips", &[(&pelvis, [0.0, 0.12, 0.04])]),
         slider("build.chest", &[(chest, [0.0, 0.08, 0.12])]),
         slider("build.waist", &[(waist, round(0.10))]),
+        slider(
+            "build.size",
+            &[
+                (&pelvis, whole(0.08)),
+                (&spine, whole(0.08)),
+                (&necks, whole(0.08)),
+                (&head, whole(0.08)),
+                (&collars, whole(0.08)),
+                (&upper_arms, whole(0.08)),
+                (&forearms, whole(0.08)),
+                (&hands, whole(0.08)),
+                (&thighs, whole(0.08)),
+                (&calves, whole(0.08)),
+                (&feet, whole(0.08)),
+            ],
+        ),
         slider("build.head", &[(&head, whole(0.08))]),
         slider("build.hands", &[(&hands, whole(0.10))]),
         slider("build.feet", &[(&feet, whole(0.10))]),
