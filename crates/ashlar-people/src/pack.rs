@@ -210,6 +210,40 @@ pub enum SliderRule {
         #[serde(default)]
         bias: f32,
     },
+    /// Grows and shrinks pieces of the body about their bones, for a character whose
+    /// maker gave it no shape for a longer leg or a broader shoulder.
+    ///
+    /// A piece is a bone and the bones under it that are no piece of their own. A bone
+    /// is a piece of its own when its role is of the trunk or a limb, or when any reshape
+    /// slider of the pack names it: a finger grows with its hand and a twist bone with
+    /// its arm. The piece is scaled about its bone's head where the body rests, and what
+    /// hangs from it is carried: a longer thigh puts the knee lower and leaves the calf
+    /// the length it was. Every vertex follows the bones it is skinned to by its weights,
+    /// so skin, hair and clothes are reshaped together, and the skeleton has the new
+    /// lengths.
+    Reshape {
+        /// What each unit of the slider adds to each bone's piece.
+        bones: Vec<BoneGrowth>,
+    },
+}
+
+/// What a unit of a [`SliderRule::Reshape`] slider adds to the piece of the body about
+/// one bone, as shares of the piece's own size: `0.1` on a slider at `1.0` makes it a
+/// tenth more, and at `-1.0` a tenth less.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoneGrowth {
+    /// The bone, by name.
+    pub bone: String,
+    /// Added to the piece's length: along the bone, from its head to its tail.
+    #[serde(default)]
+    pub length: f32,
+    /// Added to its width: across the bone toward the character's side, or up and down
+    /// for a bone that itself runs sideways, a collar bone or an arm held out.
+    #[serde(default)]
+    pub width: f32,
+    /// Added to its depth: across the bone the other way.
+    #[serde(default)]
+    pub depth: f32,
 }
 
 /// Pack-declared policy for swapping one character's head onto another body.
@@ -745,6 +779,34 @@ impl BodyPack {
         Ok(())
     }
 
+    /// Checks that each reshape slider grows bones the pack has, by amounts that are
+    /// numbers.
+    fn validate_reshapes(&self) -> Result<(), PackError> {
+        for slider in &self.sliders {
+            let SliderRule::Reshape { bones } = &slider.rule else {
+                continue;
+            };
+            for grows in bones {
+                let wrong = |why: String| {
+                    Err(PackError::Malformed(format!(
+                        "the slider `{}` {why}",
+                        slider.name
+                    )))
+                };
+                if !self.bones.iter().any(|bone| bone.name == grows.bone) {
+                    return wrong(format!("grows `{}`, which is no bone", grows.bone));
+                }
+                if ![grows.length, grows.width, grows.depth]
+                    .iter()
+                    .all(|by| by.is_finite())
+                {
+                    return wrong(format!("grows `{}` by what is no number", grows.bone));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that each dye has a name of its own and colours materials the pack has.
     fn validate_dyes(&self) -> Result<(), PackError> {
         for (at, dye) in self.dyes.iter().enumerate() {
@@ -1137,6 +1199,7 @@ impl BodyPack {
         self.validate_sways()?;
         self.validate_parts()?;
         self.validate_dyes()?;
+        self.validate_reshapes()?;
         let m = &self.mesh;
         let v_count = m.positions.len();
         let q_count = m.quads.len();

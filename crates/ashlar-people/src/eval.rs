@@ -21,6 +21,7 @@ use crate::{
         AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BoneRole, BoneTemplate, EyeTemplate,
         HeightPolicy, MorphCategory, SliderRule, SocketId, TwistDriver,
     },
+    reshape::Reshape,
     spec::{CharacterSpec, LodLevel, RigProfile},
     species::{SpeciesPart, Tusks},
     subdiv::{MorphSource, SubdividedCage, subdivide_catmull_clark_split_uv},
@@ -347,9 +348,11 @@ struct DeformedRest {
     positions: Vec<Vec3>,
     height_scale: f32,
     baked_expr_weights: BTreeMap<String, f32>,
+    /// What the pack's reshape sliders did beside moving the vertices, if any did.
+    reshape: Option<Reshape>,
 }
 
-fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
+fn deform(pack: &BodyPack, spec: &CharacterSpec, rigging: &Rigging<'_>) -> DeformedRest {
     let cm = &pack.mesh;
     // 1. Identity morphs, and the resting expressions in `sculpt_overrides`.
     let mut deformed = cm.positions.clone();
@@ -374,6 +377,17 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
         }
     }
 
+    // 1b. The pieces of the body the pack's reshape sliders grow and shrink, about the
+    //     bones where the shapes above leave them.
+    let reshape = crate::reshape::reshape(
+        rigging.bones,
+        &pack.sliders,
+        spec,
+        &mut deformed,
+        rigging.joint_indices,
+        rigging.joint_weights,
+    );
+
     // 2. A slight, seeded asymmetry, on the library's own people only: a character from
     //    another source is drawn as it was made.
     if pack.is_human() && spec.phenotype.asymmetry > 1e-4 {
@@ -396,6 +410,7 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
         positions: deformed,
         height_scale,
         baked_expr_weights,
+        reshape,
     }
 }
 
@@ -405,11 +420,12 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec) -> DeformedRest {
 /// height scale and resting expressions of the head's own shape.
 fn put_head(
     pack: &BodyPack,
+    rigging: &Rigging<'_>,
     deformed: &mut [Vec3],
     body_scale: f32,
     theirs: &CharacterSpec,
 ) -> (Vec<f32>, f32, BTreeMap<String, f32>) {
-    let head_rest = deform(pack, theirs);
+    let head_rest = deform(pack, theirs, rigging);
     let head_bone_idx = pack
         .head_swap
         .as_ref()
@@ -1012,13 +1028,14 @@ fn generate(
     }
 
     // 1 to 3. Identity morphs, asymmetry, height and figure fitting for the body.
-    let body_rest = deform(pack, spec);
+    let body_rest = deform(pack, spec, &rigging);
     let body_positions = body_rest.positions;
+    let reshape = body_rest.reshape.as_ref();
     let mut deformed = body_positions.clone();
 
     // 4. Solve landmark-driven skeleton, sockets, and colliders on the body.
     let scale = body_rest.height_scale;
-    let skeleton = fit_skeleton(rigging.bones, &deformed, scale)?;
+    let skeleton = fit_skeleton(rigging.bones, &deformed, scale, reshape)?;
     let sockets = fit_sockets(pack, &deformed, &skeleton, scale);
     let colliders = fit_colliders(pack, &deformed, &skeleton);
 
@@ -1037,8 +1054,13 @@ fn generate(
         theirs.phenotype.height_m = spec.phenotype.height_m;
         theirs.rig = spec.rig;
         theirs.lod = spec.lod;
-        let (reach, head_scale, head_baked) =
-            put_head(pack, &mut deformed, body_rest.height_scale, &theirs);
+        let (reach, head_scale, head_baked) = put_head(
+            pack,
+            &rigging,
+            &mut deformed,
+            body_rest.height_scale,
+            &theirs,
+        );
         (theirs, Some(reach), head_scale, head_baked)
     } else if let Some(h) = head {
         let mut theirs = h.clone();
@@ -1161,7 +1183,8 @@ fn generate(
         coarse_scratch.fill(Vec3::ZERO);
         for &delta in &morph.deltas {
             if let Some(slot) = coarse_scratch.get_mut(delta.vertex as usize) {
-                *slot = morph.decode_delta(delta) * delta_scale;
+                let moved = morph.decode_delta(delta) * delta_scale;
+                *slot = reshape.map_or(moved, |reshape| reshape.delta(delta.vertex, moved));
             }
         }
 
@@ -1255,7 +1278,10 @@ fn generate(
                 &rigging,
                 &deformed,
                 &skeleton,
-                &|morph| morph_height_scale * unbaked_share(&baked_expr_weights, morph),
+                &Deltas {
+                    scale: &|morph| morph_height_scale * unbaked_share(&baked_expr_weights, morph),
+                    reshape,
+                },
                 filter_hero,
             )
         })
@@ -1374,13 +1400,20 @@ fn pack_colors(pack: &BodyPack, canon: impl Iterator<Item = u32>) -> Vec<[f32; 4
     }
 }
 
+/// How a shape's deltas are taken onto a character: `scale` times for the shape of that
+/// name, and stretched as the reshaped body is where each is.
+struct Deltas<'a> {
+    scale: &'a dyn Fn(&str) -> f32,
+    reshape: Option<&'a Reshape>,
+}
+
 fn build_aux_mesh(
     aux: &AuxSubmeshTemplate,
     pack: &BodyPack,
     rigging: &Rigging<'_>,
     deformed: &[Vec3],
     skeleton: &FittedSkeleton,
-    delta_scale: &dyn Fn(&str) -> f32,
+    deltas: &Deltas<'_>,
     filter_hero: bool,
 ) -> BakedMesh {
     let cm = &pack.mesh;
@@ -1454,7 +1487,9 @@ fn build_aux_mesh(
     if cm.normals.len() == cm.positions.len() {
         for (normal, &canon) in normals.iter_mut().zip(&new_to_canon) {
             if let Some(own) = cm.normals[canon as usize].try_normalize() {
-                *normal = own;
+                *normal = deltas
+                    .reshape
+                    .map_or(own, |reshape| reshape.normal(canon, own));
             }
         }
     }
@@ -1468,7 +1503,7 @@ fn build_aux_mesh(
             &positions,
             &normals,
             &indices,
-            delta_scale,
+            deltas,
             filter_hero,
         ),
         AuxMorphPolicy::None => Vec::new(),
@@ -1502,7 +1537,7 @@ fn aux_shapes(
     positions: &[Vec3],
     normals: &[Vec3],
     indices: &[u32],
-    delta_scale: &dyn Fn(&str) -> f32,
+    deltas: &Deltas<'_>,
     filter_hero: bool,
 ) -> Vec<RuntimeMorphTarget> {
     // Map canonical vertex -> list of split render vertices in this aux mesh.
@@ -1519,12 +1554,14 @@ fn aux_shapes(
         if filter_hero && !HERO_CORE_ARKIT.contains(&morph.name.as_str()) {
             continue;
         }
-        let scale = delta_scale(morph.name.as_str());
+        let scale = (deltas.scale)(morph.name.as_str());
+        let reshape = deltas.reshape;
         let mut position_deltas = vec![Vec3::ZERO; positions.len()];
         let mut most = 0.0_f32;
         for &delta in &morph.deltas {
             if let Some(targets) = canon_to_new.get(&delta.vertex) {
                 let moved = morph.decode_delta(delta) * scale;
+                let moved = reshape.map_or(moved, |reshape| reshape.delta(delta.vertex, moved));
                 most = most.max(moved.length());
                 for &v in targets {
                     position_deltas[v] = moved;
@@ -1870,6 +1907,8 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
                     *map.entry(neg.clone()).or_insert(0.0) += -w;
                 }
             }
+            // It moves the body about its bones, not by a shape: `reshape` reads it.
+            SliderRule::Reshape { .. } => {}
         }
     }
 
@@ -2153,11 +2192,13 @@ fn apply_height_policy(
 }
 
 /// The skeleton on `deformed`, whose size is `scale` times the pack's own: each landmark's
-/// offset, authored at the pack's size, is taken `scale` times.
+/// offset, authored at the pack's size, is taken `scale` times. On a reshaped body each
+/// bone is where its piece was put, which `reshape` knows and the landmarks only near.
 fn fit_skeleton(
     templates: &[BoneTemplate],
     deformed: &[Vec3],
     scale: f32,
+    reshape: Option<&Reshape>,
 ) -> Result<FittedSkeleton, EvalError> {
     let mut world_heads = Vec::with_capacity(templates.len());
     let mut world_tails = Vec::with_capacity(templates.len());
@@ -2171,8 +2212,9 @@ fn fit_skeleton(
                 bone.name
             )));
         }
-        world_heads.push(bone.head.evaluate_scaled(deformed, scale));
-        world_tails.push(bone.tail.evaluate_scaled(deformed, scale));
+        let (head, tail) = reshape.map_or((Vec3::ZERO, Vec3::ZERO), |reshape| reshape.fix(idx));
+        world_heads.push(bone.head.evaluate_scaled(deformed, scale) + head * scale);
+        world_tails.push(bone.tail.evaluate_scaled(deformed, scale) + tail * scale);
         let rot = if bone.world_bind_rotation.is_finite()
             && bone.world_bind_rotation.length_squared() > 1e-6
         {

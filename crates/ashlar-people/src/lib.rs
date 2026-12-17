@@ -27,6 +27,7 @@ pub mod hero_rig;
 pub mod mask;
 pub mod material;
 pub mod pack;
+mod reshape;
 pub mod spec;
 pub mod species;
 pub mod subdiv;
@@ -48,8 +49,8 @@ pub use mask::{BodyRegion, BodyRegionMask, HairClipMode, MAX_REGIONS, RegionDef,
 pub use material::{MaterialBinding, MaterialParam, PbrFallback};
 pub use pack::{
     AuxMorphPolicy, AuxSubmeshTemplate, BODY_PACK_MAGIC, BODY_PACK_V2_VERSION, BODY_PACK_V3_MAGIC,
-    BODY_PACK_VERSION, BodyPack, BoneRole, BoneTemplate, CanonicalMesh, ColliderTemplate,
-    EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, Looseness,
+    BODY_PACK_VERSION, BodyPack, BoneGrowth, BoneRole, BoneTemplate, CanonicalMesh,
+    ColliderTemplate, EyeTemplate, FrameRule, HeadSwapSpec, HeightPolicy, LandmarkRule, Looseness,
     MAX_BODYPACK_BYTES, MorphCategory, MorphTargetDef, PackAlpha, PackDye, PackError, PackImage,
     PackMaterial, PackPart, PackSway, Recolor, SliderDef, SliderRule, SocketId, SocketTemplate,
     SparseDelta, TwistDriver, decode_body_pack, encode_body_pack, populate_standard_landmarks,

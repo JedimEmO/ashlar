@@ -33,7 +33,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use ashlar_people::{
-    AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BodyRegionMask, BoneRole,
+    AuxMorphPolicy, AuxSubmeshTemplate, BodyPack, BodyRegion, BodyRegionMask, BoneGrowth, BoneRole,
     BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, HairClipMode, HeadSwapSpec,
     HeightPolicy, LandmarkRule, MorphCategory, MorphTargetDef, PackAlpha, PackDye, PackImage,
     PackMaterial, PackPart, PackSway, PbrFallback, RegionDef, SliderDef, SliderRule,
@@ -82,8 +82,13 @@ pub struct GltfPackManifest {
     pub sockets: Vec<GltfSocketSpec>,
     /// Pack-declared named landmarks (in addition to bone-derived landmarks).
     pub landmarks: BTreeMap<String, GltfLandmarkSpec>,
-    /// Pack-declared custom sliders mapping named controls onto glTF shape keys.
+    /// Pack-declared custom sliders mapping named controls onto glTF shape keys, or
+    /// growing pieces of the body about its bones.
     pub sliders: Vec<SliderDef>,
+    /// Whether the pack is given the sliders of [`build_sliders`]: the lengths, widths
+    /// and girths of a body, about the bones whose roles are known. On unless set off;
+    /// a slider the manifest declares under one of their names is kept in its place.
+    pub build_sliders: bool,
     /// Shape keys baked at build, as identity morphs, besides those a slider names. Every
     /// other shape key stays live.
     pub identity_morphs: Vec<String>,
@@ -111,6 +116,7 @@ impl Default for GltfPackManifest {
             sways: Vec::new(),
             parts: Vec::new(),
             dyes: BTreeMap::new(),
+            build_sliders: true,
             sockets: Vec::new(),
             landmarks: BTreeMap::new(),
             sliders: Vec::new(),
@@ -941,6 +947,8 @@ fn compile_gltf_document(
                 identity.insert(pos);
                 identity.insert(neg);
             }
+            // It moves the body about its bones and names no shape.
+            SliderRule::Reshape { .. } => {}
         }
     }
     let mut morphs = Vec::with_capacity(morph_names.len());
@@ -1146,6 +1154,14 @@ fn compile_gltf_document(
 
     let parts = parts_of(cfg, &aux_submeshes, &aux_sources, &face_material_names)?;
     let (materials_list, images) = materials.finish();
+    let mut sliders = cfg.sliders.clone();
+    if cfg.build_sliders {
+        sliders.extend(
+            build_sliders(&bones)
+                .into_iter()
+                .filter(|built| !cfg.sliders.iter().any(|own| own.name == built.name)),
+        );
+    }
     let mut pack = BodyPack {
         name: cfg
             .name
@@ -1178,7 +1194,7 @@ fn compile_gltf_document(
         eyes: None,
         aux_submeshes,
         landmarks,
-        sliders: cfg.sliders.clone(),
+        sliders,
         head_swap,
         height_policy: cfg.height_policy,
         materials: materials_list,
@@ -2189,6 +2205,131 @@ impl<'a> Materials<'a> {
         self.image_of.push((key, id));
         Ok(id)
     }
+}
+
+/// Bones by name, and what a unit of a slider adds to the length, the width and the
+/// depth of each one's piece.
+type Grown<'a> = (&'a [&'a str], [f32; 3]);
+
+/// The slider `name`, from `-1.0` to `1.0` and at rest at nought, that grows the pieces
+/// `grown` names. None when it names no bone.
+fn reshape_slider(name: &str, grown: &[Grown<'_>]) -> Option<SliderDef> {
+    let bones: Vec<BoneGrowth> = grown
+        .iter()
+        .flat_map(|(names, [length, width, depth])| {
+            names.iter().map(|bone| BoneGrowth {
+                bone: (*bone).to_owned(),
+                length: *length,
+                width: *width,
+                depth: *depth,
+            })
+        })
+        .collect();
+    (!bones.is_empty()).then(|| SliderDef {
+        name: name.to_owned(),
+        min: -1.0,
+        max: 1.0,
+        default: 0.0,
+        rule: SliderRule::Reshape { bones },
+    })
+}
+
+/// The sliders every character with a trunk and limbs can have, whatever shapes its
+/// maker gave it: each grows pieces of the body about the bones of `bones` whose roles
+/// are known, from `-1.0` to `1.0` and at rest at nought. A slider none of whose bones
+/// the skeleton has is left out.
+///
+/// `build.legs`, `build.arms`, `build.torso` and `build.neck` are lengths.
+/// `build.shoulders` and `build.hips` are the widths of the frame, `build.chest` and
+/// `build.waist` the trunk about its upper and lower spine, and `build.head`,
+/// `build.hands` and `build.feet` sizes. `build.weight` is girth all over, most about the
+/// trunk and the thighs, and `build.muscle` is girth about the limbs, the chest and the
+/// neck.
+#[must_use]
+pub fn build_sliders(bones: &[BoneTemplate]) -> Vec<SliderDef> {
+    use BoneRole as Role;
+    let of = |wanted: &dyn Fn(&Role) -> bool| -> Vec<&str> {
+        bones
+            .iter()
+            .filter(|bone| bone.role.as_ref().is_some_and(wanted))
+            .map(|bone| bone.name.as_str())
+            .collect()
+    };
+    let thighs = of(&|role| matches!(role, Role::ThighLeft | Role::ThighRight));
+    let calves = of(&|role| matches!(role, Role::CalfLeft | Role::CalfRight));
+    let upper_arms = of(&|role| matches!(role, Role::UpperArmLeft | Role::UpperArmRight));
+    let forearms = of(&|role| matches!(role, Role::LowerArmLeft | Role::LowerArmRight));
+    let collars = of(&|role| matches!(role, Role::ClavicleLeft | Role::ClavicleRight));
+    let hands = of(&|role| matches!(role, Role::HandLeft | Role::HandRight));
+    let feet = of(&|role| matches!(role, Role::FootLeft | Role::FootRight));
+    let pelvis = of(&|role| matches!(role, Role::Pelvis));
+    let necks = of(&|role| matches!(role, Role::Neck(_)));
+    let head = of(&|role| matches!(role, Role::Head));
+    // The spine from the lowest up: its last bone is the chest, the rest the waist.
+    let mut spine: Vec<(u8, &str)> = bones
+        .iter()
+        .filter_map(|bone| match bone.role {
+            Some(Role::Spine(level)) => Some((level, bone.name.as_str())),
+            _ => None,
+        })
+        .collect();
+    spine.sort_unstable();
+    let spine: Vec<&str> = spine.into_iter().map(|(_, name)| name).collect();
+    let (waist, chest) = spine.split_at(spine.len().saturating_sub(1));
+
+    let slider = reshape_slider;
+    let long = |by: f32| [by, 0.0, 0.0];
+    let round = |by: f32| [0.0, by, by];
+    let whole = |by: f32| [by, by, by];
+    [
+        slider(
+            "build.legs",
+            &[(&thighs, long(0.12)), (&calves, long(0.12))],
+        ),
+        slider(
+            "build.arms",
+            &[(&upper_arms, long(0.10)), (&forearms, long(0.10))],
+        ),
+        slider("build.torso", &[(&spine, long(0.10))]),
+        slider("build.neck", &[(&necks, long(0.25))]),
+        slider(
+            "build.shoulders",
+            &[(&collars, long(0.18)), (chest, [0.0, 0.05, 0.0])],
+        ),
+        slider("build.hips", &[(&pelvis, [0.0, 0.12, 0.04])]),
+        slider("build.chest", &[(chest, [0.0, 0.08, 0.12])]),
+        slider("build.waist", &[(waist, round(0.10))]),
+        slider("build.head", &[(&head, whole(0.08))]),
+        slider("build.hands", &[(&hands, whole(0.10))]),
+        slider("build.feet", &[(&feet, whole(0.10))]),
+        slider(
+            "build.weight",
+            &[
+                (&pelvis, [0.0, 0.10, 0.14]),
+                (&spine, [0.0, 0.10, 0.16]),
+                (&necks, round(0.10)),
+                (&thighs, round(0.14)),
+                (&calves, round(0.10)),
+                (&upper_arms, round(0.14)),
+                (&forearms, round(0.08)),
+            ],
+        ),
+        slider(
+            "build.muscle",
+            &[
+                (&collars, long(0.04)),
+                (chest, round(0.06)),
+                (&necks, round(0.08)),
+                (&upper_arms, round(0.12)),
+                (&forearms, round(0.08)),
+                (&thighs, round(0.08)),
+                (&calves, round(0.06)),
+            ],
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn anchor_point(positions: &[Vec3], world: Vec3) -> LandmarkRule {

@@ -25,10 +25,11 @@
 use std::path::{Path, PathBuf};
 
 use ashlar_people::{
-    BodyRegion, BoneRole, CharacterSpec, HeightPolicy, Looseness, MorphCategory, PackSway, Recolor,
-    SliderDef, SliderRule,
+    BodyRegion, BodyRegionMask, BoneGrowth, BoneRole, CharacterSpec, HeightPolicy, Looseness,
+    MorphCategory, PackSway, Recolor, SliderDef, SliderRule,
     cooked::{CookedBody, CookedDrawn, CookedGarment, sway_of_shape},
     decode_body_pack, encode_body_pack,
+    eval::{GeneratedCharacter, generate_character},
 };
 use ashlar_people_anim::from_gltf;
 use ashlar_people_bake::{ImportedClip, PeopleDetail, PeopleWorkshop};
@@ -2891,4 +2892,224 @@ fn a_character_is_dyed_by_the_names_its_pack_gives_its_colours() {
         compile_gltf_slice(&bytes, Some(&manifest), false).expect_err("no silk")
     );
     assert!(unknown.contains("Silk"), "{unknown}");
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one body, held against itself with one slider moved at a time"
+)]
+fn a_character_with_a_trunk_and_limbs_is_reshaped_about_its_bones() {
+    let character = biped();
+    let bytes = glb(&character);
+    let manifest = GltfPackManifest {
+        name: Some("test-built".into()),
+        ..GltfPackManifest::default()
+    };
+    let pack = compile_gltf_slice(&bytes, Some(&manifest), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+    // The skeleton's roles give it the sliders of a build, which a pack keeps.
+    let named: Vec<&str> = pack
+        .sliders
+        .iter()
+        .map(|slider| slider.name.as_str())
+        .collect();
+    for wanted in [
+        "build.legs",
+        "build.arms",
+        "build.torso",
+        "build.neck",
+        "build.shoulders",
+        "build.hips",
+        "build.chest",
+        "build.waist",
+        "build.head",
+        "build.hands",
+        "build.feet",
+        "build.weight",
+        "build.muscle",
+    ] {
+        assert!(named.contains(&wanted), "{wanted} of {named:?}");
+    }
+
+    let made = |sliders: &[(&str, f32)]| {
+        let mut spec = CharacterSpec::default();
+        for (name, value) in sliders {
+            spec.sliders.insert((*name).to_owned(), *value);
+        }
+        generate_character(&pack, &spec, BodyRegionMask::NONE).expect("the character is made")
+    };
+    let at = |made: &GeneratedCharacter, bone: &str| {
+        let bone = format!("mixamorig:{bone}");
+        made.skeleton
+            .bones
+            .iter()
+            .find(|found| found.name == bone)
+            .unwrap_or_else(|| panic!("no bone {bone}"))
+            .world_position
+    };
+    let index = |made: &GeneratedCharacter, bone: &str| {
+        let bone = format!("mixamorig:{bone}");
+        made.skeleton
+            .bones
+            .iter()
+            .position(|found| found.name == bone)
+            .expect("the bone") as u16
+    };
+    let lowest = |made: &GeneratedCharacter| {
+        made.body_mesh
+            .positions
+            .iter()
+            .fold(f32::INFINITY, |low, position| low.min(position.y))
+    };
+    let plain = made(&[]);
+    assert!(lowest(&plain).abs() < 1e-5, "it stands on the ground");
+    // A slider at rest moves nothing at all.
+    let rested = made(&[("build.legs", 0.0), ("build.weight", 0.0)]);
+    assert_eq!(rested.body_mesh.positions, plain.body_mesh.positions);
+    assert_eq!(at(&rested, "LeftFoot"), at(&plain, "LeftFoot"));
+
+    // Longer legs: the thigh and the calf are each a share longer, the foot is the foot
+    // it was and stands on the ground, and all above the hips is carried up as it was.
+    let long = made(&[("build.legs", 1.0)]);
+    let between =
+        |made: &GeneratedCharacter, from: &str, to: &str| at(made, from).distance(at(made, to));
+    for (from, to) in [("LeftUpLeg", "LeftLeg"), ("RightLeg", "RightFoot")] {
+        let grew = between(&long, from, to) / between(&plain, from, to);
+        assert!((grew - 1.12).abs() < 1e-4, "{from} is {grew} as long");
+    }
+    for (from, to) in [
+        ("LeftFoot", "LeftToeBase"),
+        ("Hips", "Head"),
+        ("Spine2", "LeftHand"),
+    ] {
+        let grew = between(&long, from, to) / between(&plain, from, to);
+        assert!(
+            (grew - 1.0).abs() < 1e-4,
+            "{from} to {to} is {grew} as long"
+        );
+    }
+    assert!(lowest(&long).abs() < 1e-5, "it stands on the ground");
+    let legs = between(&plain, "LeftUpLeg", "LeftLeg") + between(&plain, "LeftLeg", "LeftFoot");
+    let risen = at(&long, "Hips").y - at(&plain, "Hips").y;
+    assert!((risen - 0.12 * legs).abs() < 1e-4, "the hips rose {risen}");
+    // A vertex of the skin goes with the bones it is skinned to: one all the head's is
+    // carried up whole, and one all the foot's stays.
+    let all_of = |made: &GeneratedCharacter, bone: u16| -> Vec<usize> {
+        (0..made.body_mesh.positions.len())
+            .filter(|&vertex| {
+                made.body_mesh.joint_indices[vertex]
+                    .iter()
+                    .zip(made.body_mesh.joint_weights[vertex])
+                    .any(|(joint, weight)| *joint == bone && weight > 0.999)
+            })
+            .collect()
+    };
+    let head = all_of(&plain, index(&plain, "Head"));
+    let foot = all_of(&plain, index(&plain, "LeftFoot"));
+    assert!(head.len() > 8 && foot.len() > 4, "vertices to follow");
+    for &vertex in &head {
+        let moved = long.body_mesh.positions[vertex] - plain.body_mesh.positions[vertex];
+        assert!(
+            moved.distance(Vec3::Y * risen) < 1e-4,
+            "a head vertex moved {moved}"
+        );
+    }
+    for &vertex in &foot {
+        let moved = long.body_mesh.positions[vertex] - plain.body_mesh.positions[vertex];
+        assert!(moved.length() < 1e-4, "a foot vertex moved {moved}");
+    }
+
+    // More weight: the thigh is a share thicker about its own bone and no longer, the
+    // knee is where it was under a hip the wider pelvis moved out, and the head is the
+    // head it was.
+    let heavy = made(&[("build.weight", 1.0)]);
+    let thigh = all_of(&plain, index(&plain, "LeftUpLeg"));
+    assert!(thigh.len() > 4, "vertices of the thigh");
+    let out = |made: &GeneratedCharacter, vertex: usize| {
+        let (hip, knee) = (at(made, "LeftUpLeg"), at(made, "LeftLeg"));
+        let along = (knee - hip).normalize();
+        let from = made.body_mesh.positions[vertex] - hip;
+        (from - along * from.dot(along)).length()
+    };
+    for &vertex in &thigh {
+        let grew = out(&heavy, vertex) / out(&plain, vertex);
+        assert!((grew - 1.14).abs() < 2e-3, "the thigh is {grew} as thick");
+    }
+    let grew = between(&heavy, "LeftUpLeg", "LeftLeg") / between(&plain, "LeftUpLeg", "LeftLeg");
+    assert!((grew - 1.0).abs() < 1e-4, "the thigh is {grew} as long");
+    let hip = at(&heavy, "LeftUpLeg").x / at(&plain, "LeftUpLeg").x;
+    assert!((hip - 1.10).abs() < 1e-3, "the hip is {hip} as far out");
+    for &vertex in &head {
+        let grew = (heavy.body_mesh.positions[vertex] - at(&heavy, "Head")).length()
+            / (plain.body_mesh.positions[vertex] - at(&plain, "Head")).length();
+        assert!((grew - 1.0).abs() < 1e-3, "the head is {grew} as large");
+    }
+
+    // A hand grows whole, and a slider is held inside its range.
+    let handed = made(&[("build.hands", 5.0)]);
+    let hand = all_of(&plain, index(&plain, "LeftHand"));
+    assert!(hand.len() > 4, "vertices of the hand");
+    for &vertex in &hand {
+        let grew = (handed.body_mesh.positions[vertex] - at(&handed, "LeftHand")).length()
+            / (plain.body_mesh.positions[vertex] - at(&plain, "LeftHand")).length();
+        assert!((grew - 1.10).abs() < 1e-3, "the hand is {grew} as large");
+    }
+
+    // A slider the manifest declares under one of these names is kept, and a manifest
+    // can ask for none of them.
+    let own = GltfPackManifest {
+        sliders: vec![SliderDef {
+            name: "build.legs".into(),
+            min: 0.0,
+            max: 2.0,
+            default: 0.0,
+            rule: SliderRule::Reshape {
+                bones: vec![BoneGrowth {
+                    bone: "mixamorig:LeftLeg".into(),
+                    length: 0.5,
+                    width: 0.0,
+                    depth: 0.0,
+                }],
+            },
+        }],
+        ..manifest.clone()
+    };
+    let pack = compile_gltf_slice(&bytes, Some(&own), false).expect("pack-gltf");
+    let legs: Vec<&SliderDef> = pack
+        .sliders
+        .iter()
+        .filter(|slider| slider.name == "build.legs")
+        .collect();
+    assert_eq!(legs.len(), 1);
+    assert!((legs[0].max - 2.0).abs() < 1e-6, "the manifest's own");
+    let none = GltfPackManifest {
+        build_sliders: false,
+        ..manifest.clone()
+    };
+    let pack = compile_gltf_slice(&bytes, Some(&none), false).expect("pack-gltf");
+    assert_eq!(pack.sliders, Vec::new());
+    // A slider that grows a bone the skeleton lacks is refused.
+    let lost = GltfPackManifest {
+        sliders: vec![SliderDef {
+            name: "tail".into(),
+            min: -1.0,
+            max: 1.0,
+            default: 0.0,
+            rule: SliderRule::Reshape {
+                bones: vec![BoneGrowth {
+                    bone: "Tail".into(),
+                    length: 0.5,
+                    width: 0.0,
+                    depth: 0.0,
+                }],
+            },
+        }],
+        ..manifest
+    };
+    let refused = format!(
+        "{:#}",
+        compile_gltf_slice(&bytes, Some(&lost), false).expect_err("no tail")
+    );
+    assert!(refused.contains("Tail"), "{refused}");
 }
