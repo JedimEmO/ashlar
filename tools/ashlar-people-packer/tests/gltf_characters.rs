@@ -42,7 +42,8 @@ use ashlar_people_cast::{
     DyeDraw, PackRole, PackRoleTable, RoleId, ShapeDraw, SliderDraw, WearDraw,
 };
 use ashlar_people_packer::gltf_pack::{
-    GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice, compile_gltf_slices,
+    GltfHeadSwapSpec, GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice,
+    compile_gltf_slices,
 };
 use bevy::{
     mesh::{
@@ -3760,6 +3761,190 @@ fn a_character_with_a_trunk_and_limbs_wears_what_the_wardrobe_cuts() {
             "skin at {at} is {radius} m out and the cloth beside it {beside} m"
         );
     }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one character through the pack, the cook of its body and two heads, and the app"
+)]
+fn a_character_that_says_where_its_head_leaves_it_is_a_body_and_a_head() {
+    let character = dressed_biped();
+    let mut manifest = dressed_manifest();
+    manifest.name = Some("test-headed".into());
+    // The hat is no part here: only the head's bone moves it, so it is the head's.
+    manifest.parts.retain(|part| part.name == "boots");
+    manifest.sways.clear();
+    manifest.head_swap = Some(GltfHeadSwapSpec {
+        head_regions: Vec::new(),
+        head_bone: None,
+        held_m: 0.015,
+        free_m: 0.07,
+    });
+    let pack = compile_gltf_slice(&glb(&character), Some(&manifest), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+    // A seam is not a generated face: the character is drawn in its own materials.
+    assert!(pack.has(PackAbility::HeadSeam) && pack.has(PackAbility::Measures));
+    assert!(!pack.has(PackAbility::GeneratedFace) && !pack.has(PackAbility::FigureShapes));
+
+    let clips = from_gltf(&glb(&character), 30.0).expect("the clip reads");
+    let walk = [ImportedClip {
+        clip: clips[0].clone(),
+        looped: true,
+    }];
+    let workshop = PeopleWorkshop::new(
+        pack,
+        PeopleDetail {
+            skin: 64,
+            ..PeopleDetail::STREET
+        },
+    );
+    let spec = CharacterSpec::default();
+    let body = workshop
+        .cook_body_wearing(&spec, &["boots"], &[], &walk)
+        .expect("the body cooks");
+    let head = workshop
+        .cook_head_wearing(&spec, &spec, &[])
+        .expect("the head cooks");
+    let boots = workshop
+        .cook_parts(&spec, &["boots"])
+        .expect("the boots cook")
+        .remove(0);
+
+    // The head is the skin above the seam, which an expression is set on, and the hat.
+    // The body is the rest and has no face. Together they are the source's surfaces.
+    assert!(
+        body.drawn
+            .parts
+            .iter()
+            .all(|part| part.role != PartRole::Body && part.name != "Hat")
+    );
+    let head_parts: Vec<(&str, PartRole)> = head
+        .drawn
+        .parts
+        .iter()
+        .map(|part| (part.name.as_str(), part.role))
+        .collect();
+    assert_eq!(
+        head_parts,
+        [("body_Toon", PartRole::Body), ("Hat", PartRole::Other)]
+    );
+    assert_eq!(head.fits, body.fit());
+    assert_eq!(head.distant.len(), 1, "one piece far off, always shown");
+    let (low, _) = character.body_span();
+    let placed = |p: Vec3| p - Vec3::Y * low;
+    let mut whole = body.drawn.clone();
+    whole.append(head.drawn.clone());
+    surfaces_hold(&character, &[0, 1], &whole, &placed);
+    let skin = |drawn: &CookedDrawn, role: Option<PartRole>| -> Vec<Vec3> {
+        drawn
+            .parts
+            .iter()
+            .filter(|part| part.name.starts_with("body_") && role.is_none_or(|r| part.role == r))
+            .flat_map(|part| drawn.meshes[part.mesh as usize].positions.iter())
+            .map(|p| Vec3::from_array(*p))
+            .collect()
+    };
+    let (below, above) = (
+        skin(&body.drawn, None),
+        skin(&head.drawn, Some(PartRole::Body)),
+    );
+
+    // Another person's head on this body: a larger one. It fits the same body, it is
+    // larger, and along the seam it is the body's own.
+    let mut theirs = spec.clone();
+    theirs.sliders.insert("build.head".into(), 1.0);
+    let other = workshop
+        .cook_head_wearing(&spec, &theirs, &[])
+        .expect("another's head cooks");
+    assert_eq!(other.fits, body.fit());
+    let larger = skin(&other.drawn, Some(PartRole::Body));
+    assert_eq!(larger.len(), above.len());
+    let width = |points: &[Vec3]| points.iter().map(|p| p.x.abs()).fold(0.0_f32, f32::max);
+    assert!(
+        width(&larger) > width(&above) * 1.03,
+        "a head {} m wide against {} m",
+        width(&larger),
+        width(&above)
+    );
+    let mut on_seam = 0;
+    for (own, grown) in above.iter().zip(&larger) {
+        if below.iter().any(|p| p.distance(*own) < 1e-5) {
+            on_seam += 1;
+            assert!(
+                own.distance(*grown) < 1e-5,
+                "the seam moved {} m at {own}",
+                own.distance(*grown)
+            );
+        }
+    }
+    // What is worn under that head is cut for the same body.
+    let under = workshop
+        .cook_parts_under(&spec, &theirs, &["boots"])
+        .expect("the boots cook under another's head");
+    assert_eq!(under[0].fits, body.fit());
+    // The tubes of this character meet at the middle of their caps and nowhere else.
+    assert!(on_seam >= 1, "{on_seam} vertices on the seam");
+
+    // In the app, from files, as a game holds them: a recipe names the head.
+    let directory = scratch("headed");
+    let write = |name: &str, bytes: Vec<u8>| {
+        std::fs::write(directory.join(name), bytes).expect("writes");
+    };
+    write("character.body", body.to_bytes().expect("the body encodes"));
+    write("character.head", head.to_bytes().expect("the head encodes"));
+    write(
+        "character.boots.garment",
+        boots.to_bytes().expect("the boots encode"),
+    );
+    let recipe = ashlar_people::cooked::PersonRecipe {
+        body: "character.body".into(),
+        head: Some("character.head".into()),
+        garments: vec!["character.boots.garment".into()],
+    };
+    write(
+        "character.person",
+        recipe.to_bytes().expect("the recipe encodes"),
+    );
+    let mut app = app(&directory);
+    let server = app.world().resource::<AssetServer>().clone();
+    let person = app
+        .world_mut()
+        .spawn((
+            ashlar_people_bevy::PersonFile(server.load("character.person")),
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    run_until(&mut app, |world| {
+        world.get::<PersonSpawned>(person).is_some()
+    });
+    app.world_mut()
+        .entity_mut(person)
+        .insert(Visibility::Hidden);
+    app.update();
+    held_to(&mut app, person, 0.2, &[(&character, &[0, 1, 2])], &placed);
+    let hat_rest: Vec<Vec3> = {
+        let armature = character.armature();
+        character.meshes[1]
+            .prims
+            .iter()
+            .flat_map(|prim| &prim.positions)
+            .map(|p| placed(armature.transform_point3(*p)))
+            .collect()
+    };
+    let drawn = skinned_in_app(app.world_mut(), person);
+    for wanted in [&hat_rest, &above] {
+        assert!(
+            wanted
+                .iter()
+                .all(|p| drawn.iter().any(|(at, _, _)| at.distance(*p) < 1e-4)),
+            "the head is drawn"
+        );
+    }
+    // The face is the head's, with its shapes.
+    let ash = app.world().get::<AshlarPerson>(person).expect("spawned");
+    assert_eq!(ash.morph_names, head.morph_names);
 }
 
 #[test]

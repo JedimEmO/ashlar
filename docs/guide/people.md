@@ -402,8 +402,8 @@ No step of the cook asks where a pack came from. Each asks for what it needs, a 
 a head is cooked apart from a body that says where its neck leaves it,
 and the wardrobe cuts for a body that has the measures its patterns are made to.
 A character with a trunk and limbs has the measures, so it wears the wardrobe's garments.
-No file says where its neck leaves it yet, so such a character gets no generated face or hair:
-`cook_head` refuses it, and the error names what the pack lacks.
+Its face is its own, in its own materials, so nothing is generated on it: no face, and no grown hair.
+Its head is part of its body unless its manifest says where the two part, and then it is cooked as a head of its own.
 With no parts declared it is cooked whole, and a game spawns it with a `PersonBody` on the entity and no recipe.
 
 A character with a trunk and limbs gets the library's seventeen sockets:
@@ -577,6 +577,36 @@ A garment hides the pieces it covers, as it does on the library's people.
 
 A skirt is simulated cloth at the `portrait` detail, and `cook_garments` refuses simulated cloth.
 Cook what wears a tunic, a coat or a dress at a detail whose `cloth` is off, such as `street`, where the skirt follows the bones.
+
+### A head of its own
+
+Cooked whole, a character's head is in its body's file, and two people of one build are two whole bodies.
+The library's people are a body and a head, so a face is a file of its own and a body is shared.
+A character with a trunk and limbs is cooked the same way when its manifest says so:
+
+```ron
+head_swap: Some(()),
+```
+
+Its head is then the skin of its scalp, its face, its ears and its neck,
+and every mesh no part is made of that only the bones of the neck and the head move: the eyes, the teeth, the lashes.
+`cook-character` writes it as `guard.head` beside the body, and the recipe names it.
+The body's file holds the rest, and no piece of it carries the face's shapes: they are the head's.
+In code the head is `cook_head_wearing`, with the parts worn, since hair shades the scalp under it.
+
+Somebody else's head goes on the same body with `--head-spec`, a second `CharacterSpec`:
+
+```sh
+cargo run --release -p ashlar-people-packer -- \
+    cook-character --pack out/guard.bodypack --spec stout.ron --head-spec ada.ron --out out/ada.body
+```
+
+The head has the shape Ada's sliders give it, at the body's height, and gives way to the body's own down the neck,
+so the two meet without a seam. `held_m` and `free_m` in `head_swap` set where along the neck that happens.
+The parts are cut under her head and in her dyes, so her hair and her collar fit.
+Dye the skin alike in both specs: the cook does not match the neck's colour for you.
+
+A game spawns the recipe as before. A body cooked this way and spawned alone, with a `PersonBody`, has no head.
 
 ### Its colours
 
@@ -782,6 +812,8 @@ and every part of every person is drawn in the game's own Bevy material.
   A dwarf and an ogre in one village cannot each walk ways derived for them.
 - The species are a first cut, and only as far from human as the canonical body's shapes reach.
 - Garments are for a body with a trunk and limbs. A coat for a quadruped is a second wardrobe.
+- `cook-cast` cooks a body for every person. A cast that shares a body among those of one build is not built.
+- What swings on a head cooked apart, and is no part, does not swing: a head's file carries no sways.
 - On a character of your own the wardrobe is tried on two bodies: a generated one in the tests, and one real export by eye,
   in a tunic over bare legs and in a gambeson, trousers, boots, a belt and gloves. The cloaks, the armour and the other styles are not.
   A skirt that follows the bones rides up over the thighs of somebody sitting, since nothing drapes it.

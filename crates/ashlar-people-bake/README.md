@@ -48,6 +48,7 @@ and no Bevy and no solid kernel.
   whether the files hold the distant levels. `PORTRAIT`, `CLOSE_UP` and `STREET` are the three it ships.
 - `PeopleWorkshop::with_threads` sets how many threads one bake may take.
   The default is one, so a step that cooks several people side by side keeps to its own budget.
+- `cook_head_wearing` cooks the head of a pack drawn in its own materials, and `cook_parts_under` its parts under another person's head.
 - `CookError` says what was refused. `cook_head` refuses a pack that does not say where its neck leaves its body,
   and `cook_garments` one without a trunk and limbs, each with an error that names what the pack lacks.
 - The `maps` module makes the mip chains. With the `bc` feature, `maps::block_compressed` makes a BC7 and BC5 copy.

@@ -12,6 +12,12 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **A character of your own has a head of its own** (2026-12-17). A character whose manifest declares no `head_swap` is cooked as before.
+  - Added: `head_swap: Some(())` in a glTF pack's manifest cooks a character with a trunk and limbs as a body and a head. `PeopleWorkshop::cook_head_wearing` cooks the head in the pack's own materials: the skin of the head and the neck, and the meshes only the head's bones move. `cook_body_wearing` leaves them out of the body. `cook-character` writes the `.head` and names it in the recipe.
+  - Added: `cook-character --head-spec FILE` puts another person's head on the body, and `PeopleWorkshop::cook_parts_under` cuts the pack's parts under that head.
+  - Changed: `PackAbility::HeadSeam` no longer stands for a generated face. `GeneratedFace` and `FigureShapes` are had by a pack that brings no materials of its own and has a seam, and the cook draws a pack in its own materials by that. `cook_head` on a pack with its own face cooks its own head, and refuses hair to grow on it.
+  - Changed: `GltfHeadSwapSpec::head_regions` may be left out. A character whose skin is in the humanoid regions then has the scalp, the face, the ears and the neck.
+  - Added: a head's file gives the eye shapes of a body whose eyes have no bones, when the body's own file has no such shapes.
 - **The wardrobe dresses a character of your own** (2026-12-17). A pack made before this is made again to get its waist. The library's own people are cooked again: their skirts and hems move by up to 28 mm where the skin stood outside them.
   - Changed: `PackAbility::Measures` is had by any pack with its skin in the humanoid regions and a pelvis, three bones of spine, a neck, a head, arms and legs among its bones' roles. `cook_garments` cuts for it. The skin of such a pack is cut in all six pieces.
   - Added: `FittedSkeleton::find_standard` and `find_any_standard` find the bone that plays the part a library bone's name stands for, whatever the skeleton calls it. The patterns, the armour, the gauntlets and the pauldrons ask through them.

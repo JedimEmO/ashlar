@@ -110,6 +110,8 @@ A role on a pack grows as a game finds what it wants to vary, and nobody already
 - Reshaping is proportions and girth. A face is changed by the shape keys its file has, through a slider declared over them.
   Without them a longer or a wider head, and a share of an expression held at rest, tell two people of one model apart.
   They do not give one of them another nose.
+- A brought body's head is a file of its own where its manifest says where the head leaves the body.
+  A seam does not make a face generated: a pack that brings materials is drawn in them, head and body alike.
 - The wardrobe's garments fit a brought body with a trunk and limbs. A pattern finds its bones by their roles,
   and the body's skin is cut wherever a garment may cover it. The hips of such a body end at the waist the patterns hem at,
   whatever bone moves the skin above it.

@@ -1132,11 +1132,10 @@ impl BodyPack {
     pub fn has(&self, ability: PackAbility) -> bool {
         match ability {
             PackAbility::HumanoidRegions => self.has_humanoid_regions(),
-            PackAbility::HeadSeam | PackAbility::FigureShapes | PackAbility::GeneratedFace => {
-                self.head_swap.is_some()
-            }
+            PackAbility::HeadSeam => self.head_swap.is_some(),
+            PackAbility::FigureShapes | PackAbility::GeneratedFace => self.is_drawn_generated(),
             PackAbility::Measures => {
-                self.head_swap.is_some()
+                self.is_drawn_generated()
                     || (self.has_humanoid_regions()
                         && MEASURED_BY.iter().all(|role| {
                             self.bones
@@ -1159,6 +1158,13 @@ impl BodyPack {
         } else {
             Err(ability.lacking())
         }
+    }
+
+    /// Whether the pack is drawn in what the cook generates for it: it brings no
+    /// materials of its own, and says where its head leaves its body. Skin, a face and
+    /// hair are made for such a pack, on the shapes of the library's figure.
+    fn is_drawn_generated(&self) -> bool {
+        self.materials.is_empty() && self.head_swap.is_some()
     }
 
     /// Whether every face of the body is in a region that is one of the 24 humanoid
@@ -2043,10 +2049,13 @@ pub enum PackAbility {
     /// so a head can be cooked apart from the body and another put in its place.
     HeadSeam,
     /// The pack carries the shapes the library's figure controls move: weight, muscle,
-    /// age and the rest of a [`crate::Phenotype`], and the seeded asymmetry.
+    /// age and the rest of a [`crate::Phenotype`], and the seeded asymmetry. A pack
+    /// that brings no materials of its own and has a [`Self::HeadSeam`] is that figure.
     FigureShapes,
     /// The pack's face is one the cook gives eyes, lashes, brows, teeth and grown hair,
-    /// and whose expressions a detail may leave out.
+    /// and whose expressions a detail may leave out: that of a pack that brings no
+    /// materials of its own and has a [`Self::HeadSeam`]. A pack with materials has its
+    /// own face in them.
     GeneratedFace,
     /// The pack has the measures the wardrobe's patterns are cut to: its skin in the
     /// humanoid regions, and a pelvis, a spine, a neck, a head, arms and legs among its

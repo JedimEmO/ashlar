@@ -918,20 +918,73 @@ pub(crate) enum Own<'a> {
         /// of their hair, and of the hair that is no part's.
         wears: &'a [&'a str],
     },
+    /// The head of a pack that says where its head leaves its body: the skin of the head
+    /// and the neck, and every other mesh no part is made of that only the head's bones
+    /// move, the eyes, the teeth and the lashes. The body is then the rest.
+    Head {
+        /// The names of the parts the head is cooked to wear, as for the body.
+        wears: &'a [&'a str],
+    },
     /// One part: the meshes it is made of.
     Part(&'a PackPart),
 }
 
+/// Which side of the seam where a head leaves its body a set of a pack's own surfaces
+/// is made of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// The pack has no such seam, and the body is all of it.
+    Whole,
+    /// What is below the seam.
+    Body,
+    /// What is above it.
+    Head,
+}
+
 impl PeopleWorkshop {
-    /// What `own` asks for of a pack cooked whole (one without
-    /// [`PackAbility::HeadSeam`]), drawn in the pack's own materials. The body is
-    /// its skin a part a material, the largest the one that carries the shapes, and its
-    /// other meshes after, each in its material. A part is the meshes it is made of.
-    /// Nothing is generated: no skin maps, no mouth, eyes or hair.
+    /// Whether the pack's head is cooked apart from its body, in the pack's own
+    /// materials: it says where its head leaves its body, and its skin is in the
+    /// humanoid regions, which say what of it is head and neck.
+    pub(crate) fn has_own_head(&self) -> bool {
+        self.pack.has(ashlar_people::PackAbility::HeadSeam) && self.pack.has_humanoid_regions()
+    }
+
+    /// Whether only the head's bones move `mesh`: the neck's, the head's and those under
+    /// them, an eye's or the jaw's.
+    fn is_of_the_head(mesh: &BakedMesh, bones: &[ashlar_people::eval::FittedBone]) -> bool {
+        let mut of_head = vec![false; bones.len()];
+        for (at, bone) in bones.iter().enumerate() {
+            let above = bone
+                .parent
+                .is_some_and(|parent| of_head.get(usize::from(parent)) == Some(&true));
+            of_head[at] = above
+                || matches!(
+                    bone.role,
+                    Some(ashlar_people::BoneRole::Neck(_) | ashlar_people::BoneRole::Head)
+                );
+        }
+        !mesh.joint_indices.is_empty()
+            && mesh
+                .joint_indices
+                .iter()
+                .zip(&mesh.joint_weights)
+                .all(|(joints, weights)| {
+                    joints.iter().zip(weights).all(|(joint, weight)| {
+                        *weight <= 1e-4 || of_head.get(usize::from(*joint)) == Some(&true)
+                    })
+                })
+    }
+
+    /// What `own` asks for of a pack drawn in its own materials (one without
+    /// [`PackAbility::GeneratedFace`]). The body is its skin a part a material, the
+    /// largest the one that carries the shapes, and its other meshes after, each in its
+    /// material. A part is the meshes it is made of. Where the pack's head is cooked
+    /// apart ([`Self::has_own_head`]) the head is what of those is above the seam and
+    /// the body the rest. Nothing is generated: no skin maps, no mouth, eyes or hair.
     ///
     /// Each set carries the sways that move something in it.
     ///
-    /// [`PackAbility::HeadSeam`]: ashlar_people::PackAbility::HeadSeam
+    /// [`PackAbility::GeneratedFace`]: ashlar_people::PackAbility::GeneratedFace
     pub(crate) fn push_own(
         &self,
         drawn: &mut CookedDrawn,
@@ -942,18 +995,23 @@ impl PeopleWorkshop {
         let recolors = self.pack.recolors(
             &character.spec.dyes,
             match own {
-                Own::Body { .. } => None,
+                Own::Body { .. } | Own::Head { .. } => None,
                 Own::Part(part) => Some(part),
             },
         );
+        let side = match own {
+            Own::Head { .. } => Side::Head,
+            Own::Body { .. } if self.has_own_head() => Side::Body,
+            _ => Side::Whole,
+        };
         let mut maps = OwnMaps {
             images: vec![None; self.pack.images.len()],
             dyed: Vec::new(),
             recolors: &recolors,
         };
         let mut swaying = crate::sway::Swaying::new(&self.pack.sways, &character.skeleton.bones);
-        if let Own::Body { wears } = own {
-            self.push_own_skin(drawn, equipped, wears, &mut maps, &mut swaying);
+        if let Own::Body { wears } | Own::Head { wears } = own {
+            self.push_own_skin(drawn, equipped, wears, side, &mut maps, &mut swaying);
         }
         for aux in &character.aux_meshes {
             if aux.positions.is_empty() || aux.indices.is_empty() {
@@ -961,7 +1019,14 @@ impl PeopleWorkshop {
             }
             let part = self.pack.part_of(&aux.name);
             let ours = match own {
-                Own::Body { .. } => part.is_none(),
+                Own::Body { .. } | Own::Head { .. } => {
+                    part.is_none()
+                        && match side {
+                            Side::Whole => true,
+                            Side::Body => !Self::is_of_the_head(aux, &character.skeleton.bones),
+                            Side::Head => Self::is_of_the_head(aux, &character.skeleton.bones),
+                        }
+                }
                 Own::Part(wanted) => part.is_some_and(|part| part.name == wanted.name),
             };
             if !ours {
@@ -1033,22 +1098,46 @@ impl PeopleWorkshop {
             .collect()
     }
 
-    /// The skin of a pack's own body: a part a material of its own mesh, the largest the
-    /// one that carries the shapes. Where a part of the pack hides regions of it, those
-    /// are parts of their own, shown until something worn covers them.
+    /// The skin of a pack's own body on `side` of where its head leaves it: a part a
+    /// material of its own mesh, the largest the one that carries the shapes. Where a
+    /// part of the pack hides regions of it, those are parts of their own, shown until
+    /// something worn covers them. The skin of a body whose head is cooked apart carries
+    /// no face, so none of its pieces is the one an expression is set on.
     fn push_own_skin(
         &self,
         drawn: &mut CookedDrawn,
         equipped: &EquippedCharacter,
         wears: &[&str],
+        side: Side,
         maps: &mut OwnMaps<'_>,
         swaying: &mut crate::sway::Swaying<'_>,
     ) {
         let character = &equipped.character;
         let body = &character.body_mesh;
-        let (by_material, largest) =
-            triangles_by_material(&character.body_material_ids, body.indices.len() / 3);
-        let shading = self.hair_of(character, &by_material, wears).shading();
+        let (all, _) = triangles_by_material(&character.body_material_ids, body.indices.len() / 3);
+        // The hair shades the skin under it on either side of the seam.
+        let shading = self.hair_of(character, &all, wears).shading();
+        let on_side = |triangle: &usize| {
+            let of_head = character
+                .body_regions
+                .get(*triangle)
+                .is_some_and(|region| BodyRegionMask::HEAD_AND_NECK.contains(*region));
+            match side {
+                Side::Whole => true,
+                Side::Body => !of_head,
+                Side::Head => of_head,
+            }
+        };
+        let by_material: Vec<(u16, Vec<usize>)> = all
+            .into_iter()
+            .map(|(material, list)| (material, list.into_iter().filter(on_side).collect()))
+            .filter(|(_, list): &(u16, Vec<usize>)| !list.is_empty())
+            .collect();
+        let largest = by_material
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (_, list))| list.len())
+            .map_or(0, |(at, _)| at);
         // Each material's triangles, the rest of it first and then what is cut from it.
         let cuts = self.own_cuts();
         let cut_of = |triangle: usize| {
@@ -1089,7 +1178,7 @@ impl PeopleWorkshop {
                 .as_ref()
                 .filter(|_| !hair)
                 .and_then(|shading| shading.shade(&piece));
-            let role = if *at == largest && cut.is_none() {
+            let role = if *at == largest && cut.is_none() && side != Side::Body {
                 PartRole::Body
             } else {
                 PartRole::Other

@@ -400,6 +400,8 @@ pub(crate) struct Wearing {
     head: Option<AssetId<HeadAsset>>,
     /// The head drawn: their own, or a [`CloseUp`]'s.
     drawn_head: Option<AssetId<HeadAsset>>,
+    /// Whether the eyes are turned by the shapes of the head drawn.
+    eyes_of_head: bool,
     /// The entities of the head drawn, and whether each is skinned under the root rather
     /// than hung from a bone.
     head_parts: Vec<(Entity, bool)>,
@@ -1228,7 +1230,11 @@ fn spawn_body(
             crate::PersonFeet::of(feet),
         ));
     }
-    if let Some(eyes) = body.eye_shapes {
+    let eyes = body.eye_shapes.or_else(|| {
+        head.filter(|_| body.eyes_of_head)
+            .and_then(|(head, _)| head.eye_shapes)
+    });
+    if let Some(eyes) = eyes {
         person.insert(eyes);
     }
     if let Some(sways) = &body.sways {
@@ -1269,6 +1275,7 @@ fn spawn_body(
         spawned,
         levels,
         body: body_id,
+        eyes_of_head: body.eyes_of_head,
         head: head.map(|(_, id)| id),
         drawn_head: head.map(|(_, id)| id),
         head_parts: drawn.map(|drawn| drawn.parts).unwrap_or_default(),
@@ -1462,6 +1469,12 @@ pub(crate) fn swap_heads(
         wearing.shown.extend(drawn.shown.iter().copied());
         wearing.head_parts = drawn.parts;
         wearing.drawn_head = wanted;
+        if wearing.eyes_of_head {
+            match head.eye_shapes {
+                Some(eyes) => commands.entity(root).insert(eyes),
+                None => commands.entity(root).remove::<crate::EyeShapes>(),
+            };
+        }
     }
 }
 

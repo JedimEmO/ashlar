@@ -211,12 +211,19 @@ pub struct GltfLandmarkSpec {
     pub offset: [f32; 3],
 }
 
-/// Head-swap specification by region and bone names in `.bodypack.ron`.
+/// Where a character's head leaves its body, by region and bone names in
+/// `.bodypack.ron`. With it the head is cooked apart from the body, and another
+/// person's head can be put on the body. `head_swap: Some(())` is enough for a character
+/// with a trunk and limbs: its head is then the skin of its scalp, face, ears and neck.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GltfHeadSwapSpec {
-    /// Names of pack regions belonging to the swappable head/neck.
+    /// Names of pack regions belonging to the swappable head/neck. With none named, a
+    /// character whose skin is in the humanoid regions has the scalp, the face, the ears
+    /// and the neck.
+    #[serde(default)]
     pub head_regions: Vec<String>,
     /// Optional head bone name.
+    #[serde(default)]
     pub head_bone: Option<String>,
     /// Distance past first neck ring held 100% to body shape (metres).
     #[serde(default = "default_held_m")]
@@ -1157,16 +1164,26 @@ fn compile_gltf_document(
         );
     }
     let head_swap = cfg.head_swap.as_ref().map(|hs| HeadSwapSpec {
-        head_regions: hs
-            .head_regions
-            .iter()
-            .filter_map(|name| {
-                regions
-                    .iter()
-                    .position(|r| r.name == *name)
-                    .map(|i| i as u16)
-            })
-            .collect(),
+        head_regions: if hs.head_regions.is_empty() && humanoid {
+            [
+                BodyRegion::Scalp,
+                BodyRegion::Face,
+                BodyRegion::Ears,
+                BodyRegion::Neck,
+            ]
+            .map(|region| u16::from(region as u8))
+            .to_vec()
+        } else {
+            hs.head_regions
+                .iter()
+                .filter_map(|name| {
+                    regions
+                        .iter()
+                        .position(|r| r.name == *name)
+                        .map(|i| i as u16)
+                })
+                .collect()
+        },
         head_bone: hs
             .head_bone
             .as_deref()

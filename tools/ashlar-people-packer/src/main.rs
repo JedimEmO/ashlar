@@ -127,6 +127,11 @@ enum Command {
         /// dyes. `--height`, `--slider` and `--dye` then change what it says.
         #[arg(long)]
         spec: Option<PathBuf>,
+        /// The person whose head the character has, as a RON `CharacterSpec`, for a pack
+        /// that says where its head leaves its body. With none given the head is the
+        /// character's own.
+        #[arg(long)]
+        head_spec: Option<PathBuf>,
         /// A slider of the pack and its value, as `NAME=VALUE`. Given more than once for
         /// more sliders.
         #[arg(long = "slider")]
@@ -225,6 +230,7 @@ struct CookAsk<'a> {
     wears: &'a [String],
     garbs: &'a [String],
     spec: Option<&'a Path>,
+    head_spec: Option<&'a Path>,
     sliders: &'a [String],
     dyes: &'a [String],
     out: &'a Path,
@@ -351,15 +357,43 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
         .map(|part| part.name.as_str())
         .collect();
     let garb = asked_garb(ask.garbs)?;
+    let head = match ask.head_spec {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("reading the head's spec {}", path.display()))?;
+            Some(
+                ron::from_str(&text)
+                    .with_context(|| format!("parsing the head's spec {}", path.display()))?,
+            )
+        }
+        None => None,
+    };
     write_person(
         &workshop,
-        &spec,
-        &worn,
-        &parts,
-        garb.as_ref(),
+        &PersonAsk {
+            spec: &spec,
+            head: head.as_ref(),
+            worn: &worn,
+            parts: &parts,
+            garb: garb.as_ref(),
+        },
         &imported,
         ask.out,
     )
+}
+
+/// One person of a pack, as [`write_person`] writes them.
+struct PersonAsk<'a> {
+    /// Who they are.
+    spec: &'a ashlar_people::CharacterSpec,
+    /// Whose head they have, where it is not their own.
+    head: Option<&'a ashlar_people::CharacterSpec>,
+    /// The parts of the pack they wear.
+    worn: &'a [&'a str],
+    /// The parts of the pack cooked for them.
+    parts: &'a [&'a str],
+    /// The wardrobe's garments cut for them.
+    garb: Option<&'a ashlar_people_wardrobe::WardrobeSpec>,
 }
 
 /// The wardrobe `garbs` asks for, each `SLOT=STYLE`, over nothing worn. `None` when
@@ -393,18 +427,77 @@ fn asked_garb(garbs: &[String]) -> Result<Option<ashlar_people_wardrobe::Wardrob
     Ok(Some(wardrobe))
 }
 
-/// Writes one person of the workshop's pack: their body at `out`, wearing `worn`, and
-/// where the pack has parts a `.garment` for each of `parts` and a `.person` that names
-/// the body and what is worn, beside the body and named after it.
+/// The head of `person`, where the workshop's pack says where its head leaves its body:
+/// their own, or that of the person they are given the head of. A generated head is
+/// cooked bald, and a pack's own in the shade of the hair they wear.
+fn cooked_head(
+    workshop: &ashlar_people_bake::PeopleWorkshop,
+    person: &PersonAsk<'_>,
+) -> Result<Option<ashlar_people::cooked::CookedHead>> {
+    use ashlar_people::PackAbility;
+    let pack = workshop.pack();
+    if !pack.has(PackAbility::HeadSeam) {
+        if person.head.is_some() {
+            bail!(
+                "`{}` has no head to give another's: {}",
+                pack.name,
+                PackAbility::HeadSeam.lacking()
+            );
+        }
+        return Ok(None);
+    }
+    let theirs = person.head.unwrap_or(person.spec);
+    Ok(Some(if pack.has(PackAbility::GeneratedFace) {
+        workshop.cook_head(
+            person.spec,
+            theirs,
+            ashlar_people_bake::HairStyle::Bald,
+            &[],
+        )?
+    } else {
+        workshop.cook_head_wearing(person.spec, theirs, person.worn)?
+    }))
+}
+
+/// Writes `head` into `dir` as the head of the person called `stem`, and returns the
+/// file's name and what [`share_maps`] did with its maps.
+fn write_head(
+    mut head: ashlar_people::cooked::CookedHead,
+    stem: &str,
+    dir: &Path,
+) -> Result<(String, (usize, usize))> {
+    let shared = share_maps(&mut head.drawn, dir)?;
+    let file = format!("{stem}.{}", ashlar_people::cooked::HEAD_EXTENSION);
+    let path = dir.join(&file);
+    fs::write(&path, head.to_bytes()?).with_context(|| format!("writing {}", path.display()))?;
+    println!(
+        "  head: {} pieces and {} shapes, into {}",
+        head.drawn.parts.len(),
+        head.morph_names.len(),
+        path.display()
+    );
+    Ok((file, shared))
+}
+
+/// Writes one person of the workshop's pack: their body at `out`, wearing what they
+/// wear, and beside it and named after it a `.head` where the pack says where its head
+/// leaves its body, a `.garment` for each part and each garment cut, and where there is
+/// any of those a `.person` that names the body, the head and what is worn.
 fn write_person(
     workshop: &ashlar_people_bake::PeopleWorkshop,
-    spec: &ashlar_people::CharacterSpec,
-    worn: &[&str],
-    parts: &[&str],
-    garb: Option<&ashlar_people_wardrobe::WardrobeSpec>,
+    person: &PersonAsk<'_>,
     imported: &[ashlar_people_bake::ImportedClip],
     out: &Path,
 ) -> Result<()> {
+    let PersonAsk {
+        spec,
+        worn,
+        parts,
+        garb,
+        ..
+    } = *person;
+    let pack = workshop.pack();
+    let head = cooked_head(workshop, person)?;
     let dir = out.parent().unwrap_or_else(|| Path::new("."));
     let mut body = workshop.cook_body_wearing(spec, worn, &[], imported)?;
     let mut shared = share_maps(&mut body.drawn, dir)?;
@@ -420,7 +513,7 @@ fn write_person(
             .collect::<Vec<_>>(),
         out.display()
     );
-    if workshop.pack().parts.is_empty() && garb.is_none() {
+    if pack.parts.is_empty() && garb.is_none() && head.is_none() {
         return Ok(());
     }
 
@@ -433,7 +526,11 @@ fn write_person(
     };
     let file_of =
         |part: &str| format!("{stem}.{part}.{}", ashlar_people::cooked::GARMENT_EXTENSION);
-    for (part, mut garment) in parts.iter().zip(workshop.cook_parts(spec, parts)?) {
+    let under = person.head.unwrap_or(spec);
+    for (part, mut garment) in parts
+        .iter()
+        .zip(workshop.cook_parts_under(spec, under, parts)?)
+    {
         let more = share_maps(&mut garment.drawn, dir)?;
         shared = (shared.0 + more.0, shared.1 + more.1);
         let path = dir.join(file_of(part));
@@ -467,9 +564,17 @@ fn write_person(
             garments.push(file);
         }
     }
+    let head_file = match head {
+        Some(head) => {
+            let (file, more) = write_head(head, stem, dir)?;
+            shared = (shared.0 + more.0, shared.1 + more.1);
+            Some(file)
+        }
+        None => None,
+    };
     let recipe = ashlar_people::cooked::PersonRecipe {
         body: body_file.to_owned(),
-        head: None,
+        head: head_file,
         garments,
     };
     let path = dir.join(format!(
@@ -598,7 +703,18 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
         let out = ask
             .out
             .join(format!("{name}.{}", ashlar_people::cooked::BODY_EXTENSION));
-        write_person(&workshop, &cast.spec, &worn, &worn, None, &imported, &out)?;
+        write_person(
+            &workshop,
+            &PersonAsk {
+                spec: &cast.spec,
+                head: None,
+                worn: &worn,
+                parts: &worn,
+                garb: None,
+            },
+            &imported,
+            &out,
+        )?;
     }
     Ok(())
 }
@@ -973,6 +1089,7 @@ fn main() -> Result<()> {
             wears,
             garbs,
             spec,
+            head_spec,
             sliders,
             dyes,
             out,
@@ -985,6 +1102,7 @@ fn main() -> Result<()> {
             wears: &wears,
             garbs: &garbs,
             spec: spec.as_deref(),
+            head_spec: head_spec.as_deref(),
             sliders: &sliders,
             dyes: &dyes,
             out: &out,

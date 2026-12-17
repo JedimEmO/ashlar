@@ -259,9 +259,10 @@ impl PeopleWorkshop {
     /// glTF character's own animation, and plays bone for bone ([`onto_skeleton`]). Any
     /// other is retargeted onto the body's [`Rig`] ([`retarget_generic`]).
     ///
-    /// A body whose pack does not say where its head leaves it (no
-    /// [`PackAbility::HeadSeam`]) is cooked whole: its skin a part a material, in the pack's own materials and
-    /// maps, with its other parts, and no piece cut for a head or for garments to hide.
+    /// A body whose pack brings its own materials (no [`PackAbility::GeneratedFace`]) is
+    /// drawn in them: its skin a part a material, with its other meshes. Where the pack
+    /// says where its head leaves it ([`PackAbility::HeadSeam`]) the body is cooked
+    /// without its head, which [`Self::cook_head_wearing`] cooks, and otherwise whole.
     ///
     /// # Errors
     ///
@@ -269,6 +270,7 @@ impl PeopleWorkshop {
     /// neither fits the skeleton nor has a rig to be retargeted onto.
     ///
     /// [`PackAbility::HeadSeam`]: ashlar_people::PackAbility::HeadSeam
+    /// [`PackAbility::GeneratedFace`]: ashlar_people::PackAbility::GeneratedFace
     pub fn cook_body_with_clips(
         &self,
         spec: &CharacterSpec,
@@ -308,7 +310,7 @@ impl PeopleWorkshop {
         let envelope_hash = envelope_of(&equipped);
 
         let mut drawn = CookedDrawn::default();
-        let distant = if self.pack.has(PackAbility::HeadSeam) {
+        let distant = if self.pack.has(PackAbility::GeneratedFace) {
             self.push_body_skin(&mut drawn, &equipped, true, false);
             let distant = if self.detail.distant {
                 skin_pieces(
@@ -411,6 +413,18 @@ impl PeopleWorkshop {
                 format!("a head is not cooked of it: {lacking}"),
             )
         })?;
+        if !self.pack.has(PackAbility::GeneratedFace) {
+            if hair != HairStyle::Bald {
+                return Err(refuse(
+                    &self.pack.name,
+                    format!(
+                        "no hair is grown on it: {}",
+                        PackAbility::GeneratedFace.lacking()
+                    ),
+                ));
+            }
+            return self.cook_head_wearing(body, head, &[]);
+        }
         let mut equipped = self.dress(body, &bare())?;
         let envelope_hash = envelope_of(&equipped);
         if head != body {
@@ -552,6 +566,95 @@ impl PeopleWorkshop {
         })
     }
 
+    /// Makes the head of the person `head` describes on the body `body` describes, of a
+    /// pack drawn in its own materials, and returns it cooked: the skin of its head and
+    /// neck, and the meshes no part is made of that only the head's bones move, its
+    /// eyes, teeth and lashes. It fits the body [`Self::cook_body_wearing`] makes of
+    /// `body`, which is cooked without them.
+    ///
+    /// With another person as `head` the head has their shape, giving way down the neck
+    /// to the body's own, and their dyes. The skin meets along the neck only where both
+    /// are dyed alike there.
+    ///
+    /// `wears` names the parts the head is cooked to wear, as for the body: its skin is
+    /// in the shade of their hair.
+    ///
+    /// # Errors
+    ///
+    /// A [`CookError`] when the pack lacks [`PackAbility::HeadSeam`] or
+    /// [`PackAbility::HumanoidRegions`], when its face is generated, which
+    /// [`Self::cook_head`] cooks, when the recipe does not evaluate, or for a name that
+    /// is no part of the pack.
+    pub fn cook_head_wearing(
+        &self,
+        body: &CharacterSpec,
+        head: &CharacterSpec,
+        wears: &[&str],
+    ) -> Result<CookedHead, CookError> {
+        for ability in [PackAbility::HeadSeam, PackAbility::HumanoidRegions] {
+            self.pack.needs(ability).map_err(|lacking| {
+                refuse(
+                    &self.pack.name,
+                    format!("a head is not cooked of it: {lacking}"),
+                )
+            })?;
+        }
+        if self.pack.has(PackAbility::GeneratedFace) {
+            return Err(refuse(
+                &self.pack.name,
+                "its head is generated, with hair grown on it and no parts to wear; \
+                 `cook_head` cooks it",
+            ));
+        }
+        for name in wears {
+            self.part(name)?;
+        }
+        self.check_dyes(head)?;
+        let mut equipped = self.dress(body, &bare())?;
+        let envelope_hash = envelope_of(&equipped);
+        if head != body {
+            equipped.character =
+                generate_character_with_head(&self.pack, body, head, BodyRegionMask::NONE)
+                    .map_err(WardrobeError::from)?;
+        }
+        let (bones, inverse_bindposes, sockets, _) = build_cooked_skeleton(&equipped);
+        let fits = fit_of(&bones, &inverse_bindposes, sockets, envelope_hash);
+
+        let mut drawn = CookedDrawn::default();
+        self.push_own(&mut drawn, &equipped, Own::Head { wears });
+        if drawn.parts.is_empty() {
+            return Err(refuse(
+                &self.pack.name,
+                "no skin of it is in the regions of the head and the neck",
+            ));
+        }
+        let distant = if self.detail.distant {
+            whole_pieces(&drawn, &inverse_bindposes)
+        } else {
+            Vec::new()
+        };
+        // The shapes of the face are those of the piece an expression is set on.
+        let morph_names = drawn
+            .parts
+            .iter()
+            .find(|part| part.role == PartRole::Body)
+            .map(|part| {
+                drawn.meshes[part.mesh as usize]
+                    .morphs
+                    .iter()
+                    .map(|morph| morph.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(CookedHead {
+            fits,
+            bones: u16::try_from(bones.len()).unwrap_or(u16::MAX),
+            morph_names,
+            drawn,
+            distant,
+        })
+    }
+
     /// Makes what `wardrobe` puts on the body `spec` describes and returns it cooked, a
     /// garment for each slot that put something on. Each is cut in the company of the
     /// whole wardrobe, and fits the body [`Self::cook_body`] makes of the same `spec`.
@@ -666,6 +769,24 @@ impl PeopleWorkshop {
         spec: &CharacterSpec,
         names: &[&str],
     ) -> Result<Vec<CookedGarment>, CookError> {
+        self.cook_parts_under(spec, spec, names)
+    }
+
+    /// [`Self::cook_parts`], for the body `body` describes with the head of the person
+    /// `head` describes on it: hair, a hat or a collar is then the shape that head
+    /// gives it, and in that person's dyes. Each fits the body
+    /// [`Self::cook_body_wearing`] makes of `body`.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::cook_parts`] gives, and a [`CookError`] where `head` is another
+    /// person and the pack lacks [`PackAbility::HeadSeam`].
+    pub fn cook_parts_under(
+        &self,
+        body: &CharacterSpec,
+        head: &CharacterSpec,
+        names: &[&str],
+    ) -> Result<Vec<CookedGarment>, CookError> {
         let parts = names
             .iter()
             .map(|name| self.part(name))
@@ -673,10 +794,22 @@ impl PeopleWorkshop {
         if parts.is_empty() {
             return Ok(Vec::new());
         }
-        self.check_dyes(spec)?;
-        let equipped = self.dress(spec, &bare())?;
+        self.check_dyes(head)?;
+        let mut equipped = self.dress(body, &bare())?;
+        let envelope_hash = envelope_of(&equipped);
+        if head != body {
+            self.pack.needs(PackAbility::HeadSeam).map_err(|lacking| {
+                refuse(
+                    &self.pack.name,
+                    format!("its parts are not cut for another's head: {lacking}"),
+                )
+            })?;
+            equipped.character =
+                generate_character_with_head(&self.pack, body, head, BodyRegionMask::NONE)
+                    .map_err(WardrobeError::from)?;
+        }
         let (bones, inverse_bindposes, sockets, _) = build_cooked_skeleton(&equipped);
-        let fits = fit_of(&bones, &inverse_bindposes, sockets, envelope_of(&equipped));
+        let fits = fit_of(&bones, &inverse_bindposes, sockets, envelope_hash);
         let bone_count = u16::try_from(bones.len()).unwrap_or(u16::MAX);
         let mut garments = Vec::with_capacity(parts.len());
         for part in parts {

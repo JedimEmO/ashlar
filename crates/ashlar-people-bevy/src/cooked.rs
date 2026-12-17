@@ -78,6 +78,9 @@ pub struct BodyAsset {
     pub(crate) feet: Option<Arc<BodyFeet>>,
     /// How far its eye-look shapes turn its eyes, for a body whose eyes have no bones.
     pub(crate) eye_shapes: Option<crate::EyeShapes>,
+    /// Whether its eyes are turned by the shapes of its head: its skeleton is measured,
+    /// its eyes have no bones and no shape of its own turns them.
+    pub(crate) eyes_of_head: bool,
     /// What of the body hangs loose and swings, `None` for a body nothing of which does.
     pub(crate) sways: Option<crate::Sways>,
 }
@@ -148,6 +151,9 @@ pub struct HeadAsset {
     pub(crate) skin_map: Option<Handle<Image>>,
     /// The head past street detail.
     pub(crate) distant: Vec<CookedDistant>,
+    /// How far its eye-look shapes turn its eyes, for a head that has the eyes of a body
+    /// whose eyes have no bones.
+    pub(crate) eye_shapes: Option<crate::EyeShapes>,
 }
 
 impl HeadAsset {
@@ -380,6 +386,7 @@ impl AssetLoader for BodyLoader {
             .filter(|feet| !boned(feet))
             .and_then(|_| crate::EyeShapes::of(&body.drawn.meshes));
         Ok(BodyAsset {
+            eyes_of_head: eye_shapes.is_none() && feet.as_ref().is_some_and(|feet| !boned(feet)),
             feet,
             eye_shapes,
             sways: crate::Sways::of(&body.drawn.sways, &body.bones),
@@ -421,6 +428,7 @@ impl AssetLoader for HeadLoader {
         reader.read_to_end(&mut bytes).await?;
         let head = CookedHead::from_bytes(&bytes)?;
         let is_skin = |part: &CookedPart| matches!(part.shown, Shown::Uncovered(_));
+        let eye_shapes = crate::EyeShapes::of(&head.drawn.meshes);
         let skin = head.drawn.only(is_skin);
         let tone = skin.parts.first().and_then(|part| {
             let material = skin.materials.get(part.material as usize)?;
@@ -473,6 +481,7 @@ impl AssetLoader for HeadLoader {
             tone,
             skin_map,
             distant: head.distant,
+            eye_shapes,
         })
     }
 

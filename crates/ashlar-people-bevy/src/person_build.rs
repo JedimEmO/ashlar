@@ -352,6 +352,7 @@ mod tests {
             skin_base: Vec3::ONE,
             feet: None,
             eye_shapes: None,
+            eyes_of_head: false,
             sways: None,
         });
         world.insert_resource(bodies);
