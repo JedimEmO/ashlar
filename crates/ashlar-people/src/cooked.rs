@@ -24,12 +24,14 @@ mod body;
 pub(crate) mod container;
 mod garment;
 mod head;
+mod map;
 mod person;
 mod quat48;
 
 pub use body::{BODY_EXTENSION, BODY_MAGIC, BODY_VERSION, CookedBody};
 pub use garment::{CookedGarment, GARMENT_EXTENSION, GARMENT_MAGIC, GARMENT_VERSION};
 pub use head::{CookedHead, HEAD_EXTENSION, HEAD_MAGIC, HEAD_VERSION};
+pub use map::{MAP_EXTENSION, MAP_MAGIC, MAP_VERSION};
 pub use person::{PERSON_EXTENSION, PERSON_VERSION, PersonRecipe};
 pub use quat48::PackedQuat;
 
@@ -209,6 +211,30 @@ pub fn sway_of_shape(shape: &str) -> Option<(&str, usize, Way)> {
 }
 
 impl CookedDrawn {
+    /// Takes every map of `at_least` bytes or more out, to be written as a file of its
+    /// own beside this one, and leaves its name in its place
+    /// ([`CookedImage::shared`]). Returns each with the name it goes under.
+    ///
+    /// A name is the map's content, so two files that draw with the same map name one
+    /// file, on disk and once loaded: the people of one body share its normal map, and
+    /// two of them dyed alike share the colour map too.
+    pub fn share_maps(&mut self, at_least: usize) -> Vec<(String, CookedImage)> {
+        let mut out = Vec::new();
+        for image in &mut self.images {
+            if image.shared.is_some() || image.data.len() < at_least {
+                continue;
+            }
+            let name = image.map_name();
+            let reference = CookedImage {
+                data: Vec::new(),
+                shared: Some(name.clone()),
+                ..image.clone()
+            };
+            out.push((name, std::mem::replace(image, reference)));
+        }
+        out
+    }
+
     /// Thoroughly validates every part, mesh attribute stream, triangle index, joint index,
     /// morph target, material texture index, and image payload.
     ///
@@ -936,6 +962,7 @@ impl CookedImage {
             repeat_v,
             filtered,
             anisotropy,
+            shared: None,
         }
     }
 
@@ -980,6 +1007,19 @@ impl CookedImage {
     ///
     /// [`CookedError::Map`].
     pub fn check(&self, image: usize) -> Result<(), CookedError> {
+        if let Some(name) = &self.shared {
+            // A file beside this one and nowhere else, and no texels here.
+            let plain = name.strip_suffix(".map").is_some_and(|stem| {
+                !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+            if !plain || !self.data.is_empty() {
+                return Err(CookedError::Decode {
+                    what: "map",
+                    why: format!("map {image} is not held in a map file beside this one: `{name}`"),
+                });
+            }
+            return Ok(());
+        }
         let max_levels = self.max_mip_levels();
         if self.width == 0 || self.height == 0 || self.mip_levels > max_levels {
             return Err(CookedError::Map {
@@ -1027,6 +1067,11 @@ pub struct CookedImage {
     pub filtered: bool,
     /// The largest anisotropy to sample it with.
     pub anisotropy: u16,
+    /// The map file beside this one that holds the texels, such as
+    /// `3f9c2a7be01d4c55.map`, when the map is shared between files
+    /// ([`CookedDrawn::share_maps`]). `data` is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<String>,
 }
 
 /// A material: Bevy's standard one, and which of the people's shaders extends it.

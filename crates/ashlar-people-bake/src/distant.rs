@@ -26,8 +26,8 @@ use std::collections::HashMap;
 use ashlar_people::{
     BodyRegion, BodyRegionMask,
     cooked::{
-        CookedAttach, CookedDistant, CookedDrawn, CookedImage, CookedMesh, CookedPart, MapEncoding,
-        Shown, part_names,
+        CookedAlpha, CookedAttach, CookedDistant, CookedDrawn, CookedImage, CookedMesh, CookedPart,
+        MapEncoding, Shown, part_names,
     },
 };
 use glam::{Affine2, Mat4, Quat, Vec2, Vec3};
@@ -108,36 +108,15 @@ pub fn hair_as_cards(pieces: &mut [CookedDistant], drawn: &CookedDrawn) {
     else {
         return;
     };
-    let level = map.mip_levels.max(1).saturating_sub(1).min(4);
-    let offset: usize = (0..level)
-        .map(|below| {
-            let (width, height) = map.level_size(below);
-            map.encoding.level_bytes(width, height)
-        })
-        .sum();
-    let (width, height) = map.level_size(level);
-    let Some(texels) = map
-        .data
-        .get(offset..offset + map.encoding.level_bytes(width, height))
-    else {
+    let Some(mean) = card_color(map) else {
         return;
     };
-    let (mut sum, mut weight) = (Vec3::ZERO, 0.0);
-    for texel in texels.as_chunks::<4>().0 {
-        let alpha = f32::from(texel[3]) / 255.0;
-        let rgb = Vec3::new(texel[0].into(), texel[1].into(), texel[2].into()) / 255.0;
-        sum += rgb.map(srgb_to_linear) * alpha;
-        weight += alpha;
-    }
-    if weight <= 0.0 {
-        return;
-    }
     let base = Vec3::new(
         material.base_color[0],
         material.base_color[1],
         material.base_color[2],
     );
-    let cards_col = sum / weight * base;
+    let cards_col = mean * base;
     for piece in pieces
         .iter_mut()
         .filter(|piece| matches!(piece.shown, Shown::Hair(_)))
@@ -177,18 +156,96 @@ pub fn part_pieces(
     keep: impl Fn(&CookedPart) -> bool,
     stand_off: bool,
 ) -> Vec<CookedDistant> {
+    pieces_of(
+        drawn,
+        inverse_bindposes,
+        |part| keep(part) && drawn_far(part) && !matches!(part.shown, Shown::Uncovered(_)),
+        stand_off,
+    )
+}
+
+/// The pieces of the parts of a pack's own that are drawn far, its skin among them: a
+/// piece of skin that something worn may cover is a piece far off too, shown as it is
+/// near.
+///
+/// What a part is called says nothing here, since its file named it. A part has a piece
+/// unless its material is blended: lashes and brows of single hairs are that, and a few
+/// pixels at ten metres. Hair made elsewhere has no shell under its cards to stand for
+/// it, so the cards themselves are cut down, in the one colour they come to from afar.
+#[must_use]
+pub fn whole_pieces(drawn: &CookedDrawn, inverse_bindposes: &[[f32; 16]]) -> Vec<CookedDistant> {
+    let solid = |part: &CookedPart| {
+        !matches!(
+            drawn.materials[part.material as usize].base.alpha,
+            CookedAlpha::Blend | CookedAlpha::Premultiplied
+        )
+    };
+    pieces_of(drawn, inverse_bindposes, solid, false)
+}
+
+/// The colour hair made elsewhere comes to from afar: its cards' map weighed by how
+/// much of each texel is hair, times the material's own colour. `None` for any other
+/// material, or one whose map cannot be read.
+fn mass_color(drawn: &CookedDrawn, part: &CookedPart) -> Option<Vec3> {
+    let material = &drawn.materials[part.material as usize];
+    if !material.hair_made_elsewhere() {
+        return None;
+    }
+    let base = &material.base;
+    let map = base
+        .base_color_texture
+        .and_then(|index| drawn.images.get(index as usize))?;
+    Some(card_color(map)? * Vec3::new(base.base_color[0], base.base_color[1], base.base_color[2]))
+}
+
+/// The mean colour of a map of hair cards, each texel weighed by its alpha. Linear.
+fn card_color(map: &CookedImage) -> Option<Vec3> {
+    if map.encoding != MapEncoding::Rgba8 {
+        return None;
+    }
+    let level = map.mip_levels.max(1).saturating_sub(1).min(4);
+    let offset: usize = (0..level)
+        .map(|below| {
+            let (width, height) = map.level_size(below);
+            map.encoding.level_bytes(width, height)
+        })
+        .sum();
+    let (width, height) = map.level_size(level);
+    let texels = map
+        .data
+        .get(offset..offset + map.encoding.level_bytes(width, height))?;
+    let (mut sum, mut weight) = (Vec3::ZERO, 0.0);
+    for texel in texels.as_chunks::<4>().0 {
+        let alpha = f32::from(texel[3]) / 255.0;
+        let rgb = Vec3::new(texel[0].into(), texel[1].into(), texel[2].into()) / 255.0;
+        sum += rgb.map(srgb_to_linear) * alpha;
+        weight += alpha;
+    }
+    (weight > 0.0).then(|| sum / weight)
+}
+
+fn pieces_of(
+    drawn: &CookedDrawn,
+    inverse_bindposes: &[[f32; 16]],
+    keep: impl Fn(&CookedPart) -> bool,
+    stand_off: bool,
+) -> Vec<CookedDistant> {
     let mut pieces = Vec::new();
     for part in &drawn.parts {
-        if !keep(part) || !drawn_far(part) || matches!(part.shown, Shown::Uncovered(_)) {
+        if !keep(part) {
             continue;
         }
         let vertices = vertices_of(drawn, part, inverse_bindposes);
         let mesh = &drawn.meshes[part.mesh as usize];
         let triangles: Vec<[u32; 3]> = mesh.indices.as_chunks::<3>().0.to_vec();
+        let mass = mass_color(drawn, part);
         let levels = DISTANT_LEVELS
             .iter()
             .map(|level| {
-                let blurred = blurred(drawn, part, level.blur);
+                let blurred = mass.map_or_else(
+                    || blurred(drawn, part, level.blur),
+                    |mass| vec![mass; vertices.len()],
+                );
                 let vertices: Vec<Vertex> = vertices
                     .iter()
                     .zip(&blurred)

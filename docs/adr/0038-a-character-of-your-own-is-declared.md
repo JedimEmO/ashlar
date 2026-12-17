@@ -104,8 +104,8 @@ A role on a pack grows as a game finds what it wants to vary, and nobody already
 - A game declares many people on one brought base: what each wears, its colours and its build, in a spec or on the command line,
   or cast from a role and a seed.
 - A character cooked with nothing declared is cooked as before. A pack made before this has no parts, dyes or build sliders until it is made again.
-- Each person is a body and its garments, each file with its own maps.
-  Ten people of one base hold its skin maps ten times. Sharing maps between files is not built, and a large cast will need it.
+- Each person is a body and its garments. A map is a file of its own that they share when its texels are the same,
+  so ten people of one base hold its normal map once. A skin colour drawn for one person is still a map of her own.
 - A body is cooked under the hair it wears, and hair changed at runtime lies on skin shaded for the first.
 - Reshaping is proportions and girth. A face is changed by the shape keys its file has, through a slider declared over them.
   Without them a longer or a wider head, and a share of an expression held at rest, tell two people of one model apart.

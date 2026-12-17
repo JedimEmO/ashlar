@@ -100,7 +100,7 @@ use bevy::{
     shader::ShaderRef,
 };
 pub use cooked::{
-    BodyAsset, BodyFeet, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader,
+    BodyAsset, BodyFeet, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader, MapLoader,
     PeopleStores, PersonAsset, PersonLoadError, PersonLoader, clip_of, standard_of,
 };
 pub use distant::DistantMaterial;

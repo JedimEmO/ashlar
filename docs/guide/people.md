@@ -150,6 +150,7 @@ So people are cooked in the content step, as buildings are.
 | `.head` | A head and neck for one body: face, hair and colouring. |
 | `.garment` | One garment in one slot, cut for one body. |
 | `.person` | A recipe that names a body, a head and the garments worn. |
+| `.map` | One map, named by its content, that the files beside it draw with. |
 
 `ashlar-people-bake` is the cook.
 It links no Bevy, so it runs on a machine with no GPU.
@@ -708,6 +709,34 @@ Every draw is fixed by the seed, the role's key and the name of what is drawn.
 So adding a slider, a shape, a dye or a slot to a role changes nothing else of anybody already cast.
 A role that names something the pack lacks is refused before anyone is cooked, with what the pack has in its place.
 
+### What a cast weighs
+
+Ten people of one base draw with the same normal map, and each `.body` would hold a copy of it.
+So `cook-character` and `cook-cast` take every map of 64 KiB or more out of the files they write.
+Each becomes a `.map` beside them, named by its content, and the body or garment names it.
+
+Two files that draw with the same map name the same file.
+It is on disk once, and the game loads it once and draws everybody with the one image.
+A dye is baked into the colour map, so two people dyed alike share that too, and a colour drawn for one person is a map of her own.
+
+In a content step it is one call before a file is written.
+`share_maps` gives back each map with its name, and `to_map_bytes` is the file:
+
+```rust
+for (name, map) in body.drawn.share_maps(64 * 1024) {
+    std::fs::write(directory.join(name), map.to_map_bytes()?)?;
+}
+```
+
+Compress the maps first if the game ships them block compressed; a map in a file of its own is left as it is.
+The `.map` files must lie in the directory of the files that name them.
+
+At `--detail street` each file also holds what it is at a distance: fewer triangles, coloured at their vertices.
+Every part has such a piece but those drawn in a blended material, which are lashes and brows of single hairs.
+A piece of skin that a part covers is a piece far off too, so a bare foot stays and a booted one is hidden.
+Hair of cards is cut down with the rest, in the one colour its cards come to from afar.
+What a mesh is called decides none of this.
+
 ## A person in a material of your own
 
 ashlar draws people in a realistic look, with shaders for skin, hair, eyes and cloth.
@@ -726,7 +755,10 @@ and every part of every person is drawn in the game's own Bevy material.
   and a character of your own wears the parts its files bring.
 - A generated socket is placed by rule, not by eye. The hips are the widest points of the pelvis and may not mirror each other;
   declare the ones a game hangs things from where they must be exact.
-- Each cooked file holds its own maps. Ten people of one body are ten copies of its skin maps, on disk and in memory.
+- A map is shared when its texels are the same. A skin colour drawn for one person is a map of her own,
+  because a dye is baked into the map. Dyeing in the shader would share it, and is not built.
+- The packer writes maps uncompressed. A content step can call `block_compressed` before it shares them.
+- The meshes of a part are cooked for each person, although only a reshaped build changes them.
 - A dye changes a material's base colour. The iris of an eye is part of a map with the white round it, and takes no dye of its own.
 - A real export from Blender has not been through `pack-gltf`; the two test characters are generated.
   A file whose default pose is not its bind pose is untested,

@@ -33,7 +33,7 @@ use thiserror::Error;
 
 use crate::{
     PeopleWorkshop,
-    distant::{hair_as_cards, part_pieces, skin_pieces},
+    distant::{hair_as_cards, part_pieces, skin_pieces, whole_pieces},
     recipe::{Baked, Order, Own, push_image, push_mesh},
 };
 
@@ -331,7 +331,7 @@ impl PeopleWorkshop {
             // called `cards` has no shell under it to stand in.
             self.push_own(&mut drawn, &equipped, Own::Body { wears });
             if self.detail.distant {
-                part_pieces(&drawn, &inverse_bindposes, |_| true, false)
+                whole_pieces(&drawn, &inverse_bindposes)
             } else {
                 Vec::new()
             }
@@ -689,7 +689,7 @@ impl PeopleWorkshop {
             // was made to lie on this body, and is not stood off it as a tailored
             // garment is.
             let distant = if self.detail.distant {
-                part_pieces(&drawn, &inverse_bindposes, |_| true, false)
+                whole_pieces(&drawn, &inverse_bindposes)
             } else {
                 Vec::new()
             };

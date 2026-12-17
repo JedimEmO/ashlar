@@ -14,7 +14,7 @@ use ashlar_people::{
         BODY_EXTENSION, CookedAlpha, CookedBody, CookedBone, CookedClip, CookedDistant,
         CookedDrawn, CookedError, CookedGarment, CookedHead, CookedImage, CookedMaterial,
         CookedMesh, CookedPart, CookedSocket, CookedStandard, GARMENT_EXTENSION, HEAD_EXTENSION,
-        MapEncoding, MaterialKind, PERSON_EXTENSION, PersonRecipe, Shown,
+        MAP_EXTENSION, MapEncoding, MaterialKind, PERSON_EXTENSION, PersonRecipe, Shown,
     },
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -519,8 +519,44 @@ impl AssetLoader for GarmentLoader {
     }
 }
 
+/// The image of a map of a file: its own, added to the load under `label`, or the one
+/// in the map file beside it that it names, which everything that names it shares.
 fn load_image(image: &CookedImage, label: &str, context: &mut LoadContext<'_>) -> Handle<Image> {
-    context.add_labeled_asset(label.to_owned(), image_of(image))
+    let Some(name) = &image.shared else {
+        return context.add_labeled_asset(label.to_owned(), image_of(image));
+    };
+    match context.path().resolve_embed_str(name) {
+        Ok(path) => context.load(path),
+        Err(error) => {
+            warn!("{}: the map `{name}` is not drawn: {error}", context.path());
+            Handle::default()
+        }
+    }
+}
+
+/// Reads `.map` files: a map that the bodies, heads and garments beside it share.
+#[derive(Default, TypePath)]
+pub struct MapLoader;
+
+impl AssetLoader for MapLoader {
+    type Asset = Image;
+    type Settings = ();
+    type Error = PersonLoadError;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _settings: &(),
+        _context: &mut LoadContext<'_>,
+    ) -> Result<Image, PersonLoadError> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        Ok(image_of(&CookedImage::from_map_bytes(&bytes)?))
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &[MAP_EXTENSION]
+    }
 }
 
 /// The parts of `drawn`, each with its mesh and material added to the load as labelled

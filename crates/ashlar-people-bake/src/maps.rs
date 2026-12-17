@@ -364,7 +364,9 @@ mod compress {
             .collect();
         let mut out = drawn.clone();
         for (index, image) in out.images.iter_mut().enumerate() {
-            if image.encoding != MapEncoding::Rgba8
+            // A map held in a file of its own was compressed, or not, before it went.
+            if image.shared.is_some()
+                || image.encoding != MapEncoding::Rgba8
                 || !image.width.is_multiple_of(4)
                 || !image.height.is_multiple_of(4)
             {

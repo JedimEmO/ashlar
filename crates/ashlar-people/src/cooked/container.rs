@@ -61,7 +61,13 @@ pub(crate) struct ImageManifest {
     pub(crate) repeat_v: bool,
     pub(crate) filtered: bool,
     pub(crate) anisotropy: u16,
+    /// The map file beside this one that holds the texels, in place of `blob`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<String>,
 }
+
+/// The record a map held in a file of its own names: none.
+const NO_BLOB: u32 = u32::MAX;
 
 /// Manifest-side metadata for one [`CookedDistant`] piece.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,6 +132,31 @@ impl BinaryTable {
         self.push_record(KIND_CLIP, &payload)
     }
 
+    /// A map's record: its texels in the table, or the name of the file that holds them.
+    pub(crate) fn push_image_whole(
+        &mut self,
+        img: &CookedImage,
+    ) -> Result<ImageManifest, CookedError> {
+        let blob = if img.shared.is_some() {
+            NO_BLOB
+        } else {
+            self.push_image(&img.data)?
+        };
+        Ok(ImageManifest {
+            width: img.width,
+            height: img.height,
+            srgb: img.srgb,
+            mip_levels: img.mip_levels,
+            encoding: img.encoding,
+            blob,
+            repeat_u: img.repeat_u,
+            repeat_v: img.repeat_v,
+            filtered: img.filtered,
+            anisotropy: img.anisotropy,
+            file: img.shared.clone(),
+        })
+    }
+
     pub(crate) fn push_drawn(&mut self, drawn: &CookedDrawn) -> Result<DrawnManifest, CookedError> {
         let mut meshes = Vec::with_capacity(drawn.meshes.len());
         for mesh in &drawn.meshes {
@@ -133,19 +164,7 @@ impl BinaryTable {
         }
         let mut images = Vec::with_capacity(drawn.images.len());
         for img in &drawn.images {
-            let blob = self.push_image(&img.data)?;
-            images.push(ImageManifest {
-                width: img.width,
-                height: img.height,
-                srgb: img.srgb,
-                mip_levels: img.mip_levels,
-                encoding: img.encoding,
-                blob,
-                repeat_u: img.repeat_u,
-                repeat_v: img.repeat_v,
-                filtered: img.filtered,
-                anisotropy: img.anisotropy,
-            });
+            images.push(self.push_image_whole(img)?);
         }
         Ok(DrawnManifest {
             parts: drawn.parts.clone(),
@@ -251,6 +270,32 @@ impl<'a> DecodedTable<'a> {
         decode_mesh(payload, what)
     }
 
+    /// The map `img` records: with its texels, or naming the file that holds them.
+    pub(crate) fn image_whole(
+        &self,
+        img: ImageManifest,
+        what: &'static str,
+    ) -> Result<CookedImage, CookedError> {
+        let data = if img.file.is_some() {
+            Vec::new()
+        } else {
+            self.image(img.blob, what)?
+        };
+        Ok(CookedImage {
+            width: img.width,
+            height: img.height,
+            srgb: img.srgb,
+            mip_levels: img.mip_levels,
+            encoding: img.encoding,
+            data,
+            repeat_u: img.repeat_u,
+            repeat_v: img.repeat_v,
+            filtered: img.filtered,
+            anisotropy: img.anisotropy,
+            shared: img.file,
+        })
+    }
+
     pub(crate) fn image(&self, index: u32, what: &'static str) -> Result<Vec<u8>, CookedError> {
         let payload = self.get(index, KIND_IMAGE, what)?;
         decode_image_blob(payload, what)
@@ -267,19 +312,7 @@ impl<'a> DecodedTable<'a> {
         }
         let mut images = Vec::with_capacity(manifest.images.len());
         for img in manifest.images {
-            let data = self.image(img.blob, what)?;
-            images.push(CookedImage {
-                width: img.width,
-                height: img.height,
-                srgb: img.srgb,
-                mip_levels: img.mip_levels,
-                encoding: img.encoding,
-                data,
-                repeat_u: img.repeat_u,
-                repeat_v: img.repeat_v,
-                filtered: img.filtered,
-                anisotropy: img.anisotropy,
-            });
+            images.push(self.image_whole(img, what)?);
         }
         Ok(CookedDrawn {
             parts: manifest.parts,

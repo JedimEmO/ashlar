@@ -357,7 +357,9 @@ fn write_person(
     imported: &[ashlar_people_bake::ImportedClip],
     out: &Path,
 ) -> Result<()> {
-    let body = workshop.cook_body_wearing(spec, worn, &[], imported)?;
+    let dir = out.parent().unwrap_or_else(|| Path::new("."));
+    let mut body = workshop.cook_body_wearing(spec, worn, &[], imported)?;
+    let mut shared = share_maps(&mut body.drawn, dir)?;
     fs::write(out, body.to_bytes()?).with_context(|| format!("writing {}", out.display()))?;
     println!(
         "Cooked {} with {} bones, {} parts and the clips {:?} into {}",
@@ -381,10 +383,11 @@ fn write_person(
     ) else {
         bail!("{} has no name to call its parts after", out.display());
     };
-    let dir = out.parent().unwrap_or_else(|| Path::new("."));
     let file_of =
         |part: &str| format!("{stem}.{part}.{}", ashlar_people::cooked::GARMENT_EXTENSION);
-    for (part, garment) in parts.iter().zip(workshop.cook_parts(spec, parts)?) {
+    for (part, mut garment) in parts.iter().zip(workshop.cook_parts(spec, parts)?) {
+        let more = share_maps(&mut garment.drawn, dir)?;
+        shared = (shared.0 + more.0, shared.1 + more.1);
         let path = dir.join(file_of(part));
         fs::write(&path, garment.to_bytes()?)
             .with_context(|| format!("writing {}", path.display()))?;
@@ -407,7 +410,36 @@ fn write_person(
     ));
     fs::write(&path, recipe.to_bytes()?).with_context(|| format!("writing {}", path.display()))?;
     println!("  wearing {} in {}", worn.join(", "), path.display());
+    println!(
+        "  {} maps in files of their own, {} of them new",
+        shared.0, shared.1
+    );
     Ok(())
+}
+
+/// A map smaller than this stays in the file that draws with it: a file of its own
+/// would cost more to open than it saves.
+const SHARED_MAP_BYTES: usize = 64 * 1024;
+
+/// Takes the larger maps out of `drawn` and writes each into `dir` under the name of its
+/// content, where no file of that name is there yet: the people of one pack then hold
+/// its maps once. Returns how many maps were taken out and how many files were written.
+fn share_maps(
+    drawn: &mut ashlar_people::cooked::CookedDrawn,
+    dir: &Path,
+) -> Result<(usize, usize)> {
+    let taken = drawn.share_maps(SHARED_MAP_BYTES);
+    let mut written = 0;
+    for (name, map) in &taken {
+        let path = dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        fs::write(&path, map.to_map_bytes()?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        written += 1;
+    }
+    Ok((taken.len(), written))
 }
 
 /// What `cook-cast` is asked for.
@@ -597,13 +629,16 @@ fn inspect_body(bytes: &[u8], list: bool) -> Result<()> {
     }
     for (at, image) in drawn.images.iter().enumerate() {
         println!(
-            "map {at}: {}x{} {:?}{}, {} levels, {} bytes",
+            "map {at}: {}x{} {:?}{}, {} levels, {}",
             image.width,
             image.height,
             image.encoding,
             if image.srgb { " sRGB" } else { "" },
             image.mip_levels,
-            image.data.len()
+            image.shared.as_ref().map_or_else(
+                || format!("{} bytes", image.data.len()),
+                |name| format!("in {name}, {} bytes", image.expected_bytes())
+            )
         );
     }
     for clip in &body.clips {

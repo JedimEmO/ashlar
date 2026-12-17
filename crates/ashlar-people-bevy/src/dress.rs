@@ -48,7 +48,7 @@ use crate::{
     AnimatePeople, AshlarPerson, BoneRestPose, PersonAnimation, PersonClips, SkinMaterial,
     cooked::{
         AnyMaterial, BodyAsset, BodyLoader, Drawable, GarmentAsset, GarmentLoader, HeadAsset,
-        HeadLoader, PersonAsset, PersonLoader, SkinTone,
+        HeadLoader, MapLoader, PersonAsset, PersonLoader, SkinTone,
     },
     distant::{DistantMaterial, Merged, MergedKey, MergedMeshes, merged, shows},
     known_bone_name,
@@ -79,6 +79,7 @@ impl Plugin for DressPlugin {
             .init_asset::<HeadAsset>()
             .init_asset::<GarmentAsset>()
             .init_asset_loader::<PersonLoader>()
+            .init_asset_loader::<MapLoader>()
             .register_asset_loader(BodyLoader {
                 materials: materials.clone(),
             })
@@ -1649,11 +1650,17 @@ fn spawn_part(
     inverse_bindposes: &Handle<SkinnedMeshInverseBindposes>,
     leveled: bool,
 ) -> Entity {
-    // The hair's cards are drawn over the merged mesh at the mid level, whose hair is
-    // only its volume.
+    // The cards of hair grown here are drawn over the merged mesh at the mid level, whose
+    // hair is only its volume. Hair made elsewhere has its cards in the merged mesh.
+    let grown_cards = [
+        ashlar_people::cooked::part_names::HAIR_CARDS,
+        ashlar_people::cooked::part_names::BEARD_CARDS,
+    ]
+    .iter()
+    .any(|cards| part.name.starts_with(cards));
     let to = if !leveled {
         PersonLevel::Far
-    } else if part.name.contains(ashlar_people::cooked::part_names::CARDS) {
+    } else if grown_cards {
         PersonLevel::Mid
     } else {
         PersonLevel::Street

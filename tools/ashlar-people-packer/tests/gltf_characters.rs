@@ -2319,6 +2319,18 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
         ]
     );
     assert_eq!(body.drawn.parts[0].role, PartRole::Body);
+    // Far off the feet are a piece too, shown as they are near, and the rest another.
+    let far = PeopleWorkshop::new(pack.clone(), PeopleDetail::STREET)
+        .cook_body_wearing(&spec, &[], &[], &walk)
+        .expect("the body cooks for the street");
+    let far_shown: Vec<Shown> = far.distant.iter().map(|piece| piece.shown).collect();
+    assert_eq!(
+        far_shown,
+        [Shown::Always, Shown::Uncovered(BodyRegion::Feet.bit())]
+    );
+    for piece in &far.distant {
+        assert!(piece.levels.iter().all(|level| !level.indices.is_empty()));
+    }
     assert_eq!((hat.drawn.parts.len(), boots.drawn.parts.len()), (1, 2));
     assert_eq!((hat.slot.as_str(), hat.layer_order), ("head", 1));
     assert_eq!((boots.slot.as_str(), boots.layer_order), ("feet", 0));
@@ -3642,4 +3654,73 @@ fn a_character_with_a_trunk_and_limbs_has_the_standard_sockets() {
     };
     let pack = compile_gltf_slice(&bytes, Some(&bare), false).expect("pack-gltf");
     assert_eq!(pack.sockets.len(), 1);
+}
+
+#[test]
+fn people_of_one_pack_hold_its_maps_once() {
+    let bytes = glb(&dressed_biped());
+    let pack = compile_gltf_slice(&bytes, Some(&dressed_manifest()), false).expect("pack-gltf");
+    let workshop = PeopleWorkshop::new(
+        pack,
+        PeopleDetail {
+            skin: 64,
+            ..PeopleDetail::STREET
+        },
+    );
+    let directory = scratch("shared-maps");
+    let mut names = std::collections::BTreeSet::new();
+    for (person, seed) in [("ada", 1), ("bea", 2)] {
+        let spec = CharacterSpec {
+            seed,
+            ..CharacterSpec::default()
+        };
+        let mut boots = workshop
+            .cook_parts(&spec, &["boots"])
+            .expect("the boots cook")
+            .remove(0);
+        let whole = boots.drawn.images.clone();
+        let taken = boots.drawn.share_maps(0);
+        assert_eq!(taken.len(), 1, "the sole's map");
+        for (name, map) in taken {
+            assert_eq!(map, whole[0]);
+            std::fs::write(
+                directory.join(&name),
+                map.to_map_bytes().expect("the map encodes"),
+            )
+            .expect("writes");
+            names.insert(name);
+        }
+        // The garment's file names the map and holds none of it.
+        let file = boots.to_bytes().expect("the garment encodes");
+        let read = CookedGarment::from_bytes(&file).expect("the garment decodes");
+        assert_eq!(read.drawn.images, boots.drawn.images);
+        assert_eq!(read.drawn.images[0].data.len(), 0);
+        std::fs::write(directory.join(format!("{person}.boots.garment")), file).expect("writes");
+    }
+    let [name] = names
+        .into_iter()
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one map, named once");
+
+    // In the app both pairs of boots draw with the one image, loaded from the one file.
+    let mut app = app(&directory);
+    app.update();
+    let before = app.world().resource::<Assets<Image>>().len();
+    let server = app.world().resource::<AssetServer>().clone();
+    let pairs: [Handle<GarmentAsset>; 2] =
+        ["ada", "bea"].map(|person| server.load(format!("{person}.boots.garment")));
+    run_until(&mut app, |_| {
+        pairs
+            .iter()
+            .all(|pair| server.is_loaded_with_dependencies(pair))
+    });
+    let images = app.world().resource::<Assets<Image>>();
+    assert_eq!(images.len(), before + 1, "one image for both");
+    let map = server
+        .get_handle::<Image>(name.clone())
+        .expect("the map file is what was loaded");
+    let image = images.get(&map).expect("the map is an image");
+    assert_eq!((image.width(), image.height()), (4, 4));
+    let _ = std::fs::remove_dir_all(directory);
 }
