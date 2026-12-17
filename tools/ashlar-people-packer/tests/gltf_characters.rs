@@ -38,7 +38,7 @@ use ashlar_people_bevy::{
     SkinMaterial, Sways, socket_named,
 };
 use ashlar_people_packer::gltf_pack::{
-    GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice,
+    GltfPackManifest, GltfPartSpec, GltfSocketSpec, compile_gltf_slice, compile_gltf_slices,
 };
 use bevy::{
     mesh::{
@@ -2018,6 +2018,81 @@ fn a_mesh_under_a_mirroring_node_faces_the_way_it_is_drawn() {
     }
 }
 
+/// Makes every frame of `app` from here on `seconds` long.
+fn frame_of(app: &mut App, seconds: f32) {
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_secs_f32(seconds),
+    ));
+}
+
+/// Holds `person` in their walk at `t` and sees that everything the app draws of them is
+/// where its source skins it. The sources are some meshes of some characters of one
+/// skeleton: the body's, and those of what is worn. The frame is next to no time long, so
+/// the pose is the clip's at that time and nothing of the frames before.
+fn held_to(
+    app: &mut App,
+    person: Entity,
+    t: f32,
+    sources: &[(&Character, &[usize])],
+    placed: &dyn Fn(Vec3) -> Vec3,
+) {
+    frame_of(app, 1e-6);
+    {
+        let mut entity = app.world_mut().entity_mut(person);
+        // No visibility is worked out in this app: the person is shown by hand.
+        entity.insert((
+            Visibility::Inherited,
+            InheritedVisibility::VISIBLE,
+            PersonLevel::Street,
+        ));
+        let mut animation = entity.get_mut::<PersonAnimation>().expect("animated");
+        animation.playing = false;
+        animation.clip = Some("walk".into());
+        animation.time = t;
+    }
+    app.update();
+    // Each source vertex: where it rests, where it is skinned at `t`, and its bones.
+    let mut rest = Vec::new();
+    let mut now = Vec::new();
+    let mut influences: Vec<&[(usize, f32)]> = Vec::new();
+    for (character, meshes) in sources {
+        let (at_rest, skinned) = (character.at_rest(), character.skinned(t));
+        let mut first = 0;
+        for (m, mesh) in character.meshes.iter().enumerate() {
+            for prim in &mesh.prims {
+                if meshes.contains(&m) {
+                    let of = first..first + prim.positions.len();
+                    rest.extend(at_rest[of.clone()].iter().map(|p| placed(*p)));
+                    now.extend(skinned[of].iter().map(|p| placed(*p)));
+                    influences.extend(prim.influences.iter().map(Vec::as_slice));
+                }
+                first += prim.positions.len();
+            }
+        }
+    }
+    let mut worst = (0.0f32, Vec3::ZERO);
+    for (at_rest, drawn, weights) in &skinned_in_app(app.world_mut(), person) {
+        // The source vertex a drawn one was made from rests where it rests, and of
+        // those that do (where two tubes meet) the one its bones' weights are.
+        let nearest = (0..rest.len())
+            .filter(|&i| rest[i].distance(*at_rest) < 1e-4)
+            .min_by(|&a, &b| {
+                weights_apart(influences[a], weights)
+                    .total_cmp(&weights_apart(influences[b], weights))
+            })
+            .unwrap_or_else(|| panic!("no source vertex rests at {at_rest}"));
+        if drawn.distance(now[nearest]) > worst.0 {
+            worst = (drawn.distance(now[nearest]), *at_rest);
+        }
+    }
+    assert!(
+        worst.0 < MILLIMETRE,
+        "at {t} s the vertex that rests at {} is {:.3} mm from where the source skins it",
+        worst.1,
+        worst.0 * 1000.0
+    );
+}
+
 /// The biped with a hat and boots of its own, each a mesh beside its body's: the hat in
 /// felt, with a shape that lifts it, and the boots in leather with soles of rubber.
 fn dressed_biped() -> Character {
@@ -2100,7 +2175,11 @@ fn dressed_biped() -> Character {
     character.materials.extend([
         ("Felt".into(), [0.2, 0.3, 0.2, 1.0], None),
         ("Leather".into(), [0.3, 0.2, 0.1, 1.0], None),
-        ("Rubber".into(), [0.05, 0.05, 0.05, 1.0], None),
+        (
+            "Rubber".into(),
+            [1.0, 1.0, 1.0, 1.0],
+            Some(png(4, [12, 12, 12, 255])),
+        ),
     ]);
     character
 }
@@ -2329,59 +2408,9 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
             .iter()
             .any(|(at, _, _)| rest.iter().any(|p| p.distance(*at) < 1e-4))
     };
-    let rest: Vec<Vec3> = character.at_rest().into_iter().map(placed).collect();
-    let influences: Vec<Vec<(usize, f32)>> = character
-        .meshes
-        .iter()
-        .flat_map(|m| &m.prims)
-        .flat_map(|p| &p.influences)
-        .cloned()
-        .collect();
     // Everything drawn is where the source skins it, the body and what is worn alike.
-    // The frame is next to no time long, so the pose is the clip's at that time and
-    // nothing of the frames before.
-    let frames = |app: &mut App, seconds: f32| {
-        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_secs_f32(seconds),
-        ));
-    };
-    let holds = |app: &mut App, t: f32| {
-        frames(app, 1e-6);
-        {
-            let mut entity = app.world_mut().entity_mut(person);
-            entity.insert((
-                Visibility::Inherited,
-                InheritedVisibility::VISIBLE,
-                PersonLevel::Street,
-            ));
-            let mut animation = entity.get_mut::<PersonAnimation>().expect("animated");
-            animation.playing = false;
-            animation.clip = Some("walk".into());
-            animation.time = t;
-        }
-        app.update();
-        let source: Vec<Vec3> = character.skinned(t).into_iter().map(placed).collect();
-        let mut worst = 0.0f32;
-        let mut at_worst = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
-        for (at_rest, now, weights) in &skinned_in_app(app.world_mut(), person) {
-            let nearest = (0..rest.len())
-                .filter(|&i| rest[i].distance(*at_rest) < 1e-4)
-                .min_by(|&a, &b| {
-                    weights_apart(&influences[a], weights)
-                        .total_cmp(&weights_apart(&influences[b], weights))
-                })
-                .unwrap_or_else(|| panic!("no source vertex rests at {at_rest}"));
-            if now.distance(source[nearest]) > worst {
-                worst = now.distance(source[nearest]);
-                at_worst = (*at_rest, *now, source[nearest]);
-            }
-        }
-        assert!(
-            worst < MILLIMETRE,
-            "at {t} s a vertex is {:.3} mm from where the source skins it: {at_worst:?}",
-            worst * 1000.0
-        );
-    };
+    let holds =
+        |app: &mut App, t: f32| held_to(app, person, t, &[(&character, &[0, 1, 2])], &placed);
     holds(&mut app, 0.2);
     assert!(draws(app.world_mut(), &hat_rest) && draws(app.world_mut(), &boots_rest));
 
@@ -2408,7 +2437,7 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
     assert!((weights(&app, hat_entity)[0] - 0.6).abs() < 1e-6);
     // Carried a metre a second at sixty frames a second, then stopped dead: the hat goes
     // on, and comes to rest again.
-    frames(&mut app, 1.0 / 60.0);
+    frame_of(&mut app, 1.0 / 60.0);
     let mut at = 0.0;
     let mut swung = Vec::new();
     for frame in 0..240 {
@@ -2440,7 +2469,7 @@ fn a_character_puts_on_and_takes_off_the_parts_its_pack_declares() {
 
     // The boots come off and the hat stays, swinging.
     let wear = |app: &mut App, outfit: Vec<Handle<GarmentAsset>>| {
-        frames(app, 1e-6);
+        frame_of(app, 1e-6);
         app.world_mut().entity_mut(person).insert(Outfit(outfit));
         for _ in 0..3 {
             app.update();
@@ -2495,4 +2524,224 @@ fn a_part_is_made_of_what_the_character_has_beside_its_body() {
     assert!(same.contains("hat"), "{same}");
     let name = refused(&|m| m.parts[0].name = "Top Hat".into());
     assert!(name.contains("Top Hat"), "{name}");
+}
+
+/// The biped in a cap: another file of the same character, whose `Hat` is flat and wide
+/// and drawn in a felt of its own, with the picture the first file's soles have.
+fn capped_biped() -> Character {
+    let mut character = biped();
+    let armature = character.armature();
+    let to_arm = armature.inverse();
+    let turn = character.armature.1;
+    let head = character
+        .joints
+        .iter()
+        .position(|joint| joint.name == "mixamorig:Head")
+        .expect("a head");
+    let at = armature.transform_point3(character.joints[head].at);
+    let mut cap = Prim {
+        material: 1,
+        ..Prim::default()
+    };
+    tube(
+        &mut cap,
+        (
+            at + Vec3::new(0.0, 0.16, 0.0),
+            at + Vec3::new(0.0, 0.19, 0.0),
+        ),
+        0.13,
+        head,
+        None,
+        None,
+        0,
+    );
+    for v in 0..cap.positions.len() {
+        cap.positions[v] = to_arm.transform_point3(cap.positions[v]);
+        cap.normals[v] = (turn.inverse() * cap.normals[v]).normalize();
+    }
+    character.meshes.push(Mesh {
+        name: "Hat".into(),
+        skin: (0..character.joints.len()).collect(),
+        prims: vec![cap],
+        morph_names: Vec::new(),
+    });
+    character.materials.push((
+        "Felt".into(),
+        [0.5, 0.1, 0.1, 1.0],
+        Some(png(4, [12, 12, 12, 255])),
+    ));
+    character
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "two files of one character through the pack, the cook and the app"
+)]
+fn a_part_is_read_from_another_file_of_the_same_skeleton() {
+    let character = dressed_biped();
+    let capped = capped_biped();
+    let (bytes, cap_bytes) = (glb(&character), glb(&capped));
+    let mut manifest = dressed_manifest();
+    manifest.parts.push(GltfPartSpec {
+        name: "cap".into(),
+        slot: "head".into(),
+        layer: 1,
+        from: Some("cap.glb".into()),
+        meshes: vec!["Hat".into()],
+        ..GltfPartSpec::default()
+    });
+    let others: [(&str, &[u8]); 1] = [("cap.glb", &cap_bytes)];
+    let pack = compile_gltf_slices(&bytes, &others, Some(&manifest), false).expect("pack-gltf");
+    let pack = decode_body_pack(&encode_body_pack(&pack, true).expect("encodes")).expect("decodes");
+
+    // The cap is a part beside the hat, called after itself, and the hat is the first
+    // file's own. They share a slot, so one is worn.
+    let part = |name: &str| pack.part(name).expect("the part is declared");
+    assert_eq!(part("hat").meshes, ["Hat"]);
+    assert_eq!(part("cap").meshes, ["cap/Hat"]);
+    let worn: Vec<&str> = pack
+        .worn::<&str>(&[])
+        .expect("the first of each slot")
+        .into_iter()
+        .map(|part| part.name.as_str())
+        .collect();
+    assert_eq!(worn, ["boots", "hat"]);
+    let both = pack
+        .worn(&["hat", "cap"])
+        .expect_err("two on one head")
+        .to_string();
+    assert!(both.contains("hat") && both.contains("cap"), "{both}");
+    // Each file's felt is a material of its own under the one name, and the picture both
+    // files hold is held once.
+    let felts: Vec<[f32; 4]> = pack
+        .materials
+        .iter()
+        .filter(|material| material.name == "Felt")
+        .map(|material| material.base_color)
+        .collect();
+    assert_eq!(felts.len(), 2, "a felt a file");
+    let apart: f32 = (0..3).map(|c| (felts[0][c] - felts[1][c]).abs()).sum();
+    assert!(apart > 0.1, "each in its own colour");
+    assert_eq!(pack.images.len(), 1, "one picture, held once");
+
+    let clips = from_gltf(&bytes, 30.0).expect("the clip reads");
+    let walk = [ImportedClip {
+        clip: clips[0].clone(),
+        looped: true,
+    }];
+    let detail = PeopleDetail {
+        skin: 64,
+        ..PeopleDetail::STREET
+    };
+    let workshop = PeopleWorkshop::new(pack.clone(), detail);
+    let spec = CharacterSpec::default();
+    let body = workshop
+        .cook_body_wearing(&spec, &["cap"], &[], &walk)
+        .expect("the body cooks");
+    let garments = workshop
+        .cook_parts(&spec, &["cap", "hat"])
+        .expect("the parts cook");
+    let [cap, hat] = garments.as_slice() else {
+        panic!("a garment a part, not {}", garments.len());
+    };
+    assert_eq!((cap.fits, hat.fits), (body.fit(), body.fit()));
+    assert_eq!(cap.drawn.parts.len(), 1);
+    assert_eq!(cap.drawn.parts[0].name, "cap/Hat");
+    // The cap is the second file's mesh whole, where that file rests it, and it swings
+    // as the manifest says felt does.
+    let (low, _) = character.body_span();
+    let placed = |p: Vec3| p - Vec3::Y * low;
+    let cooked = &cap.drawn.meshes[cap.drawn.parts[0].mesh as usize];
+    let source = &capped.meshes[1].prims[0];
+    assert_eq!(cooked.indices.len(), source.indices.len());
+    let armature = capped.armature();
+    let rests: Vec<Vec3> = source
+        .positions
+        .iter()
+        .map(|p| placed(armature.transform_point3(*p)))
+        .collect();
+    for position in &cooked.positions {
+        let position = Vec3::from_array(*position);
+        assert!(
+            rests.iter().any(|rest| rest.distance(position) < 1e-4),
+            "no vertex of the cap rests at {position}"
+        );
+    }
+    assert_eq!(cap.drawn.sways.len(), 1);
+    assert_eq!(hat.drawn.sways.len(), 1);
+
+    // In the app the cap moves with the head it is on, and the hat goes on in its place.
+    let directory = scratch("capped");
+    let write = |name: &str, bytes: Vec<u8>| {
+        std::fs::write(directory.join(name), bytes).expect("writes");
+    };
+    write("character.body", body.to_bytes().expect("the body encodes"));
+    write("character.cap.garment", cap.to_bytes().expect("encodes"));
+    write("character.hat.garment", hat.to_bytes().expect("encodes"));
+    let mut app = app(&directory);
+    let server = app.world().resource::<AssetServer>().clone();
+    let cap_file: Handle<GarmentAsset> = server.load("character.cap.garment");
+    let hat_file: Handle<GarmentAsset> = server.load("character.hat.garment");
+    let person = app
+        .world_mut()
+        .spawn((
+            PersonBody(server.load("character.body")),
+            Outfit(vec![cap_file]),
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    run_until(&mut app, |world| {
+        world.get::<PersonSpawned>(person).is_some()
+    });
+    app.world_mut()
+        .entity_mut(person)
+        .insert(Visibility::Hidden);
+    app.update();
+    for t in [0.2, 0.5] {
+        held_to(
+            &mut app,
+            person,
+            t,
+            &[(&character, &[0]), (&capped, &[1])],
+            &placed,
+        );
+    }
+    app.world_mut()
+        .entity_mut(person)
+        .insert(Outfit(vec![hat_file]));
+    for _ in 0..3 {
+        app.update();
+    }
+    held_to(&mut app, person, 0.8, &[(&character, &[0, 1])], &placed);
+    let _ = std::fs::remove_dir_all(directory);
+
+    // A file that was not given, a mesh it does not have, a material named there and a
+    // bone the character does not have are refused, each by its name.
+    let refused = |others: &[(&str, &[u8])], edit: &dyn Fn(&mut GltfPartSpec)| {
+        let mut manifest = manifest.clone();
+        edit(manifest.parts.last_mut().expect("the cap"));
+        format!(
+            "{:#}",
+            compile_gltf_slices(&bytes, others, Some(&manifest), false).expect_err("refused")
+        )
+    };
+    let missing = refused(&[], &|_| {});
+    assert!(missing.contains("cap.glb"), "{missing}");
+    let mesh = refused(&others, &|part| part.meshes = vec!["Hood".into()]);
+    assert!(mesh.contains("Hood"), "{mesh}");
+    let material = refused(&others, &|part| part.materials = vec!["Felt".into()]);
+    assert!(material.contains("meshes"), "{material}");
+    let stranger = glb_with(&capped, |doc| {
+        let head = doc["nodes"]
+            .as_array_mut()
+            .expect("nodes")
+            .iter_mut()
+            .find(|node| node["name"] == "mixamorig:Head")
+            .expect("a head");
+        head["name"] = json!("Skull");
+    });
+    let bone = refused(&[("cap.glb", &stranger)], &|_| {});
+    assert!(bone.contains("Skull"), "{bone}");
 }

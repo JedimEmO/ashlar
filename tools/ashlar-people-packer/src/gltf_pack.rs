@@ -28,7 +28,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
@@ -130,6 +130,11 @@ pub struct GltfPartSpec {
     /// smaller.
     #[serde(default)]
     pub layer: u8,
+    /// Another glTF the part is read from, by its path beside the manifest: a file of the
+    /// same skeleton, such as the same character exported in other hair. `None` reads
+    /// it from the character's own file. A part from another file names its meshes there.
+    #[serde(default)]
+    pub from: Option<String>,
     /// The glTF meshes it is made of, by the name of the mesh or of its node.
     #[serde(default)]
     pub meshes: Vec<String>,
@@ -214,7 +219,8 @@ fn default_free_m() -> f32 {
 }
 
 /// Compile a `.glb` / `.gltf` file on disk (plus optional `.bodypack.ron`
-/// manifest) into a validated `.bodypack` v3 [`BodyPack`].
+/// manifest) into a validated `.bodypack` v3 [`BodyPack`]. The files its parts are read
+/// `from` are found beside the manifest.
 pub fn compile_gltf_pack(
     gltf_path: &Path,
     manifest_path: Option<&Path>,
@@ -235,10 +241,34 @@ pub fn compile_gltf_pack(
         .with_context(|| format!("parsing glTF {}", gltf_path.display()))?;
     let base_dir = gltf_path.parent();
     let buffers = load_gltf_buffers(&parsed, base_dir)?;
+    let beside = manifest_path.and_then(Path::parent);
+    let mut others: Vec<Other> = Vec::new();
+    for from in manifest
+        .iter()
+        .flat_map(|manifest| &manifest.parts)
+        .filter_map(|part| part.from.as_ref())
+    {
+        if others.iter().any(|other| other.name == *from) {
+            continue;
+        }
+        let path = beside.map_or_else(|| Path::new(from).to_path_buf(), |dir| dir.join(from));
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("reading glTF {}", path.display()))?;
+        let parsed = gltf::Gltf::from_slice(&bytes)
+            .with_context(|| format!("parsing glTF {}", path.display()))?;
+        let dir = path.parent().map(Path::to_path_buf);
+        others.push(Other {
+            name: from.clone(),
+            buffers: load_gltf_buffers(&parsed, dir.as_deref())?,
+            doc: parsed.document,
+            base_dir: dir,
+        });
+    }
     compile_gltf_document(
         &parsed.document,
         &buffers,
         base_dir,
+        &others,
         manifest.as_ref(),
         force_hero_rig,
     )
@@ -251,9 +281,60 @@ pub fn compile_gltf_slice(
     manifest: Option<&GltfPackManifest>,
     force_hero_rig: bool,
 ) -> Result<BodyPack> {
+    compile_gltf_slices(glb_bytes, &[], manifest, force_hero_rig)
+}
+
+/// As [`compile_gltf_slice`], with the other `.glb` files the manifest's parts are read
+/// `from`, each by the name a part gives it.
+pub fn compile_gltf_slices(
+    glb_bytes: &[u8],
+    others: &[(&str, &[u8])],
+    manifest: Option<&GltfPackManifest>,
+    force_hero_rig: bool,
+) -> Result<BodyPack> {
     let parsed = gltf::Gltf::from_slice(glb_bytes).context("parsing glTF slice")?;
     let buffers = load_gltf_buffers(&parsed, None)?;
-    compile_gltf_document(&parsed.document, &buffers, None, manifest, force_hero_rig)
+    let others = others
+        .iter()
+        .map(|(name, bytes)| {
+            let parsed = gltf::Gltf::from_slice(bytes)
+                .with_context(|| format!("parsing the glTF slice `{name}`"))?;
+            Ok(Other {
+                name: (*name).to_owned(),
+                buffers: load_gltf_buffers(&parsed, None)?,
+                doc: parsed.document,
+                base_dir: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    compile_gltf_document(
+        &parsed.document,
+        &buffers,
+        None,
+        &others,
+        manifest,
+        force_hero_rig,
+    )
+}
+
+/// A glTF beside the character's own, which parts are read from.
+struct Other {
+    /// What a part's `from` calls it.
+    name: String,
+    doc: gltf::Document,
+    buffers: Vec<Vec<u8>>,
+    base_dir: Option<PathBuf>,
+}
+
+/// A mesh a part brings from another file, read into the character's bind.
+struct Brought {
+    /// Which of the manifest's parts it is of.
+    part: usize,
+    /// The glTF node and mesh it came from.
+    from: [Option<String>; 2],
+    /// The bone it hangs from.
+    bone: u16,
+    prims: Vec<Primitive>,
 }
 
 fn load_gltf_buffers(parsed: &gltf::Gltf, base_dir: Option<&Path>) -> Result<Vec<Vec<u8>>> {
@@ -523,6 +604,7 @@ fn compile_gltf_document(
     doc: &gltf::Document,
     buffers: &[Vec<u8>],
     base_dir: Option<&Path>,
+    others: &[Other],
     manifest: Option<&GltfPackManifest>,
     force_hero_rig: bool,
 ) -> Result<BodyPack> {
@@ -615,8 +697,32 @@ fn compile_gltf_document(
             &mut materials,
         )?);
     }
+    // What parts bring from other files, bound to this skeleton by the names of its bones.
+    let mut brought: Vec<Brought> = Vec::new();
+    for (index, part) in cfg.parts.iter().enumerate() {
+        let Some(from) = &part.from else {
+            continue;
+        };
+        let other = others
+            .iter()
+            .find(|other| other.name == *from)
+            .with_context(|| {
+                format!(
+                    "part `{}` is read from `{from}`, which was not given",
+                    part.name
+                )
+            })?;
+        brought.extend(
+            read_brought(index, part, other, &skeleton, &bone_names, &mut materials)
+                .with_context(|| format!("part `{}`, read from `{from}`", part.name))?,
+        );
+    }
     let mut morph_names: Vec<String> = Vec::new();
-    for prim in read.iter().flatten() {
+    for prim in read
+        .iter()
+        .flatten()
+        .chain(brought.iter().flat_map(|brought| &brought.prims))
+    {
         for (name, _) in &prim.morphs {
             if !morph_names.contains(name) {
                 morph_names.push(name.clone());
@@ -647,15 +753,33 @@ fn compile_gltf_document(
 
     // 6. The other meshes as parts sharing the pack's vertices, each joined on its own.
     let mut aux_submeshes = Vec::new();
-    // The glTF mesh and node each came from, and the material it is drawn in.
-    let mut aux_sources: Vec<([Option<String>; 2], String)> = Vec::new();
-    for (node, prims) in ordered.iter().zip(&read).skip(1) {
-        let aux_name = node
-            .name()
-            .or_else(|| node.mesh().and_then(|m| m.name()))
-            .unwrap_or("aux")
-            .to_owned();
-        let parent_bone = joint_above(node.index(), &node_parent, &skeleton);
+    // The glTF mesh and node each came from, the material it is drawn in, and the part
+    // that brought it from another file.
+    let mut aux_sources: Vec<AuxSource> = Vec::new();
+    let own = ordered.iter().zip(&read).skip(1).map(|(node, prims)| {
+        let from = [
+            node.name().map(str::to_owned),
+            node.mesh().and_then(|m| m.name().map(str::to_owned)),
+        ];
+        let bone = joint_above(node.index(), &node_parent, &skeleton);
+        (from, bone, prims, None)
+    });
+    let theirs = brought.iter().map(|brought| {
+        (
+            brought.from.clone(),
+            brought.bone,
+            &brought.prims,
+            Some(brought.part),
+        )
+    });
+    for (from, parent_bone, prims, part) in own.chain(theirs) {
+        let named = from.iter().flatten().next().map_or("aux", String::as_str);
+        // What a part brings is called after the part, so it shares no name with a mesh
+        // of the character's own or of another part.
+        let aux_name = part.map_or_else(
+            || named.to_owned(),
+            |part| format!("{}/{named}", cfg.parts[part].name),
+        );
         let first = gathered.positions.len();
         let welded = gathered.weld(prims, &morph_names);
         let faces: Vec<Vec<[u32; 4]>> = welded.iter().map(|(q, _)| q.clone()).collect();
@@ -667,13 +791,11 @@ fn compile_gltf_document(
                 format!("{aux_name}_{pi}")
             };
             let material = &materials.list[usize::from(prim.material)];
-            aux_sources.push((
-                [
-                    node.name().map(str::to_owned),
-                    node.mesh().and_then(|m| m.name().map(str::to_owned)),
-                ],
-                prim.material_name.clone(),
-            ));
+            aux_sources.push(AuxSource {
+                from: from.clone(),
+                material: prim.material_name.clone(),
+                part,
+            });
             aux_submeshes.push(AuxSubmeshTemplate {
                 name: part_name,
                 material_key: format!("pack:{}", prim.material),
@@ -1068,18 +1190,57 @@ fn compile_gltf_document(
     Ok(pack)
 }
 
+/// Where an auxiliary submesh came from.
+struct AuxSource {
+    /// The names of its glTF node and mesh.
+    from: [Option<String>; 2],
+    /// The name of the material it is drawn in.
+    material: String,
+    /// The part that brought it from another file, by its place in the manifest.
+    part: Option<usize>,
+}
+
 /// The parts the manifest declares, each made of the submeshes its meshes and materials
-/// name. `sources` has, for each of `aux`, the names of the glTF node and mesh it came
-/// from and of the material it is drawn in; `body_materials` are the materials of the
-/// body's own mesh, a face each.
+/// name in the character's own file, or of those it brought from another. `sources` has
+/// where each of `aux` came from; `body_materials` are the materials of the body's own
+/// mesh, a face each.
 fn parts_of(
     cfg: &GltfPackManifest,
     aux: &[AuxSubmeshTemplate],
-    sources: &[([Option<String>; 2], String)],
+    sources: &[AuxSource],
     body_materials: &[String],
 ) -> Result<Vec<PackPart>> {
     let mut parts = Vec::with_capacity(cfg.parts.len());
-    for spec in &cfg.parts {
+    for (index, spec) in cfg.parts.iter().enumerate() {
+        let mut covers = BodyRegionMask::NONE;
+        for region in &spec.covers {
+            let Some(region) = BodyRegion::from_name(region) else {
+                bail!(
+                    "part `{}` covers `{region}`, which is no region of a body",
+                    spec.name
+                );
+            };
+            covers = covers.with(region);
+        }
+        let made = |meshes: Vec<String>| PackPart {
+            name: spec.name.clone(),
+            slot: spec.slot.clone(),
+            layer: spec.layer,
+            meshes,
+            covers,
+            hair: spec.hair,
+        };
+        if spec.from.is_some() {
+            // Read and checked where it was brought.
+            let meshes = aux
+                .iter()
+                .zip(sources)
+                .filter(|(_, source)| source.part == Some(index))
+                .map(|(aux, _)| aux.name.clone())
+                .collect();
+            parts.push(made(meshes));
+            continue;
+        }
         if let Some(own) = spec
             .materials
             .iter()
@@ -1091,9 +1252,15 @@ fn parts_of(
                 spec.name
             );
         }
-        let named = |(from, material): &([Option<String>; 2], String)| {
-            from.iter().flatten().any(|name| spec.meshes.contains(name))
-                || spec.materials.contains(material)
+        let own = || sources.iter().filter(|source| source.part.is_none());
+        let named = |source: &AuxSource| {
+            source.part.is_none()
+                && (source
+                    .from
+                    .iter()
+                    .flatten()
+                    .any(|name| spec.meshes.contains(name))
+                    || spec.materials.contains(&source.material))
         };
         let meshes: Vec<String> = aux
             .iter()
@@ -1102,10 +1269,7 @@ fn parts_of(
             .map(|(aux, _)| aux.name.clone())
             .collect();
         for mesh in &spec.meshes {
-            if !sources
-                .iter()
-                .any(|(from, _)| from.iter().flatten().any(|name| name == mesh))
-            {
+            if !own().any(|source| source.from.iter().flatten().any(|name| name == mesh)) {
                 bail!(
                     "part `{}` names the mesh `{mesh}`, which the glTF does not have beside \
                      the body's own",
@@ -1114,7 +1278,7 @@ fn parts_of(
             }
         }
         for material in &spec.materials {
-            if !sources.iter().any(|(_, drawn)| drawn == material) {
+            if !own().any(|source| source.material == *material) {
                 bail!(
                     "part `{}` names the material `{material}`, which no mesh beside the \
                      body's own is drawn in",
@@ -1122,26 +1286,117 @@ fn parts_of(
                 );
             }
         }
-        let mut covers = BodyRegionMask::NONE;
-        for region in &spec.covers {
-            let Some(region) = BodyRegion::from_name(region) else {
-                bail!(
-                    "part `{}` covers `{region}`, which is no region of a body",
-                    spec.name
-                );
-            };
-            covers = covers.with(region);
-        }
-        parts.push(PackPart {
-            name: spec.name.clone(),
-            slot: spec.slot.clone(),
-            layer: spec.layer,
-            meshes,
-            covers,
-            hair: spec.hair,
-        });
+        parts.push(made(meshes));
     }
     Ok(parts)
+}
+
+/// The meshes `part` names in `other`, read into the character's bind: each vertex by its
+/// own skin's inverse bind matrices onto the bones of `skeleton` that its joints are
+/// called after.
+fn read_brought<'a>(
+    index: usize,
+    part: &GltfPartSpec,
+    other: &'a Other,
+    skeleton: &Skeleton,
+    bone_names: &[String],
+    materials: &mut Materials<'a>,
+) -> Result<Vec<Brought>> {
+    if !part.materials.is_empty() {
+        bail!("a part from another file names its meshes there, not its materials");
+    }
+    if part.meshes.is_empty() {
+        bail!("it names no mesh of that file");
+    }
+    let doc = &other.doc;
+    let node_count = doc.nodes().len();
+    let mut node_parent: Vec<Option<usize>> = vec![None; node_count];
+    for node in doc.nodes() {
+        for child in node.children() {
+            node_parent[child.index()] = Some(node.index());
+        }
+    }
+    let mut node_world: Vec<Mat4> = vec![Mat4::IDENTITY; node_count];
+    let mut computed = vec![false; node_count];
+    for i in 0..node_count {
+        compute_node_world(doc, &node_parent, i, &mut node_world, &mut computed);
+    }
+    // The character's skeleton as this file's nodes hold it: a node is the bone it is
+    // called after.
+    let bone_by_name: HashMap<&str, u16> = bone_names
+        .iter()
+        .enumerate()
+        .map(|(bone, name)| (name.as_str(), bone as u16))
+        .collect();
+    let mut bone_of = HashMap::new();
+    let mut nodes = vec![usize::MAX; bone_names.len()];
+    for node in doc.nodes() {
+        if let Some(&bone) = node.name().and_then(|name| bone_by_name.get(name)) {
+            bone_of.insert(node.index(), bone);
+            nodes[usize::from(bone)] = node.index();
+        }
+    }
+    let theirs = Skeleton {
+        nodes,
+        bone_of,
+        parents: skeleton.parents.clone(),
+        binds: skeleton.binds.clone(),
+        scaled: skeleton.scaled.clone(),
+    };
+    materials.enter(&other.buffers, other.base_dir.as_deref());
+    let mut out = Vec::new();
+    for name in &part.meshes {
+        let found: Vec<gltf::Node<'_>> = doc
+            .nodes()
+            .filter(|node| {
+                node.mesh().is_some_and(|mesh| {
+                    node.name() == Some(name.as_str()) || mesh.name() == Some(name.as_str())
+                })
+            })
+            .collect();
+        if found.is_empty() {
+            bail!("it names the mesh `{name}`, which that file does not have");
+        }
+        for node in found {
+            if let Some(skin) = node.skin() {
+                if let Some(joint) = skin
+                    .joints()
+                    .find(|joint| !theirs.bone_of.contains_key(&joint.index()))
+                {
+                    bail!(
+                        "its mesh `{name}` is skinned to `{}`, which is no bone of the character",
+                        joint.name().unwrap_or("a bone with no name")
+                    );
+                }
+            } else {
+                let mut above = node_parent[node.index()];
+                while above.is_some_and(|n| !theirs.bone_of.contains_key(&n)) {
+                    above = above.and_then(|n| node_parent[n]);
+                }
+                if above.is_none() {
+                    bail!("its mesh `{name}` has no skin and hangs from no bone of the character");
+                }
+            }
+            let prims = read_mesh_node(
+                &node,
+                &other.buffers,
+                &theirs,
+                &node_parent,
+                &node_world,
+                materials,
+            )?;
+            out.push(Brought {
+                part: index,
+                from: [
+                    node.name().map(str::to_owned),
+                    node.mesh().and_then(|mesh| mesh.name().map(str::to_owned)),
+                ],
+                bone: joint_above(node.index(), &node_parent, &theirs),
+                prims,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The humanoid region of a face: that of the bone moving its corners most, or of the
@@ -1688,9 +1943,11 @@ struct Materials<'a> {
     skin: &'a [String],
     hair: &'a [String],
     list: Vec<PackMaterial>,
-    by_gltf: HashMap<Option<usize>, u16>,
+    /// Which file is being read: the character's own is the first.
+    file: usize,
+    by_gltf: HashMap<(usize, Option<usize>), u16>,
     images: Vec<PackImage>,
-    image_of: Vec<((usize, bool, u32, u32), u32)>,
+    image_of: Vec<((usize, usize, bool, u32, u32), u32)>,
     decoded: HashMap<usize, image::RgbaImage>,
 }
 
@@ -1707,6 +1964,7 @@ impl<'a> Materials<'a> {
             skin,
             hair,
             list: Vec::new(),
+            file: 0,
             by_gltf: HashMap::new(),
             images: Vec::new(),
             image_of: Vec::new(),
@@ -1718,9 +1976,19 @@ impl<'a> Materials<'a> {
         (self.list, self.images)
     }
 
+    /// Reads another file from here on. Its materials and maps are its own, whatever
+    /// they are numbered; a map that is the same picture as one already held is held
+    /// once.
+    fn enter(&mut self, buffers: &'a [Vec<u8>], base_dir: Option<&'a Path>) {
+        self.buffers = buffers;
+        self.base_dir = base_dir;
+        self.file += 1;
+        self.decoded.clear();
+    }
+
     /// The pack material a glTF material became.
     fn material(&mut self, material: &gltf::Material<'_>) -> Result<u16> {
-        if let Some(&id) = self.by_gltf.get(&material.index()) {
+        if let Some(&id) = self.by_gltf.get(&(self.file, material.index())) {
             return Ok(id);
         }
         let name = material.name().map_or_else(
@@ -1815,7 +2083,7 @@ impl<'a> Materials<'a> {
         };
         let id = self.list.len() as u16;
         self.list.push(pack);
-        self.by_gltf.insert(material.index(), id);
+        self.by_gltf.insert((self.file, material.index()), id);
         Ok(id)
     }
 
@@ -1828,7 +2096,7 @@ impl<'a> Materials<'a> {
             Tweak::NormalScale(s) => (1, s.to_bits()),
             Tweak::Occlusion(s) => (2, s.to_bits()),
         };
-        let key = (index, srgb, tag, value);
+        let key = (self.file, index, srgb, tag, value);
         if let Some(&(_, id)) = self.image_of.iter().find(|(k, _)| *k == key) {
             return Ok(id);
         }
@@ -1881,8 +2149,7 @@ impl<'a> Materials<'a> {
         let sampler = texture.sampler();
         let repeats =
             |mode: gltf::texture::WrappingMode| mode != gltf::texture::WrappingMode::ClampToEdge;
-        let id = self.images.len() as u32;
-        self.images.push(PackImage {
+        let image = PackImage {
             name: source
                 .name()
                 .map_or_else(|| format!("image_{index}"), str::to_owned),
@@ -1892,7 +2159,21 @@ impl<'a> Materials<'a> {
             repeat_u: repeats(sampler.wrap_s()),
             repeat_v: repeats(sampler.wrap_t()),
             rgba: rgba.into_raw(),
-        });
+        };
+        // A second file of one character holds many of the first's pictures again.
+        let held = (self.file > 0)
+            .then(|| {
+                self.images.iter().position(|held| {
+                    (held.width, held.height, held.srgb) == (image.width, image.height, image.srgb)
+                        && (held.repeat_u, held.repeat_v) == (image.repeat_u, image.repeat_v)
+                        && held.rgba == image.rgba
+                })
+            })
+            .flatten();
+        let id = held.unwrap_or(self.images.len()) as u32;
+        if held.is_none() {
+            self.images.push(image);
+        }
         self.image_of.push((key, id));
         Ok(id)
     }
