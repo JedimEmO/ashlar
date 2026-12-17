@@ -395,12 +395,16 @@ cargo run --release -p people-studio -- --body out/fox.body --body-clip walk
 The skeleton, the skin weights, the shape keys and the materials come through as the file has them.
 A Z-up export or an armature scaled by a hundredth comes out in metres with Y up.
 An optional manifest, passed with `--manifest`, declares sliders, sockets, which materials are skin or hair,
-and what hangs loose.
+what hangs loose, what the character wears and the colours it can be given.
 
-Such a character is cooked whole.
-It gets no generated face, hair or garments, since the wardrobe's patterns are fitted to the library's people,
+Such a character gets no generated face or hair, and none of the wardrobe's garments.
+The wardrobe's patterns are fitted to the library's people,
 and `cook_head` and `cook_garments` refuse it with an error that says so.
-A game spawns it with a `PersonBody` on the entity and no recipe.
+With no parts declared it is cooked whole, and a game spawns it with a `PersonBody` on the entity and no recipe.
+
+One such character is not a cast.
+The sections below make a file into a base that many people are declared on:
+[what it wears](#what-it-wears), [its colours](#its-colours) and [its build](#its-build).
 
 At runtime it gets what its skeleton supports.
 With two arms and two legs it has a rig, and so foot lock, reach and gaze.
@@ -477,6 +481,150 @@ The side a swing would press into the body stays where the skin put it, and the 
 `ashlar-people-packer inspect out/fox.body` lists a cooked body's sways and how many parts each moves.
 A person spawned from such a body has a `Sways` component on its root.
 
+### What it wears
+
+A character comes out of its editor with its hair, its dress and its boots on.
+Cooked whole, it wears them for good:
+a game cannot take the boots off, and two people of one body are dressed alike.
+
+`parts` in the manifest names what is put on and taken off.
+Here is a guard with two heads of hair, a coat and boots:
+
+```ron
+parts: [
+    (name: "long-hair", slot: "hair", meshes: ["Hair"]),
+    (name: "cropped-hair", slot: "hair", from: Some("guard-cropped.glb"), meshes: ["Hair"]),
+    (name: "coat", slot: "torso", layer: 1, meshes: ["Coat"]),
+    (name: "boots", slot: "feet", layer: 1, materials: ["Leather", "Sole"]),
+],
+```
+
+A part names its meshes by their glTF mesh or node, or its materials, and what no part names is the body.
+Two parts in one slot are two choices, and a person wears one of them.
+`layer` is what it is worn over: 0 lies on the skin.
+
+A second head of hair or another outfit is usually a second export of the same character.
+`from` names that file, beside the manifest, and the part's meshes there.
+They are bound to the character's skeleton by the names of its bones,
+and a mesh skinned to a bone the character lacks is refused.
+
+`cook-character` then writes more than a body:
+
+```sh
+cargo run --release -p ashlar-people-packer -- \
+    cook-character --pack out/guard.bodypack --clip guard.glb --loop idle \
+    --wear cropped-hair --wear coat --wear boots --out out/guard.body
+```
+
+Beside `guard.body` it writes a `.garment` for every part, `guard.coat.garment` and the rest,
+and `guard.person`, the recipe that names the body and what is worn.
+With no `--wear` the recipe wears the first part declared for each slot.
+A game spawns the recipe with a `PersonFile`, and changes clothes through the `Outfit` on the root,
+as it does for the library's people.
+A part keeps the shapes of the face that move it and the sways that swing it.
+
+A body is cooked under the hair it wears, since the skin under cards is shaded by them.
+Hair put on at runtime lies on skin shaded for the first, which differs a little along the parting.
+Cook a body for each head of hair where that shows.
+
+### Its colours
+
+Two people of one body in the same brown hair and the same red dress are one person twice.
+`dyes` in the manifest names the colours a declaration sets, each a name and the materials it dyes together:
+
+```ron
+dyes: {
+    "hair": ["Hair cards"],
+    "skin": ["Skin"],
+    "coat": ["Wool", "Lining"],
+    "trim": ["Braid"],
+},
+```
+
+A person is given a colour for a dye, or for one material by its own name:
+
+```sh
+cook-character --pack out/guard.bodypack --dye hair=#6e2a12 --dye coat=#1d4a38 --out out/red.body
+```
+
+The colour is what the surfaces are to be *on average*, not a tint laid over them.
+The cook measures what each material is on average as it was made, through its colour map and over the faces drawn in it,
+and takes it from there to the colour asked for.
+Every texel keeps its lightness against the rest, so the weave of a cloth and the strands of hair stay as they were painted.
+The materials of one dye each come to the tint asked for, and stay as light against each other as they were made.
+
+Notice that a gold braid in the same dye as its coat turns the coat's colour.
+Give it a dye of its own, as `trim` above, and it stays gold until it is dyed too.
+
+`#rrggbb` is a colour as a screen shows it; three numbers, `0.16,0.02,0.01`, are linear.
+A lit surface in a bright scene reads lighter than its colour, as the material it replaces did.
+`ashlar-people-packer inspect out/guard.bodypack` lists every material with the colour it was made in,
+which is the colour to start from.
+A name that is no dye and no material is refused, with the names the pack has.
+
+### Its build
+
+A character from a file has the shapes its maker gave it, and those are seldom a longer leg or a broader shoulder.
+Its skeleton is what every such character has, so a body is reshaped there.
+
+`pack-gltf` gives a skeleton whose roles it knows these sliders, each from -1 to 1 and at rest at 0:
+
+| Slider | What it changes |
+| --- | --- |
+| `build.legs`, `build.arms`, `build.torso`, `build.neck` | Lengths. |
+| `build.shoulders`, `build.hips` | The widths of the frame. |
+| `build.chest`, `build.waist` | The trunk about its upper and its lower spine. |
+| `build.head`, `build.hands`, `build.feet` | Sizes. |
+| `build.weight` | Girth all over, most about the trunk and the thighs. |
+| `build.muscle` | Girth about the limbs, the chest and the neck. |
+
+```sh
+cook-character --pack out/guard.bodypack --slider build.legs=0.6 --slider build.weight=-0.5 --out out/lean.body
+```
+
+A slider grows pieces of the body about their bones.
+A piece is a bone and what hangs from it that is no piece of its own: a finger grows with its hand.
+The piece is scaled where the body rests, and what hangs from it is carried,
+so a longer thigh puts the knee lower and leaves the calf the length it was.
+Every vertex follows the bones it is skinned to, so skin, hair, clothes and boots are reshaped together,
+and the skeleton comes out with the new lengths.
+Clips play on it at its own size: longer legs take longer strides.
+
+This may seem a poor stand-in for sculpted shapes, and for a face it is.
+A slider changes proportions and girth; it does not make a jaw or a nose.
+Where the file has shape keys for those, declare a slider over them in the manifest's `sliders`, and they are baked at the cook.
+
+A slider of your own grows whatever bones you name, a tail or a pair of ears:
+
+```ron
+sliders: [
+    (name: "tail", min: -1.0, max: 1.0,
+     rule: Reshape(bones: [(bone: "tail_01", length: 0.3, width: 0.1, depth: 0.1)])),
+],
+```
+
+`length` is along the bone, `width` across it toward the character's side and `depth` across it the other way,
+each a share added for a unit of the slider.
+A bone a slider names is a piece of its own, and the bones under it grow with it.
+`build_sliders: false` in the manifest leaves the generated ones out,
+and a slider declared under one of their names is kept in its place.
+
+### Declaring a person on it
+
+The flags above write one person at a time.
+A person is also a file, a `CharacterSpec` in RON with only what differs from the default:
+
+```ron
+(
+    sliders: {"build.legs": 0.6, "build.shoulders": -0.4},
+    dyes: {"hair": (0.156, 0.023, 0.006), "coat": (0.012, 0.069, 0.040)},
+)
+```
+
+`cook-character --spec red.ron` cooks it, and `--height`, `--slider` and `--dye` then change what it says.
+In a content step the same spec goes to `PeopleWorkshop::cook_body_wearing` and `cook_parts`,
+which is what the command calls.
+
 ## A person in a material of your own
 
 ashlar draws people in a realistic look, with shaders for skin, hair, eyes and cloth.
@@ -491,7 +639,14 @@ and every part of every person is drawn in the game's own Bevy material.
 - A village routes all its residents on one navigator.
   A dwarf and an ogre in one village cannot each walk ways derived for them.
 - The species are a first cut, and only as far from human as the canonical body's shapes reach.
-- Garments are for the library's people alone. A coat for a quadruped is a second wardrobe.
+- Garments are for the library's people alone. A coat for a quadruped is a second wardrobe,
+  and a character of your own wears the parts its files bring.
+- A part's `covers` hides none of a body of your own.
+  Its skin is one piece a material, not cut by region as the library's is, so the foot is drawn inside the boot.
+- A character of your own has the sockets its manifest or its file declares, and none are made from its skeleton's roles.
+  Name them as the library names its own, `socket_hand_grip_r` and the rest, and a game's gear finds them.
+- Each cooked file holds its own maps. Ten people of one body are ten copies of its skin maps, on disk and in memory.
+- A dye changes a material's base colour. The iris of an eye is part of a map with the white round it, and takes no dye of its own.
 - A real export from Blender has not been through `pack-gltf`; the two test characters are generated.
   A file whose default pose is not its bind pose is untested,
   and so are translation tracks on bones other than the one that moves the body, and `KHR_texture_transform`.

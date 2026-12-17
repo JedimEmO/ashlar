@@ -3113,3 +3113,36 @@ fn a_character_with_a_trunk_and_limbs_is_reshaped_about_its_bones() {
     );
     assert!(refused.contains("Tail"), "{refused}");
 }
+
+#[test]
+fn a_declaration_names_only_what_differs_from_the_default() {
+    let spec: CharacterSpec = ron::from_str(
+        r#"(
+            sliders: {"build.legs": 0.6, "build.shoulders": -0.4},
+            dyes: {"hair": (0.156, 0.023, 0.006)},
+        )"#,
+    )
+    .expect("a spec of two fields");
+    let mut wanted = CharacterSpec::default();
+    wanted.sliders.insert("build.legs".into(), 0.6);
+    wanted.sliders.insert("build.shoulders".into(), -0.4);
+    wanted.dyes.insert("hair".into(), [0.156, 0.023, 0.006]);
+    assert_eq!(spec, wanted);
+    // A slider that reshapes, as a manifest declares it.
+    let slider: SliderDef = ron::from_str(
+        r#"(name: "tail", min: -1.0, max: 1.0,
+            rule: Reshape(bones: [(bone: "tail_01", length: 0.3, width: 0.1, depth: 0.1)]))"#,
+    )
+    .expect("a slider");
+    assert_eq!(
+        slider.rule,
+        SliderRule::Reshape {
+            bones: vec![BoneGrowth {
+                bone: "tail_01".into(),
+                length: 0.3,
+                width: 0.1,
+                depth: 0.1,
+            }],
+        }
+    );
+}

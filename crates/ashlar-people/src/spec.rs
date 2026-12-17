@@ -289,7 +289,10 @@ pub enum LodLevel {
 }
 
 /// Complete deterministic specification of a procedural human character.
+///
+/// Read from a file, it names only what differs from [`CharacterSpec::default`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CharacterSpec {
     /// Deterministic RNG seed (drives subtle asymmetry and procedural variation).
     pub seed: u64,
