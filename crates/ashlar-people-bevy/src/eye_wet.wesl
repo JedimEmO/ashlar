@@ -3,7 +3,11 @@
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
-    mesh_view_bindings::{view, lights},
+    mesh_view_bindings::{view, lights, clustered_lights},
+    mesh_view_types::{POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT, POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE},
+    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    clustered_forward as clustering,
+    pbr_lighting::getDistanceAttenuation,
     shadows,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
@@ -69,13 +73,8 @@ fn fragment(
     // stands between it and much of the sky. Without this an eye in shadow mirrors
     // the whole room and turns into a blank grey disc.
     var key_light = 1.0;
+    let view_z = (view.view_from_world * in.world_position).z;
     if lights.n_directional_lights > 0u {
-        let view_z = dot(vec4<f32>(
-            view.view_from_world[0].z,
-            view.view_from_world[1].z,
-            view.view_from_world[2].z,
-            view.view_from_world[3].z,
-        ), in.world_position);
         key_light = shadows::fetch_directional_shadow(0u, in.world_position, n, view_z, in.position.xy);
     }
     let open_sky = mix(0.2, 1.0, key_light);
@@ -117,6 +116,57 @@ fn fragment(
     var lit = apply_pbr_lighting(pbr_input);
     lit = vec4<f32>(lit.rgb + max(eye.indoor.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
         * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure, lit.a);
+
+    // A local lamp seen through the cornea lights the opposite edge of
+    // the iris. Keep its reflection on the surface, above the pigment.
+    // Let ordinary PBR take over when a single pixel covers most of it.
+    let detail = (1.0 - smoothstep(0.18, 0.38, footprint)) * mask;
+    if detail > 0.0 {
+        let cluster = clustering::view_fragment_cluster_index(
+            in.position.xy, view_z, pbr_input.is_orthographic);
+        let cells = clustering::unpack_clusterable_object_index_ranges(cluster);
+        var local = vec3<f32>(0.0);
+        for (var i = cells.first_point_light_index_offset; i < cells.first_rect_light_index_offset; i++) {
+            let id = clustering::get_clusterable_object_id(i);
+            let lamp = &clustered_lights.data[id];
+            let offset = (*lamp).position_radius.xyz - in.world_position.xyz;
+            let d2 = max(dot(offset, offset), 0.0001);
+            let direction = offset * inverseSqrt(d2);
+            let source = (*lamp).color_inverse_square_range;
+            var strength = getDistanceAttenuation(d2, source.w) * saturate(dot(n, direction));
+            if strength <= 0.0 { continue; }
+
+            let spot = i >= cells.first_spot_light_index_offset;
+            if spot {
+                let cone = (*lamp).light_custom_data;
+                let height = sqrt(max(0.0, 1.0 - dot(cone.xy, cone.xy)));
+                let negative = ((*lamp).flags & POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE) != 0u;
+                let axis = vec3<f32>(cone.x, select(height, -height, negative), cone.y);
+                let inside = saturate(dot(-axis, direction) * cone.z + cone.w);
+                strength *= inside * inside;
+            }
+            if strength <= 0.0 { continue; }
+            if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u &&
+                    ((*lamp).flags & POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+                if spot {
+                    strength *= shadows::fetch_spot_shadow(
+                        id, in.world_position, n, (*lamp).shadow_map_near_z, in.position.xy);
+                } else {
+                    strength *= shadows::fetch_point_shadow(id, in.world_position, n, in.position.xy);
+                }
+            }
+
+            // Average small emitters over the reflected pixel footprint.
+            let radius = clamp((*lamp).position_radius.w * inverseSqrt(d2), 0.045, 0.45);
+            let panel = 1.0 - smoothstep(radius - footprint, radius + footprint, length(mirror - direction));
+            let reflection = 0.004 * panel / (3.14159 * max(radius * radius, footprint * footprint));
+            let across = vec2<f32>(dot(direction, t), dot(direction, b));
+            let focus = saturate(-dot(across, radial) * 2.25);
+            let transmitted = 0.39 * focus * annulus * pbr_input.material.base_color.rgb;
+            local += source.rgb * (strength * view.exposure) * (transmitted + vec3<f32>(reflection));
+        }
+        lit = vec4<f32>(lit.rgb + local * (detail * lid_shade), lit.a);
+    }
 
     // Catchlight. A directional light has no size, so its mirror image on the cornea
     // is smaller than a pixel. Draw it as the softbox it stands for: a soft-edged
