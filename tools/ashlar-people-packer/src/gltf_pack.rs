@@ -44,9 +44,11 @@ use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 mod eye;
+mod groom;
 mod identity;
 pub use ashlar_people::FaceFrame;
 pub use eye::IrisSource;
+pub use groom::{Groom, GroomStyle};
 
 /// What to do with the imported skin maps.
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
@@ -69,6 +71,10 @@ pub struct GltfPackManifest {
     pub license: Option<String>,
     /// Explicit primary mesh or node name (defaults to the largest skinned mesh).
     pub primary_mesh: Option<String>,
+    /// Import only these meshes or nodes from the base. Leave empty for all.
+    /// Parts read from another file or generated locally are independent.
+    #[serde(default)]
+    pub include_meshes: Vec<String>,
     /// Explicit bone-name → semantic [`BoneRole`] overrides.
     pub bone_roles: BTreeMap<String, BoneRole>,
     /// Twist bones by name, and the bone whose roll each takes a share of.
@@ -142,6 +148,7 @@ impl Default for GltfPackManifest {
             name: None,
             license: None,
             primary_mesh: None,
+            include_meshes: Vec::new(),
             bone_roles: BTreeMap::new(),
             twist_drivers: BTreeMap::new(),
             regions: Vec::new(),
@@ -185,6 +192,9 @@ pub struct GltfPartSpec {
     /// it from the character's own file. A part from another file names its meshes there.
     #[serde(default)]
     pub from: Option<String>,
+    /// Grow this part on a measured scalp instead of importing hair meshes.
+    #[serde(default)]
+    pub groom: Option<Groom>,
     /// The glTF meshes it is made of, by the name of the mesh or of its node.
     #[serde(default)]
     pub meshes: Vec<String>,
@@ -683,7 +693,19 @@ fn compile_gltf_document(
     }
 
     // 2. The primary mesh: the manifest's, or the skinned mesh with the most vertices.
-    let mesh_nodes: Vec<gltf::Node<'_>> = doc.nodes().filter(|n| n.mesh().is_some()).collect();
+    let mut mesh_nodes: Vec<gltf::Node<'_>> = doc.nodes().filter(|n| n.mesh().is_some()).collect();
+    if !cfg.include_meshes.is_empty() {
+        let selected = |node: &gltf::Node<'_>, name: &str| {
+            node.name() == Some(name) || node.mesh().and_then(|mesh| mesh.name()) == Some(name)
+        };
+        for name in &cfg.include_meshes {
+            anyhow::ensure!(
+                mesh_nodes.iter().any(|n| selected(n, name)),
+                "no mesh named {name} in the base"
+            );
+        }
+        mesh_nodes.retain(|n| cfg.include_meshes.iter().any(|name| selected(n, name)));
+    }
     if mesh_nodes.is_empty() {
         bail!("glTF contains no mesh nodes");
     }
@@ -757,6 +779,15 @@ fn compile_gltf_document(
     // What parts bring from other files, bound to this skeleton by the names of its bones.
     let mut brought: Vec<Brought> = Vec::new();
     for (index, part) in cfg.parts.iter().enumerate() {
+        if let Some(style) = &part.groom {
+            anyhow::ensure!(
+                part.from.is_none() && part.meshes.is_empty() && part.materials.is_empty(),
+                "part {} has both a groom and a source mesh",
+                part.name
+            );
+            brought.push(style.build(index, &bone_names, &mut materials)?);
+            continue;
+        }
         let Some(from) = &part.from else {
             continue;
         };
@@ -1369,7 +1400,7 @@ fn parts_of(
             covers,
             hair: spec.hair,
         };
-        if spec.from.is_some() {
+        if spec.from.is_some() || spec.groom.is_some() {
             // Read and checked where it was brought.
             let meshes = aux
                 .iter()
@@ -3216,6 +3247,73 @@ mod tests {
         glb
     }
 
+    #[test]
+    fn measured_grooms_fit_one_base_and_share_their_atlas() {
+        let glb = build_non_humanoid_test_glb();
+        let mut manifest: GltfPackManifest = ron::from_str(r#"(
+            include_meshes:["creature_body"],
+            parts:[
+                (name:"up", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Knot,material:"Combed"))),
+                (name:"down", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Plait,material:"Combed",seed:4294967295))),
+            ],
+        )"#).expect("parse the measured scalp");
+        let compile = |m: &GltfPackManifest| compile_gltf_slice(&glb, Some(m), false);
+        let first = compile(&manifest).expect("dress the head");
+        let bytes = encode_body_pack(&first, true).expect("encode the body");
+        let pack = decode_body_pack(&bytes).expect("decode the body");
+        assert_eq!(pack.parts.len(), 2);
+        assert_ne!(pack.parts[0].meshes, pack.parts[1].meshes);
+        assert_eq!(
+            pack.images
+                .iter()
+                .filter(|im| im.name == "groom/Combed")
+                .count(),
+            1
+        );
+        let head = pack
+            .bones
+            .iter()
+            .position(|b| b.name == "head")
+            .expect("head bone");
+        for part in &pack.parts {
+            assert_eq!(part.meshes.len(), 1);
+            let mesh = pack
+                .aux_submeshes
+                .iter()
+                .find(|m| m.name == part.meshes[0])
+                .expect("the removable hair mesh");
+            assert!(pack.materials[mesh.material.expect("the hair material") as usize].hair);
+            assert!(mesh.quads.len() > 1000);
+            for &i in mesh.quads.iter().flatten() {
+                let at = i as usize;
+                assert!(pack.mesh.positions[at].is_finite());
+                assert_eq!(usize::from(pack.mesh.joint_indices[at][0]), head);
+                assert!((pack.mesh.joint_weights[at][0] - 1.).abs() < 1e-6);
+            }
+        }
+        manifest.parts[0].meshes.push("creature_body".into());
+        assert!(
+            compile(&manifest)
+                .expect_err("mixed source")
+                .to_string()
+                .contains("both a groom")
+        );
+        manifest.parts[0].meshes.clear();
+        manifest.parts[0].groom.as_mut().expect("the knot").radii[2] = 0.;
+        assert!(
+            compile(&manifest)
+                .expect_err("flat skull")
+                .to_string()
+                .contains("radii")
+        );
+        manifest.include_meshes.push("misprint".into());
+        assert!(
+            compile(&manifest)
+                .expect_err("missing mesh")
+                .to_string()
+                .contains("misprint")
+        );
+    }
     #[test]
     fn imported_art_does_not_inherit_the_packers_license() {
         let glb = build_non_humanoid_test_glb();
