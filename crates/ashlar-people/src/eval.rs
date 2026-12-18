@@ -1071,13 +1071,15 @@ fn generate(
 
     // 1 to 3. Identity morphs, asymmetry, height and figure fitting for the body.
     let body_rest = deform(pack, spec, &rigging);
-    let body_positions = body_rest.positions;
+    let mut body_positions = body_rest.positions;
     let reshape = body_rest.reshape.as_ref();
-    let mut deformed = body_positions.clone();
 
-    // 4. Solve landmark-driven skeleton, sockets, and colliders on the body.
+    // 4. The skeleton's landmarks can be on the skin. Fix the pivots
+    // before soft tissue moves those points, then fit surface attachments.
     let scale = body_rest.height_scale;
-    let skeleton = fit_skeleton(rigging.bones, &deformed, scale, reshape)?;
+    let skeleton = fit_skeleton(rigging.bones, &body_positions, scale, reshape)?;
+    contour(pack, spec, reshape, scale, &mut body_positions);
+    let mut deformed = body_positions.clone();
     let sockets = fit_sockets(pack, &deformed, &skeleton, scale);
     let colliders = fit_colliders(pack, &deformed, &skeleton);
 
@@ -1919,6 +1921,36 @@ fn fit_eye(tpl: &EyeTemplate, deformed: &[Vec3]) -> EyeAnchor {
     }
 }
 
+/// Move the surface by a signed field authored in the bind pose. Transform
+/// the displacement by the same local stretch and height as the skin.
+fn contour(
+    pack: &BodyPack,
+    spec: &CharacterSpec,
+    reshape: Option<&crate::reshape::Reshape>,
+    scale: f32,
+    positions: &mut [Vec3],
+) {
+    for slider in pack
+        .sliders
+        .iter()
+        .filter(|s| s.rule == SliderRule::Contour)
+    {
+        let amount = pack.slider_value(slider, spec);
+        if amount.abs() <= 1e-5 || spec.sculpt_overrides.contains_key(&slider.name) {
+            continue;
+        }
+        let Some(target) = pack.morphs.iter().find(|m| m.name == slider.name) else {
+            continue;
+        };
+        for &delta in &target.deltas {
+            if let Some(p) = positions.get_mut(delta.vertex as usize) {
+                let d = target.decode_delta(delta);
+                *p += reshape.map_or(d, |r| r.delta(delta.vertex, d)) * (scale * amount);
+            }
+        }
+    }
+}
+
 /// The weight of each identity target: the pack's own sliders, the library's controls
 /// on a pack with [`PackAbility::FigureShapes`], and the targets `spec` names directly.
 fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<String, f32> {
@@ -1948,7 +1980,7 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
                 }
             }
             // The reshaper and the skin bake read their own controls.
-            SliderRule::Reshape { .. } | SliderRule::Complexion => {}
+            SliderRule::Reshape { .. } | SliderRule::Complexion | SliderRule::Contour => {}
         }
     }
 
@@ -3016,6 +3048,45 @@ mod tests {
             has_twist_weight,
             "expected vertices weighted to twist bones"
         );
+    }
+
+    #[test]
+    fn a_surface_contour_leaves_joint_landmarks_in_place() {
+        use crate::{MorphTargetDef, SliderDef};
+        let mut pack = crate::build_synthetic_pack();
+        let mut spec = CharacterSpec::default();
+        let neutral = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("neutral");
+        // Move all vertices in X so even an anchor deep inside the mesh
+        // would move if it were solved from the sculpted positions.
+        let field = vec![Vec3::X * 0.016; pack.mesh.positions.len()];
+        pack.sliders.push(SliderDef {
+            name: "surface".into(),
+            min: -1.,
+            max: 1.,
+            default: 0.,
+            rule: SliderRule::Contour,
+        });
+        assert!(pack.validate().is_err());
+        pack.morphs.push(MorphTargetDef::from_dense(
+            "surface",
+            MorphCategory::Identity,
+            &field,
+            1e-6,
+        ));
+        pack.validate().expect("contour with a target");
+        for amount in [-0.5, 0., 0.5] {
+            spec.sliders.insert("surface".into(), amount);
+            let changed = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("surface");
+            for (a, b) in neutral.skeleton.bones.iter().zip(&changed.skeleton.bones) {
+                assert_eq!(a.inverse_bind_matrix, b.inverse_bind_matrix);
+            }
+            let dx = changed.body_mesh.positions[0].x - neutral.body_mesh.positions[0].x;
+            if amount == 0. {
+                assert_eq!(dx, 0.);
+            } else {
+                assert!(dx * amount > 0.001);
+            }
+        }
     }
 
     #[test]

@@ -46,6 +46,8 @@ use serde::{Deserialize, Serialize};
 mod cuts;
 pub use cuts::{GroomLibrary, Scalp};
 mod eye;
+mod figure;
+pub use figure::FigureFrame;
 mod groom;
 mod identity;
 pub use ashlar_people::FaceFrame;
@@ -133,6 +135,9 @@ pub struct GltfPackManifest {
     pub identity_morphs: Vec<String>,
     /// Landmarks in the neutral bind for building independent face sliders.
     pub face_frame: Option<FaceFrame>,
+    /// Regional soft tissue landmarks. Adds independent identity shapes
+    /// to the primary skin before the skeleton and wardrobe are fitted.
+    pub figure_frame: Option<FigureFrame>,
     /// Bake fine facial detail into the skin's maps. Requires a measured
     /// face and unique, untransformed UVs for the face on the primary mesh.
     #[serde(default)]
@@ -172,6 +177,7 @@ impl Default for GltfPackManifest {
             sliders: Vec::new(),
             identity_morphs: Vec::new(),
             face_frame: None,
+            figure_frame: None,
             complexion: Complexion::Original,
             head_swap: None,
             height_policy: HeightPolicy::PreserveAuthored { ground_y: true },
@@ -1051,6 +1057,9 @@ fn compile_gltf_document(
                 identity.insert(pos);
                 identity.insert(neg);
             }
+            SliderRule::Contour => {
+                identity.insert(&slider.name);
+            }
             SliderRule::Facial { .. } | SliderRule::Complexion => {
                 anyhow::bail!("measured sliders are generated with face_frame");
             }
@@ -1350,6 +1359,9 @@ fn compile_gltf_document(
             .collect(),
         traits,
     };
+    if let Some(frame) = cfg.figure_frame {
+        figure::add_sliders(frame, &mut pack, body_vertices)?;
+    }
     if let Some(frame) = &cfg.face_frame {
         identity::add_sliders(*frame, &mut pack, body_vertices)?;
     }

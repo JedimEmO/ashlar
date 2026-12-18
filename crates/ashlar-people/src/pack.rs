@@ -233,6 +233,10 @@ pub enum SliderRule {
     },
     /// A measured complexion control. The texture bake reads the value.
     Complexion,
+    /// Shape the skin around an already fitted skeleton. The signed
+    /// weight drives the identity morph of the same name. Surface
+    /// landmarks and clothing see the shape, joint pivots do not.
+    Contour,
 }
 
 /// What a unit of a [`SliderRule::Reshape`] slider adds to the piece of the body about
@@ -956,6 +960,17 @@ impl BodyPack {
     /// numbers.
     fn validate_reshapes(&self) -> Result<(), PackError> {
         for slider in &self.sliders {
+            if slider.rule == SliderRule::Contour
+                && !self
+                    .morphs
+                    .iter()
+                    .any(|m| m.name == slider.name && m.category == MorphCategory::Identity)
+            {
+                return Err(PackError::Malformed(format!(
+                    "the contour {} needs a matching identity shape",
+                    slider.name
+                )));
+            }
             let SliderRule::Reshape { bones } = &slider.rule else {
                 continue;
             };
