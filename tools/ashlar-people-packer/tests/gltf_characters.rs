@@ -3847,7 +3847,8 @@ fn a_character_with_a_trunk_and_limbs_wears_what_the_wardrobe_cuts() {
             skin: 64,
             ..PeopleDetail::STREET
         },
-    );
+    )
+    .with_sleeve_roots(true);
     let spec = CharacterSpec::default();
     let body = workshop
         .cook_body_wearing(&spec, &[], &[], &[])
@@ -3866,6 +3867,26 @@ fn a_character_with_a_trunk_and_limbs_wears_what_the_wardrobe_cuts() {
     assert_eq!(tunic.fits, body.fit());
     let waist = BodyRegion::Abdomen.bit().with(BodyRegion::LowerBack);
     assert_eq!(tunic.covers.0 & waist.0, waist.0);
+
+    // The new cut shares no bit with any of the original face regions.
+    let roots = BodyRegionMask::SLEEVE_ROOTS;
+    assert!(
+        BodyRegion::ALL
+            .iter()
+            .all(|region| !roots.contains(*region))
+    );
+    assert_eq!(tunic.covers.0 & roots.0, roots.0);
+    assert!(body.drawn.parts.iter().any(|part| part.name.ends_with("_sleeve_roots")
+        && matches!(part.shown, ashlar_people::cooked::Shown::Uncovered(mask) if mask == roots)));
+    let mut short = wardrobe.clone();
+    short.jacket = Some(ashlar_people_wardrobe::JacketPattern {
+        sleeve_length: 0.18,
+        ..ashlar_people_wardrobe::JacketPattern::tunic()
+    });
+    let cropped = workshop
+        .cook_garments(&spec, &short)
+        .expect("crop the sleeves");
+    assert_eq!(cropped[0].covers.0 & roots.0, 0);
 
     // The cloth lies outside the skin it covers: round the trunk, no vertex of the waist
     // stands further out than the cloth beside it.

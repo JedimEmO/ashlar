@@ -93,6 +93,7 @@ pub struct PeopleWorkshop {
     pub(crate) detail: PeopleDetail,
     pub(crate) shapes: Option<Vec<String>>,
     pub(crate) threads: NonZeroUsize,
+    pub(crate) sleeve_roots: bool,
 }
 
 impl PeopleWorkshop {
@@ -108,7 +109,17 @@ impl PeopleWorkshop {
             detail,
             shapes: None,
             threads: NonZeroUsize::MIN,
+            sleeve_roots: false,
         }
+    }
+
+    /// Cut a removable piece of skin at the root of each arm for the
+    /// wardrobe's short sleeves. Adds one draw per skin material when the
+    /// arms are bare. The original full arm remains the default.
+    #[must_use]
+    pub const fn with_sleeve_roots(mut self, enabled: bool) -> Self {
+        self.sleeve_roots = enabled;
+        self
     }
 
     /// The workshop with each bake (the skin, a garment's graph) divided across at most

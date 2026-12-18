@@ -879,6 +879,46 @@ const SKIN_CUTS: [(&str, BodyRegionMask); 6] = [
     ),
 ];
 
+struct SkinPiece {
+    at: usize,
+    material: u16,
+    cut: Option<(&'static str, BodyRegionMask)>,
+    list: Vec<usize>,
+}
+
+/// The skin shared by short and long sleeves. A shoulder region often
+/// extends all the way to the neck, while an upper arm extends to the
+/// elbow. Neither is entirely covered by a short sleeve.
+struct SleeveRoot {
+    shoulder: Vec3,
+    arm: Vec3,
+}
+
+impl SleeveRoot {
+    fn measure(
+        skeleton: &ashlar_people::FittedSkeleton,
+        shoulder: &str,
+        elbow: &str,
+    ) -> Option<Self> {
+        let at = |name| {
+            skeleton
+                .find_standard(name)
+                .map(|i| skeleton.bones[usize::from(i)].world_position)
+        };
+        let shoulder = at(shoulder)?;
+        let arm = at(elbow)? - shoulder;
+        (arm.length() > 1e-4).then_some(Self { shoulder, arm })
+    }
+
+    fn inside(&self, p: Vec3) -> bool {
+        let delta = p - self.shoulder;
+        let length = self.arm.length_squared();
+        p.x * self.shoulder.x > self.shoulder.x.powi(2) * 0.62
+            && delta.dot(self.arm) < length * 0.49
+            && delta.length_squared() < length * 0.58_f32.powi(2)
+    }
+}
+
 fn triangles_by_material(ids: &[u16], triangles: usize) -> (Vec<(u16, Vec<usize>)>, usize) {
     let mut by_material: Vec<(u16, Vec<usize>)> = Vec::new();
     for triangle in 0..triangles {
@@ -1100,6 +1140,69 @@ impl PeopleWorkshop {
             .collect()
     }
 
+    fn skin_pieces(
+        &self,
+        character: &ashlar_people::GeneratedCharacter,
+        side: Side,
+        by_material: &[(u16, Vec<usize>)],
+    ) -> Vec<SkinPiece> {
+        let body = &character.body_mesh;
+        // Each material's triangles, the rest of it first and then what is cut from it.
+        let mut cuts = self.own_cuts();
+        let mut roots = Vec::new();
+        if self.sleeve_roots
+            && side != Side::Head
+            && self.pack.has(ashlar_people::PackAbility::Measures)
+        {
+            for (arm, elbow) in [("upperarm_l", "lowerarm_l"), ("upperarm_r", "lowerarm_r")] {
+                roots.extend(SleeveRoot::measure(&character.skeleton, arm, elbow));
+            }
+        }
+        let sleeve = cuts.len();
+        if !roots.is_empty() {
+            cuts.push(("sleeve_roots", BodyRegionMask::SLEEVE_ROOTS));
+        }
+        // Assign each triangle once. Requiring all three corners keeps the
+        // neckline and cuffs intact even on a coarse mesh.
+        let cut_for = |triangle: usize| {
+            let region = character.body_regions.get(triangle)?;
+            if !roots.is_empty()
+                && BodyRegionMask::UPPER_ARMS
+                    .union(BodyRegionMask::TORSO)
+                    .contains(*region)
+                && body.indices[triangle * 3..triangle * 3 + 3]
+                    .iter()
+                    .all(|i| {
+                        roots
+                            .iter()
+                            .any(|root| root.inside(body.positions[*i as usize]))
+                    })
+            {
+                return Some(sleeve);
+            }
+            cuts.iter().position(|(_, mask)| mask.contains(*region))
+        };
+        let mut pieces = Vec::new();
+        for (at, &(material, ref triangles)) in by_material.iter().enumerate() {
+            let mut groups = vec![Vec::new(); cuts.len() + 1];
+            for &triangle in triangles {
+                groups[cut_for(triangle).map_or(0, |i| i + 1)].push(triangle);
+            }
+            for (index, list) in groups.into_iter().enumerate() {
+                if !list.is_empty() || cuts.is_empty() {
+                    let cut = index.checked_sub(1).map(|i| cuts[i]);
+                    pieces.push(SkinPiece {
+                        at,
+                        material,
+                        cut,
+                        list,
+                    });
+                }
+            }
+        }
+        pieces
+    }
+
     /// The skin of a pack's own body on `side` of where its head leaves it: a part a
     /// material of its own mesh, the largest the one that carries the shapes. Where a
     /// part of the pack hides regions of it, those are parts of their own, shown until
@@ -1140,34 +1243,14 @@ impl PeopleWorkshop {
             .enumerate()
             .max_by_key(|(_, (_, list))| list.len())
             .map_or(0, |(at, _)| at);
-        // Each material's triangles, the rest of it first and then what is cut from it.
-        let cuts = self.own_cuts();
-        let cut_of = |triangle: usize| {
-            let region = character.body_regions.get(triangle)?;
-            cuts.iter().position(|(_, mask)| mask.contains(*region))
-        };
-        let mut pieces: Vec<(usize, u16, Option<usize>, Vec<usize>)> = Vec::new();
-        for (at, (material, list)) in by_material.iter().enumerate() {
-            let rest: Vec<usize> = list
-                .iter()
-                .copied()
-                .filter(|triangle| cut_of(*triangle).is_none())
-                .collect();
-            if !rest.is_empty() || cuts.is_empty() {
-                pieces.push((at, *material, None, rest));
-            }
-            for cut in 0..cuts.len() {
-                let of_cut: Vec<usize> = list
-                    .iter()
-                    .copied()
-                    .filter(|triangle| cut_of(*triangle) == Some(cut))
-                    .collect();
-                if !of_cut.is_empty() {
-                    pieces.push((at, *material, Some(cut), of_cut));
-                }
-            }
-        }
-        for (at, material, cut, list) in &pieces {
+        let pieces = self.skin_pieces(character, side, &by_material);
+        for SkinPiece {
+            at,
+            material,
+            cut,
+            list,
+        } in &pieces
+        {
             let mut piece = baked_piece(body, list);
             let index = usize::from(*material);
             let hair = self.is_hair(index);
@@ -1198,8 +1281,8 @@ impl PeopleWorkshop {
             }
             let mut name = own.map_or_else(|| "body".to_owned(), |m| format!("body_{}", m.name));
             let shown = cut.map_or(Shown::Always, |cut| {
-                name = format!("{name}_{}", cuts[cut].0);
-                Shown::Uncovered(cuts[cut].1)
+                name = format!("{name}_{}", cut.0);
+                Shown::Uncovered(cut.1)
             });
             let tile = (side == Side::Head)
                 .then(|| crate::complexion::Tile::for_head(&self.pack, index, &mut piece.uvs))

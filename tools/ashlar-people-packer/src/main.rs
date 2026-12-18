@@ -17,6 +17,7 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 use ashlar_people_packer::{gltf_pack, lookdev};
+mod fit;
 mod recipe;
 mod review;
 
@@ -151,6 +152,8 @@ enum Command {
     /// one directory. A role draws the pack's sliders, its dyes and what is worn from a
     /// seed, so a table and a list of seeds is a crowd on one character.
     CookCast(CastAsk),
+    /// Scan a skinned garment for seam gaps and surface intersections.
+    ScanFit(fit::Ask),
     /// Upgrade a legacy `.bodypack` v2 archive to `.bodypack` v3 (optionally adding `HeroRig` bones).
     UpgradePack {
         /// Existing `.bodypack` file.
@@ -641,6 +644,9 @@ struct CastAsk {
     /// How much of each is cooked, as for `cook-character`.
     #[arg(long, value_enum, default_value_t = CookDetail::Street)]
     detail: CookDetail,
+    /// Cut the skin beneath short sleeves as a separate, removable piece.
+    #[arg(long)]
+    sleeve_roots: bool,
     /// The directory the people are written to.
     #[arg(short, long)]
     out: PathBuf,
@@ -673,7 +679,8 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
     let body_pack = decode_body_pack(&bytes)?;
     let recipe = recipe::resolve(ask, &body_pack)?;
     let imported = read_clips(&ask.clips, &ask.looped)?;
-    let workshop = PeopleWorkshop::new(body_pack, ask.detail.detail());
+    let workshop =
+        PeopleWorkshop::new(body_pack, ask.detail.detail()).with_sleeve_roots(ask.sleeve_roots);
     fs::create_dir_all(&ask.out).with_context(|| format!("making {}", ask.out.display()))?;
     if let Some(path) = &ask.record {
         recipe.save(path)?;
@@ -1109,6 +1116,7 @@ fn main() -> Result<()> {
             out: &out,
         })?,
         Command::CookCast(ask) => cook_cast(&ask)?,
+        Command::ScanFit(ask) => fit::scan(&ask)?,
         Command::UpgradePack {
             input,
             out,

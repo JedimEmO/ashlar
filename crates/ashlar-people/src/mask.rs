@@ -222,6 +222,9 @@ impl BodyRegionMask {
             | BodyRegion::Abdomen.bit().0
             | BodyRegion::LowerBack.bit().0,
     );
+    /// Inner end of a sleeve, cut by the cook across the upper arm and
+    /// armpit. A visibility flag only. The original face regions stay intact.
+    pub const SLEEVE_ROOTS: Self = Self(1 << 24);
     /// Upper arms and shoulders.
     pub const UPPER_ARMS: Self = Self(
         BodyRegion::ShoulderL.bit().0

@@ -302,17 +302,23 @@ impl JacketPattern {
             // A front/back depth check keeps the panel outside the chest as well.
             let near_pit = (1.0 - ((pt.p.y - cut.pit) / (0.125 * cut.scale)).abs()).clamp(0.0, 1.0);
             let dz = pt.p.z - cut.neck.z;
-            if near_pit > 0.0
-                && pt.p.x.abs() > 0.055 * profile.height
-                && pt.p.x.abs() < 0.16 * profile.height
-                && dz.abs() > 0.012 * cut.scale
-            {
+            // The shoulder blades project behind the armhole, often
+            // above the armpit. Fade the depth allowance into the collar.
+            let blades = ((-dz / cut.scale - 0.016) / 0.034).clamp(0., 1.)
+                * ((pt.p.x.abs() / profile.height - 0.033) / 0.02).clamp(0., 1.)
+                * ((pt.p.y - cut.pit) / (0.045 * cut.scale) + 0.7).clamp(0., 1.);
+            let reach = if pt.p.x.abs() > 0.055 * profile.height {
+                near_pit.max(blades)
+            } else {
+                blades
+            };
+            if reach > 0.0 && pt.p.x.abs() < 0.16 * profile.height && dz.abs() > 0.012 * cut.scale {
                 let direction = Vec3::Z * dz.signum();
                 let start = pt.p + direction * 0.16 * cut.scale;
                 if let Some(depth) = chest.radius(start, -direction, 0.22 * cut.scale) {
                     pt.p += direction
                         * ((0.16 * cut.scale - depth + cut.pattern.ease_m * cut.scale).max(0.0)
-                            * near_pit.sqrt());
+                            * reach.sqrt());
                 }
             }
             let authored = (pt.joints, pt.weights);
@@ -321,7 +327,11 @@ impl JacketPattern {
             // the continuous raglan weights across the bodice and sleeve seam.
             let lateral = ((pt.p.x.abs() / profile.height - 0.047) / 0.045).clamp(0., 1.);
             let shoulder = ((pt.p.y - cut.pit) / (0.090 * cut.scale) + 1.0).clamp(0., 1.);
-            let blend = lateral * shoulder;
+            // Only the axilla needs the authored blend. Carry the upper back
+            // and shoulder cap on the same bones as the skin beneath them.
+            let pit = (1. - (pt.p.y - cut.pit).max(0.) / (0.065 * cut.scale)).clamp(0., 1.);
+            let inner = (1. - dz.abs() / (0.082 * cut.scale)).clamp(0., 1.);
+            let blend = lateral * shoulder * pit * inner;
             if blend > 0.0 {
                 (pt.joints, pt.weights) = transfer_triangle_weights(
                     [0, 1, 1],
@@ -424,7 +434,7 @@ impl JacketPattern {
         }
         let mut out = TailoredOutput {
             meshes: vec![
-                upper.finish(format!("{name}_upper"), fabric),
+                upper.finish_sewn(format!("{name}_upper"), fabric),
                 trim.finish(format!("{name}_collar"), facing),
             ],
             cloth: Vec::new(),
