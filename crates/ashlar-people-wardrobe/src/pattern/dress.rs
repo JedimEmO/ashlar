@@ -203,7 +203,13 @@ impl DressPattern {
         } else {
             skirt_fabric
         };
-        let (skirt, sim) = cut.skirt(name, skirt_fabric, legs, Some(&hip_surface));
+        let (skirt, sim) = cut.skirt(
+            name,
+            skirt_fabric,
+            legs,
+            Some(&hip_surface),
+            Some(&bodice.skin),
+        );
         TailoredOutput {
             meshes: vec![
                 panels.finish_sewn(
@@ -628,7 +634,7 @@ impl Bodice<'_, '_, '_> {
         } else {
             Vec3::new(angle.sin() * side, 0., angle.cos() * face)
         };
-        let at_waist = cut.waist_point(radial.x.atan2(radial.z), Some(self.hips));
+        let at_waist = cut.waist_point(radial.x.atan2(radial.z), Some(self.hips), true);
         let lower = ((y - cut.waist) / (cut.pit - cut.waist)).clamp(0., 1.);
         let high = ((y - cut.pit) / (cut.waist + height - cut.pit)).clamp(0., 1.);
         // Rotate the projection up over the shoulder. Front and back share the
@@ -644,7 +650,7 @@ impl Bodice<'_, '_, '_> {
         let center = Vec3::new(0., y, cut.sections[0].center_z.lerp(ribs.center_z, lower));
         let outward = (nominal - center).normalize_or(radial);
         let ease = cut.pattern.ease_m * scale;
-        let fit = ((y - cut.waist) / (0.045 * scale)).clamp(0., 1.);
+        let fit = ((y - cut.waist) / (0.065 * scale)).clamp(0., 1.);
         let lower_surface = || {
             // Preserve the strap's chest position when the back flattens below the
             // scapula. A radial projection here would pull the strap towards the side seam.
@@ -703,7 +709,7 @@ impl Bodice<'_, '_, '_> {
             let lateral = ((u - 0.5) * 8.).clamp(0., 1.);
             self.clear_side_wall(&mut pt.p, side, ease, lateral);
         }
-        self.skin.fit(&mut pt, ease, fit);
+        self.skin.fit(&mut pt, ease, 1.);
         pt.p += outward.lerp(direction, high).normalize_or(outward) * (lift * scale);
         pt
     }
@@ -713,6 +719,40 @@ impl Bodice<'_, '_, '_> {
 mod tests {
     use super::*;
     use ashlar_people::{CharacterSpec, PbrFallback, build_synthetic_pack, generate_character};
+
+    #[test]
+    fn top_and_skirt_stay_together_at_the_front_of_the_waist() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("bake body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        let cloth = MaterialBinding::new("cloth:linen", PbrFallback::default());
+        let pieces = DressPattern::sundress().build("test", &profile, cloth.clone(), cloth, None);
+        let top = &pieces.meshes[0];
+        let skirt = &pieces.meshes[2];
+        assert!(
+            top.positions[0].distance(skirt.positions[0]) < 1e-5,
+            "{:?} {:?}",
+            top.positions[0],
+            skirt.positions[0]
+        );
+        // Different orders of equal influences still move as one.
+        for joint in top.joint_indices[0] {
+            let weight = |mesh: &BakedMesh| {
+                mesh.joint_indices[0]
+                    .iter()
+                    .zip(mesh.joint_weights[0])
+                    .filter(|(idx, _)| **idx == joint)
+                    .map(|(_, w)| w)
+                    .sum::<f32>()
+            };
+            assert!((weight(top) - weight(skirt)).abs() < 1e-4);
+        }
+    }
 
     #[test]
     fn each_gathered_sleeve_meets_both_panels_along_the_whole_armhole() {

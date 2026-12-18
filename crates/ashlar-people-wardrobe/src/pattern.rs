@@ -474,7 +474,7 @@ impl JacketPattern {
                         .with(BodyRegion::Pelvis),
                 )
             });
-            cut.skirt(name, lower, legs, hips.as_ref())
+            cut.skirt(name, lower, legs, hips.as_ref(), None)
         });
         let mut bag = fabric.clone();
         for channel in &mut bag.fallback.base_color[..3] {
@@ -594,6 +594,11 @@ struct Cut<'a, 'b> {
     spine: [u16; 4],
     /// The skin of the trunk and of the seat under it.
     trunk: RaySurface,
+}
+
+// Fit over the trouser band. Leave more room across the belly as the hips flex.
+fn dress_gap(front: f32) -> f32 {
+    0.024 + 0.006 * front.max(0.)
 }
 
 impl<'a, 'b> Cut<'a, 'b> {
@@ -995,14 +1000,15 @@ impl<'a, 'b> Cut<'a, 'b> {
         });
     }
 
-    fn waist_point(&self, theta: f32, surface: Option<&RaySurface>) -> Vec3 {
+    fn waist_point(&self, theta: f32, surface: Option<&RaySurface>, dress: bool) -> Vec3 {
         let section = &self.sections[0];
+        let min_gap = if dress { dress_gap(theta.cos()) } else { 0. };
         let mut p = self.hemmed(section.point(theta, self.pattern.ease_m * self.scale));
         if let Some(surface) = surface {
             let center = Vec3::new(0., self.waist, section.center_z);
             let dir = (p - center).normalize_or(Vec3::Z);
             if let Some(hit) = surface.radius(center, dir, 0.35 * self.scale) {
-                p = center + dir * (hit + (self.pattern.ease_m + 0.004) * self.scale);
+                p = center + dir * (hit + (self.pattern.ease_m + 0.004).max(min_gap) * self.scale);
             }
         }
         p
@@ -1015,6 +1021,7 @@ impl<'a, 'b> Cut<'a, 'b> {
         material: MaterialBinding,
         legs: Option<&BakedMesh>,
         hip_surface: Option<&RaySurface>,
+        bodice: Option<&FittingSkin<'_>>,
     ) -> (BakedMesh, ClothSimData) {
         // Denser gores catch the narrower silk pleats, especially
         // at the hem. Reuse both rows while sewing the rings.
@@ -1128,7 +1135,7 @@ impl<'a, 'b> Cut<'a, 'b> {
                 let theta = TAU * u
                     + front.powi(3) * lap
                     + side * (opening * front.powi(6) - 0.060 * vent * back.powi(8));
-                let waist = self.waist_point(theta, hip_surface);
+                let waist = self.waist_point(theta, hip_surface, bodice.is_some());
                 let dir = Vec3::new(theta.sin(), 0.0, theta.cos());
                 // The open coat curves away from the front split. A sewn
                 // gown needs just enough rise for the instep.
@@ -1182,7 +1189,12 @@ impl<'a, 'b> Cut<'a, 'b> {
                     let center = Vec3::new(0., y, seat.center_z);
                     let direction = (position - center).normalize_or(dir);
                     if let Some(radius) = surface.radius(center, direction, 0.35 * self.scale) {
-                        let clearance = (radius + 0.016 * self.scale - position.distance(center))
+                        let gap = if bodice.is_some() {
+                            dress_gap(direction.z)
+                        } else {
+                            0.016
+                        };
+                        let clearance = (radius + gap * self.scale - position.distance(center))
                             .max(0.)
                             * (hip_depth / 0.055).min(1.);
                         position +=
@@ -1190,6 +1202,12 @@ impl<'a, 'b> Cut<'a, 'b> {
                     }
                 }
                 let mut pt = self.body_point(position);
+                // Sew the first ring to the same moving skin as the bodice.
+                // A fixed spine blend can leave the hips behind as they twist.
+                if let Some(skin) = bodice {
+                    let amount = ((0.14 - hip_depth) / 0.075).clamp(0., 1.);
+                    skin.fit(&mut pt, 0., amount);
+                }
                 // Whatever the pattern made of it, the cloth is nowhere inside the body
                 // it is cut for. Where it lies close on the skin it moves as that skin
                 // does, or a thigh that swings comes through cloth hung from the pelvis.
@@ -1211,7 +1229,11 @@ impl<'a, 'b> Cut<'a, 'b> {
                         - ((gap.max(0.) / self.scale - SKIRT_CLEARANCE) / SKIRT_LOOSE)
                             .clamp(0., 1.);
                 }
-                let hung = ((self.waist - y) / (0.14 * self.scale)).clamp(0.0, 1.0);
+                let hung = if bodice.is_some() {
+                    ((hip_depth - 0.065) / 0.075).clamp(0., 1.)
+                } else {
+                    ((self.waist - y) / (0.14 * self.scale)).clamp(0.0, 1.0)
+                };
                 guide.fit(&mut pt, 0.012 * self.scale, hung.max(close));
                 let along = if braided { v } else { v * hem / tile };
                 curr[col] = panels.vertex(pt, Vec2::new(u * uv_width, along));
@@ -1516,9 +1538,10 @@ mod tests {
         let mut pattern = JacketPattern::traveler_coat();
         pattern.closure = ClosureCut::Laced;
         pattern.vent_fraction = 0.;
-        let (closed, _) = Cut::new(&profile, pattern).skirt("dress", cloth.clone(), None, None);
+        let (closed, _) =
+            Cut::new(&profile, pattern).skirt("dress", cloth.clone(), None, None, None);
         pattern.closure = ClosureCut::Wrap;
-        let (open, _) = Cut::new(&profile, pattern).skirt("coat", cloth, None, None);
+        let (open, _) = Cut::new(&profile, pattern).skirt("coat", cloth, None, None, None);
         for start in (0..closed.positions.len()).step_by(65) {
             let end = start + 64;
             assert_ne!(closed.uvs[start], closed.uvs[end]);
@@ -1553,7 +1576,7 @@ mod tests {
             MaterialBinding::new("cloth:bound_wool", ashlar_people::PbrFallback::default())
                 .with_param("band_scale", MaterialParam::Float(23.));
         let cut = Cut::new(&profile, pattern);
-        let (gown, sim) = cut.skirt("gown", fabric, None, None);
+        let (gown, sim) = cut.skirt("gown", fabric, None, None, None);
         assert!(sim.closed_skirt);
         let hem: Vec<_> = gown
             .positions
@@ -1586,14 +1609,14 @@ mod tests {
         let cut = Cut::new(&profile, JacketPattern::traveler_coat());
         let mut trousers =
             crate::TrouserPattern::straight().build("legs", &profile, false, cloth.clone());
-        let (standard, _) = cut.skirt("coat", cloth.clone(), Some(&trousers), None);
+        let (standard, _) = cut.skirt("coat", cloth.clone(), Some(&trousers), None, None);
         let driver = profile.bone(&["thigh_l"]);
         for pt in &mut trousers.positions {
             pt.x *= 1.40;
         }
         trousers.joint_indices.fill([driver, 0, 0, 0]);
         trousers.joint_weights.fill([1.0, 0.0, 0.0, 0.0]);
-        let (wide, sim) = cut.skirt("coat", cloth, Some(&trousers), None);
+        let (wide, sim) = cut.skirt("coat", cloth, Some(&trousers), None, None);
         let width = |mesh: &BakedMesh| mesh.positions.iter().map(|v| v.x).fold(0.0_f32, f32::max);
         assert!(width(&wide) > width(&standard) + 0.02);
         for (i, pt) in wide.positions.iter().enumerate() {
