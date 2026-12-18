@@ -1,5 +1,9 @@
 //! Hair grown as a wearable part. The shell gives it mass. The ribbons on
 //! top carry individual locks and break the silhouette at the hairline.
+mod crown;
+mod loose;
+mod short;
+
 use std::f32::consts::{PI, TAU};
 
 use anyhow::{Context, Result, ensure};
@@ -35,6 +39,12 @@ pub enum GroomStyle {
     Knot,
     /// Three interleaved locks tied off between the shoulder blades.
     Plait,
+    /// A side part and a loose wave cut at the jaw.
+    Bob,
+    /// A tapered nape with layers swept forward from a whorl at the crown.
+    Crop,
+    /// Three braided locks wrapped over the crown with loose wisps at the temples.
+    Crown,
 }
 
 fn noise(i: u32) -> f32 {
@@ -50,9 +60,12 @@ fn fade(low: f32, high: f32, v: f32) -> f32 {
 
 // Three widths cut from one strip: the dense scalp, a lock and a
 // handful of loose hairs. U goes across the grain throughout.
-fn fibres(name: &str) -> PackImage {
+fn fibres(name: &str) -> [PackImage; 3] {
     let (columns, rows) = (1024, 512);
     let mut rgba = Vec::with_capacity(columns * rows * 4);
+    let mut normals = Vec::with_capacity(columns * rows * 4);
+    let mut gloss = Vec::with_capacity(columns * rows * 4);
+    let byte = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
     for row in 0..rows {
         let v = (row as f32 + 0.5) / rows as f32;
         for column in 0..columns {
@@ -74,15 +87,26 @@ fn fibres(name: &str) -> PackImage {
             };
             let line = fiber(1.65);
             let clump = fiber(8.);
-            let light = (0.39 + 0.41 * line + 0.29 * clump) * (0.8 + 0.2 * fade(0., 0.22, v));
+            // The root is shaded by other locks. Let dark and light streaks
+            // follow the same bent grain as the strand ridges in the normal.
+            let lock = fiber(41.);
+            let shade = 0.61 + 0.39 * fade(0., 0.37 + 0.21 * lock, v);
+            let light = (0.246 + 0.48 * line + 0.335 * clump + 0.23 * lock) * shade;
+            let across_slope =
+                0.48 * (fiber(3.25) - 0.5) + 0.41 * (fiber(16.) - 0.5) + 0.14 * (lock - 0.5);
+            let along_slope = 0.04 * (v * 18. + 6. * clump).sin();
+            let n = vec3(across_slope, along_slope, 1.).normalize() * 0.5 + Vec3::splat(0.5);
+            normals.extend_from_slice(&[byte(n.x), byte(n.y), byte(n.z), 255]);
+            let rough = 0.97 - 0.12 * lock - 0.12 * clump - 0.05 * line;
+            gloss.extend_from_slice(&[255, byte(rough), 0, 255]);
             let edge = u.min(1. - u);
             let alpha = match kind {
                 0 => 1.,
                 1 => {
                     fade(0., 0.24, edge)
-                        * (0.2 + 0.83 * line)
+                        * (0.112 + 0.88 * line)
                         * fade(0., 0.14 + 0.13 * clump, v)
-                        * fade(0., 0.12, 1. - v)
+                        * fade(0., 0.16 + 0.17 * (1. - clump), 1. - v)
                 }
                 _ => {
                     fade(0., 0.14, edge)
@@ -91,19 +115,29 @@ fn fibres(name: &str) -> PackImage {
                         * fade(0., 0.26, 1. - v)
                 }
             };
-            let value = (light * 255.).min(255.) as u8;
-            rgba.extend_from_slice(&[value, value, value, (alpha * 255.) as u8]);
+            let sun = 0.15 * (lock - 0.5) + 0.13 * (shade - 1.);
+            rgba.extend_from_slice(&[
+                byte(light),
+                byte(light * (1. + sun * 0.46)),
+                byte(light * (1. + sun)),
+                byte(alpha),
+            ]);
         }
     }
-    PackImage {
-        name: name.into(),
+    let image = |name, rgba, srgb| PackImage {
+        name,
         width: columns as u32,
         height: rows as u32,
-        srgb: true,
+        srgb,
         repeat_u: false,
         repeat_v: false,
         rgba,
-    }
+    };
+    [
+        image(name.to_string(), rgba, true),
+        image(format!("{name}/normal"), normals, false),
+        image(format!("{name}/roughness"), gloss, false),
+    ]
 }
 
 fn material(name: &str, materials: &mut Materials<'_>) -> Result<u16> {
@@ -119,7 +153,7 @@ fn material(name: &str, materials: &mut Materials<'_>) -> Result<u16> {
     }
     let slot = u32::try_from(materials.images.len())?;
     let index = u16::try_from(materials.list.len())?;
-    materials.images.push(fibres(&format!("groom/{name}")));
+    materials.images.extend(fibres(&format!("groom/{name}")));
     materials.list.push(PackMaterial {
         name: name.into(),
         skin: false,
@@ -128,13 +162,13 @@ fn material(name: &str, materials: &mut Materials<'_>) -> Result<u16> {
         hair: true,
         base_color: [0.104, 0.040, 0.021, 1.],
         metallic: 0.,
-        roughness: 0.49,
+        roughness: 0.575,
         emissive: [0.; 3],
-        alpha: PackAlpha::Mask(0.24),
+        alpha: PackAlpha::Mask(0.325),
         double_sided: true,
         base_color_map: Some(slot),
-        normal_map: None,
-        metallic_roughness_map: None,
+        normal_map: Some(slot + 1),
+        metallic_roughness_map: Some(slot + 2),
         occlusion_map: None,
         emissive_map: None,
         uv_transform: [1., 0., 0., 1., 0., 0.],
@@ -230,6 +264,53 @@ impl Cut {
         }
     }
 
+    /// An absent normal means flat shading in the glTF importer and would
+    /// split every triangle. Share the smooth normal across each UV seam.
+    /// Angle weighting keeps a few broad panels from flattening narrow
+    /// neighbours. Add a little of the scalp's normal to ribbon normals so
+    /// both sides of a flyaway catch the same light.
+    fn finish(&mut self) {
+        use std::collections::HashMap;
+        let positions = &self.mesh.positions;
+        let keys: Vec<_> = positions
+            .iter()
+            .map(|&p| super::quantised(p, 100_000.))
+            .collect();
+        let mut smooth = HashMap::with_capacity(positions.len());
+        for &tri in &self.mesh.triangles {
+            let ids = tri.map(|i| i as usize);
+            let [a, b, c] = ids.map(|i| positions[i]);
+            let Some(face) = (b - a).cross(c - a).try_normalize() else {
+                continue;
+            };
+            for i in 0..3 {
+                let vertex = positions[ids[i]];
+                let left = positions[ids[(i + 1) % 3]] - vertex;
+                let right = positions[ids[(i + 2) % 3]] - vertex;
+                let angle = left.cross(right).length().atan2(left.dot(right));
+                *smooth.entry(keys[ids[i]]).or_insert(Vec3::ZERO) += face * angle;
+            }
+        }
+        let normals = positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let out = ((*p - self.centre) / self.radii / self.radii).normalize_or(Vec3::Y);
+                let normal = smooth
+                    .get(&keys[i])
+                    .copied()
+                    .unwrap_or_default()
+                    .normalize_or(out);
+                if self.mesh.uvs[i].x > 0.5 {
+                    (normal + out * 0.64).normalize_or(out)
+                } else {
+                    normal
+                }
+            })
+            .collect();
+        self.mesh.normals = Some(normals);
+    }
+
     fn roots(&mut self, seed: u32) {
         for panel in 0..12 {
             self.patch(20, 23, (0.005, 0.495), |cut, u, t| {
@@ -289,6 +370,29 @@ impl Cut {
 
     fn tendrils(&mut self, seed: u32) {
         for sign in [-1., 1.] {
+            let centre = self.centre;
+            let radii = self.radii;
+            let scale = radii.y / 0.089;
+            let curl = |t: f32, bias: f32| {
+                let turn = 6.7 * t + sign * 0.31 + bias;
+                let fall = fade(0., 0.32, t);
+                let x = 0.59 + 0.345 * fade(0., 0.53, t) + 0.054 * turn.sin() * fall;
+                let z = 0.41 + fall * (0.25 + 0.071 * turn.cos()) - 0.105 * fade(0.57, 1.0, t);
+                centre + radii * vec3(sign * x, 0.73 - t, z)
+            };
+            let length = if sign > 0. { 1.28 } else { 1.11 };
+            self.lock(
+                24,
+                Vec3::Z,
+                |t| curl(t * length, 0.),
+                |t| scale * (0.00015 + 0.0036 * (1. - fade(0.27, 1., t))),
+            );
+            self.lock(
+                24,
+                Vec3::Z,
+                |t| curl(t * length * 0.82, 0.72),
+                |t| scale * (0.00013 + 0.0019 * (1. - fade(0.26, 1., t))),
+            );
             for i in 0_u32..9 {
                 let random = |n: u32| noise(seed.wrapping_add(i * 79 + n));
                 let length = if sign > 0. { 1.23 } else { 0.97 };
@@ -296,7 +400,7 @@ impl Cut {
                 let fall = 0.04 * random(1);
                 let root = 0.56 + 0.12 * random(5);
                 let skew = random(3) - 0.5;
-                let span = if i < 3 { 0.064 } else { 0.046 };
+                let span = if i < 3 { 0.10 } else { 0.072 };
                 let strand = if i < 3 {
                     (0.505, 0.745)
                 } else {
@@ -308,12 +412,12 @@ impl Cut {
                     let az = bend * 6.5 + sign * 0.38 + skew * 0.57;
                     let curl = az.sin() * 0.048 * fade(0., 0.32, bend);
                     let width = root
-                        + (0.972 - root) * fade(0., 0.55, bend)
+                        + (0.937 - root) * fade(0., 0.55, bend)
                         + curl
                         + across
                         + 0.07 * skew * fade(0.5, 1., t);
                     let up = 0.69 - bend + fall;
-                    let depth = 0.29
+                    let depth = 0.36
                         + 0.22 * fade(0., 0.32, bend)
                         + 0.065 * az.cos()
                         + 0.04 * skew
@@ -427,20 +531,29 @@ impl Cut {
 
     fn knot(&mut self) {
         let anchor = self.centre + GATHER * self.radii + GATHER * 0.026;
-        for i in 0..6 {
-            let start = TAU * i as f32 / 6. + self.phase;
+        // Fold the ends into a compact core under the outer loops. The
+        // winding changes pitch as it crosses the roll.
+        let phase = self.phase;
+        self.patch(42, 15, (0.01, 0.49), |_, u, t| {
+            let angle = u * TAU + phase + t * TAU;
+            let along = (t - 0.5) * PI;
+            let radial = UP * angle.cos() + Vec3::X * angle.sin();
+            anchor + GATHER * (0.029 * along.sin()) + radial * (0.0365 * along.cos())
+        });
+        for i in 0..7 {
+            let start = TAU * i as f32 / 7. + self.phase;
             self.lock(
                 44,
                 GATHER,
                 |t| {
-                    let angle = start + t * TAU * 1.19;
+                    let angle = start + t * TAU * 1.05 + 0.35 * (t * PI).sin();
                     let radial = UP * angle.sin() + Vec3::X * angle.cos();
-                    let r = 0.007 + 0.032 * (PI * t).sin();
+                    let r = 0.007 + (0.032 + 0.002 * (i as f32 * 5.).sin()) * (PI * t).sin();
                     anchor
                         + radial * r
                         + GATHER * (0.027 * (t * PI).cos() + 0.003 * (i as f32 * 2.).sin())
                 },
-                |t| 0.014 - 0.007 * (t * PI).cos().abs(),
+                |t| 0.014 - 0.006 * (t * PI).cos().abs(),
             );
         }
     }
@@ -490,13 +603,22 @@ impl Groom {
             phase: noise(self.seed) * TAU,
             bone,
         };
-        cut.roots(self.seed);
-        cut.fringe(self.seed);
-        cut.tendrils(self.seed);
+        if matches!(
+            self.style,
+            GroomStyle::Plait | GroomStyle::Knot | GroomStyle::Crown
+        ) {
+            cut.roots(self.seed);
+            cut.fringe(self.seed);
+            cut.tendrils(self.seed);
+        }
         match self.style {
+            GroomStyle::Crop => cut.crop(self.seed),
+            GroomStyle::Crown => cut.crown(self.seed),
+            GroomStyle::Bob => cut.bob(self.seed),
             GroomStyle::Knot => cut.knot(),
             GroomStyle::Plait => cut.plait(self.seed),
         }
+        cut.finish();
         Ok(Brought {
             part,
             from: [Some("groom".into()), None],

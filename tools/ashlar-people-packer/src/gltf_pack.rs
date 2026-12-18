@@ -3255,13 +3255,16 @@ mod tests {
             parts:[
                 (name:"up", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Knot,material:"Combed"))),
                 (name:"down", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Plait,material:"Combed",seed:4294967295))),
+                (name:"bob", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Bob,material:"Combed",seed:4294967295))),
+                (name:"crop", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Crop,material:"Combed",seed:4294967295))),
+                (name:"crown", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Crown,material:"Combed",seed:4294967295))),
             ],
         )"#).expect("parse the measured scalp");
         let compile = |m: &GltfPackManifest| compile_gltf_slice(&glb, Some(m), false);
         let first = compile(&manifest).expect("dress the head");
         let bytes = encode_body_pack(&first, true).expect("encode the body");
         let pack = decode_body_pack(&bytes).expect("decode the body");
-        assert_eq!(pack.parts.len(), 2);
+        assert_eq!(pack.parts.len(), 5);
         assert_ne!(pack.parts[0].meshes, pack.parts[1].meshes);
         assert_eq!(
             pack.images
@@ -3282,8 +3285,23 @@ mod tests {
                 .iter()
                 .find(|m| m.name == part.meshes[0])
                 .expect("the removable hair mesh");
-            assert!(pack.materials[mesh.material.expect("the hair material") as usize].hair);
+            let mat = &pack.materials[mesh.material.expect("the hair material") as usize];
+            assert!(mat.hair);
+            for (map, srgb) in [
+                (mat.base_color_map, true),
+                (mat.normal_map, false),
+                (mat.metallic_roughness_map, false),
+            ] {
+                let image = &pack.images[map.expect("a fibre map") as usize];
+                assert_eq!(image.srgb, srgb);
+                assert_eq!((image.width, image.height), (1024, 512));
+            }
+            let used: std::collections::HashSet<_> = mesh.quads.iter().flatten().collect();
             assert!(mesh.quads.len() > 1000);
+            assert!(
+                used.len() < mesh.quads.len(),
+                "hair patches must share vertices"
+            );
             for &i in mesh.quads.iter().flatten() {
                 let at = i as usize;
                 assert!(pack.mesh.positions[at].is_finite());
