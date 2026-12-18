@@ -1,5 +1,7 @@
 //! Fitted boot uppers, soles, greaves and articulated instep plates.
 
+mod lacing;
+
 use std::f32::consts::{PI, TAU};
 
 use ashlar_people::{
@@ -86,6 +88,7 @@ impl BootPattern {
         let mut jw = Vec::new();
 
         let mut trim = crate::PanelMesh::default();
+        let mut eyelets = crate::PanelMesh::default();
         let mut instep = crate::PanelMesh::default();
         let mut gr_pos = Vec::new();
         let mut gr_uvs = Vec::new();
@@ -226,7 +229,9 @@ impl BootPattern {
                         }
                     };
                     pos.push(point);
-                    uvs.push(Vec2::new(u, 0.65 + v * 0.35));
+                    // Keep the dark sole at the bottom of the atlas. The seam
+                    // at the ankle shares V with the first row of the shaft.
+                    uvs.push(Vec2::new(u, 1.0 - v * 0.38));
                     ji.push([foot_bone, calf_bone, 0, 0]);
                     jw.push([1.0 - w_calf, w_calf, 0.0, 0.0]);
                 }
@@ -366,15 +371,21 @@ impl BootPattern {
                             * (height / 0.011 + 1.6 * sn).sin()
                             * (0.35 + 0.65 * cs.abs())
                     };
-                    pos.push(Vec3::new(
-                        rcx + sn * (rx + crease),
-                        y,
-                        rcz + cs * (rz + crease),
-                    ));
+                    // Use the actual top of the vamp for the first ring. A
+                    // second ellipse at ankle height leaves a hole all around
+                    // the shoe, which widens when the player lifts the heel.
+                    let seam = pos[base_v as usize + (ring_count - 1) * (segs + 1) + s];
+                    let shaft = Vec3::new(rcx + sn * (rx + crease), y, rcz + cs * (rz + crease));
+                    let blend = smoothstep(0., 0.38, yf);
+                    pos.push(if yf == 0. {
+                        seam
+                    } else {
+                        seam.with_y(y).lerp(shaft, blend)
+                    });
                     uvs.push(Vec2::new(u, vv));
-                    let w_calf = (0.45 + yf * 0.55).clamp(0.45, 1.0);
-                    ji.push([calf_bone, foot_bone, 0, 0]);
-                    jw.push([w_calf, 1.0 - w_calf, 0.0, 0.0]);
+                    let w_calf = calf_weight(yf * (boot_top_y - ankle_y), scale);
+                    ji.push([foot_bone, calf_bone, 0, 0]);
+                    jw.push([1.0 - w_calf, w_calf, 0.0, 0.0]);
                 }
             }
             for r in 0..(shaft_rings.len() - 1) as u32 {
@@ -392,30 +403,37 @@ impl BootPattern {
                 }
             }
 
-            if self.laced && !armored_greaves {
-                let count = ((boot_top_y - ankle_y) / (0.032 * scale))
-                    .round()
-                    .clamp(3., 8.) as usize;
-                for row in 0..count {
-                    for sign in [-1., 1.] {
-                        trim.grid(12, 3, sign > 0., |u, v| {
-                            let yf = 0.05 + (row as f32 + u) / count as f32 * (cuff_start - 0.095);
-                            let (cx, cz, radius) = ring_center_and_r(yf);
-                            let theta = sign * (u * 2. - 1.) * 0.46;
-                            let rad = radius * 1.036 + (0.0018 + 0.0016 * (v * PI).sin()) * scale;
-                            let calf = 0.45 + yf * 0.55;
-                            crate::PanelVertex {
-                                p: Vec3::new(
-                                    cx + theta.sin() * rad,
-                                    ankle_y.lerp(boot_top_y, yf) + (v - 0.5) * 0.003 * scale,
-                                    cz + theta.cos() * rad * 1.04,
-                                ),
-                                joints: [calf_bone, foot_bone, 0, 0],
-                                weights: [calf, 1. - calf, 0., 0.],
-                            }
-                        });
+            if !armored_greaves {
+                // Turn a lining down inside the shaft. The trouser leg
+                // tucks inside it even when the leg tapers above the ankle.
+                trim.grid(segs, 4, true, |u, v| {
+                    let theta = u * TAU;
+                    let (sn, cs) = theta.sin_cos();
+                    let t = 0.99 - v * 0.49;
+                    let (cx, cz, r) = ring_center_and_r(t);
+                    let radius = r * (0.978 - 0.32 * v * v);
+                    let calf = calf_weight(t * (boot_top_y - ankle_y), scale);
+                    crate::PanelVertex {
+                        p: Vec3::new(
+                            cx + radius * sn,
+                            ankle_y.lerp(boot_top_y, t),
+                            cz + 1.04 * radius * cs,
+                        ),
+                        joints: [foot_bone, calf_bone, 0, 0],
+                        weights: [1. - calf, calf, 0., 0.],
                     }
-                }
+                });
+            }
+            if self.laced && !armored_greaves {
+                let shaft = lacing::Shaft {
+                    points: &pos[s_base as usize..],
+                    stride: segs + 1,
+                    bones: [foot_bone, calf_bone, 0, 0],
+                    height: boot_top_y - ankle_y,
+                    scale,
+                    cuff: cuff_start,
+                };
+                shaft.lace(&mut trim, metal_mat.as_ref().map(|_| &mut eyelets));
             }
 
             // 3. Optional forged-metal front shin greave sitting strictly +7mm OUTSIDE the exact
@@ -520,6 +538,9 @@ impl BootPattern {
         trim_mat
             .params
             .insert("dye".into(), MaterialParam::Color(dye));
+        if trim_mat.material == "leather:boots" {
+            trim_mat = trim_mat.with_param("panels", MaterialParam::Float(0.));
+        }
         out.meshes
             .push(trim.finish("boot_welts_and_laces".into(), trim_mat));
         let mut normals = compute_smooth_normals(&pos, &idx);
@@ -539,6 +560,12 @@ impl BootPattern {
             colors: Vec::new(),
         });
 
+        if let Some(m_mat) = &metal_mat
+            && !eyelets.points.is_empty()
+        {
+            out.meshes
+                .push(eyelets.finish_sewn("boot_eyelets".into(), m_mat.clone()));
+        }
         if armored_greaves && let Some(m_mat) = metal_mat {
             out.meshes
                 .push(instep.finish("steel_sabatons".into(), m_mat.clone()));
@@ -633,6 +660,12 @@ impl BootLast {
     }
 }
 
+/// Only the leather close to the heel bends with the foot. The shaft above
+/// the ankle should follow the shin even on a tall riding boot.
+fn calf_weight(rise: f32, scale: f32) -> f32 {
+    0.45 + 0.55 * (rise / (0.055 * scale)).clamp(0., 1.)
+}
+
 fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
     let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -648,5 +681,60 @@ fn weld_normals(positions: &[Vec3], normals: &mut [Vec3]) {
     }
     for (position, normal) in positions.iter().zip(normals.iter_mut()) {
         *normal = sums[&key(*position)].normalize_or(*normal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ashlar_people::{BodyRegionMask, CharacterSpec, build_synthetic_pack, generate_character};
+
+    #[test]
+    fn a_boot_closes_on_the_same_ankle_ring_even_when_the_foot_turns() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        for pattern in [
+            BootPattern::ankle(),
+            BootPattern::field(),
+            BootPattern::riding(),
+        ] {
+            let out = pattern.build(
+                &profile,
+                false,
+                MaterialBinding::new("leather:boots", ashlar_people::PbrFallback::default()),
+                None,
+            );
+            let upper = out
+                .meshes
+                .iter()
+                .find(|m| m.name == "leather_boots")
+                .expect("boots");
+            let seam: Vec<_> = upper
+                .uvs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, uv)| ((uv.y - 0.62).abs() < 1e-6).then_some(i))
+                .collect();
+            assert!(seam.len() >= 4 * 24);
+            for &i in &seam {
+                assert!(
+                    seam.iter().any(|&j| i != j
+                        && upper.uvs[i].distance(upper.uvs[j]) < 1e-6
+                        && upper.positions[i].distance(upper.positions[j]) < 1e-6
+                        && upper.joint_indices[i] == upper.joint_indices[j]
+                        && upper.joint_weights[i]
+                            .iter()
+                            .zip(upper.joint_weights[j])
+                            .all(|(a, b)| (a - b).abs() < 1e-6)),
+                    "unmatched ankle vertex {i}"
+                );
+            }
+        }
     }
 }

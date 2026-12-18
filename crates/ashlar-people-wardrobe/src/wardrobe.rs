@@ -1816,7 +1816,13 @@ impl EquipmentPartBuilder for FootwearBuilder {
                 w.wear + 0.12,
             )
         };
-        let metal_mat = greaves.then(|| w.metal.material_binding(Some(w.trim_color), w.wear));
+        let metal_mat = if greaves {
+            Some(w.metal.material_binding(Some(w.trim_color), w.wear))
+        } else {
+            w.boot_pattern()
+                .laced
+                .then(|| w.metal.material_binding(None, w.wear))
+        };
         w.boot_pattern()
             .build(ctx.profile, greaves, leather_mat, metal_mat)
     }

@@ -681,8 +681,10 @@ impl TrouserPattern {
         material: MaterialBinding,
     ) -> BakedMesh {
         let scale = profile.height / 1.75;
+        // Tuck about 3 cm below the rim. A fixed deep overlap extends a
+        // trouser into the moving heel of an ankle boot.
         let y_lo = profile.min_y
-            + shaft.map_or(0.055, |height| (height - 0.05).max(0.035)) * profile.height;
+            + shaft.map_or(0.055, |height| (height - 0.018).max(0.035)) * profile.height;
         let y_hi = profile.waist_y() + 0.015 * (profile.height / 1.75);
         let max_x = 0.28 * profile.height;
 

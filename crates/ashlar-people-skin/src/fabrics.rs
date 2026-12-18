@@ -1746,10 +1746,7 @@ fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
             )
             .node("finish_tone", Mix::new(0.78, 0.25, "channel"));
     } else if is_boots {
-        g = g
-            .node("edge_dark", Clamp::new(1.0))
-            .node("stitch", Clamp::new(0.0))
-            .node("finish_tone", Mix::new(1.0, 0.52, ramp("v", 0.84, 0.88)));
+        g = boot_panels(g);
     } else {
         g = g
             .node("edge_dark", Clamp::new(1.0))
@@ -1807,7 +1804,7 @@ fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
             Mix::new(
                 "scuffed",
                 m(Add, m(Mul, p("dye"), 1.66), 0.046),
-                m(Mul, "stitch", 0.94),
+                m(Mul, "stitch", if is_boots { 0.62 } else { 0.94 }),
             ),
         )
         .node(
@@ -1840,11 +1837,53 @@ fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
         if is_belt {
             0.000_256
         } else if is_boots {
-            0.000_34
+            0.000_24
         } else {
             0.000_146
         },
     )
+}
+
+/// The upper is laid out toe forward at u=0 and welt down at v=1.
+/// On the quarter the seam dips from the high heel counter to the vamp,
+/// with a second row of saddle stitching following the folded cuff.
+fn boot_panels(g: MaterialGraphBuilder) -> MaterialGraphBuilder {
+    use MathOp::{Add, Max, Mul};
+    g.param(Param::float("panels", 1.).range(0., 1.))
+        .node("side", from_line("u", 1.))
+        .node("inset", ramp("side", 0.10, 0.33))
+        .node("line", m(Add, "v", m(Mul, "inset", 0.10)))
+        .node("welt", ramp("v", 0.931, 0.946))
+        .node("toe", ramp("line", 0.804, 0.823))
+        .node("fold", Invert::new(ramp("v", 0.118, 0.136)))
+        .node("reinforced", m(Max, "fold", "toe"))
+        .node("panel", m(Mul, p("panels"), "reinforced"))
+        .node(
+            "channel",
+            m(Max, v_band("line", 0.797, 0.823), v_band("v", 0.113, 0.143)),
+        )
+        .node(
+            "edge_dark",
+            Mix::new(1., 0.29, m(Mul, "channel", p("panels"))),
+        )
+        .node(
+            "finish_tone",
+            Mix::new(
+                Mix::new(0.93, 0.46, "panel"),
+                0.22,
+                m(Mul, "welt", p("panels")),
+            ),
+        )
+        .node(
+            "stitched",
+            m(
+                Max,
+                m(Max, v_band("line", 0.820, 0.835), v_band("v", 0.093, 0.109)),
+                v_band("v", 0.916, 0.931),
+            ),
+        )
+        .node("dash", Invert::new(ramp(from_line("u", 56.), 0.21, 0.31)))
+        .node("stitch", m(Mul, m(Mul, "stitched", "dash"), p("panels")))
 }
 
 /// Leather over hidden steel plates in eight courses of ten, each plate held by a pair of
