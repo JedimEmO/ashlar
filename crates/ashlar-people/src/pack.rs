@@ -309,6 +309,26 @@ pub enum PackAlpha {
     Blend,
 }
 
+/// A single iris on a colour map. Coordinates locate the pupil in UV
+/// space and the limbus by its radius as a fraction of the image width.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Iris {
+    /// Pupil centre measured from the top left of the image.
+    pub centre: [f32; 2],
+    /// Outer radius including the dark rim.
+    pub radius: f32,
+}
+
+impl Iris {
+    fn fits(self, map: &PackImage) -> bool {
+        let [u, v] = self.centre;
+        let rx = self.radius;
+        let ry = rx * map.width as f32 / map.height as f32;
+        rx > 0. && u >= rx && v >= ry && u + rx <= 1. && v + ry <= 1.
+    }
+}
+
 /// A material a pack's own source gave part of its body or an auxiliary part, in glTF's
 /// metallic-roughness model. A pack with none is drawn in the library's human skin, its
 /// maps baked for the canonical UV layout.
@@ -323,6 +343,9 @@ pub struct PackMaterial {
     /// For skin with a unique UV layout, where to bake fine facial details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub complexion: Option<crate::FaceFrame>,
+    /// The part of this material whose iris the character's eye colour supplies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iris: Option<Iris>,
     /// Drawn with the people's hair shader, as the cards of a head of hair made
     /// elsewhere: cut out softly by this material's own alpha, and lit as the mass of hair
     /// the cards make up, not card by card. See
@@ -1499,6 +1522,20 @@ impl BodyPack {
             )));
         }
         for material in &self.materials {
+            if let Some(iris) = material.iris {
+                let colour = material
+                    .base_color_map
+                    .and_then(|index| self.images.get(index as usize));
+                if material.skin
+                    || material.hair
+                    || !colour.is_some_and(|map| map.srgb && iris.fits(map))
+                {
+                    return Err(PackError::Malformed(format!(
+                        "iris of {} needs a colour map containing the entire iris",
+                        material.name
+                    )));
+                }
+            }
             if material.complexion.is_some_and(|f| {
                 !material.skin
                     || !f.valid()
@@ -3381,6 +3418,7 @@ mod tests {
             name: "fur".into(),
             skin: true,
             complexion: None,
+            iris: None,
             hair: false,
             base_color: [0.8, 0.7, 0.6, 1.0],
             metallic: 0.0,

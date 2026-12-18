@@ -43,8 +43,10 @@ use ashlar_people::{
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
+mod eye;
 mod identity;
 pub use ashlar_people::FaceFrame;
+pub use eye::IrisSource;
 
 /// What to do with the imported skin maps.
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
@@ -79,6 +81,9 @@ pub struct GltfPackManifest {
     pub material_regions: BTreeMap<String, String>,
     /// glTF material names drawn with the people's skin shader, over their own maps.
     pub skin_materials: Vec<String>,
+    /// Eye materials drawn with the iris in the character's appearance.
+    #[serde(default)]
+    pub irises: BTreeMap<String, IrisSource>,
     /// glTF material names drawn with the people's hair shader: the cards of a head of
     /// hair, cut out softly by their own map's alpha and lit as one mass of hair.
     pub hair_materials: Vec<String>,
@@ -142,6 +147,7 @@ impl Default for GltfPackManifest {
             regions: Vec::new(),
             material_regions: BTreeMap::new(),
             skin_materials: Vec::new(),
+            irises: BTreeMap::new(),
             hair_materials: Vec::new(),
             sways: Vec::new(),
             parts: Vec::new(),
@@ -1287,6 +1293,22 @@ fn compile_gltf_document(
     if let Some(frame) = &cfg.face_frame {
         identity::add_sliders(*frame, &mut pack, body_vertices)?;
     }
+    for (name, source) in &cfg.irises {
+        let mut found = false;
+        for material in pack.materials.iter_mut().filter(|mat| &mat.name == name) {
+            let image = material
+                .base_color_map
+                .and_then(|i| pack.images.get(i as usize))
+                .with_context(|| format!("missing eye colour map for {name}"))?;
+            material.iris = Some(
+                source
+                    .layout(image)
+                    .with_context(|| format!("measuring {name}"))?,
+            );
+            found = true;
+        }
+        anyhow::ensure!(found, "no material named {name} for an iris");
+    }
     if matches!(cfg.complexion, Complexion::Measured) {
         let frame = cfg.face_frame.context("complexion needs face_frame")?;
         let mut found = false;
@@ -2219,6 +2241,7 @@ impl<'a> Materials<'a> {
         let pack = PackMaterial {
             skin: self.skin.contains(&name),
             complexion: None,
+            iris: None,
             hair: self.hair.contains(&name),
             name,
             base_color: pbr.base_color_factor(),

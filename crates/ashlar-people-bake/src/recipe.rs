@@ -1416,6 +1416,22 @@ impl PeopleWorkshop {
             (tint, colour, normal, rough)
         } else {
             let (dyed, colour) = match recolor {
+                None if material.iris.is_some() => {
+                    let map =
+                        material
+                            .iris
+                            .zip(material.base_color_map)
+                            .and_then(|(place, slot)| {
+                                let image = pack.images.get(slot as usize)?;
+                                let eye =
+                                    crate::iris::paint(image, place, &equipped.character.spec);
+                                Some(push_image(
+                                    drawn,
+                                    rgba_to_cooked(&eye, color_role, wrap_of(image)),
+                                ))
+                            });
+                    (material.base_color, map)
+                }
                 Some(recolor) => self.dyed_colour(drawn, maps, material, &recolor, color_role),
                 None => (
                     material.base_color,

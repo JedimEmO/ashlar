@@ -21,6 +21,7 @@
 mod complexion;
 mod cook;
 mod distant;
+mod iris;
 pub mod maps;
 mod mass;
 mod recipe;
