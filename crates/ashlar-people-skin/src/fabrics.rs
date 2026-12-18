@@ -267,7 +267,7 @@ const SLOPE_SIZES: [u32; 4] = [256, 512, 1024, 2048];
 /// under one step of an eight-bit map at every size, so it is left as authored; linen at
 /// 256 and coated cloth at 256 and 512 are within one step of the old maps whatever the
 /// multiple.
-const BUILTIN_SLOPES: [(&str, [f32; 4]); 30] = [
+const BUILTIN_SLOPES: [(&str, [f32; 4]); 31] = [
     ("cloth:linen", [1.74, 1.61, 0.997, 0.506]),
     ("cloth:linen_tunic", [2.3, 1.23, 0.64, 0.33]),
     ("cloth:calico", [1.74, 1.61, 0.997, 0.506]),
@@ -276,6 +276,7 @@ const BUILTIN_SLOPES: [(&str, [f32; 4]); 30] = [
     ("cloth:silk", [1.0, 1.0, 1.0, 1.0]),
     ("cloth:wool", [4.33, 1.66, 1.02, 0.446]),
     ("cloth:wool_trousers", [5.0, 2.45, 1.08, 0.52]),
+    ("cloth:bound_wool", [5.0, 2.45, 1.08, 0.52]),
     ("cloth:gambeson", [3.63, 1.91, 1.01, 0.527]),
     ("cloth:velvet", [7.04, 2.23, 1.0, 0.466]),
     ("cloth:cloak", [6.24, 2.35, 1.1, 0.561]),
@@ -321,7 +322,7 @@ fn sized_builtin(graph: &MaterialGraph, size: u32, slope: &[f32; 4]) -> Material
         // The jacket and trousers reserve four samples per crossing. Two can
         // put both samples on the same flank, one always lands on the crest.
         "cloth:linen_tunic" if size < 4 * LINEN_THREADS => cloth_linen(&graph.id, false, size / 4),
-        "cloth:wool_trousers" if size < 512 => cloth_wool(&graph.id, size / 4),
+        "cloth:wool_trousers" | "cloth:bound_wool" if size < 512 => cloth_wool(&graph.id, size / 4),
         "cloth:linen" | "cloth:calico" if size == 512 => {
             cloth_linen(&graph.id, graph.id == "cloth:calico", LINEN_THREADS / 2)
         }
@@ -345,6 +346,7 @@ pub fn people_material_library() -> MaterialGraphLibrary {
         cloth_satin("cloth:silk"),
         cloth_wool("cloth:wool", 128),
         cloth_wool("cloth:wool_trousers", 128),
+        cloth_wool("cloth:bound_wool", 128),
         cloth_gambeson("cloth:gambeson"),
         cloth_velvet("cloth:velvet", Emblem::None),
         cloth_velvet("cloth:cloak", Emblem::None),
@@ -374,7 +376,7 @@ pub fn people_material_library() -> MaterialGraphLibrary {
 }
 
 /// The cloth sheen of each built-in graph that has one.
-const BUILTIN_SHEENS: [(&str, f32); 23] = [
+const BUILTIN_SHEENS: [(&str, f32); 24] = [
     ("cloth:velvet", 0.72),
     ("cloth:cloak", 0.72),
     ("cloth:tabard", 0.72),
@@ -384,6 +386,7 @@ const BUILTIN_SHEENS: [(&str, f32); 23] = [
     ("cloth:silk", 0.55),
     ("cloth:wool", 0.55),
     ("cloth:wool_trousers", 0.55),
+    ("cloth:bound_wool", 0.55),
     ("cloth:gambeson", 0.48),
     ("cloth:linen", 0.42),
     ("cloth:linen_tunic", 0.42),
@@ -1160,6 +1163,56 @@ fn cloth_satin(id: &str) -> MaterialGraph {
     )
 }
 
+// Turn the diagonal of the twill back on itself down the centre
+// of the binding. The silk thread stands proud of the felted wool.
+fn herringbone_edge(g: MaterialGraphBuilder) -> MaterialGraphBuilder {
+    use MathOp::{Abs, Add, Max, Mul, Sub};
+    g.param(Param::color("trim", [0.44, 0.29, 0.085]))
+        .param(Param::float("edge_trim", 1.).range(0., 1.))
+        .param(Param::float("has_trim", 0.).range(0., 1.))
+        .param(Param::float("band_scale", 1.).range(1., 32.))
+        .node("u", Decompose::new(Uv::new(), Channel::R))
+        .node("v", Decompose::new(Uv::new(), Channel::G))
+        .node("across", m(Mul, p("band_scale"), Invert::new("v")))
+        .node("radius", Math::unary(Abs, m(Sub, "across", 0.5)))
+        .node(
+            "band",
+            m(
+                Mul,
+                m(Mul, p("has_trim"), p("edge_trim")),
+                Invert::new(ramp("radius", 0.46, 0.5)),
+            ),
+        )
+        .node("angle", m(Sub, m(Mul, "u", 12.), m(Mul, "radius", 2.3)))
+        .node(
+            "twist",
+            m(
+                Mul,
+                Invert::new(ramp(from_line("angle", 1.), 0.10, 0.22)),
+                Invert::new(ramp("radius", 0.24, 0.30)),
+            ),
+        )
+        .node("selvedge", v_band("radius", 0.32, 0.425))
+        .node("silk", m(Mul, "band", m(Max, "twist", "selvedge")))
+        .node("ribbon", Mix::new("ground", m(Mul, "ground", 0.23), "band"))
+        .node(
+            "albedo",
+            Mix::new(
+                "ribbon",
+                m(Mul, p("trim"), Mix::new(0.61, 1.09, "weave_h")),
+                "silk",
+            ),
+        )
+        .node(
+            "roughness",
+            Mix::new("nap", remap("warp", 0.43, 0.58), "silk"),
+        )
+        .node(
+            "height",
+            Clamp::new(m(Add, "cloth_h", m(Mul, "silk", 0.25))),
+        )
+}
+
 fn cloth_wool(id: &str, threads: u32) -> MaterialGraph {
     use MathOp::{Add, Mul};
     let cloth = Weave::new()
@@ -1168,7 +1221,8 @@ fn cloth_wool(id: &str, threads: u32) -> MaterialGraph {
         .pattern(WeavePattern::Twill { step: 4 })
         .width(0.90)
         .seed(223);
-    let breeches = id == "cloth:wool_trousers";
+    let bound = id == "cloth:bound_wool";
+    let coarse = id == "cloth:wool_trousers" || bound;
     let g = MaterialGraph::builder(id)
         .param(Param::color("dye", [0.06, 0.05, 0.045]))
         .param(Param::float("wear", 0.22).range(0.0, 1.0))
@@ -1177,18 +1231,18 @@ fn cloth_wool(id: &str, threads: u32) -> MaterialGraph {
         .node("fuzz", Noise::perlin().period(128).octaves(2).seed(227))
         .node("felt", Noise::perlin().period(8).octaves(3).seed(229))
         .node(
-            "albedo",
+            if bound { "ground" } else { "albedo" },
             m(
                 Mul,
                 p("dye"),
                 m(
                     Mul,
-                    if breeches {
+                    if coarse {
                         Mix::new(0.64, 1.11, "weave_h")
                     } else {
                         Mix::new(0.88, 1.07, "weave_h")
                     },
-                    if breeches {
+                    if coarse {
                         m(Mul, remap("felt", 0.6, 1.22), remap("fuzz", 0.72, 1.16))
                     } else {
                         m(Mul, remap("felt", 0.92, 1.07), remap("fuzz", 0.95, 1.04))
@@ -1197,17 +1251,18 @@ fn cloth_wool(id: &str, threads: u32) -> MaterialGraph {
             ),
         )
         .node(
-            "roughness",
+            if bound { "nap" } else { "roughness" },
             Clamp::new(m(Add, remap("fuzz", 0.85, 0.95), m(Mul, p("wear"), 0.03))),
         )
         .node(
-            "height",
+            if bound { "cloth_h" } else { "height" },
             Clamp::new(m(
                 Add,
                 m(Add, m(Mul, "weave_h", 0.56), m(Mul, "warp", 0.18)),
                 m(Add, m(Mul, "fuzz", 0.14), m(Mul, "felt", 0.10)),
             )),
         );
+    let g = if bound { herringbone_edge(g) } else { g };
     finish_graph(
         g,
         PbrOutput::new()
@@ -2702,13 +2757,42 @@ mod tests {
 
     #[test]
     fn tailored_weaves_resolve_on_street_and_dialogue_maps() {
-        for key in ["cloth:linen_tunic", "cloth:wool_trousers"] {
+        for key in [
+            "cloth:linen_tunic",
+            "cloth:wool_trousers",
+            "cloth:bound_wool",
+        ] {
             for size in [256, 512] {
                 let planes = bake(&binding(key), size);
                 let slope = rms_slope(&planes);
                 assert!((0.035..0.21).contains(&slope), "{key} {size} slope {slope}");
             }
         }
+    }
+
+    #[test]
+    fn wool_binding_is_a_raised_thread_at_the_edge_only() {
+        let wool = binding("cloth:bound_wool")
+            .with_param("trim", GOLD)
+            .with_param("band_scale", MaterialParam::Float(22.));
+        let hem = bake(&wool, 256);
+        let bare = bake(&wool.with_param("edge_trim", MaterialParam::Float(0.)), 256);
+        for row in 0..244 {
+            let span = row * 256..(row + 1) * 256;
+            assert_eq!(hem.base_color[span.clone()], bare.base_color[span]);
+        }
+        let binding = &hem.roughness[245 * 256..];
+        assert!(binding.iter().any(|r| *r < 0.6));
+        assert!(binding.iter().any(|r| *r > 0.8));
+        let raised = hem
+            .height
+            .as_ref()
+            .expect("woven height map")
+            .iter()
+            .zip(bare.height.as_ref().expect("woven height map"))
+            .filter(|(a, b)| **a > **b + 0.1)
+            .count();
+        assert!(raised > 256);
     }
 
     #[test]

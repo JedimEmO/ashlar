@@ -249,6 +249,10 @@ impl JacketPattern {
         }
     }
 
+    pub(crate) fn closed_gown(&self) -> bool {
+        self.closure == ClosureCut::Laced && self.vent_fraction <= 0. && self.skirt_length_m > 0.375
+    }
+
     /// Cut and fit a jacket to the measured body. The facing trims the collar and front closure.
     pub fn build(
         self,
@@ -275,7 +279,10 @@ impl JacketPattern {
         legs: Option<&BakedMesh>,
     ) -> TailoredOutput {
         let cut = Cut::new(profile, self);
-        let woven = fabric.material == "cloth:linen_tunic";
+        let woven = matches!(
+            fabric.material.as_str(),
+            "cloth:linen_tunic" | "cloth:bound_wool"
+        );
         let fabric = if woven {
             fabric.with_param("repeat_v", MaterialParam::Bool(true))
         } else {
@@ -458,9 +465,7 @@ impl JacketPattern {
             }
             // A long closed coat is worn as a gown. Carry the rear
             // panel over the whole seat and the trousers beneath it.
-            let closed = self.closure == ClosureCut::Laced
-                && self.vent_fraction <= 0.
-                && self.skirt_length_m > 0.375;
+            let closed = self.closed_gown();
             let hips = closed.then(|| {
                 RaySurface::new(
                     profile,

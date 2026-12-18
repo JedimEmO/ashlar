@@ -1577,67 +1577,73 @@ impl EquipmentPartBuilder for TorsoBuilder {
 }
 
 impl TorsoBuilder {
+    fn dress(ctx: &EquipmentBuildContext<'_>, legs: Option<&BakedMesh>) -> TailoredOutput {
+        let w = ctx.wardrobe;
+        let dress = w.dress.unwrap_or_default();
+        let (name, default_key) = match dress.neckline {
+            crate::DressNeckline::Square => ("sundress", "cloth:calico"),
+            crate::DressNeckline::Plunge => ("slip_dress", "cloth:satin"),
+            crate::DressNeckline::Keyhole => ("keyhole_dress", "cloth:linen"),
+        };
+        let key = w.dress_fabric.as_deref().unwrap_or(default_key);
+        let cloth = |key, dye| {
+            let roughness = if key == "cloth:satin" { 0.48 } else { 0.85 };
+            make_material_binding(key, dye, None, 0., roughness, w.wear)
+                .with_param("edge_trim", ashlar_people::MaterialParam::Float(0.))
+        };
+        dress.build_separates(
+            name,
+            ctx.profile,
+            cloth(key, w.primary_dye),
+            cloth(key, w.skirt_dye.unwrap_or(w.primary_dye)),
+            if key == "cloth:damask" {
+                make_material_binding(key, w.primary_dye, Some(w.trim_color), 0., 0.52, w.wear)
+                    .with_param("edge_trim", ashlar_people::MaterialParam::Float(1.))
+            } else if key == "cloth:linen_tunic" {
+                make_material_binding(
+                    key,
+                    w.skirt_dye.unwrap_or(w.primary_dye),
+                    Some(w.trim_color),
+                    0.,
+                    0.78,
+                    w.wear,
+                )
+            } else {
+                cloth(
+                    if key == "cloth:calico" {
+                        "cloth:linen"
+                    } else {
+                        key
+                    },
+                    w.trim_color,
+                )
+            },
+            legs,
+        )
+    }
+
     fn fit(&self, ctx: &EquipmentBuildContext<'_>, legs: Option<&BakedMesh>) -> TailoredOutput {
         let w = ctx.wardrobe;
 
         let (name, fabric_key, facing_key, facing_color) = match self.0 {
             TorsoStyle::None => return TailoredOutput::default(),
-            TorsoStyle::Dress => {
-                let dress = w.dress.unwrap_or_default();
-                let (name, default_key) = match dress.neckline {
-                    crate::DressNeckline::Square => ("sundress", "cloth:calico"),
-                    crate::DressNeckline::Plunge => ("slip_dress", "cloth:satin"),
-                    crate::DressNeckline::Keyhole => ("keyhole_dress", "cloth:linen"),
-                };
-                let key = w.dress_fabric.as_deref().unwrap_or(default_key);
-                let cloth = |key, dye| {
-                    let roughness = if key == "cloth:satin" { 0.48 } else { 0.85 };
-                    make_material_binding(key, dye, None, 0., roughness, w.wear)
-                        .with_param("edge_trim", ashlar_people::MaterialParam::Float(0.))
-                };
-                return dress.build_separates(
-                    name,
-                    ctx.profile,
-                    cloth(key, w.primary_dye),
-                    cloth(key, w.skirt_dye.unwrap_or(w.primary_dye)),
-                    if key == "cloth:damask" {
-                        make_material_binding(
-                            key,
-                            w.primary_dye,
-                            Some(w.trim_color),
-                            0.,
-                            0.52,
-                            w.wear,
-                        )
-                        .with_param("edge_trim", ashlar_people::MaterialParam::Float(1.))
-                    } else if key == "cloth:linen_tunic" {
-                        make_material_binding(
-                            key,
-                            w.skirt_dye.unwrap_or(w.primary_dye),
-                            Some(w.trim_color),
-                            0.,
-                            0.78,
-                            w.wear,
-                        )
-                    } else {
-                        cloth(
-                            if key == "cloth:calico" {
-                                "cloth:linen"
-                            } else {
-                                key
-                            },
-                            w.trim_color,
-                        )
-                    },
-                    legs,
-                );
-            }
+            TorsoStyle::Dress => return Self::dress(ctx, legs),
             TorsoStyle::Gambeson => (
                 "quilted_gambeson",
                 "cloth:gambeson",
                 "leather:cured",
                 w.leather_tint,
             ),
+            TorsoStyle::TravelerCoat
+                if w.jacket_for(self.0).is_some_and(|cut| cut.closed_gown()) =>
+            {
+                (
+                    "traveler_coat",
+                    "cloth:bound_wool",
+                    "cloth:bound_wool",
+                    w.primary_dye,
+                )
+            }
             TorsoStyle::TravelerCoat => (
                 "traveler_coat",
                 "cloth:wool",
