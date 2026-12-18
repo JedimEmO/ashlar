@@ -18,6 +18,8 @@
 )]
 use ashlar_people_packer::{gltf_pack, lookdev};
 mod fit;
+mod jobs;
+use jobs::share_maps;
 mod recipe;
 mod review;
 
@@ -393,6 +395,7 @@ fn cook_character(ask: &CookAsk<'_>) -> Result<()> {
         },
         &imported,
         ask.out,
+        1,
     )
 }
 
@@ -476,8 +479,9 @@ fn write_head(
     mut head: ashlar_people::cooked::CookedHead,
     stem: &str,
     dir: &Path,
+    jobs: u8,
 ) -> Result<(String, (usize, usize))> {
-    let shared = share_maps(&mut head.drawn, dir)?;
+    let shared = share_maps(&mut head.drawn, dir, jobs)?;
     let file = format!("{stem}.{}", ashlar_people::cooked::HEAD_EXTENSION);
     let path = dir.join(&file);
     fs::write(&path, head.to_bytes()?).with_context(|| format!("writing {}", path.display()))?;
@@ -499,19 +503,20 @@ fn write_person(
     person: &PersonAsk<'_>,
     imported: &[ashlar_people_bake::ImportedClip],
     out: &Path,
+    jobs: u8,
 ) -> Result<()> {
     let PersonAsk {
-        spec,
-        worn,
-        parts,
-        garb,
-        ..
+        worn, parts, garb, ..
     } = *person;
     let pack = workshop.pack();
-    let head = cooked_head(workshop, person)?;
     let dir = out.parent().unwrap_or_else(|| Path::new("."));
-    let mut body = workshop.cook_body_wearing(spec, worn, &[], imported)?;
-    let mut shared = share_maps(&mut body.drawn, dir)?;
+    let jobs::Fitting {
+        head,
+        mut body,
+        pieces,
+        clothes,
+    } = jobs::fit(workshop, person, imported, jobs)?;
+    let mut shared = share_maps(&mut body.drawn, dir, jobs)?;
     fs::write(out, body.to_bytes()?).with_context(|| format!("writing {}", out.display()))?;
     println!(
         "Cooked {} with {} bones, {} parts and the clips {:?} into {}",
@@ -537,12 +542,8 @@ fn write_person(
     };
     let file_of =
         |part: &str| format!("{stem}.{part}.{}", ashlar_people::cooked::GARMENT_EXTENSION);
-    let under = person.head.unwrap_or(spec);
-    for (part, mut garment) in parts
-        .iter()
-        .zip(workshop.cook_parts_under(spec, under, parts)?)
-    {
-        let more = share_maps(&mut garment.drawn, dir)?;
+    for (part, mut garment) in parts.iter().zip(pieces) {
+        let more = share_maps(&mut garment.drawn, dir, jobs)?;
         shared = (shared.0 + more.0, shared.1 + more.1);
         let path = dir.join(file_of(part));
         fs::write(&path, garment.to_bytes()?)
@@ -557,9 +558,9 @@ fn write_person(
     }
     // The library's garments cut for this body, worn over its own parts.
     let mut garments: Vec<String> = worn.iter().map(|part| file_of(part)).collect();
-    if let Some(garb) = garb {
-        for mut garment in workshop.cook_garments(spec, garb)? {
-            let more = share_maps(&mut garment.drawn, dir)?;
+    if let Some(clothes) = clothes {
+        for mut garment in clothes {
+            let more = share_maps(&mut garment.drawn, dir, jobs)?;
             shared = (shared.0 + more.0, shared.1 + more.1);
             let file = file_of(&garment.slot);
             let path = dir.join(&file);
@@ -577,7 +578,7 @@ fn write_person(
     }
     let head_file = match head {
         Some(head) => {
-            let (file, more) = write_head(head, stem, dir)?;
+            let (file, more) = write_head(head, stem, dir, jobs)?;
             shared = (shared.0 + more.0, shared.1 + more.1);
             Some(file)
         }
@@ -599,31 +600,6 @@ fn write_person(
         shared.0, shared.1
     );
     Ok(())
-}
-
-/// A map smaller than this stays in the file that draws with it: a file of its own
-/// would cost more to open than it saves.
-const SHARED_MAP_BYTES: usize = 64 * 1024;
-
-/// Takes the larger maps out of `drawn` and writes each into `dir` under the name of its
-/// content, where no file of that name is there yet: the people of one pack then hold
-/// its maps once. Returns how many maps were taken out and how many files were written.
-fn share_maps(
-    drawn: &mut ashlar_people::cooked::CookedDrawn,
-    dir: &Path,
-) -> Result<(usize, usize)> {
-    let taken = drawn.share_maps(SHARED_MAP_BYTES);
-    let mut written = 0;
-    for (name, map) in &taken {
-        let path = dir.join(name);
-        if path.exists() {
-            continue;
-        }
-        fs::write(&path, map.to_map_bytes()?)
-            .with_context(|| format!("writing {}", path.display()))?;
-        written += 1;
-    }
-    Ok((taken.len(), written))
 }
 
 /// What `cook-cast` is asked for.
@@ -662,6 +638,9 @@ struct CastAsk {
     /// Generate leg-driven shape corrections on short tunic skirts.
     #[arg(long)]
     moving_hems: bool,
+    /// Number of pieces or maps to cook at once (1–4). Higher values use more memory.
+    #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u8).range(1..=4))]
+    jobs: u8,
     /// The directory the people are written to.
     #[arg(short, long)]
     out: PathBuf,
@@ -754,6 +733,7 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
             },
             &imported,
             &out,
+            ask.jobs,
         )?;
     }
     Ok(())
