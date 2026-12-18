@@ -267,10 +267,11 @@ const SLOPE_SIZES: [u32; 4] = [256, 512, 1024, 2048];
 /// under one step of an eight-bit map at every size, so it is left as authored; linen at
 /// 256 and coated cloth at 256 and 512 are within one step of the old maps whatever the
 /// multiple.
-const BUILTIN_SLOPES: [(&str, [f32; 4]); 29] = [
+const BUILTIN_SLOPES: [(&str, [f32; 4]); 30] = [
     ("cloth:linen", [1.74, 1.61, 0.997, 0.506]),
     ("cloth:linen_tunic", [2.3, 1.23, 0.64, 0.33]),
     ("cloth:calico", [1.74, 1.61, 0.997, 0.506]),
+    ("cloth:damask", [1.; 4]),
     ("cloth:satin", [1.0, 1.0, 1.0, 1.0]),
     ("cloth:silk", [1.0, 1.0, 1.0, 1.0]),
     ("cloth:wool", [4.33, 1.66, 1.02, 0.446]),
@@ -339,6 +340,7 @@ pub fn people_material_library() -> MaterialGraphLibrary {
         cloth_linen("cloth:linen", false, LINEN_THREADS),
         cloth_linen("cloth:linen_tunic", false, LINEN_THREADS),
         cloth_linen("cloth:calico", true, LINEN_THREADS),
+        cloth_damask("cloth:damask"),
         cloth_satin("cloth:satin"),
         cloth_satin("cloth:silk"),
         cloth_wool("cloth:wool", 128),
@@ -372,11 +374,12 @@ pub fn people_material_library() -> MaterialGraphLibrary {
 }
 
 /// The cloth sheen of each built-in graph that has one.
-const BUILTIN_SHEENS: [(&str, f32); 22] = [
+const BUILTIN_SHEENS: [(&str, f32); 23] = [
     ("cloth:velvet", 0.72),
     ("cloth:cloak", 0.72),
     ("cloth:tabard", 0.72),
     ("cloth:doublet", 0.72),
+    ("cloth:damask", 0.244),
     ("cloth:satin", 0.55),
     ("cloth:silk", 0.55),
     ("cloth:wool", 0.55),
@@ -958,6 +961,148 @@ fn calico_print(g: MaterialGraphBuilder) -> MaterialGraphBuilder {
             ),
         )
         .node("border_mask", Clamp::new(0.0))
+}
+
+// A silk damask. The field and the sprigs are the same dye, with
+// the warp facing out on one and the weft on the other. A second,
+// metallic thread is only thrown across the narrow woven borders.
+#[allow(clippy::too_many_lines)]
+fn cloth_damask(id: &str) -> MaterialGraph {
+    use MathOp::{Abs, Add, Cos, Max, Mul, Sub};
+    let cloth = Weave::new()
+        .x(96)
+        .y(96)
+        .pattern(WeavePattern::Twill { step: 4 });
+    let streak = AnisotropicStreak::new()
+        .periods(4, 4)
+        .stretch(18)
+        .octaves(2)
+        .sharpness(0.42)
+        .direction(StreakDirection::AlongV)
+        .seed(372);
+    let g = MaterialGraph::builder(id)
+        .param(Param::color("dye", [0.092, 0.008, 0.021]))
+        .param(Param::color("trim", [0.55, 0.274, 0.061]))
+        .param(Param::float("has_trim", 0.).range(0., 1.))
+        .param(Param::float("wear", 0.06).range(0., 1.))
+        .param(Param::float("edge_trim", 0.).range(0., 1.))
+        .param(Param::float("band_scale", 1.).range(1., 32.))
+        .node("u", Decompose::new(Uv::new(), Channel::R))
+        .node("v", Decompose::new(Uv::new(), Channel::G))
+        .node("weave", cloth.output(WeaveOutput::Height))
+        .node("fibre", streak)
+        .node("mottle", Noise::perlin().period(6).octaves(3).seed(381))
+        // Pointed leaves branch from a rising stem. Mirroring a single
+        // quadrant makes both edges of a full repeat match.
+        .node("x", from_line("u", 4.))
+        .node("row", m(Mul, "v", m(Max, 3., m(Mul, 0.5, p("band_scale")))))
+        .node("y", from_line("row", 1.))
+        .node("stem", Invert::new(ramp("x", 0.013, 0.031)))
+        .node("arc", Math::unary(Cos, "row"))
+        .node(
+            "arch",
+            Math::unary(Abs, m(Sub, "x", m(Add, 0.286, m(Mul, "arc", 0.154)))),
+        )
+        .node("vine", Invert::new(ramp("arch", 0.013, 0.034)))
+        .node(
+            "blade",
+            m(
+                Add,
+                m(Mul, 1.82, Math::unary(Abs, m(Sub, "x", m(Mul, "y", 0.53)))),
+                Math::unary(Abs, m(Sub, "y", 0.17)),
+            ),
+        )
+        .node("leaf", Invert::new(ramp("blade", 0.138, 0.17)))
+        .node(
+            "bud",
+            m(Add, m(Mul, "y", 0.7), Math::unary(Abs, m(Sub, "x", 0.263))),
+        )
+        .node("eye", Invert::new(ramp("bud", 0.048, 0.075)))
+        .node(
+            "bough",
+            m(Max, "leaf", m(Max, "stem", m(Max, "eye", "vine"))),
+        )
+        // At the hem, a continuous scrolling thread with two couched
+        // selvedges. A neck binding uses the same repeat at full width.
+        .node("across", m(Mul, p("band_scale"), Invert::new("v")))
+        .node("dist", Math::unary(Abs, m(Sub, "across", 0.5)))
+        .node(
+            "wave",
+            m(
+                Mul,
+                0.225,
+                Math::unary(Abs, Math::unary(Cos, m(Mul, "u", 4.))),
+            ),
+        )
+        .node("cord", Math::unary(Abs, m(Sub, "dist", "wave")))
+        .node("scroll", Invert::new(ramp("cord", 0.037, 0.067)))
+        .node("beads", m(Add, from_line("u", 8.), m(Mul, "dist", 1.7)))
+        .node("pearl", Invert::new(ramp("beads", 0.108, 0.162)))
+        .node(
+            "braid",
+            m(Max, "pearl", m(Max, "scroll", v_band("dist", 0.34, 0.415))),
+        )
+        .node(
+            "band",
+            m(
+                Mul,
+                p("edge_trim"),
+                m(Mul, p("has_trim"), Invert::new(ramp("dist", 0.46, 0.50))),
+            ),
+        )
+        .node("thread", m(Mul, "braid", "band"))
+        .node(
+            "body",
+            m(
+                Mul,
+                p("dye"),
+                m(
+                    Mul,
+                    remap("fibre", 0.86, 1.09),
+                    remap("mottle", 0.91, 1.085),
+                ),
+            ),
+        )
+        .node("figured", m(Mul, "body", Mix::new(0.91, 1.65, "bough")))
+        .node("ground", Mix::new("figured", m(Mul, "body", 0.36), "band"))
+        .node(
+            "albedo",
+            Mix::new(
+                "ground",
+                m(Mul, p("trim"), remap("weave", 0.65, 1.2)),
+                "thread",
+            ),
+        )
+        .node(
+            "nap",
+            m(
+                Add,
+                Mix::new(0.682, 0.552, "bough"),
+                remap("fibre", -0.054, 0.054),
+            ),
+        )
+        .node(
+            "roughness",
+            Mix::new(m(Add, "nap", m(Mul, p("wear"), 0.1)), 0.305, "thread"),
+        )
+        .node("metallic", m(Mul, "thread", 0.72))
+        .node(
+            "height",
+            m(
+                Add,
+                m(Add, m(Mul, "weave", 0.32), m(Mul, "fibre", 0.26)),
+                m(Add, m(Mul, "thread", 0.24), m(Mul, "bough", 0.125)),
+            ),
+        );
+    finish_graph(
+        g,
+        PbrOutput::new()
+            .base_color("albedo")
+            .roughness("roughness")
+            .metallic("metallic"),
+        0.38,
+        0.000_56,
+    )
 }
 
 fn cloth_satin(id: &str) -> MaterialGraph {
@@ -2240,6 +2385,35 @@ mod tests {
     fn luma(planes: &Planes, u: f32, v: f32) -> f32 {
         let rgb = planes.base_color[texel(planes, u, v)];
         0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    }
+
+    #[test]
+    fn damask_keeps_the_metal_thread_at_the_hem() {
+        let cloth = binding("cloth:damask")
+            .with_param("trim", GOLD)
+            .with_param("band_scale", MaterialParam::Float(14.));
+        let field = bake(&cloth, 256);
+        assert!(field.metallic.iter().all(|v| *v < 0.001));
+        let hem = bake(
+            &cloth.with_param("edge_trim", MaterialParam::Float(1.)),
+            256,
+        );
+        for row in 0..232 {
+            assert!(
+                hem.metallic[row * 256..(row + 1) * 256]
+                    .iter()
+                    .all(|v| *v < 0.001)
+            );
+        }
+        assert!(hem.metallic.iter().filter(|&&v| v > 0.5).count() > 600);
+        // The field is woven in two directions, with visibly different nap.
+        let (min, max) = field
+            .roughness
+            .iter()
+            .fold((1f32, 0f32), |(low, high), &value| {
+                (low.min(value), high.max(value))
+            });
+        assert!(max - min > 0.10 && min > 0.38);
     }
 
     #[test]

@@ -177,10 +177,13 @@ impl DressPattern {
             skin,
             hips: &hip_surface,
         };
-        let woven = bodice_fabric.material == "cloth:linen_tunic";
-        let (panels, edging) =
-            self.panels(&bodice, woven, bodice_fabric.material == "cloth:calico");
-        let skirt_fabric = if skirt_fabric.material == "cloth:linen_tunic"
+        let woven = matches!(
+            bodice_fabric.material.as_str(),
+            "cloth:linen_tunic" | "cloth:damask"
+        );
+        let (panels, edging) = self.panels(&bodice, woven, &bodice_fabric.material);
+        let damask = skirt_fabric.material == "cloth:damask";
+        let skirt_fabric = if (skirt_fabric.material == "cloth:linen_tunic" || damask)
             && let Some(&dye) = binding
                 .params
                 .get("trim")
@@ -191,7 +194,11 @@ impl DressPattern {
                 .with_param("edge_trim", MaterialParam::Float(1.))
                 .with_param(
                     "band_scale",
-                    MaterialParam::Float(self.skirt_length_m / 0.032),
+                    MaterialParam::Float(if damask {
+                        2. * (self.skirt_length_m / 0.128).round()
+                    } else {
+                        self.skirt_length_m / 0.032
+                    }),
                 )
         } else {
             skirt_fabric
@@ -210,7 +217,9 @@ impl DressPattern {
         }
     }
 
-    fn panels(self, bodice: &Bodice<'_, '_, '_>, woven: bool, print: bool) -> (Panels, Panels) {
+    fn panels(self, bodice: &Bodice<'_, '_, '_>, woven: bool, fabric: &str) -> (Panels, Panels) {
+        let print = fabric == "cloth:calico";
+        let damask = fabric == "cloth:damask";
         let cut = bodice.cut;
         let mut panels = Panels::default();
         let mut edging = Panels::default();
@@ -233,7 +242,9 @@ impl DressPattern {
                     );
                     (pt, uv)
                 });
-                if woven {
+                if damask {
+                    panels.print_from_seam(start, COLS, ROWS, side, 0.384 * cut.scale);
+                } else if woven {
                     panels.weave(start, COLS, ROWS, super::LINEN_TILE * cut.scale);
                 } else if print {
                     panels.print_from_seam(start, COLS, ROWS, side, 0.36 * cut.scale);
@@ -245,8 +256,9 @@ impl DressPattern {
                     }
                     if woven {
                         edging.patch(columns, 3, reverse, |u, v| {
-                            let pt = sample(start.lerp(end, u), 0.95 + 0.05 * v, 0.002);
-                            (pt, Vec2::new(0.6 * u, v))
+                            let width = if damask { 0.068 } else { 0.05 };
+                            let pt = sample(start.lerp(end, u), 1. - width * (1. - v), 0.002);
+                            (pt, Vec2::new(if damask { u } else { 0.6 * u }, v))
                         });
                     } else {
                         edging.grid(columns, 1, reverse, |u, v| {
@@ -265,7 +277,20 @@ impl DressPattern {
                         (pt, uv)
                     });
                 }
-                if self.neckline == DressNeckline::Square {
+                if damask {
+                    // A narrow woven sash follows the waist. Measure its
+                    // upper edge in metres, since the columns at a plunging
+                    // front are much shorter than at either shoulder.
+                    edging.patch(COLS, 6, reverse, |u, v| {
+                        let x = shoulder_column(u);
+                        let (_, drop) = bodice.edge(x, front);
+                        let span = (bodice.height - (drop + self.midriff_m) * cut.scale)
+                            .max(0.06 * cut.scale);
+                        let row = (0.034 * cut.scale / span).min(0.6) * v;
+                        let pt = sample(u, row, 0.003 + 0.0015 * (v * PI).sin());
+                        (pt, Vec2::new(side * 0.75 * u, v))
+                    });
+                } else if self.neckline == DressNeckline::Square {
                     edging.grid(COLS, 2, reverse, |u, v| {
                         sample(u, 2. * v / ROWS as f32, 0.0011)
                     });
@@ -277,7 +302,12 @@ impl DressPattern {
                 let start = panels.points.len();
                 gathered_sleeve(bodice, side, self.sleeve_m, &mut panels, &mut edging);
                 if woven {
-                    panels.weave(start, ARM_COLS, ARM_ROWS, super::LINEN_TILE * cut.scale);
+                    panels.weave(
+                        start,
+                        ARM_COLS,
+                        ARM_ROWS,
+                        (if damask { 0.384 } else { super::LINEN_TILE }) * cut.scale,
+                    );
                 }
             }
         }

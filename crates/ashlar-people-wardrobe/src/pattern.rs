@@ -998,12 +998,16 @@ impl<'a, 'b> Cut<'a, 'b> {
         legs: Option<&BakedMesh>,
         hip_surface: Option<&RaySurface>,
     ) -> (BakedMesh, ClothSimData) {
-        const COLS: usize = 64;
-        const ROWS: usize = 18;
+        // Denser gores catch the narrower silk pleats, especially
+        // at the hem. Reuse both rows while sewing the rings.
+        let damask = material.material == "cloth:damask";
+        let (columns, rows): (usize, usize) = if damask { (112, 28) } else { (64, 18) };
         let mut panels = Panels::default();
         let mut pins = Vec::new();
         let mut stitches = Vec::new();
-        let mut prev = [0; COLS + 2];
+        let mut prev = vec![0; columns + 2];
+        let mut curr = prev.clone();
+        let mut ring = Vec::with_capacity(columns + 2);
         let seat_depth = if hip_surface.is_some() { 0.21 } else { 0.15 };
         let seat_y = self.waist - seat_depth * self.scale;
         let mut seat = Section::from_regions(self.profile, seat_y, BodyRegionMask::UPPER_LEGS);
@@ -1024,7 +1028,9 @@ impl<'a, 'b> Cut<'a, 'b> {
             }
         }
         let braided = material.params.contains_key("band_scale");
-        let tile = if braided {
+        let tile = if damask {
+            0.384
+        } else if braided {
             0.164
         } else if material.material == "cloth:calico" {
             0.36
@@ -1034,16 +1040,17 @@ impl<'a, 'b> Cut<'a, 'b> {
         let mut uv_width = PI * (seat.width + seat.depth) / tile;
         if braided {
             // End on a complete motif at the centre seam.
-            uv_width = (uv_width * 5.).round() / 5.;
+            let repeats = if damask { 4. } else { 5. };
+            uv_width = (uv_width * repeats).round() / repeats;
         }
         let vent_row =
-            ((1.0 - self.pattern.vent_fraction.clamp(0.0, 1.0)) * ROWS as f32).round() as usize;
+            ((1.0 - self.pattern.vent_fraction.clamp(0.0, 1.0)) * rows as f32).round() as usize;
         let hip_fit = legs.and_then(|mesh| {
             crate::band::BandFit::measure(
                 mesh,
                 seat_y - 0.07 * self.scale,
                 self.waist - 0.07 * self.scale,
-                COLS,
+                columns,
                 0.010 * self.scale,
             )
         });
@@ -1061,20 +1068,20 @@ impl<'a, 'b> Cut<'a, 'b> {
         // The seat and the thighs themselves. Where a body is fullest between the waist
         // and the seat, the rings above are measured too narrow for it.
         let body = RaySurface::new(self.profile, BodyRegionMask::UPPER_LEGS);
-        for row in 0..=ROWS {
-            let v = row as f32 / ROWS as f32;
-            let mut curr = [0; COLS + 2];
+        for row in 0..=rows {
+            let v = row as f32 / rows as f32;
+
             for col in 0..curr.len() {
                 // Both back panels use one particle per row until the vent opens.
-                if col == COLS / 2 + 1 && row <= vent_row {
-                    curr[col] = curr[COLS / 2];
+                if col == columns / 2 + 1 && row <= vent_row {
+                    curr[col] = curr[columns / 2];
                     continue;
                 }
-                let column = if col > COLS / 2 { col - 1 } else { col };
-                let u = column as f32 / COLS as f32;
-                let side = if col <= COLS / 2 { 1.0 } else { -1.0 };
+                let column = if col > columns / 2 { col - 1 } else { col };
+                let u = column as f32 / columns as f32;
+                let side = if col <= columns / 2 { 1.0 } else { -1.0 };
                 let vent =
-                    (row.saturating_sub(vent_row) as f32 / (ROWS - vent_row).max(1) as f32).powi(2);
+                    (row.saturating_sub(vent_row) as f32 / (rows - vent_row).max(1) as f32).powi(2);
                 let front = (TAU * u).cos().max(0.0);
                 let back = (-((TAU * u).cos())).max(0.0);
                 let opening = match self.pattern.closure {
@@ -1097,8 +1104,13 @@ impl<'a, 'b> Cut<'a, 'b> {
                 // Pleats: rounded ridges between narrow valleys, uneven in width, that deepen
                 // towards the hem as the cloth falls away from the hips.
                 let wander = 0.5 * (3.0 * theta + 1.3).sin() + 0.3 * (5.0 * theta - 0.7 * v).sin();
-                let gather =
-                    HEM_PLEAT_DEPTH * ((4.5 * theta + wander + 0.3 * v).sin().abs() - 0.55);
+                let gather = if damask {
+                    let pleat = 7.0 * theta + wander + 0.23 * (theta * 3.0 + v * 5.0).sin();
+                    let flounce = 0.52 * (4.0 * theta + v * 2.0).cos();
+                    2.85 * (pleat.sin().abs() - 0.48) + flounce
+                } else {
+                    HEM_PLEAT_DEPTH * ((4.5 * theta + wander + 0.3 * v).sin().abs() - 0.55)
+                };
                 // A long skirt hangs straight off the seat before opening
                 // below the hands. Keep the fabric over the knees while
                 // taking the extra width out of the side seams at the hip.
@@ -1170,10 +1182,11 @@ impl<'a, 'b> Cut<'a, 'b> {
                     pin
                 });
             }
-            if row > 0 && self.pattern.closure == ClosureCut::Laced && vent_row == ROWS {
-                closed_ring(&mut panels.points[curr[0] as usize..curr[COLS + 1] as usize]);
+            if row > 0 && self.pattern.closure == ClosureCut::Laced && vent_row == rows {
+                closed_ring(&mut panels.points[curr[0] as usize..curr[columns + 1] as usize]);
             } else if row > 0 {
-                let ring = curr.map(|i| panels.points[i as usize]);
+                ring.clear();
+                ring.extend(curr.iter().map(|&i| panels.points[i as usize]));
                 for (col, &id) in curr.iter().enumerate() {
                     let left = ring[col.saturating_sub(3)];
                     let right = ring[(col + 3).min(curr.len() - 1)];
@@ -1188,15 +1201,15 @@ impl<'a, 'b> Cut<'a, 'b> {
                 }
             }
             if row > 0 {
-                for c in (0..=COLS).filter(|&c| c != COLS / 2) {
+                for c in (0..=columns).filter(|&c| c != columns / 2) {
                     panels.quad([prev[c], prev[c + 1], curr[c + 1], curr[c]], true);
                 }
             }
             if self.pattern.closure == ClosureCut::Laced {
-                panels.points[curr[COLS + 1] as usize] = panels.points[curr[0] as usize];
-                stitches.push((curr[0], curr[COLS + 1]));
+                panels.points[curr[columns + 1] as usize] = panels.points[curr[0] as usize];
+                stitches.push((curr[0], curr[columns + 1]));
             }
-            prev = curr;
+            std::mem::swap(&mut prev, &mut curr);
         }
         let mesh = panels.finish_sewn(
             format!("{name}_skirt"),

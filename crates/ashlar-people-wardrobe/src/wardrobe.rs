@@ -1578,7 +1578,17 @@ impl TorsoBuilder {
                     ctx.profile,
                     cloth(key, w.primary_dye),
                     cloth(key, w.skirt_dye.unwrap_or(w.primary_dye)),
-                    if key == "cloth:linen_tunic" {
+                    if key == "cloth:damask" {
+                        make_material_binding(
+                            key,
+                            w.primary_dye,
+                            Some(w.trim_color),
+                            0.,
+                            0.52,
+                            w.wear,
+                        )
+                        .with_param("edge_trim", ashlar_people::MaterialParam::Float(1.))
+                    } else if key == "cloth:linen_tunic" {
                         make_material_binding(
                             key,
                             w.skirt_dye.unwrap_or(w.primary_dye),
