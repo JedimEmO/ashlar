@@ -1,6 +1,8 @@
 //! Small metalwork pinned to the fitted clothes. All measures in the
 //! design itself are physical millimetres. The placement follows stature.
 mod bench;
+mod chain;
+pub use chain::Necklace;
 mod fit;
 
 use crate::{BodyProfile, PanelMesh, WardrobeError, tailor::make_material_binding};
@@ -17,6 +19,9 @@ pub struct Jewellery {
     /// Pinned to the upper front panel.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brooch: Option<Brooch>,
+    /// Chain with a coloured stone at its lowest link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub necklace: Option<Necklace>,
 }
 
 /// Finish for a clasp or setting, independent of the colour of armour.
@@ -76,6 +81,9 @@ impl Jewellery {
         let mut pieces = Vec::new();
         if let Some(brooch) = self.brooch {
             pieces.push(brooch.fit(profile, cloth)?);
+        }
+        if let Some(necklace) = self.necklace {
+            pieces.extend(necklace.fit(profile, cloth)?);
         }
         Ok(pieces)
     }

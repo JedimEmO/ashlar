@@ -56,7 +56,7 @@ pub use garment::{
 };
 pub use gauntlet::build_gauntlets;
 pub use hat::BrimHatPattern;
-pub use jewellery::{Alloy, Brooch, Jewellery, Motif};
+pub use jewellery::{Alloy, Brooch, Jewellery, Motif, Necklace};
 pub use panels::{PanelMesh, PanelVertex};
 pub use pattern::{ClosureCut, CollarCut, DressNeckline, DressPattern, JacketPattern};
 pub use pauldron::{PauldronPattern, ShoulderSide};

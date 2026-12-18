@@ -6,7 +6,7 @@
 //! `cloth:cloak`, `cloth:tabard`, `cloth:ripstop`, `cloth:webbing`, `cloth:coated`,
 //! `polymer:rubber`, `polymer:boots`, `polymer:gloves`, `leather:cured`,
 //! `leather:belt`, `leather:boots`, `leather:brigandine`, `metal:forged_steel`,
-//! `metal:dark_iron`, `metal:gilded_bronze`, `metal:blade_steel`, `wood:oak`)
+//! `metal:dark_iron`, `metal:gilded_bronze`, `metal:blade_steel`, `jewel:cut_stone`, `wood:oak`)
 //! is authored as a validated [`MaterialGraph`] in [`people_material_library`]
 //! (built on `ashlar-material`'s own stdlib & node vocabulary), guaranteeing:
 //! - Exact integer-period tiling with zero seam tears.
@@ -267,7 +267,7 @@ const SLOPE_SIZES: [u32; 4] = [256, 512, 1024, 2048];
 /// under one step of an eight-bit map at every size, so it is left as authored; linen at
 /// 256 and coated cloth at 256 and 512 are within one step of the old maps whatever the
 /// multiple.
-const BUILTIN_SLOPES: [(&str, [f32; 4]); 28] = [
+const BUILTIN_SLOPES: [(&str, [f32; 4]); 29] = [
     ("cloth:linen", [1.74, 1.61, 0.997, 0.506]),
     ("cloth:linen_tunic", [2.3, 1.23, 0.64, 0.33]),
     ("cloth:calico", [1.74, 1.61, 0.997, 0.506]),
@@ -293,6 +293,7 @@ const BUILTIN_SLOPES: [(&str, [f32; 4]); 28] = [
     ("metal:forged_steel", [2.49, 1.7, 0.98, 0.525]),
     ("metal:dark_iron", [2.49, 1.7, 0.98, 0.525]),
     ("metal:gilded_bronze", [2.49, 1.7, 0.98, 0.525]),
+    ("jewel:cut_stone", [1.; 4]),
     ("metal:blade_steel", [2.49, 1.7, 0.98, 0.525]),
     ("wood:oak", [5.41, 2.26, 0.987, 0.449]),
     ("wood:oak_painted_shield", [5.41, 2.26, 0.987, 0.449]),
@@ -361,6 +362,7 @@ pub fn people_material_library() -> MaterialGraphLibrary {
         metal_forged("metal:dark_iron"),
         metal_forged("metal:gilded_bronze"),
         metal_forged("metal:blade_steel"),
+        cut_stone("jewel:cut_stone"),
         wood_oak("wood:oak"),
         wood_oak("wood:oak_painted_shield"),
     ] {
@@ -2129,6 +2131,37 @@ fn metal_forged(id: &str) -> MaterialGraph {
     )
 }
 
+// The mesh supplies a flat normal for each facet. The cutter assigns
+// V by the depth of colour through the stone. U runs around its rim.
+// A cloudy inclusion changes colour without turning the polished face.
+fn cut_stone(id: &str) -> MaterialGraph {
+    use MathOp::{Add, Mul};
+    let graph = MaterialGraph::builder(id)
+        .param(Param::color("dye", [0.42, 0.009, 0.028]))
+        .node("transmission", Decompose::new(Uv::new(), Channel::G))
+        .node("cloud", Noise::perlin().period(3).octaves(4).seed(413))
+        .node(
+            "value",
+            m(
+                Mul,
+                remap("transmission", 0.24, 1.57),
+                remap("cloud", 0.78, 1.14),
+            ),
+        )
+        .node("albedo", m(Mul, p("dye"), "value"))
+        .node("roughness", m(Add, 0.108, m(Mul, "cloud", 0.062)))
+        .node("height", m(Mul, "cloud", 0.0));
+    finish_graph(
+        graph,
+        PbrOutput::new()
+            .base_color("albedo")
+            .roughness("roughness")
+            .metallic(0.08),
+        0.02,
+        0.,
+    )
+}
+
 fn wood_oak(id: &str) -> MaterialGraph {
     use MathOp::{Add, Mul, Sub};
     let wood = WoodGrain::new()
@@ -2207,6 +2240,16 @@ mod tests {
     fn luma(planes: &Planes, u: f32, v: f32) -> f32 {
         let rgb = planes.base_color[texel(planes, u, v)];
         0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    }
+
+    #[test]
+    fn cut_stone_takes_its_tone_from_the_facet_and_keeps_the_mesh_normal() {
+        let planes = bake(&binding("jewel:cut_stone"), 256);
+        assert!(luma(&planes, 0.3, 0.83) > 1.8 * luma(&planes, 0.3, 0.17));
+        assert!(metal(&planes, 0.5, 0.5) < 0.15);
+        let height = planes.height.as_ref().expect("polished");
+        let sample = height[0];
+        assert!(height.iter().all(|&h| (h - sample).abs() < 1e-6));
     }
 
     fn metal(planes: &Planes, u: f32, v: f32) -> f32 {

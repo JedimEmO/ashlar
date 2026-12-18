@@ -56,6 +56,19 @@ impl Bench {
         });
     }
 
+    /// One small oval link. Use fewer sides than on the large setting.
+    pub fn link(&mut self, half_length: f32) {
+        self.patch(12, 5, |u, v| {
+            let (sin, cos) = (u * TAU).sin_cos();
+            let (rise, spread) = (v * TAU).sin_cos();
+            Vec3::new(
+                (half_length + 0.68 * spread) * cos,
+                (1.94 + 0.68 * spread) * sin,
+                0.68 * rise,
+            )
+        });
+    }
+
     pub fn finish(self, name: &str, material: MaterialBinding) -> BakedMesh {
         self.mesh.finish_sewn(name.into(), material)
     }
