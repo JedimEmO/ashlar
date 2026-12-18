@@ -5,7 +5,7 @@ use super::{Cut, PI, TAU, Vec3, fade, noise, vec3};
 impl Cut {
     /// q runs from the front of each curtain to the centre back.
     /// t measures the length of a strand from the part.
-    fn wave(&self, side: f32, q: f32, t: f32, lift: f32) -> Vec3 {
+    pub(super) fn wave(&self, side: f32, q: f32, t: f32, lift: f32) -> Vec3 {
         let back = fade(0.78, 1., q);
         let line = 1.124 - q * 1.51;
         let root = vec3(-0.24 * (1. - back), line.cos(), line.sin()).normalize();

@@ -785,7 +785,7 @@ fn compile_gltf_document(
                 "part {} has both a groom and a source mesh",
                 part.name
             );
-            brought.push(style.build(index, &bone_names, &mut materials)?);
+            brought.push(style.build(index, &bone_names, &read[0], &mut materials)?);
             continue;
         }
         let Some(from) = &part.from else {
@@ -3248,6 +3248,57 @@ mod tests {
     }
 
     #[test]
+    fn long_hair_takes_the_upper_back_motion_only_below_the_neck() {
+        let glb = build_non_humanoid_test_glb();
+        // The synthetic skeleton has a pelvis immediately below the head.
+        let mut manifest:GltfPackManifest=ron::from_str(r#"(
+            include_meshes:["creature_body"],
+            parts:[(name:"waves",slot:"hair",groom:Some((bone:"head", drape:Some("pelvis"), centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Waves,material:"Combed")))],
+        )"#).expect("groom with a drape joint");
+        let compile = |m: &GltfPackManifest| compile_gltf_slice(&glb, Some(m), false);
+        let pack = compile(&manifest).expect("two bone groom");
+        let hair = pack
+            .aux_submeshes
+            .iter()
+            .find(|m| m.name == pack.parts[0].meshes[0])
+            .expect("hair");
+        let head = pack
+            .bones
+            .iter()
+            .position(|b| b.name == "head")
+            .expect("head joint");
+        let mut roots = 0;
+        let mut ends = 0;
+        for &index in hair.quads.iter().flatten() {
+            let at = index as usize;
+            let p = pack.mesh.positions[at];
+            let w = pack.mesh.joint_weights[at];
+            let joints = pack.mesh.joint_indices[at];
+            let carried: f32 = joints
+                .into_iter()
+                .zip(w)
+                .filter_map(|(i, f)| (usize::from(i) == head).then_some(f))
+                .sum();
+            assert!((w.into_iter().sum::<f32>() - 1.).abs() < 0.0001);
+            if p.y > 1.6 {
+                assert!((carried - 1.).abs() < 0.0001);
+                roots += 1;
+            } else if p.y < 1.4 && p.z < -0.1 {
+                assert!(carried < 0.15);
+                ends += 1;
+            }
+        }
+        assert!(roots > 100 && ends > 100);
+        manifest.parts[0].groom.as_mut().expect("long waves").drape = Some("missing".into());
+        assert!(
+            compile(&manifest)
+                .expect_err("unknown drape joint")
+                .to_string()
+                .contains("missing")
+        );
+    }
+
+    #[test]
     fn measured_grooms_fit_one_base_and_share_their_atlas() {
         let glb = build_non_humanoid_test_glb();
         let mut manifest: GltfPackManifest = ron::from_str(r#"(
@@ -3258,13 +3309,15 @@ mod tests {
                 (name:"bob", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Bob,material:"Combed",seed:4294967295))),
                 (name:"crop", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Crop,material:"Combed",seed:4294967295))),
                 (name:"crown", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Crown,material:"Combed",seed:4294967295))),
+                (name:"coils", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Coils,material:"Combed",seed:4294967295))),
+                (name:"waves", slot:"hair", groom:Some((bone:"head",centre:(0.,1.6,0.),radii:(0.077,0.09,0.095),style:Waves,material:"Combed",seed:4294967295))),
             ],
         )"#).expect("parse the measured scalp");
         let compile = |m: &GltfPackManifest| compile_gltf_slice(&glb, Some(m), false);
         let first = compile(&manifest).expect("dress the head");
         let bytes = encode_body_pack(&first, true).expect("encode the body");
         let pack = decode_body_pack(&bytes).expect("decode the body");
-        assert_eq!(pack.parts.len(), 5);
+        assert_eq!(pack.parts.len(), 7);
         assert_ne!(pack.parts[0].meshes, pack.parts[1].meshes);
         assert_eq!(
             pack.images

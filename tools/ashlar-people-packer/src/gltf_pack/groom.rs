@@ -1,8 +1,11 @@
 //! Hair grown as a wearable part. The shell gives it mass. The ribbons on
 //! top carry individual locks and break the silhouette at the hairline.
+mod coils;
 mod crown;
+mod drape;
 mod loose;
 mod short;
+mod waves;
 
 use std::f32::consts::{PI, TAU};
 
@@ -19,6 +22,10 @@ use super::{Brought, Materials, Primitive};
 pub struct Groom {
     /// Bone the roots follow.
     pub bone: String,
+    /// Optional fallback joint for draping over the back. The plait and
+    /// waves settle against this bone while the roots follow the head.
+    #[serde(default)]
+    pub drape: Option<String>,
     /// Centre of the skull ellipsoid, in metres.
     pub centre: [f32; 3],
     /// Half width, crown height and half depth from that centre, in metres.
@@ -45,6 +52,10 @@ pub enum GroomStyle {
     Crop,
     /// Three braided locks wrapped over the crown with loose wisps at the temples.
     Crown,
+    /// Dense short curls with a soft, rounded crown.
+    Coils,
+    /// Long, loose waves with the sides swept back behind the ears.
+    Waves,
 }
 
 fn noise(i: u32) -> f32 {
@@ -462,7 +473,7 @@ impl Cut {
                 * vec3(
                     0.018 * (5.2 * t).sin() * t,
                     0.055 * (arc(t).cos() - 1.) - 0.345 * (t - 0.237).max(0.),
-                    -0.013 - 0.055 * arc(t).sin() + 0.010 * fade(0.32, 0.94, t),
+                    -0.013 - 0.055 * arc(t).sin() - 0.007 * fade(0.38, 0.88, t),
                 )
         };
         let taper = |t: f32| 1.0 - 0.39 * t - 0.47 * fade(0.87, 1., t);
@@ -522,7 +533,7 @@ impl Cut {
             let length = 0.042 + 0.032 * noise(seed.wrapping_add(11 * i));
             self.patch(3, 13, (0.506, 0.745), |_, u, t| {
                 tie + scale
-                    * (vec3(0.009 * t, -length * t, 0.022 * t * t)
+                    * (vec3(0.009 * t, -length * t, -0.004 * t * t)
                         + offset * (0.002 + 0.012 * t)
                         + offset.cross(Vec3::Y) * ((u - 0.5) * 0.012 * (1. - 0.9 * t)))
             });
@@ -564,6 +575,7 @@ impl Groom {
         &self,
         part: usize,
         bones: &[String],
+        skin: &[Primitive],
         materials: &mut Materials<'_>,
     ) -> Result<Brought> {
         ensure!(
@@ -614,9 +626,28 @@ impl Groom {
         match self.style {
             GroomStyle::Crop => cut.crop(self.seed),
             GroomStyle::Crown => cut.crown(self.seed),
+            GroomStyle::Waves => cut.waves(self.seed),
+            GroomStyle::Coils => cut.coils(self.seed),
             GroomStyle::Bob => cut.bob(self.seed),
             GroomStyle::Knot => cut.knot(),
             GroomStyle::Plait => cut.plait(self.seed),
+        }
+        if let Some(name) = &self.drape {
+            ensure!(
+                matches!(self.style, GroomStyle::Plait | GroomStyle::Waves),
+                "only a plait or long waves can drape"
+            );
+            let back = u16::try_from(
+                bones
+                    .iter()
+                    .position(|known| known == name)
+                    .with_context(|| format!("no bone named {name} to carry the ends"))?,
+            )?;
+            ensure!(
+                back != bone,
+                "the ends need a different bone from the roots"
+            );
+            cut.drape(skin, back);
         }
         cut.finish();
         Ok(Brought {
