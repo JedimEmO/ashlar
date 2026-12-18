@@ -1683,7 +1683,14 @@ fn polymer_rubber(id: &str, boots: bool) -> MaterialGraph {
 #[allow(clippy::too_many_lines)]
 fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
     use MathOp::{Abs, Add, Max, Mul, Sub};
-    let grain = Voronoi::new().period(96).jitter(0.92).seed(301);
+    let grain = if is_belt {
+        Voronoi::new().periods(100, 36)
+    } else {
+        Voronoi::new().period(96)
+    }
+    .jitter(0.92)
+    .seed(301);
+    let tooled = is_belt || is_boots;
     let mut g = MaterialGraph::builder(id)
         .param(Param::color("dye", [0.10, 0.05, 0.025]))
         .param(Param::float("wear", 0.28).range(0.0, 1.0))
@@ -1724,26 +1731,30 @@ fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
                 "st_band",
                 m(
                     Max,
-                    Invert::new(ramp(Math::unary(Abs, m(Sub, "v", 0.18)), 0.008, 0.016)),
-                    Invert::new(ramp(Math::unary(Abs, m(Sub, "v", 0.82)), 0.008, 0.016)),
+                    Invert::new(ramp(Math::unary(Abs, m(Sub, "v", 0.18)), 0.009, 0.020)),
+                    Invert::new(ramp(Math::unary(Abs, m(Sub, "v", 0.82)), 0.009, 0.020)),
                 ),
             )
             .node(
                 "st_dash",
-                Invert::new(ramp(from_line("u", 48.0), 0.18, 0.28)),
+                Invert::new(ramp(from_line("u", 28.0), 0.27, 0.33)),
             )
             .node("stitch", m(Mul, "st_band", "st_dash"))
-            .node("sole_dark", Clamp::new(1.0));
+            .node(
+                "channel",
+                m(Max, v_band("v", 0.199, 0.22), v_band("v", 0.78, 0.801)),
+            )
+            .node("finish_tone", Mix::new(0.78, 0.25, "channel"));
     } else if is_boots {
         g = g
             .node("edge_dark", Clamp::new(1.0))
             .node("stitch", Clamp::new(0.0))
-            .node("sole_dark", Mix::new(1.0, 0.52, ramp("v", 0.84, 0.88)));
+            .node("finish_tone", Mix::new(1.0, 0.52, ramp("v", 0.84, 0.88)));
     } else {
         g = g
             .node("edge_dark", Clamp::new(1.0))
             .node("stitch", Clamp::new(0.0))
-            .node("sole_dark", Clamp::new(1.0));
+            .node("finish_tone", Clamp::new(1.0));
     }
 
     let g = g
@@ -1756,18 +1767,30 @@ fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
                     p("dye"),
                     m(
                         Mul,
-                        Mix::new(0.84, 1.02, "pebble"),
+                        if tooled {
+                            Mix::new(0.58, 1.09, "pebble")
+                        } else {
+                            Mix::new(0.84, 1.02, "pebble")
+                        },
                         m(
                             Mul,
-                            remap("burnish", 0.88, 1.12),
-                            remap("patina", 0.86, 1.14),
+                            if tooled {
+                                remap("burnish", 0.55, 1.27)
+                            } else {
+                                remap("burnish", 0.88, 1.12)
+                            },
+                            if tooled {
+                                remap("patina", 0.56, 1.24)
+                            } else {
+                                remap("patina", 0.86, 1.14)
+                            },
                         ),
                     ),
                 ),
                 m(
                     Mul,
-                    Mix::new(1.0, 0.82, "crack"),
-                    m(Mul, "edge_dark", "sole_dark"),
+                    Mix::new(1.0, if tooled { 0.51 } else { 0.82 }, "crack"),
+                    m(Mul, "edge_dark", "finish_tone"),
                 ),
             ),
         )
@@ -1783,8 +1806,8 @@ fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
             "albedo",
             Mix::new(
                 "scuffed",
-                m(Add, m(Mul, p("dye"), 1.60), 0.042),
-                m(Mul, "stitch", 0.55),
+                m(Add, m(Mul, p("dye"), 1.66), 0.046),
+                m(Mul, "stitch", 0.94),
             ),
         )
         .node(
@@ -1814,7 +1837,13 @@ fn leather_cured(id: &str, is_belt: bool, is_boots: bool) -> MaterialGraph {
             .roughness("roughness")
             .metallic(0.0),
         0.3,
-        if is_belt { 0.000_164 } else { 0.000_146 },
+        if is_belt {
+            0.000_256
+        } else if is_boots {
+            0.000_34
+        } else {
+            0.000_146
+        },
     )
 }
 

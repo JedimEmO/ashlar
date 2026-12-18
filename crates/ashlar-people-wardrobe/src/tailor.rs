@@ -6,6 +6,8 @@
 //! height, sex, weight, muscle, shoulder, and hip variations without wetsuit
 //! shrink-wrapping or paper-thin open gaps.
 
+mod buckle;
+
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -879,116 +881,50 @@ pub(crate) fn build_belt_panels(
             |band| band.point(theta, y, offset),
         )
     };
-    let cross_section: &[(f32, f32, f32)] = &[
-        (-0.5, 0.0, 0.0),
-        (-0.42, belt_t, 0.14),
-        (0.42, belt_t, 0.86),
-        (0.5, 0.0, 1.0),
-        (-0.5, 0.0, 0.0),
+    let belt = buckle::Belt {
+        joints: belt_joints,
+        weights: belt_weights,
+        scale: scale * 0.001,
+        path: (0..=segs)
+            .map(|i| strap_point(waist_y, PI + i as f32 * TAU / segs as f32, belt_t))
+            .collect(),
+    };
+    let leather = leather_mat.material == "leather:belt";
+    let section = [
+        (-0.5, 0., 0.),
+        (-0.494, 0.57, 0.04),
+        (-0.48, 0.89, 0.075),
+        (-0.43, 1., 0.12),
+        (-0.35, 0.94, 0.18),
+        (-0.31, 1., 0.22),
+        (0.31, 1., 0.78),
+        (0.35, 0.94, 0.82),
+        (0.43, 1., 0.88),
+        (0.48, 0.89, 0.925),
+        (0.494, 0.57, 0.96),
+        (0.5, 0., 1.),
+        (-0.5, 0., 0.),
     ];
-    let mut pos = Vec::new();
-    let mut uvs = Vec::new();
-    let mut idx = Vec::new();
-    let mut ji = Vec::new();
-    let mut jw = Vec::new();
-
-    for &(yf, ro, vv) in cross_section {
-        let y = waist_y + yf * belt_h;
-        for s in 0..=segs {
-            let u = (s as f32) / (segs as f32);
-            let theta = PI + u * TAU;
-            let pt = strap_point(y, theta, ro);
-            pos.push(pt);
-            uvs.push(Vec2::new(u * 2.5, vv));
-            ji.push(belt_joints);
-            jw.push(belt_weights);
-        }
-    }
-    let stride = (segs + 1) as u32;
-    for r in 0..(cross_section.len() - 1) as u32 {
-        let r0 = r * stride;
-        let r1 = r0 + stride;
-        for s in 0..segs as u32 {
-            idx.extend_from_slice(&[r0 + s, r0 + s + 1, r1 + s + 1, r0 + s, r1 + s + 1, r1 + s]);
-        }
-    }
-    let normals = compute_smooth_normals(&pos, &idx);
-    let tangents = compute_mikktspace_tangents(&pos, &normals, &uvs, &idx);
-    out.meshes.push(BakedMesh {
-        name: "leather_belt".into(),
-        positions: pos,
-        normals,
-        tangents,
-        uvs,
-        indices: idx,
-        joint_indices: ji,
-        joint_weights: jw,
-        morph_targets: Vec::new(),
-        material: leather_mat,
-        colors: Vec::new(),
+    let mut strap = crate::PanelMesh::default();
+    let rows = section.len() - 1;
+    strap.patch(segs, rows, false, |u, v| {
+        let (yf, ro, along) = section[(v * rows as f32).round() as usize];
+        let p = strap_point(waist_y + yf * belt_h, PI + u * TAU, ro * belt_t);
+        (
+            crate::PanelVertex {
+                p,
+                joints: belt_joints,
+                weights: belt_weights,
+            },
+            Vec2::new(u * if leather { 6. } else { 2.5 }, along),
+        )
     });
-
-    // 2. Forged metallic buckle frame + prong centered on front waist.
-    let front_pt = strap_point(waist_y, 0.0, belt_t + 0.004 * scale);
-    let mut b_pos = Vec::new();
-    let mut b_uvs = Vec::new();
-    let mut b_idx = Vec::new();
-    let bw = 0.032 * scale;
-    let bh = 0.030 * scale;
-    let bar = 0.0065 * scale;
-    let bd = 0.0055 * scale;
-    // Top, bottom, left, right buckle frame bars + center prong
-    push_box(
-        &mut b_pos,
-        &mut b_uvs,
-        &mut b_idx,
-        front_pt + Vec3::new(0.0, bh - bar, 0.0),
-        Vec3::new(bw, bar, bd),
-    );
-    push_box(
-        &mut b_pos,
-        &mut b_uvs,
-        &mut b_idx,
-        front_pt + Vec3::new(0.0, -bh + bar, 0.0),
-        Vec3::new(bw, bar, bd),
-    );
-    push_box(
-        &mut b_pos,
-        &mut b_uvs,
-        &mut b_idx,
-        front_pt + Vec3::new(-bw + bar, 0.0, 0.0),
-        Vec3::new(bar, bh, bd),
-    );
-    push_box(
-        &mut b_pos,
-        &mut b_uvs,
-        &mut b_idx,
-        front_pt + Vec3::new(bw - bar, 0.0, 0.0),
-        Vec3::new(bar, bh, bd),
-    );
-    push_box(
-        &mut b_pos,
-        &mut b_uvs,
-        &mut b_idx,
-        front_pt + Vec3::new(0.0, 0.0, bd * 0.4),
-        Vec3::new(bw * 0.72, bar * 0.42, bd * 0.55),
-    );
-    let bn = compute_smooth_normals(&b_pos, &b_idx);
-    let bt = compute_mikktspace_tangents(&b_pos, &bn, &b_uvs, &b_idx);
-    let bv = b_pos.len();
-    out.meshes.push(BakedMesh {
-        name: "belt_buckle".into(),
-        positions: b_pos,
-        normals: bn,
-        tangents: bt,
-        uvs: b_uvs,
-        indices: b_idx,
-        joint_indices: vec![belt_joints; bv],
-        joint_weights: vec![belt_weights; bv],
-        morph_targets: Vec::new(),
-        material: buckle_mat,
-        colors: Vec::new(),
-    });
+    if leather {
+        belt.cut(&mut strap);
+    }
+    out.meshes
+        .push(strap.finish_sewn("leather_belt".into(), leather_mat));
+    out.meshes.push(belt.forge(buckle_mat, leather));
 
     // 3. Optional cloth-simulated hanging front + back waist tabard banner!
     if with_tabard && let Some(t_mat) = tabard_mat {
