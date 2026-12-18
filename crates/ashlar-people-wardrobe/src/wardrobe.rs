@@ -1489,6 +1489,11 @@ impl EquipmentPartBuilder for TorsoBuilder {
     }
 
     fn covered_regions_for(&self, wardrobe: &WardrobeSpec) -> BodyRegionMask {
+        // The gathered sleeve now joins the whole armhole. Leave the
+        // shoulder visible on a sleeveless or very short dress.
+        if self.0 == TorsoStyle::Dress && wardrobe.dress.is_some_and(|cut| cut.sleeve_m >= 0.125) {
+            return BodyRegionMask::SLEEVE_ROOTS;
+        }
         let Some(pattern) = wardrobe.jacket_for(self.0) else {
             return BodyRegionMask::NONE;
         };
@@ -1553,14 +1558,25 @@ impl TorsoBuilder {
                     ctx.profile,
                     cloth(key, w.primary_dye),
                     cloth(key, w.skirt_dye.unwrap_or(w.primary_dye)),
-                    cloth(
-                        if key == "cloth:calico" {
-                            "cloth:linen"
-                        } else {
-                            key
-                        },
-                        w.trim_color,
-                    ),
+                    if key == "cloth:linen_tunic" {
+                        make_material_binding(
+                            key,
+                            w.skirt_dye.unwrap_or(w.primary_dye),
+                            Some(w.trim_color),
+                            0.,
+                            0.78,
+                            w.wear,
+                        )
+                    } else {
+                        cloth(
+                            if key == "cloth:calico" {
+                                "cloth:linen"
+                            } else {
+                                key
+                            },
+                            w.trim_color,
+                        )
+                    },
                     legs,
                 );
             }

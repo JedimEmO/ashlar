@@ -1024,7 +1024,13 @@ impl<'a, 'b> Cut<'a, 'b> {
             }
         }
         let braided = material.params.contains_key("band_scale");
-        let tile = if braided { 0.164 } else { 0.52 } * self.scale;
+        let tile = if braided {
+            0.164
+        } else if material.material == "cloth:calico" {
+            0.36
+        } else {
+            0.52
+        } * self.scale;
         let mut uv_width = PI * (seat.width + seat.depth) / tile;
         if braided {
             // End on a complete motif at the centre seam.

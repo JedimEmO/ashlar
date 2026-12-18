@@ -126,6 +126,33 @@ impl PanelMesh {
         }
     }
 
+    /// Keep a printed motif the same size across the fitted chest and
+    /// both sides of the centre seam. The cut concentrates columns at the
+    /// shoulder, which otherwise squeezes the pattern into vertical streaks.
+    pub(crate) fn print_from_seam(
+        &mut self,
+        first: usize,
+        cols: usize,
+        rows: usize,
+        side: f32,
+        tile: f32,
+    ) {
+        let stride = cols + 1;
+        for row in 0..=rows {
+            let offset = first + row * stride;
+            let mut run = 0.;
+            for col in 0..stride {
+                let i = offset + col;
+                if col > 0 {
+                    let segment = self.points[i].p - self.points[i - 1].p;
+                    run += Vec2::new(segment.x, segment.z).length();
+                }
+                self.uv[i].x = side * run / tile;
+                self.uv[i].y = (self.points[first].p.y - self.points[i].p.y) / tile;
+            }
+        }
+    }
+
     /// Bake a two-sided mesh with smooth normals and tangent space for a normal map.
     pub fn finish(self, name: String, material: MaterialBinding) -> BakedMesh {
         self.bake(name, material, false)

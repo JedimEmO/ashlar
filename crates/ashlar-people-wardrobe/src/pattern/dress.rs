@@ -1,4 +1,4 @@
-//! Sleeveless dresses cut on the fitted torso and joined to a draped skirt.
+//! Sleeved and sleeveless dresses cut on the fitted torso and joined to a draped skirt.
 
 use super::{ClosureCut, Cut, FittingSkin, JacketPattern, Panels, Point};
 use crate::{BodyProfile, TailoredOutput, surface::RaySurface};
@@ -126,8 +126,6 @@ impl DressPattern {
         binding: MaterialBinding,
         legs: Option<&BakedMesh>,
     ) -> TailoredOutput {
-        const COLS: usize = 40;
-        const ROWS: usize = 32;
         let cut = Cut::new(
             profile,
             JacketPattern {
@@ -158,7 +156,15 @@ impl DressPattern {
         let strap_center = (0.70 * shoulder.x.abs())
             .max(0.089 * scale)
             .min(ribs.width * 0.82);
-        let half_width = 0.5 * self.strap_width_m.clamp(0.009, 0.075) * scale;
+        let half_width =
+            (0.5 * self.strap_width_m.clamp(0.009, 0.075) * scale).min(ribs.width * 0.34);
+        // Reserve part of the rib arc for the armhole. If the outer edge
+        // reaches the side seam, front and back project onto one column.
+        let outer = (strap_center + half_width).min(0.86 * ribs.width);
+        let inner = (outer - 2. * half_width)
+            .max((cut.neck_width + 0.002 * scale).min(outer - 0.008 * scale));
+        let strap_center = f32::midpoint(inner, outer);
+        let half_width = (outer - inner) * 0.5;
         let bodice = Bodice {
             bust_line: (self.bodice_drape > 0.).then(|| BustLine::measure(&cut, &hip_surface)),
             pattern: self,
@@ -171,49 +177,25 @@ impl DressPattern {
             skin,
             hips: &hip_surface,
         };
-        let mut panels = Panels::default();
-        let mut edging = Panels::default();
-
-        for front in [true, false] {
-            for side in [-1., 1.] {
-                let face = if front { 1. } else { -1. };
-                let reverse = side * face < 0.;
-                let sample = |u, v, lift| bodice.point(shoulder_column(u), v, front, side, lift);
-                panels.patch(COLS, ROWS, reverse, |u, v| {
-                    let pt = sample(u, v, 0.);
-                    let uv = Vec2::new(
-                        side * (if front {
-                            shoulder_column(u)
-                        } else {
-                            2. - shoulder_column(u)
-                        }) * 0.52,
-                        (cut.waist - pt.p.y) / (0.52 * scale),
-                    );
-                    (pt, uv)
-                });
-                // Bind the free edges, leaving the shoulder seam flat.
-                for (start, end, columns) in [(0., 0.5, COLS / 2), (0.625, 1., 3 * COLS / 8)] {
-                    edging.grid(columns, 1, reverse, |u, v| {
-                        sample(start.lerp(end, u), 0.981 + 0.019 * v, 0.0012)
-                    });
-                }
-                if front && self.neckline == DressNeckline::Keyhole {
-                    edging.grid(1, 16, reverse, |u, v| {
-                        sample(0.015 * u, 0.49 + 0.42 * v, 0.0012)
-                    });
-                }
-                if self.neckline == DressNeckline::Square {
-                    edging.grid(COLS, 2, reverse, |u, v| {
-                        sample(u, 2. * v / ROWS as f32, 0.0011)
-                    });
-                }
-            }
-        }
-        if self.sleeve_m > 0. {
-            for side in [-1., 1.] {
-                gathered_sleeve(&bodice, side, self.sleeve_m, &mut panels, &mut edging);
-            }
-        }
+        let woven = bodice_fabric.material == "cloth:linen_tunic";
+        let (panels, edging) =
+            self.panels(&bodice, woven, bodice_fabric.material == "cloth:calico");
+        let skirt_fabric = if skirt_fabric.material == "cloth:linen_tunic"
+            && let Some(&dye) = binding
+                .params
+                .get("trim")
+                .or_else(|| binding.params.get("dye"))
+        {
+            skirt_fabric
+                .with_param("trim", dye)
+                .with_param("edge_trim", MaterialParam::Float(1.))
+                .with_param(
+                    "band_scale",
+                    MaterialParam::Float(self.skirt_length_m / 0.032),
+                )
+        } else {
+            skirt_fabric
+        };
         let (skirt, sim) = cut.skirt(name, skirt_fabric, legs, Some(&hip_surface));
         TailoredOutput {
             meshes: vec![
@@ -227,9 +209,122 @@ impl DressPattern {
             cloth: vec![sim],
         }
     }
+
+    fn panels(self, bodice: &Bodice<'_, '_, '_>, woven: bool, print: bool) -> (Panels, Panels) {
+        let cut = bodice.cut;
+        let mut panels = Panels::default();
+        let mut edging = Panels::default();
+
+        for front in [true, false] {
+            for side in [-1., 1.] {
+                let face = if front { 1. } else { -1. };
+                let reverse = side * face < 0.;
+                let sample = |u, v, lift| bodice.point(shoulder_column(u), v, front, side, lift);
+                let start = panels.points.len();
+                panels.patch(COLS, ROWS, reverse, |u, v| {
+                    let pt = sample(u, v, 0.);
+                    let uv = Vec2::new(
+                        side * (if front {
+                            shoulder_column(u)
+                        } else {
+                            2. - shoulder_column(u)
+                        }) * 0.52,
+                        (cut.waist - pt.p.y) / (0.52 * cut.scale),
+                    );
+                    (pt, uv)
+                });
+                if woven {
+                    panels.weave(start, COLS, ROWS, super::LINEN_TILE * cut.scale);
+                } else if print {
+                    panels.print_from_seam(start, COLS, ROWS, side, 0.36 * cut.scale);
+                }
+                // Bind the free edges, leaving the shoulder seam flat.
+                for (start, end, columns) in [(0., 0.5, COLS / 2), (0.625, 1., 3 * COLS / 8)] {
+                    if start > 0. && self.sleeve_m > 0. {
+                        continue;
+                    }
+                    if woven {
+                        edging.patch(columns, 3, reverse, |u, v| {
+                            let pt = sample(start.lerp(end, u), 0.95 + 0.05 * v, 0.002);
+                            (pt, Vec2::new(0.6 * u, v))
+                        });
+                    } else {
+                        edging.grid(columns, 1, reverse, |u, v| {
+                            sample(start.lerp(end, u), 0.981 + 0.019 * v, 0.0012)
+                        });
+                    }
+                }
+                if front && self.neckline == DressNeckline::Keyhole {
+                    edging.patch(2, 16, reverse, |u, v| {
+                        let pt = sample(0.021 * u, EYE_BASE + EYE_SPAN * v, 0.0022);
+                        let uv = if woven {
+                            Vec2::new(0.59 * v, 0.06 + 0.29 * u)
+                        } else {
+                            Vec2::new(u, 1. - v)
+                        };
+                        (pt, uv)
+                    });
+                }
+                if self.neckline == DressNeckline::Square {
+                    edging.grid(COLS, 2, reverse, |u, v| {
+                        sample(u, 2. * v / ROWS as f32, 0.0011)
+                    });
+                }
+            }
+        }
+        if self.sleeve_m > 0. {
+            for side in [-1., 1.] {
+                let start = panels.points.len();
+                gathered_sleeve(bodice, side, self.sleeve_m, &mut panels, &mut edging);
+                if woven {
+                    panels.weave(start, ARM_COLS, ARM_ROWS, super::LINEN_TILE * cut.scale);
+                }
+            }
+        }
+        (panels, edging)
+    }
 }
 
-// A separate sleeve held above the biceps by elastic and gathered into a narrow cuff.
+// Take whole rows for the ends of the keyhole and sew each side of the sleeve
+// into the outer fifteen columns of a half bodice.
+const COLS: usize = 40;
+const ROWS: usize = 32;
+const EYE_BASE: f32 = 19. / 32.;
+const EYE_SPAN: f32 = 10. / 32.;
+const ARM_COLS: usize = 30;
+const ARM_ROWS: usize = 26;
+const CAP_ROWS: usize = 10;
+fn arm_radius(
+    surface: &RaySurface,
+    center: Vec3,
+    forward: Vec3,
+    across: Vec3,
+    angle: f32,
+    scale: f32,
+) -> f32 {
+    // Near the elbow a ray can leave the upper-arm region. Sample
+    // neighbouring rays before using a nominal radius, so a single miss
+    // does not pull a point out of the cuff.
+    surface
+        .radius(
+            center,
+            forward * angle.cos() + across * angle.sin(),
+            0.14 * scale,
+        )
+        .or_else(|| {
+            let neighbour = |a: f32| {
+                let (sin, cos) = a.sin_cos();
+                surface.radius(center, forward * cos + across * sin, 0.14 * scale)
+            };
+            let step = 2. * PI / ARM_COLS as f32;
+            match (neighbour(angle - step), neighbour(angle + step)) {
+                (Some(a), Some(b)) => Some(f32::midpoint(a, b)),
+                (a, b) => a.or(b),
+            }
+        })
+        .unwrap_or(0.043 * scale)
+}
+
 fn gathered_sleeve(
     bodice: &Bodice<'_, '_, '_>,
     side: f32,
@@ -263,52 +358,75 @@ fn gathered_sleeve(
     let surface = RaySurface::new(profile, sleeve_mask);
     let skin = FittingSkin::body(profile, sleeve_mask.union(BodyRegionMask::TORSO));
     let scale = profile.height / 1.75;
-    let sample = |u: f32, v: f32, offset: f32| {
+    let sample = |u: f32, v: f32| {
         let angle = u * 2. * PI;
         let (s, c) = angle.sin_cos();
         let dir = forward * c + across * s;
-        let length = (length_m.clamp(0.055, 0.20) * scale).min(0.68 * elbow.distance(shoulder));
+        let length = (length_m.clamp(0.055, 0.20) * scale)
+            .min((0.76 * elbow.distance(shoulder) - 0.075 * scale).max(0.045 * scale));
         let cap = (dir.x * side).max(0.).powi(2);
         let center = shoulder + axis * ((0.075 - 0.045 * cap * (1. - v)) * scale + length * v);
-        let arm = surface
-            .radius(center, dir, 0.14 * scale)
-            .unwrap_or(0.05 * scale);
+        let arm = arm_radius(&surface, center, forward, across, angle, scale);
         let puff =
             (v * PI).sin().max(0.).powf(0.65) * (0.011 + 0.0045 * (8. * angle - 1.8 * v).cos());
-        let mut point = Point::rigid(
-            center + dir * (arm + scale * (0.003 + puff + offset)),
-            joint,
-        );
-        skin.fit(&mut point, (0.0035 + offset) * scale, 1.);
+        let mut point = Point::rigid(center + dir * (arm + scale * (0.0065 + puff)), joint);
+        skin.fit(&mut point, 0.0065 * scale, 1.);
         point
     };
-    // Carry the gathered cap from the upper arm to the shoulder strap.
-    cloth.grid(12, 10, side < 0., |u, v| {
-        let front = u < 0.5;
-        let crest = bodice.point(0.61, 1. - (2. * u - 1.).abs() * 0.070, front, side, 0.0006);
-        let sleeve = sample(
-            if side > 0. { 0.75 } else { 0.25 } - side * (u - 0.5) * 0.28,
-            0.,
+    let angle = |u: f32| (if side > 0. { 0.75 } else { 0.25 } + side * u).rem_euclid(1.);
+    cloth.grid(ARM_COLS, ARM_ROWS, side < 0., |u, v| {
+        let phase = angle(u);
+        let row = (v * ARM_ROWS as f32).round() as usize;
+        if row >= CAP_ROWS {
+            return sample(
+                phase,
+                (row - CAP_ROWS) as f32 / (ARM_ROWS - CAP_ROWS) as f32,
+            );
+        }
+        // Start on the actual front or back edge. Reuse its position and
+        // skinning so the curved seam cannot open when the arm swings.
+        let col = (u * ARM_COLS as f32).round() as usize;
+        let index = COLS - ARM_COLS / 2 + col.min(ARM_COLS - col);
+        let edge = bodice.point(
+            shoulder_column(index as f32 / COLS as f32),
+            1.,
+            col <= ARM_COLS / 2,
+            side,
             0.,
         );
-        if v <= 0. {
-            return crest;
+        if row == 0 {
+            return edge;
         }
-        if v >= 1. {
-            return sleeve;
+        let sleeve = sample(phase, 0.);
+        let blend = row as f32 / CAP_ROWS as f32;
+        let mut p = edge.p.lerp(sleeve.p, blend);
+        let (sn, cs) = (phase * 2. * PI).sin_cos();
+        let dir = forward * cs + across * sn;
+        let outer = (dir.x * side).max(0.);
+        let puff = 0.012 + 0.019 * outer + 0.004 * (12. * PI * u).cos();
+        p += dir * puff * scale * (PI * blend).sin();
+        if outer > 0. {
+            let overhead = p + Vec3::Y * (0.12 * scale);
+            if let Some(depth) = surface.radius(overhead, -Vec3::Y, 0.18 * scale) {
+                p.y += ((0.13 * scale) - depth).max(0.) * outer;
+            }
         }
-        let mut p = crest.p.lerp(sleeve.p, v);
-        // Project down onto the deltoid so the bridge clears the shoulder in profile.
-        let overhead = p + Vec3::Y * (0.10 * scale);
-        if let Some(hit) = surface.radius(overhead, -Vec3::Y, 0.18 * scale) {
-            p.y += ((0.104 * scale) - hit).max(0.);
-        }
-        let mut point = Point::rigid(p, joint);
-        skin.fit(&mut point, 0.004 * scale, 1.);
-        point
+        let mut pt = Point::rigid(p, joint);
+        skin.fit(&mut pt, 0.007 * scale, 1.);
+        pt
     });
-    cloth.grid(48, 16, false, |u, v| sample(u, v, 0.));
-    binding.grid(48, 3, false, |u, v| sample(u, 0.94 + 0.06 * v, 0.001));
+    // The wrist edge and its binding share both the fitted rows and the
+    // joint weights, so the binding cannot lift off a moving sleeve.
+    let end = cloth.points.len();
+    let stride = ARM_COLS + 1;
+    binding.patch(ARM_COLS, 2, side < 0., |u, v| {
+        let col = (u * ARM_COLS as f32).round() as usize;
+        let row = (v * 2.).round() as usize;
+        let mut pt = cloth.points[end - (3 - row) * stride + col];
+        let (sn, cs) = (2. * PI * angle(u)).sin_cos();
+        pt.p += (forward * cs + across * sn) * (0.0025 * scale);
+        (pt, Vec2::new(2. * u, 1. - v))
+    });
 }
 
 // The edges turn from the back and armhole onto the shoulder in a few millimetres.
@@ -440,6 +558,20 @@ impl Bodice<'_, '_, '_> {
         }
     }
 
+    /// A centre ray can fall exactly between two mirrored triangles or
+    /// into a split in the source mesh. Sample a narrow strip at the seam
+    /// and never fit the front of the neckline to the back of the shoulders.
+    fn depth(&self, surface: &RaySurface, origin: Vec3, dir: Vec3, limit: f32) -> Option<f32> {
+        let delta = 0.0015 * self.cut.scale;
+        if origin.x.abs() > 2. * delta {
+            return surface.radius(origin, dir, limit);
+        }
+        [-delta, 0., delta]
+            .into_iter()
+            .filter_map(|offset| surface.radius(origin + Vec3::X * offset, dir, limit))
+            .min_by(f32::total_cmp)
+    }
+
     fn point(&self, u: f32, v: f32, front: bool, side: f32, lift: f32) -> Point {
         let cut = self.cut;
         let ribs = &cut.sections[3];
@@ -450,9 +582,9 @@ impl Bodice<'_, '_, '_> {
         let top = (height - drop.clamp(0., 0.35) * scale).max(0.035 * scale);
         let hem = (self.pattern.midriff_m.clamp(0., 0.16) * scale).min(top * 0.75);
         let y = cut.waist + hem.lerp(top, v);
-        let hole_t = ((v - 0.49) / 0.42).clamp(0., 1.);
+        let hole_t = ((v - EYE_BASE) / EYE_SPAN).clamp(0., 1.);
         let gap = if front && self.pattern.neckline == DressNeckline::Keyhole {
-            0.035
+            0.023
                 * scale
                 * (PI * hole_t).sin().max(0.).powf(0.72)
                 * (1.25 - 0.58 * hole_t)
@@ -498,7 +630,7 @@ impl Bodice<'_, '_, '_> {
             }
             let axis = Vec3::Z * face;
             let start = Vec3::new(nominal.x, y, center.z) + axis * 0.32 * scale;
-            let Some(depth) = self.hips.radius(start, -axis, 0.39 * scale) else {
+            let Some(depth) = self.depth(self.hips, start, -axis, 0.32 * scale) else {
                 return radial_hit();
             };
             let sagittal = start - axis * (depth - ease);
@@ -514,8 +646,7 @@ impl Bodice<'_, '_, '_> {
             let pivot = Vec3::new(nominal.x, cut.pit, self.shoulder.z);
             let origin = pivot + direction * (0.33 * scale);
             let shoulder_pt = self
-                .rays
-                .radius(origin, -direction, 0.38 * scale)
+                .depth(&self.rays, origin, -direction, 0.33 * scale)
                 .map_or_else(lower_surface, |hit| origin - direction * (hit - ease));
             let blend = (high / 0.22).min(1.);
             if blend < 1. {
@@ -552,6 +683,44 @@ impl Bodice<'_, '_, '_> {
 mod tests {
     use super::*;
     use ashlar_people::{CharacterSpec, PbrFallback, build_synthetic_pack, generate_character};
+
+    #[test]
+    fn each_gathered_sleeve_meets_both_panels_along_the_whole_armhole() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("bake body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        let dress = DressPattern {
+            sleeve_m: 0.14,
+            strap_width_m: 0.075,
+            ..DressPattern::keyhole()
+        };
+        let fabric = MaterialBinding::new("cloth:linen_tunic", PbrFallback::default());
+        let pieces = dress.build("test", &profile, fabric.clone(), fabric, None);
+        let top = &pieces.meshes[0];
+        let panel = (COLS + 1) * (ROWS + 1);
+        for side in 0..2 {
+            let start = 4 * panel + side * (ARM_COLS + 1) * (ARM_ROWS + 1);
+            for col in 0..=ARM_COLS {
+                let panel_no = side + 2 * usize::from(col > ARM_COLS / 2);
+                let index = COLS - ARM_COLS / 2 + col.min(ARM_COLS - col);
+                let bodice = panel * panel_no + ROWS * (COLS + 1) + index;
+                let cap = start + col;
+                assert!(top.positions[bodice].distance(top.positions[cap]) < 1e-5);
+                assert_eq!(top.joint_indices[bodice], top.joint_indices[cap]);
+                assert_eq!(top.joint_weights[bodice], top.joint_weights[cap]);
+            }
+            let quarter = ARM_COLS / 4;
+            assert!(
+                top.positions[start + quarter].z
+                    > top.positions[start + ARM_COLS - quarter].z + 0.02
+            );
+        }
+    }
 
     #[test]
     fn cropped_draped_panels_share_side_seam_positions_and_skinning() {
