@@ -980,6 +980,37 @@ fn face_turn(rig: &anim::Rig, pose: &anim::Pose) -> Option<Vec2> {
     Some(Vec2::new(faces.x.atan2(faces.z), -faces.y.clamp(-1.0, 1.0).asin()) * answered)
 }
 
+/// A leg turning from a long stride to a stand sweeps its foot through an
+/// arc below both poses. Keep the heel and ball above their lower endpoint
+/// until the terrain and foot locks take over. Never flatten a lifted foot.
+fn clear_floor(rig: &anim::Rig, from: &anim::Pose, to: &anim::Pose, pose: &mut anim::Pose) {
+    for side in anim::Side::BOTH {
+        let leg = rig.leg(side);
+        let f = anim::feet::foot(rig, pose, side);
+        let low = rig.ankle_height();
+        let ball = leg.tip.map_or(f.ball.y, |i| rig.bind(i).y);
+        if f.ankle.y >= low && f.ball.y >= ball {
+            continue;
+        }
+        let a = anim::feet::foot(rig, from, side);
+        let b = anim::feet::foot(rig, to, side);
+        let heel = low.min(a.ankle.y).min(b.ankle.y) - f.ankle.y;
+        let toe = ball.min(a.ball.y).min(b.ball.y) - f.ball.y;
+        let lift = heel.max(toe);
+        if lift <= 0.0001 {
+            continue;
+        }
+        let hip = pose.position(rig, leg.upper);
+        let knee = pose.position(rig, leg.lower);
+        let bend = (knee - hip)
+            .reject_from(f.ankle - hip)
+            .normalize_or(pose.world(rig, rig.pelvis) * Vec3::Z);
+        let foot = pose.world(rig, leg.end);
+        let toes = leg.tip.map_or(foot, |i| pose.world(rig, i));
+        pose.place_foot(rig, side, f.ankle + Vec3::Y * lift, foot, toes, bend);
+    }
+}
+
 /// Where the ground under a foot at `at` is, for a person whose root is at height `y`:
 /// what `ground` answers, unless that is further from `y` than `within`.
 fn foot_ground(ground: &dyn PeopleGround, at: Vec3, y: f32, within: f32) -> (f32, Vec3) {
@@ -1192,6 +1223,13 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
             if let Some((old, at, x)) = leaving {
                 old.sample_into(at, &mut s.old_pose);
                 s.old_pose.blend_into(&s.pose, x, &mut s.blended_pose);
+                if near
+                    && let (Some(rig), Some(feet)) = (rig, feet.as_ref())
+                    && feet.contacts.contains_key(&old.name)
+                    && feet.contacts.contains_key(&clip.name)
+                {
+                    clear_floor(&rig.0, &s.old_pose, &s.pose, &mut s.blended_pose);
+                }
                 s.pose.copy_from(&s.blended_pose);
             }
         } else {
@@ -2059,6 +2097,36 @@ mod tests {
             );
         }
         (cooked, [neck, head])
+    }
+
+    #[test]
+    fn crossing_a_long_stride_never_buries_the_heel() {
+        let (bones, _) = skeleton_resting(Quat::IDENTITY);
+        let rig = anim::Rig::from_cooked(&bones).expect("rig");
+        let side = anim::Side::Left;
+        let leg = rig.leg(side);
+        let angle = 0.42_f32;
+        let arc = rig.bind(leg.upper).distance(rig.bind(leg.end)) * (1. - angle.cos());
+        let stride = |turn| {
+            let mut pose = anim::Pose::bind(&rig);
+            pose.pelvis_offset.y -= arc;
+            pose.set_world(&rig, leg.upper, Quat::from_rotation_x(turn));
+            pose.set_world(&rig, leg.end, Quat::IDENTITY);
+            pose
+        };
+        let (from, to) = (stride(angle), stride(-angle));
+        let mut half = from.blend(&to, 0.5);
+        let heel = |p: &anim::Pose| p.position(&rig, leg.end).y;
+        let low = heel(&from).min(heel(&to));
+        assert!(heel(&half) < low - 0.05);
+        clear_floor(&rig, &from, &to, &mut half);
+        assert!((heel(&half) - low).abs() < 0.001);
+        assert!(half.world(&rig, leg.end).angle_between(Quat::IDENTITY) < 0.001);
+        let mut raised = to.clone();
+        raised.pelvis_offset.y += 0.3;
+        let before = heel(&raised);
+        clear_floor(&rig, &from, &to, &mut raised);
+        assert_eq!(heel(&raised), before);
     }
 
     #[test]
