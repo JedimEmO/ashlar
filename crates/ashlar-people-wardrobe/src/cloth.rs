@@ -163,6 +163,9 @@ impl WorldCapsule {
 pub struct ClothSimData {
     /// Name of the mesh in [`crate::EquippedCharacter::skinned_equipment`] this data drives.
     pub mesh_name: String,
+    /// The front seam is sewn and the back has no vent. This panel
+    /// spans both legs, unlike a pair of open coat tails.
+    pub closed_skirt: bool,
     /// Bind-pose vertex positions (for CPU skinning of pinned/tethered targets).
     pub rest_positions: Vec<Vec3>,
     /// Up to 4 skeleton bone indices per vertex.
@@ -276,6 +279,7 @@ impl ClothSimData {
 
         Self {
             mesh_name: mesh.name.clone(),
+            closed_skirt: false,
             rest_positions: mesh.positions.clone(),
             joint_indices: mesh.joint_indices.clone(),
             joint_weights: mesh.joint_weights.clone(),

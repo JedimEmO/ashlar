@@ -456,7 +456,20 @@ impl JacketPattern {
                         MaterialParam::Float(self.skirt_length_m / 0.036),
                     );
             }
-            cut.skirt(name, lower, legs, None)
+            // A long closed coat is worn as a gown. Carry the rear
+            // panel over the whole seat and the trousers beneath it.
+            let closed = self.closure == ClosureCut::Laced
+                && self.vent_fraction <= 0.
+                && self.skirt_length_m > 0.375;
+            let hips = closed.then(|| {
+                RaySurface::new(
+                    profile,
+                    BodyRegionMask::TORSO
+                        .union(BodyRegionMask::UPPER_LEGS)
+                        .with(BodyRegion::Pelvis),
+                )
+            });
+            cut.skirt(name, lower, legs, hips.as_ref())
         });
         let mut bag = fabric.clone();
         for channel in &mut bag.fallback.base_color[..3] {
@@ -1216,6 +1229,7 @@ impl<'a, 'b> Cut<'a, 'b> {
             material.with_param("repeat_v", MaterialParam::Bool(!braided)),
         );
         let mut sim = ClothSimData::from_mesh(&mesh, pins, self.pattern.cloth);
+        sim.closed_skirt = self.pattern.closure == ClosureCut::Laced && vent_row == rows;
         // Two UVs at the front seam share one position on the sewn pullover.
         for (a, b) in stitches {
             sim.constraints.push(crate::DistanceConstraint {

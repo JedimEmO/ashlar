@@ -1433,6 +1433,39 @@ mod tests {
     }
 
     #[test]
+    fn sewn_coat_panels_span_both_legs_only_when_closed() {
+        use ashlar_people_wardrobe::{ClosureCut, JacketPattern};
+        for (closure, vent, closed) in [
+            (ClosureCut::Laced, 0., true),
+            (ClosureCut::Buttons, 0., false),
+            (ClosureCut::Laced, 0.28, false),
+        ] {
+            let mut wardrobe = OutfitPreset::Traveler.build();
+            wardrobe.jacket = Some(JacketPattern {
+                closure,
+                vent_fraction: vent,
+                skirt_length_m: 0.825,
+                ..JacketPattern::doublet()
+            });
+            let parts = workshop()
+                .with_moving_hems(true)
+                .cook_garments(&CharacterSpec::default(), &wardrobe)
+                .expect("fitted coat");
+            let torso = parts
+                .iter()
+                .find(|part| part.slot == "torso")
+                .expect("coat");
+            let skirt = torso
+                .drawn
+                .parts
+                .iter()
+                .find(|part| part.name.ends_with("_skirt"))
+                .expect("skirt");
+            assert_eq!(skirt.morph_weights > 0, closed, "{closure:?} vent {vent}");
+        }
+    }
+
+    #[test]
     fn a_short_hem_follows_both_knees_only_when_requested() {
         let cook = |moving| {
             let garments = workshop()

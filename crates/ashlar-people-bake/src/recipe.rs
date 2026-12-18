@@ -578,7 +578,10 @@ impl PeopleWorkshop {
                 crate::hem::fit(
                     cooked,
                     &equipped.character.skeleton,
-                    piece.name.ends_with("dress_skirt"),
+                    equipped
+                        .simulated_cloth
+                        .iter()
+                        .any(|cut| cut.mesh_name == piece.name && cut.closed_skirt),
                 );
             }
             let morph_weights = count16(cooked.morphs.len());
