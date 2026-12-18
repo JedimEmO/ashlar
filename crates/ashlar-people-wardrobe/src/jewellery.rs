@@ -1,6 +1,7 @@
 //! Small metalwork pinned to the fitted clothes. All measures in the
 //! design itself are physical millimetres. The placement follows stature.
 mod bench;
+mod cape;
 mod chain;
 pub use chain::Necklace;
 mod fit;
@@ -70,6 +71,9 @@ pub struct Brooch {
     pub height_mm: f32,
     /// Counterclockwise turn looking at the wearer.
     pub turn_deg: f32,
+    /// Gather a shoulder half-cape under this pin in place of its own clasp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pins_cape: bool,
 }
 
 impl Jewellery {
@@ -90,11 +94,11 @@ impl Jewellery {
 }
 
 impl Brooch {
-    fn fit(
+    fn seat(
         self,
         profile: &BodyProfile<'_>,
         cloth: &[BakedMesh],
-    ) -> Result<BakedMesh, WardrobeError> {
+    ) -> Result<(crate::PanelVertex, Vec3), WardrobeError> {
         let [x, down] = self.at_mm;
         if !(-145.0..=145.0).contains(&x)
             || !(0.0..=230.).contains(&down)
@@ -113,6 +117,15 @@ impl Brooch {
         let (pin, normal) = fit::front(cloth, xy)
             .filter(|(point, _)| point.p.z > axis)
             .ok_or(WardrobeError::Jewellery("no front panel at the brooch pin"))?;
+        Ok((pin, normal))
+    }
+
+    fn fit(
+        self,
+        profile: &BodyProfile<'_>,
+        cloth: &[BakedMesh],
+    ) -> Result<BakedMesh, WardrobeError> {
+        let (pin, normal) = self.seat(profile, cloth)?;
         let frame = Quat::from_rotation_arc(Vec3::Z, normal)
             * Quat::from_rotation_z(self.turn_deg.to_radians());
         let mut bench = Bench {

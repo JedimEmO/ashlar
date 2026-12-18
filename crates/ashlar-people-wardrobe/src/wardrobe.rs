@@ -1303,6 +1303,20 @@ impl EquipmentRegistry {
         if wardrobe.jewellery.is_some() && wardrobe.recipe_key(EquipmentSlot::Torso).is_none() {
             return Err(WardrobeError::Jewellery("a torso garment is required"));
         }
+        let cloak_pin = wardrobe
+            .jewellery
+            .and_then(|j| j.brooch)
+            .filter(|pin| pin.pins_cape);
+        if let Some(pin) = cloak_pin
+            && (wardrobe.recipe_key(EquipmentSlot::Cloak) != Some("cloak:half_cape")
+                || wardrobe.recipe_key(EquipmentSlot::Armor).is_some()
+                || wardrobe.cape.is_some_and(|cape| cape.sash_width_m > 0.)
+                || pin.at_mm[0] < 40.)
+        {
+            return Err(WardrobeError::Jewellery(
+                "pin a plain half-cape to the left shoulder of an unarmoured garment",
+            ));
+        }
         let mut mesh_slots = Vec::new();
         let mut surface_indices = BTreeMap::new();
         let mut under_clearance = 0.004_f32;
@@ -1322,6 +1336,14 @@ impl EquipmentRegistry {
             {
                 let ornaments = pattern.fit(&profile, &built.meshes)?;
                 built.meshes.extend(ornaments);
+            }
+            if slot == EquipmentSlot::Cloak
+                && let Some(pin) = cloak_pin
+            {
+                let upper = surfaces
+                    .get("waist")
+                    .ok_or(WardrobeError::Jewellery("missing shoulder panel"))?;
+                pin.fasten(&profile, upper, &mut built)?;
             }
             for (i, mesh) in built.meshes.iter().enumerate() {
                 if let Some(name) = builder.surface_name(mesh) {
