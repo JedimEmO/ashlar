@@ -1,6 +1,7 @@
 //! Optional marks and cosmetics. The frame puts the eye centres at
 //! (+/-30, 0) mm and the closed mouth at (0, -69), before animation.
 use super::{CharacterSpec, Sample, bell, fade, patch};
+use ashlar_people::BeardStyle;
 use glam::{Vec3, vec2, vec3};
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -27,7 +28,13 @@ impl Finish {
                 .unwrap_or_default()
                 .clamp(-1., 1.)
         };
-        let stubble = value("skin.stubble").max(0.);
+        let stubble = match spec.appearance.beard {
+            BeardStyle::CleanShaven => 0.0,
+            BeardStyle::LightStubble => 0.36,
+            BeardStyle::HeavyStubble => 0.84,
+            BeardStyle::ShortBeard => 0.48,
+        };
+        let stubble = value("skin.stubble").max(stubble);
         Self {
             stubble,
             follicles: if stubble > 0. {
@@ -170,6 +177,19 @@ impl Finish {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preset_supplies_shadow_but_keeps_the_artists_heavier_finish() {
+        let mut spec = CharacterSpec::default();
+        assert_eq!(Finish::of(&spec).stubble.to_bits(), 0_f32.to_bits());
+        spec.appearance.beard = BeardStyle::LightStubble;
+        let light = Finish::of(&spec).stubble;
+        spec.appearance.beard = BeardStyle::HeavyStubble;
+        let heavy = Finish::of(&spec).stubble;
+        assert!(light > 0. && heavy > light);
+        spec.sliders.insert("skin.stubble".to_owned(), 0.95);
+        assert!(Finish::of(&spec).stubble > heavy);
+    }
 
     #[test]
     fn stubble_is_optional_and_stays_clear_of_the_mouth() {

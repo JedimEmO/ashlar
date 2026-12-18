@@ -1,6 +1,7 @@
 //! Transfer fine skin detail to a measured face. Rasterise the neutral head
 //! through its own UVs so an expression or an identity slider carries the same
 //! marks with it. Keep the source's pores, colour variations and small normals.
+mod beard;
 mod finish;
 use ashlar_people::{BodyPack, CharacterSpec, FaceFrame};
 use ashlar_people_skin::RgbaImage;
@@ -17,6 +18,7 @@ pub(super) enum Channel {
 #[derive(Clone, Copy)]
 struct Skin {
     finish: Option<Finish>,
+    beard: Option<beard::Beard>,
     years: f32,
     freckles: f32,
     seed: u32,
@@ -92,6 +94,7 @@ impl Skin {
         let finish = Finish::of(spec);
         Self {
             finish: (finish != Finish::default()).then_some(finish),
+            beard: beard::Beard::of(spec, seed),
             years: fade(27., 78., spec.phenotype.age),
             freckles: spec.appearance.freckles.clamp(0., 1.),
             seed,
@@ -100,6 +103,19 @@ impl Skin {
     }
 
     fn sample(self, point: Vec3) -> Option<Sample> {
+        let skin = self.bare(point);
+        let Some(beard) = self.beard.and_then(|b| b.sample(point)) else {
+            return skin;
+        };
+        let face = skin.unwrap_or_default();
+        Some(Sample {
+            tint: face.tint + beard.tint + face.tint * beard.tint,
+            height: face.height + beard.height,
+            roughness: face.roughness + beard.roughness,
+        })
+    }
+
+    fn bare(self, point: Vec3) -> Option<Sample> {
         let xy = point.truncate();
         let x = xy.x.abs();
         let y = xy.y;
@@ -222,14 +238,21 @@ impl Layer {
         let skin = Skin::of(spec);
         let mesh = &pack.mesh;
         let scale = vec2(size.0 as f32, size.1 as f32);
+        // The underside of the chin and the backs of the cheeks still
+        // carry hair. Culling at the front of the face leaves saw teeth.
+        let (chin, cheek) = if skin.beard.is_some() {
+            (-125., -62.)
+        } else {
+            (-115., -10.)
+        };
         for (i, quad) in mesh.quads.iter().enumerate() {
             if mesh.face_materials.get(i).copied().map(usize::from) != Some(index) {
                 continue;
             }
             let points = quad.map(|v| frame.point(mesh.positions[v as usize]));
-            if points.iter().all(|p| p.y < -115.)
+            if points.iter().all(|p| p.y < chin)
                 || points.iter().all(|p| p.y > 62.)
-                || points.iter().all(|p| p.z < -10.)
+                || points.iter().all(|p| p.z < cheek)
             {
                 continue;
             }
@@ -429,6 +452,45 @@ mod tests {
         };
         layer.apply(&mut img, channel);
         img.data
+    }
+
+    #[test]
+    fn a_beard_wraps_behind_the_cheek_and_only_when_requested() {
+        let mut pack = ashlar_people::build_synthetic_pack();
+        let frame = FaceFrame {
+            eyes: [0., 1.56, 0.],
+            span: 0.06,
+            nose: 0.036,
+            mouth: 0.069,
+            chin: 0.115,
+        };
+        let mesh = &mut pack.mesh;
+        // This entire patch is behind the eye plane.
+        mesh.positions = vec![
+            vec3(0.052, 1.49, -0.018),
+            vec3(0.058, 1.49, -0.032),
+            vec3(0.058, 1.50, -0.032),
+            vec3(0.052, 1.50, -0.018),
+        ];
+        mesh.quads = vec![[0, 1, 2, 3]];
+        mesh.face_materials = vec![0];
+        mesh.uv_pool = vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+        mesh.face_uvs = vec![[0, 1, 2, 3]];
+        let mut spec = CharacterSpec::default();
+        let bake = |s: &CharacterSpec| Layer::new(&pack, 0, frame, s, (32, 32));
+        assert_eq!(bake(&spec).marks.len(), 0);
+        spec.appearance.beard = ashlar_people::BeardStyle::ShortBeard;
+        let trimmed = bake(&spec);
+        assert_eq!(trimmed.marks.len(), 32 * 32);
+        let colour = |layer: &Layer| paint(layer, Channel::Colour, [180, 155, 140, 73]);
+        let first = colour(&trimmed);
+        assert_eq!(first, colour(&bake(&spec)));
+        assert!(first.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 73));
+        spec.seed += 1;
+        assert_ne!(first, colour(&bake(&spec)));
+        spec.seed -= 1;
+        spec.appearance.hair_color = [0.8; 3];
+        assert_ne!(first, colour(&bake(&spec)));
     }
 
     #[test]
