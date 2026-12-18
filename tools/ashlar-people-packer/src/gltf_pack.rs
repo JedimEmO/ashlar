@@ -43,6 +43,9 @@ use ashlar_people::{
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
+mod identity;
+pub use identity::FaceFrame;
+
 /// Optional `.bodypack.ron` sidecar manifest controlling how a glTF/Blender
 /// character is compiled into a `.bodypack` v3 archive.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,7 +53,7 @@ use serde::{Deserialize, Serialize};
 pub struct GltfPackManifest {
     /// Human-readable pack identifier.
     pub name: Option<String>,
-    /// SPDX license identifier.
+    /// SPDX license identifier for the artwork. Defaults to `NOASSERTION`.
     pub license: Option<String>,
     /// Explicit primary mesh or node name (defaults to the largest skinned mesh).
     pub primary_mesh: Option<String>,
@@ -103,6 +106,8 @@ pub struct GltfPackManifest {
     /// Shape keys baked at build, as identity morphs, besides those a slider names. Every
     /// other shape key stays live.
     pub identity_morphs: Vec<String>,
+    /// Landmarks in the neutral bind for building independent face sliders.
+    pub face_frame: Option<FaceFrame>,
     /// Optional head-swap seam specification for shared-body composition.
     pub head_swap: Option<GltfHeadSwapSpec>,
     /// How tall the character is cooked. By default the size it was drawn at, stood on the
@@ -134,6 +139,7 @@ impl Default for GltfPackManifest {
             landmarks: BTreeMap::new(),
             sliders: Vec::new(),
             identity_morphs: Vec::new(),
+            face_frame: None,
             head_swap: None,
             height_policy: HeightPolicy::PreserveAuthored { ground_y: true },
             hero_rig: false,
@@ -1222,7 +1228,8 @@ fn compile_gltf_document(
         license: cfg
             .license
             .clone()
-            .unwrap_or_else(|| "MIT OR Apache-2.0".into()),
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "NOASSERTION".into()),
         mesh: CanonicalMesh {
             positions,
             uvs,
@@ -1262,6 +1269,9 @@ fn compile_gltf_document(
             .collect(),
         traits,
     };
+    if let Some(frame) = &cfg.face_frame {
+        frame.add_sliders(&mut pack, body_vertices)?;
+    }
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {
         ensure_hero_rig(&mut pack);
@@ -3153,6 +3163,23 @@ mod tests {
         glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
         glb.extend_from_slice(&bin);
         glb
+    }
+
+    #[test]
+    fn imported_art_does_not_inherit_the_packers_license() {
+        let glb = build_non_humanoid_test_glb();
+        for (license, expected) in [
+            (None, "NOASSERTION"),
+            (Some(" "), "NOASSERTION"),
+            (Some("LicenseRef-Studio"), "LicenseRef-Studio"),
+        ] {
+            let manifest = GltfPackManifest {
+                license: license.map(String::from),
+                ..Default::default()
+            };
+            let pack = compile_gltf_slice(&glb, Some(&manifest), false).expect("compile glb");
+            assert_eq!(pack.license, expected);
+        }
     }
 
     #[test]
