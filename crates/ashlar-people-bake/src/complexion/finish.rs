@@ -8,6 +8,8 @@ pub(super) struct Finish {
     weather: f32,
     flush: f32,
     circles: f32,
+    stubble: f32,
+    follicles: u32,
     scar: f32,
     mole: f32,
     kohl: f32,
@@ -25,7 +27,14 @@ impl Finish {
                 .unwrap_or_default()
                 .clamp(-1., 1.)
         };
+        let stubble = value("skin.stubble").max(0.);
         Self {
+            stubble,
+            follicles: if stubble > 0. {
+                (spec.seed ^ (spec.seed >> 32)) as u32
+            } else {
+                0
+            },
             weather: value("skin.weather").max(0.),
             flush: value("skin.flush").max(0.),
             circles: value("skin.circles").max(0.),
@@ -35,6 +44,33 @@ impl Finish {
             rouge: value("skin.rouge").max(0.),
             stain: value("skin.lip_stain"),
         }
+    }
+    fn shade_stubble(self, point: Vec3, grain: f32, variation: f32, sample: &mut Sample) {
+        let x = point.x.abs();
+        let y = point.y;
+        let side = vec2(x, y);
+        // The cheek line climbs towards the ears. Preserve a bare
+        // philtrum, the skin below the lower lip and the lip corners.
+        let jaw = fade(12., 30., x) * fade(69. - 0.92 * x, 94. - 0.92 * x, -y);
+        let chin = fade(75., 94., -y);
+        let strip = fade(50., 58., -y)
+            * (1. - fade(60., 68., -y))
+            * fade(1., 6., x)
+            * (1. - fade(19., 28., x));
+        let bare = 1.
+            - fade(
+                0.91,
+                1.19,
+                ((side - vec2(0., -69.)) / vec2(26., 13.)).length(),
+            );
+        let coverage = jaw.max(chin).max(strip) * (1. - bare) * fade(-5., 18., point.z + 0.36 * x);
+        let density = self.stubble * coverage;
+        let tip = super::spots(point.truncate(), 1.37, 0.94, self.follicles)
+            + super::spots(point.truncate(), 1.02, 0.79, self.follicles ^ 0xdad1);
+        let shadow = density * (1. + 0.12 * grain + 0.085 * variation);
+        sample.tint -= vec3(0.325, 0.259, 0.228) * shadow + Vec3::splat(0.6 * density * tip);
+        sample.height += 0.17 * density * tip;
+        sample.roughness += 0.12 * density;
     }
     pub(super) fn at(self, point: Vec3, grain: f32, variation: f32) -> Sample {
         let x = point.x.abs();
@@ -59,6 +95,9 @@ impl Finish {
         sample.tint -= vec3(0.228, 0.281, 0.203) * under * self.circles;
         sample.roughness += sun * 0.07 - warm * 0.039;
 
+        if self.stubble > 0. && y < -20. {
+            self.shade_stubble(point, grain, variation, &mut sample);
+        }
         if self.scar * point.x > 0. {
             // A fine healed cut crossing the cheekbone, with two short
             // stitch marks. Keep the highlights on the raised edges.
@@ -131,6 +170,41 @@ impl Finish {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stubble_is_optional_and_stays_clear_of_the_mouth() {
+        let face = Finish {
+            stubble: 1.,
+            ..Default::default()
+        };
+        for point in [
+            vec3(0., -100., 20.),
+            vec3(41., -62., 9.),
+            vec3(10., -56., 35.),
+        ] {
+            let sample = face.at(point, 0., 0.);
+            // Even in the taper above the lip, shadow should cool the
+            // skin and roughen it. Its strength varies with coverage.
+            assert!(sample.tint.x < sample.tint.y && sample.tint.y < sample.tint.z);
+            assert!(sample.tint.z < 0. && sample.roughness > 0.);
+            let half = Finish {
+                stubble: 0.5,
+                ..face
+            }
+            .at(point, 0., 0.);
+            assert_eq!(half.tint * 2., sample.tint);
+            assert_eq!(half.roughness * 2., sample.roughness);
+            assert_eq!(Finish::default().at(point, 0., 0.).tint, Vec3::ZERO);
+        }
+        for point in [
+            vec3(30., -8., 13.),
+            vec3(9., -69., 30.),
+            vec3(0., -101., -21.),
+            vec3(3., -38., 37.),
+        ] {
+            assert_eq!(face.at(point, 0., 0.).tint, Vec3::ZERO);
+        }
+    }
 
     #[test]
     fn signed_marks_have_one_side_and_change_relief() {

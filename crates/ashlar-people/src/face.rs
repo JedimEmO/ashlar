@@ -69,6 +69,7 @@ impl FaceFrame {
             ("skin.weather", 0.),
             ("skin.flush", 0.),
             ("skin.circles", 0.),
+            ("skin.stubble", 0.),
             ("skin.scar", -1.),
             ("skin.mole", -1.),
             ("skin.kohl", 0.),
