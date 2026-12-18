@@ -12,7 +12,7 @@ impl Cut {
         let roll = 0.82 + 0.106 * side;
         let phase = q * 22. + self.phase;
         let crest = (phase + 0.45 * side + (q * 11.).sin() * 0.41).sin();
-        let clump = (phase * 2.25 - t * 4. + side).cos();
+        let clump = (phase * 2.25 - t * 4. + side + 1.2 * (q * 12.).sin()).cos();
         let bend = (t * 2.28 * TAU + phase * 0.29 + side).sin();
         let drop = fade(0.42, 0.73, t);
         let turn = (roll + (PI - roll) * q)
@@ -37,7 +37,7 @@ impl Cut {
         p.z -= 0.057 * (1. - fade(0., 0.24, q)) * fade(0., 0.21, t) * (1. - fade(0.26, 0.51, t));
         p.x *= 1. + 0.084 * drop;
 
-        let end = 1.21 - 0.34 * q + 0.028 * crest + 0.013 * clump;
+        let end = 1.21 - 0.34 * q + 0.046 * crest + 0.018 * clump;
         p.y -= hanging * end / 0.43;
         p.y += (1. - back) * 0.047 * (PI * s).sin();
         self.centre + self.radii * p
@@ -54,7 +54,7 @@ impl Cut {
                 let rim = (cut.wave(side, 0., t, 0.) - cut.centre) / cut.radii;
                 let height = 0.045 + 0.035 * (t * 13. + cut.phase).sin();
                 let lower = rim - Vec3::Y * (height + extra) * (1. - fade(0.52, 1., s));
-                let root = lower.normalize() * 0.962;
+                let root = lower.normalize() * 0.955;
                 cut.centre + cut.radii * root.lerp(rim, x)
             };
             self.patch(6, 23, (0.005, 0.18), |cut, u, t| {
@@ -84,7 +84,37 @@ impl Cut {
         }
     }
 
+    /// Layers from the deep side of the part sweep across the forehead.
+    /// Roll the longest ends back into the curtain above the temple.
+    fn sweep(&mut self, seed: u32) {
+        for i in 0_u32..28 {
+            let jitter = |n| noise(seed.wrapping_add(i * 17 + n));
+            let start = (i as f32 + jitter(0)) / 28.;
+            let wide = 0.016 + 0.042 * jitter(1);
+            let height = 0.042 + 0.026 * jitter(2);
+            let length = 0.51 + 0.19 * jitter(3);
+            let region = if i < 5 {
+                (0.755, 0.995)
+            } else {
+                (0.505, 0.745)
+            };
+            self.patch(4, 23, region, |cut, u, t| {
+                let x = 1. - u * 2.;
+                let s = length * t;
+                let drop = fade(0., 0.15, s) * (1. - fade(0.17, 0.45, s));
+                let q = start * 0.104 - 0.024 + x * wide * (1. - 0.84 * t)
+                    - 0.019 * (0.83 + jitter(4)) * drop;
+                let depth = height * (1. - 0.44 * x * x) * (t * PI).sin();
+                let mut p = cut.wave(1., q, s, depth);
+                p.y -= cut.radii.y * drop * (0.088 - 0.075 * start + 0.021 * x);
+                p.z += cut.radii.z * drop * 0.026;
+                p
+            });
+        }
+    }
+
     pub(super) fn bob(&mut self, seed: u32) {
+        self.sweep(seed);
         self.parting(seed);
         for side in [-1., 1.] {
             let orient = |u: f32| if side > 0. { 1. - u } else { u };

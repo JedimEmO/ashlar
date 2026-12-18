@@ -101,14 +101,14 @@ fn fibres(name: &str) -> [PackImage; 3] {
             // The root is shaded by other locks. Let dark and light streaks
             // follow the same bent grain as the strand ridges in the normal.
             let lock = fiber(41.);
-            let shade = 0.61 + 0.39 * fade(0., 0.37 + 0.21 * lock, v);
-            let light = (0.246 + 0.48 * line + 0.335 * clump + 0.23 * lock) * shade;
+            let shade = 0.63 + 0.37 * fade(0., 0.39 + 0.19 * lock, v);
+            let light = (0.205 + 0.526 * line + 0.388 * clump + 0.20 * lock) * shade;
             let across_slope =
                 0.48 * (fiber(3.25) - 0.5) + 0.41 * (fiber(16.) - 0.5) + 0.14 * (lock - 0.5);
-            let along_slope = 0.04 * (v * 18. + 6. * clump).sin();
+            let along_slope = 0.066 * (v * 18. + 6. * clump).sin();
             let n = vec3(across_slope, along_slope, 1.).normalize() * 0.5 + Vec3::splat(0.5);
             normals.extend_from_slice(&[byte(n.x), byte(n.y), byte(n.z), 255]);
-            let rough = 0.97 - 0.12 * lock - 0.12 * clump - 0.05 * line;
+            let rough = 0.94 - 0.12 * lock - 0.105 * clump - 0.09 * line;
             gloss.extend_from_slice(&[255, byte(rough), 0, 255]);
             let edge = u.min(1. - u);
             let alpha = match kind {
@@ -121,7 +121,7 @@ fn fibres(name: &str) -> [PackImage; 3] {
                 }
                 _ => {
                     fade(0., 0.14, edge)
-                        * fade(0.48, 0.86, line)
+                        * fade(0.33, 0.81, 0.69 * line + 0.31 * fiber(13.))
                         * fade(0., 0.2, v)
                         * fade(0., 0.26, 1. - v)
                 }
@@ -313,7 +313,14 @@ impl Cut {
                     .unwrap_or_default()
                     .normalize_or(out);
                 if self.mesh.uvs[i].x > 0.5 {
-                    (normal + out * 0.64).normalize_or(out)
+                    // A ribbon can fold over. The shading still faces away
+                    // from the head, including the back of a fine lock.
+                    let facing = if normal.dot(out) < 0. {
+                        -normal
+                    } else {
+                        normal
+                    };
+                    (facing + out * 0.81).normalize_or(out)
                 } else {
                     normal
                 }
@@ -331,10 +338,10 @@ impl Cut {
         }
         for i in 0_u32..111 {
             let jitter = |offset: u32| noise(seed.wrapping_add(i * 83 + offset));
-            let phi = (i as f32 + jitter(0) * 0.4) * TAU / 111.;
+            let phi = (i as f32 + jitter(0) * 0.88) * TAU / 111.;
 
-            let width = 0.037 + jitter(1) * 0.043;
-            let lift = 0.0015 + jitter(2) * 0.0038;
+            let width = 0.028 + jitter(1) * 0.047;
+            let lift = 0.0011 + jitter(2) * 0.0025;
             let twist = (jitter(3) - 0.5) * 0.06;
             self.patch(3, 22, (0.504, 0.746), |cut, u, t| {
                 let across = u * 2. - 1.;
@@ -351,13 +358,22 @@ impl Cut {
         for i in 0_u32..184 {
             let random = |n: u32| noise(seed.wrapping_add(i * 53 + n));
             let phi = (i as f32 + random(0)) * TAU / 184.;
-            let length = edge(phi) + 0.037 + 0.042 * random(1);
+            let length = edge(phi) + 0.034 + 0.058 * random(1);
             let bias = (random(2) - 0.5) * 0.09;
-            let lift = 0.0011 + 0.003 * random(3);
-            self.patch(2, 8, (0.755, 0.996), |cut, u, t| {
-                let turn = phi + (u - 0.5) * 0.039 * (0.09 + fade(0., 0.45, t)) + t * bias;
-                cut.shell(turn, length, t * 0.18, lift * ((t * PI).sin() - 0.08))
+            let lift = 0.0007 + 0.0019 * random(3);
+            let end = 0.108 + 0.167 * random(4);
+            let first = self.mesh.uvs.len();
+            self.patch(2, 10, (0.755, 0.996), |cut, u, t| {
+                let width = 0.027 * (0.31 + fade(0., 0.5, t));
+                let turn = phi + (u - 0.5) * width + t * bias;
+                let height = lift * ((t * PI).sin() - 0.19) - 0.003 * fade(0.5, 1., t);
+                cut.shell(turn, length, t * end, height)
             });
+            // Keep the colour at the hairline close to the roots under
+            // it. These fine hairs only travel partway to the knot.
+            for uv in &mut self.mesh.uvs[first..] {
+                uv.y = 0.061 + (end + 0.042) * uv.y;
+            }
         }
         // Flyaways float above the swept locks and then rejoin them.
         for i in 0_u32..61 {
@@ -368,12 +384,12 @@ impl Cut {
             let to = 0.3 + 0.24 * random(7);
             self.patch(1, 15, (0.765, 0.985), |cut, u, t| {
                 let wave = (PI * t).sin();
-                let turn = phi + wave * (random(1) - 0.5) * 0.16 + (u - 0.5) * 0.038;
+                let turn = phi + wave * (random(1) - 0.5) * 0.16 + (u - 0.5) * 0.013;
                 cut.shell(
                     turn,
                     arc,
                     from + to * t,
-                    0.0006 + wave * (0.002 + random(2) * 0.005),
+                    0.0012 + wave * (0.002 + random(2) * 0.005),
                 )
             });
         }
@@ -551,21 +567,35 @@ impl Cut {
             let radial = UP * angle.cos() + Vec3::X * angle.sin();
             anchor + GATHER * (0.029 * along.sin()) + radial * (0.0365 * along.cos())
         });
-        for i in 0..7 {
-            let start = TAU * i as f32 / 7. + self.phase;
+        // Wind the gathered tail in overlapping folds. Tuck both ends
+        // below the core, keeping the loops round at the silhouette.
+        let spiral = |start: f32, t: f32| {
+            let turn = PI * t;
+            let angle = start + t * TAU * 0.88 + 0.37 * turn.sin();
+            let radial = UP * angle.sin() + Vec3::X * angle.cos();
+            let ridge = (start * 4. + turn * 1.8).sin();
+            let radius = 0.006 + (0.028 + 0.002 * ridge) * turn.sin();
+            let point = anchor + radial * radius + GATHER * (0.024 * turn.cos() + 0.0018 * ridge);
+            (point, radial * turn.sin() + GATHER * turn.cos())
+        };
+        for i in 0..10 {
+            let start = TAU * i as f32 / 10. + phase;
             self.lock(
-                44,
+                36,
                 GATHER,
-                |t| {
-                    let angle = start + t * TAU * 1.05 + 0.35 * (t * PI).sin();
-                    let radial = UP * angle.sin() + Vec3::X * angle.cos();
-                    let r = 0.007 + (0.032 + 0.002 * (i as f32 * 5.).sin()) * (PI * t).sin();
-                    anchor
-                        + radial * r
-                        + GATHER * (0.027 * (t * PI).cos() + 0.003 * (i as f32 * 2.).sin())
-                },
-                |t| 0.014 - 0.006 * (t * PI).cos().abs(),
+                |t| spiral(start, t).0,
+                |t| 0.007 + 0.006 * (t * PI).sin(),
             );
+        }
+        for i in 0..49 {
+            let offset = noise(i + 813);
+            let start = TAU * (i as f32 + offset) / 49. + phase;
+            self.patch(2, 24, (0.505, 0.745), |_, u, v| {
+                let a = start + (u - 0.5) * 0.41;
+                let (p, normal) = spiral(a, v);
+                let lift = 0.011 + 0.005 * offset + 0.0018 * (v * 9. + a * 7.).sin();
+                p + normal * ((PI * v).sin() * 1.5).min(1.) * lift
+            });
         }
     }
 }
