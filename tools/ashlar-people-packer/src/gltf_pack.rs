@@ -1025,7 +1025,7 @@ fn compile_gltf_document(
                 identity.insert(pos);
                 identity.insert(neg);
             }
-            SliderRule::Facial { .. } => {
+            SliderRule::Facial { .. } | SliderRule::Complexion => {
                 anyhow::bail!("measured sliders are generated with face_frame");
             }
             // It moves the body about its bones and names no shape.
@@ -1354,6 +1354,14 @@ fn compile_gltf_document(
             }
         }
         anyhow::ensure!(found, "complexion needs a primary skin material");
+        for control in FaceFrame::finishes() {
+            anyhow::ensure!(
+                !pack.sliders.iter().any(|s| s.name == control.name),
+                "complexion conflicts with slider {}",
+                control.name
+            );
+            pack.sliders.push(control);
+        }
     }
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {

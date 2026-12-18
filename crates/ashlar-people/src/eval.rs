@@ -1947,8 +1947,8 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
                     *map.entry(neg.clone()).or_insert(0.0) += -w;
                 }
             }
-            // It moves the body about its bones, not by a shape: `reshape` reads it.
-            SliderRule::Reshape { .. } => {}
+            // The reshaper and the skin bake read their own controls.
+            SliderRule::Reshape { .. } | SliderRule::Complexion => {}
         }
     }
 

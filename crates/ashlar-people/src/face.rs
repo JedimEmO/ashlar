@@ -61,6 +61,30 @@ mod moves;
 pub(crate) use moves::Motion;
 
 impl FaceFrame {
+    /// Optional weathering, scars and cosmetics carried in the skin maps.
+    /// Signed marks select a cheek by sign. A negative lip stain removes
+    /// some of the redness already present in the source map.
+    pub fn finishes() -> impl Iterator<Item = crate::SliderDef> {
+        [
+            ("skin.weather", 0.),
+            ("skin.flush", 0.),
+            ("skin.circles", 0.),
+            ("skin.scar", -1.),
+            ("skin.mole", -1.),
+            ("skin.kohl", 0.),
+            ("skin.rouge", 0.),
+            ("skin.lip_stain", -1.),
+        ]
+        .into_iter()
+        .map(|(name, min)| crate::SliderDef {
+            name: name.to_owned(),
+            min,
+            max: 1.,
+            default: 0.,
+            rule: crate::SliderRule::Complexion,
+        })
+    }
+
     /// Each measured control's short name and offset in metres at a bind
     /// point. Evaluate the same field on every skin island, brow and lash.
     pub fn controls(

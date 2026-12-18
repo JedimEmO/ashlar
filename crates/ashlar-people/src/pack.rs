@@ -231,6 +231,8 @@ pub enum SliderRule {
         /// Measurements used to generate the neutral shape.
         frame: crate::FaceFrame,
     },
+    /// A measured complexion control. The texture bake reads the value.
+    Complexion,
 }
 
 /// What a unit of a [`SliderRule::Reshape`] slider adds to the piece of the body about
@@ -915,6 +917,19 @@ impl BodyPack {
     fn validate_face(&self) -> Result<(), PackError> {
         let mut measured = None;
         for slider in &self.sliders {
+            if slider.rule == SliderRule::Complexion {
+                let skin = self
+                    .materials
+                    .iter()
+                    .any(|m| m.skin && m.complexion.is_some());
+                if !skin || !crate::FaceFrame::finishes().any(|control| control.name == slider.name)
+                {
+                    return Err(PackError::Malformed(format!(
+                        "the slider {} needs measured skin and a known finish",
+                        slider.name
+                    )));
+                }
+            }
             let SliderRule::Facial { frame } = slider.rule else {
                 continue;
             };

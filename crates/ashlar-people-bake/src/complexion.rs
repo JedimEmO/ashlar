@@ -1,8 +1,10 @@
 //! Transfer fine skin detail to a measured face. Rasterise the neutral head
 //! through its own UVs so an expression or an identity slider carries the same
 //! marks with it. Keep the source's pores, colour variations and small normals.
+mod finish;
 use ashlar_people::{BodyPack, CharacterSpec, FaceFrame};
 use ashlar_people_skin::RgbaImage;
+use finish::Finish;
 use glam::{Vec2, Vec3, vec2, vec3};
 
 #[derive(Clone, Copy)]
@@ -14,6 +16,7 @@ pub(super) enum Channel {
 
 #[derive(Clone, Copy)]
 struct Skin {
+    finish: Option<Finish>,
     years: f32,
     freckles: f32,
     seed: u32,
@@ -86,7 +89,9 @@ fn spots(p: Vec2, pitch: f32, density: f32, seed: u32) -> f32 {
 impl Skin {
     fn of(spec: &CharacterSpec) -> Self {
         let seed = mix((spec.seed as u32) ^ (spec.seed >> 32) as u32);
+        let finish = Finish::of(spec);
         Self {
+            finish: (finish != Finish::default()).then_some(finish),
             years: fade(27., 78., spec.phenotype.age),
             freckles: spec.appearance.freckles.clamp(0., 1.),
             seed,
@@ -187,10 +192,14 @@ impl Skin {
             - vec3(0.09, 0.11, 0.11) * darkness
             + vec3(-0.12, 0.20, 0.23) * (lip * age)
             + vec3(-0.04, -0.02, 0.006) * ((cheek + forehead) * age);
+        let surface = self
+            .finish
+            .map(|f| f.at(point, grain, variation))
+            .unwrap_or_default();
         Some(Sample {
-            tint: tint * edge,
-            height: -0.155 * lines * edge,
-            roughness: edge * (0.048 * age + 0.055 * darkness + 0.03 * lines),
+            tint: (tint + surface.tint) * edge,
+            height: (-0.155 * lines + surface.height) * edge,
+            roughness: edge * (0.048 * age + 0.055 * darkness + 0.03 * lines + surface.roughness),
         })
     }
 }
@@ -264,7 +273,7 @@ impl Layer {
                 let Some(sample) = skin.sample(point) else {
                     continue;
                 };
-                let slope = if skin.years > 0. && sample.height.abs() > 0.0001 {
+                let slope = if sample.height.abs() > 0.0001 {
                     let derivative = |direction: Vec3| {
                         let step = direction.normalize_or_zero() * 0.18;
                         let z = |d| skin.sample(point + d).map_or(0., |v| v.height);
