@@ -141,6 +141,17 @@ fn displacement(name: &str, field: Field, p: Vec3) -> Vec3 {
 }
 
 const FIELDS: &[(&str, Field)] = &[
+    // Move the bridge, mouth and chin together. The blend below the jaw
+    // keeps the seam at the base of the neck fixed.
+    ("midface_length", |p| {
+        let height = rise(9., 51., -p.y) * (1. - rise(84., 145., -p.y));
+        let front = rise(-47., 8., p.z) * (1. - rise(42., 72., p.x.abs()));
+        Vec3::NEG_Y * (6.3 * height * front)
+    }),
+    ("temple_width", |p| {
+        let temple = both(p, vec3(57., -9., -8.), vec3(40., 62., 48.));
+        Vec3::X * (side(p) * 3.9 * temple)
+    }),
     ("jaw_width", |p| Vec3::X * ((p.x / 49.) * 7.8 * mandible(p))),
     ("jaw_angle", |p| {
         vec3(side(p) * 1.2, -6., -1.5) * mandible(p) * rise(6., 43., p.x.abs())
@@ -153,12 +164,21 @@ const FIELDS: &[(&str, Field)] = &[
         vec3(side(p) * 4.5, 0., 3.3) * both(p, vec3(43., -54., -4.), vec3(43., 58., 61.))
     }),
     ("eye_spacing", |p| Vec3::X * (side(p) * 2.65 * socket(p))),
+    ("eye_size", |p| {
+        let radius = p - vec3(30. * p.x.signum(), 0., 0.);
+        radius * (0.108 * socket(p))
+    }),
+    ("eye_height", |p| Vec3::Y * (2.18 * socket(p))),
     ("eye_depth", |p| Vec3::Z * (3. * socket(p))),
     ("eye_tilt", |p| {
         Vec3::Z.cross(p - vec3(30. * p.x.signum(), 0., 0.)) * (0.115 * side(p) * socket(p))
     }),
     ("brow_arch", |p| {
         vec3(0., 4.7, 1.8) * both(p, vec3(35., 18., 18.), vec3(33., 19., 23.))
+    }),
+    ("brow_tail", |p| {
+        let outer = both(p, vec3(46., 18., 11.), vec3(24., 21., 30.));
+        vec3(side(p) * 1.3, 4.0, 0.35) * outer
     }),
     ("brow_ridge", |p| {
         vec3(0., -1., 4.5) * both(p, vec3(22., 21., 18.), vec3(37., 23., 25.)) * (1. - socket(p))
@@ -174,6 +194,24 @@ const FIELDS: &[(&str, Field)] = &[
     }),
     ("nose_width", |p| {
         Vec3::X * (p.x * 0.29 * spot(p, vec3(0., -41., 30.), vec3(29., 26., 30.)))
+    }),
+    ("nose_tip", |p| {
+        // Lift the tip about the foot of the nose without lifting the bridge.
+        let tip = spot(p, vec3(0., -38., 43.), vec3(20., 24., 26.));
+        vec3(0., (p.z - 24.) * 0.18, -(p.y + 43.) * 0.18) * tip
+    }),
+    ("nose_wings", |p| {
+        vec3(side(p) * 2.4, -0.82, 0.59) * both(p, vec3(14., -45., 28.), vec3(13., 14., 21.))
+    }),
+    ("mouth_height", |p| {
+        Vec3::Y * (3.05 * spot(p, vec3(0., -68., 23.), vec3(49., 32., 36.)))
+    }),
+    ("mouth_corners", |p| {
+        vec3(0.42 * side(p), 2.65, -0.55) * both(p, vec3(21., -70., 22.), vec3(21., 19., 23.))
+    }),
+    ("upper_lip", |p| {
+        let bow = spot(p, vec3(0., -64., 31.), vec3(28., 13., 14.));
+        vec3(0., 0.17 * (p.y + 69.), 1.87) * bow
     }),
     ("mouth_width", |p| {
         Vec3::X * (p.x * 0.27 * spot(p, vec3(0., -69., 27.), vec3(52., 24., 31.)))
@@ -294,7 +332,7 @@ mod tests {
                     "{name}"
                 );
             }
-            if !matches!(name, "eye_spacing" | "eye_tilt" | "eye_depth") {
+            if !name.starts_with("eye_") {
                 for direction in [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y, -Vec3::Z] {
                     let surface = vec3(30., 0., 0.) + direction * 13.;
                     assert_eq!(displacement(name, field, surface), Vec3::ZERO, "{name}");
