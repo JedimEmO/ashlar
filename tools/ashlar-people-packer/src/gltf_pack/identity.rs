@@ -61,11 +61,24 @@ impl FaceFrame {
 
     pub(super) fn add_sliders(self, pack: &mut BodyPack, body_vertices: usize) -> Result<()> {
         self.validate()?;
+        // A strand crossing a cheek and a necklace below the chin belong to
+        // the wardrobe. Include attached features such as lashes and brows,
+        // but leave removable pieces in their own fit.
+        let mut attached = vec![false; pack.mesh.positions.len()];
+        attached[..body_vertices].fill(true);
+        for mesh in &pack.aux_submeshes {
+            if pack.part_of(&mesh.name).is_none() {
+                for &i in mesh.quads.iter().flatten() {
+                    attached[i as usize] = true;
+                }
+            }
+        }
         let points: Vec<_> = pack
             .mesh
             .positions
             .iter()
             .enumerate()
+            .filter(|(id, _)| attached[*id])
             .filter_map(|(id, &at)| {
                 let p = self.point(at);
                 (p.x.abs() < 105. && (-154.0..78.).contains(&p.y) && (-103.0..95.).contains(&p.z))
@@ -326,9 +339,17 @@ mod tests {
             vec3(35., 19., 16.),
             vec3(2., -8., 26.),
             vec3(13., -68., 28.),
+            vec3(35., 19., 16.),
         ]
         .map(at)
         .into();
+        pack.aux_submeshes = vec![
+            ashlar_people::AuxSubmeshTemplate::simple("brows", "skin", vec![[10, 11, 12, 10]]),
+            ashlar_people::AuxSubmeshTemplate::simple("fringe", "hair", vec![[13; 4]]),
+        ];
+        pack.parts = vec![
+            ron::from_str(r#"(name:"cut", slot:"hair", meshes:["fringe"])"#).expect("hair part"),
+        ];
         assert!(FRAME.add_sliders(&mut pack, 2).is_err());
         FRAME
             .add_sliders(&mut pack, 10)
@@ -338,6 +359,7 @@ mod tests {
             assert_eq!(morph.category, MorphCategory::Identity);
             let delta = |i| morph.deltas.iter().find(|v| v.vertex == i).map(|v| v.d);
             assert_eq!(delta(9), None);
+            assert_eq!(delta(13), None, "leave removable hair alone");
             assert_eq!(delta(6), delta(10));
             if morph.name == "face.brow_arch" {
                 assert!(delta(10).is_some());
