@@ -41,6 +41,9 @@ pub enum WardrobeError {
         /// Missing registry key.
         key: String,
     },
+    /// A requested ornament has no support at its attachment point.
+    #[error("cannot fit jewellery: {0}")]
+    Jewellery(&'static str),
     /// Underlying character evaluation failed.
     #[error(transparent)]
     Eval(#[from] EvalError),
@@ -556,6 +559,7 @@ impl OutfitPreset {
                 cape: None,
                 fauld: None,
                 pauldrons: None,
+                jewellery: None,
                 custom_slots: BTreeMap::new(),
             },
             Self::Paladin => WardrobeSpec {
@@ -584,6 +588,7 @@ impl OutfitPreset {
                 cape: None,
                 fauld: None,
                 pauldrons: None,
+                jewellery: None,
                 custom_slots: BTreeMap::new(),
             },
             Self::Scholar => WardrobeSpec {
@@ -612,6 +617,7 @@ impl OutfitPreset {
                 cape: None,
                 fauld: None,
                 pauldrons: None,
+                jewellery: None,
                 custom_slots: BTreeMap::new(),
             },
             Self::Sundress | Self::SlipDress | Self::KeyholeDress => {
@@ -702,6 +708,7 @@ impl OutfitPreset {
                 cape: None,
                 fauld: None,
                 pauldrons: None,
+                jewellery: None,
                 custom_slots: BTreeMap::new(),
             },
             Self::CrewHarness => WardrobeSpec {
@@ -746,6 +753,7 @@ impl OutfitPreset {
                 cape: None,
                 fauld: None,
                 pauldrons: None,
+                jewellery: None,
                 custom_slots: BTreeMap::new(),
             },
         }
@@ -819,6 +827,9 @@ pub struct WardrobeSpec {
     pub trim_color: [f32; 3],
     /// Forged metal finish for armour, buckles, and cloak clasps.
     pub metal: MetalKind,
+    /// Small fittings made for the front of the torso garment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jewellery: Option<crate::Jewellery>,
     /// Global weathering / patina intensity in `[0, 1]`.
     pub wear: f32,
     /// Optional custom recipe key overrides per [`EquipmentSlot`] (for external
@@ -1289,6 +1300,9 @@ impl EquipmentRegistry {
         let mut skinned_equipment = Vec::new();
         let mut simulated_cloth = Vec::new();
 
+        if wardrobe.jewellery.is_some() && wardrobe.recipe_key(EquipmentSlot::Torso).is_none() {
+            return Err(WardrobeError::Jewellery("a torso garment is required"));
+        }
         let mut mesh_slots = Vec::new();
         let mut surface_indices = BTreeMap::new();
         let mut under_clearance = 0.004_f32;
@@ -1302,7 +1316,13 @@ impl EquipmentRegistry {
                 meshes: &skinned_equipment,
                 indices: &surface_indices,
             };
-            let built = builder.build_fitted(&ctx, &surfaces);
+            let mut built = builder.build_fitted(&ctx, &surfaces);
+            if slot == EquipmentSlot::Torso
+                && let Some(pattern) = wardrobe.jewellery
+            {
+                let ornaments = pattern.fit(&profile, &built.meshes)?;
+                built.meshes.extend(ornaments);
+            }
             for (i, mesh) in built.meshes.iter().enumerate() {
                 if let Some(name) = builder.surface_name(mesh) {
                     surface_indices.insert(name.to_owned(), skinned_equipment.len() + i);

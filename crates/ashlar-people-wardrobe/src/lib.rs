@@ -30,6 +30,7 @@ pub mod garment;
 mod gauntlet;
 mod harness;
 mod hat;
+mod jewellery;
 mod panels;
 pub mod pattern;
 mod pauldron;
@@ -55,6 +56,7 @@ pub use garment::{
 };
 pub use gauntlet::build_gauntlets;
 pub use hat::BrimHatPattern;
+pub use jewellery::{Alloy, Brooch, Jewellery, Motif};
 pub use panels::{PanelMesh, PanelVertex};
 pub use pattern::{ClosureCut, CollarCut, DressNeckline, DressPattern, JacketPattern};
 pub use pauldron::{PauldronPattern, ShoulderSide};
