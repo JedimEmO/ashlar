@@ -43,7 +43,49 @@ impl Cut {
         self.centre + self.radii * p
     }
 
+    // At the part the two curtains stand a few millimetres off the scalp.
+    // Turn their shared front edge inward. Short hairs start among those
+    // roots and sweep sideways into the longer locks.
+    pub(super) fn parting(&mut self, seed: u32) {
+        for side in [-1., 1.] {
+            let reach = if side > 0. { 0.31 } else { 0.273 };
+            let strand = |cut: &Self, x: f32, s: f32, extra: f32| {
+                let t = reach * s;
+                let rim = (cut.wave(side, 0., t, 0.) - cut.centre) / cut.radii;
+                let height = 0.045 + 0.035 * (t * 13. + cut.phase).sin();
+                let lower = rim - Vec3::Y * (height + extra) * (1. - fade(0.52, 1., s));
+                let root = lower.normalize() * 0.962;
+                cut.centre + cut.radii * root.lerp(rim, x)
+            };
+            self.patch(6, 23, (0.005, 0.18), |cut, u, t| {
+                let edge = if side > 0. { 1. - u } else { u };
+                strand(cut, edge, t, 0.)
+            });
+            for i in 0..38_u32 {
+                let random = |step| noise(seed.wrapping_add(83 * i + step));
+                let start = (i as f32 + random(1) * 0.9) / 38.;
+                let length = (0.12 + 0.27 * random(2)).min(1. - start);
+                let depth = 0.031 + 0.074 * random(3);
+                self.patch(2, 8, (0.755, 0.995), |cut, u, t| {
+                    let across = (u - 0.5) * side;
+                    let lift = (0.077 + 0.012 * across) * (t * PI).sin();
+                    let phase = start + length * t;
+                    let tip = 0.75 + 0.23 * random(4);
+                    let p = strand(
+                        cut,
+                        0.16 + tip * t,
+                        phase,
+                        depth * (1. - t) + 0.033 * across,
+                    );
+                    let dir = (p - cut.centre).normalize_or_zero();
+                    p + cut.radii * dir * lift
+                });
+            }
+        }
+    }
+
     pub(super) fn bob(&mut self, seed: u32) {
+        self.parting(seed);
         for side in [-1., 1.] {
             let orient = |u: f32| if side > 0. { 1. - u } else { u };
             for panel in 0..7 {

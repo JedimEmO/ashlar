@@ -25,6 +25,7 @@ impl Cut {
     }
 
     pub(super) fn waves(&mut self, seed: u32) {
+        self.parting(seed);
         for side in [-1., 1.] {
             let along = |u: f32| if side > 0. { 1. - u } else { u };
             for panel in 0..6 {
