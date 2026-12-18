@@ -115,7 +115,7 @@ impl PeopleWorkshop {
         }
     }
 
-    /// Fit short tunic hems with five shapes driven by the legs in
+    /// Fit tunics and closed dress skirts with folds driven by the legs in
     /// ashlar-people-bevy. Leave disabled on a renderer without that driver.
     #[must_use]
     pub const fn with_moving_hems(mut self, enabled: bool) -> Self {

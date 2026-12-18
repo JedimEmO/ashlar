@@ -1099,9 +1099,19 @@ impl<'a, 'b> Cut<'a, 'b> {
                 let wander = 0.5 * (3.0 * theta + 1.3).sin() + 0.3 * (5.0 * theta - 0.7 * v).sin();
                 let gather =
                     HEM_PLEAT_DEPTH * ((4.5 * theta + wander + 0.3 * v).sin().abs() - 0.55);
+                // A long skirt hangs straight off the seat before opening
+                // below the hands. Keep the fabric over the knees while
+                // taking the extra width out of the side seams at the hip.
+                let fullness = if hip_surface.is_some() && self.pattern.skirt_length_m > 0.45 {
+                    let t = ((self.waist - y) / self.scale - 0.10).max(0.);
+                    let held = (1. - t / 0.56).max(0.).powi(2);
+                    1. - 0.42 * dir.x.powi(2) * held
+                } else {
+                    1.
+                };
                 let allowance = self.scale
                     * (self.pattern.ease_m
-                        + v * self.pattern.flare_m
+                        + v * self.pattern.flare_m * fullness
                         + v.powf(1.4) * self.pattern.fold_depth_m * gather);
                 // Below the seat the hem hangs from hip width rather than tracing the thighs.
                 let mut hip = seat.point(theta, self.pattern.ease_m * self.scale);

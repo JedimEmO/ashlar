@@ -66,7 +66,9 @@ pub struct ImportedClip {
 /// the bake its near head is drawn with, and puts back the far skin's normals and the
 /// garments' stand-off of half a level's error. Revision 9 measures the waist
 /// above the hip crease and can bake leg-driven corrections into short hems.
-pub const COOK_REVISION: u32 = 9;
+/// Revision 10 adds long skirt controls and updated fabric, footwear,
+/// hair and face cooks. Rebuild cached looks with the same recipes.
+pub const COOK_REVISION: u32 = 10;
 
 /// Parts whose shadows are dropped when `PeopleDetail::small_shadows` is false.
 const SHADOWLESS: [&str; 13] = part_names::THIN_SHADOW;
@@ -1385,6 +1387,49 @@ mod tests {
             }
         }
         assert!(met >= 8, "the head meets the body at {met} vertices");
+    }
+
+    #[test]
+    fn long_skirts_respond_to_stride_on_all_three_dress_cuts() {
+        use ashlar_people_anim::Drape;
+        for preset in [
+            OutfitPreset::Sundress,
+            OutfitPreset::SlipDress,
+            OutfitPreset::KeyholeDress,
+        ] {
+            let mut wardrobe = preset.build();
+            wardrobe.dress.as_mut().expect("pattern").skirt_length_m = 0.83;
+            let garments = workshop()
+                .with_moving_hems(true)
+                .cook_garments(&CharacterSpec::default(), &wardrobe)
+                .expect("cut dress");
+            let torso = garments.iter().find(|g| g.slot == "torso").expect("torso");
+            torso.check().expect("valid drape targets");
+            let panel = torso
+                .drawn
+                .parts
+                .iter()
+                .find(|p| p.name.ends_with("_skirt"))
+                .expect("skirt");
+            let mesh = &torso.drawn.meshes[panel.mesh as usize];
+            assert_eq!(usize::from(panel.morph_weights), mesh.morphs.len());
+            for channel in [0, 1, 2, 3, 4, 5, 6, 7] {
+                let target = Drape::name(3 * 8 + channel);
+                assert!(
+                    mesh.morphs.iter().any(|m| m.name == target),
+                    "{preset:?} missing {target}"
+                );
+            }
+            for m in &mesh.morphs {
+                assert!(
+                    m.positions
+                        .iter()
+                        .chain(&m.normals)
+                        .flatten()
+                        .all(|v| v.is_finite())
+                );
+            }
+        }
     }
 
     #[test]

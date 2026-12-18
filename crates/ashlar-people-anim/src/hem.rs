@@ -1,11 +1,13 @@
 //! Cloth on the lap follows the two thigh rotations after blending and foot placement.
+mod drape;
 use crate::{Pose, Rig, Side};
+pub use drape::Drape;
 use glam::Vec3;
 
 /// The two bends and the extra room between the knees on a long stride.
 /// These shapes are owned by the garment, independent of the face and clip.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HemLift([f32; 5]);
+pub struct HemLift([f32; 5], Option<Drape>);
 
 impl HemLift {
     /// Reserved morph names in the order the cook builds them.
@@ -30,7 +32,9 @@ impl HemLift {
             let down = inverse * pose.world(rig, thigh) * Vec3::NEG_Y;
             down.z.atan2(-down.y).to_degrees().clamp(0., 90.)
         });
-        Self::bends(left, right)
+        let mut hem = Self::bends(left, right);
+        hem.1 = Some(Drape::of(rig, pose));
+        hem
     }
 
     fn bends(left: f32, right: f32) -> Self {
@@ -39,18 +43,24 @@ impl HemLift {
             let t = x.clamp(0., 1.);
             t * t * (3. - 2. * t)
         };
-        Self([
-            weight(left, 45.),
-            weight(right, 45.),
-            weight(left, 90.),
-            weight(right, 90.),
-            ramp((left.max(right) - 23.) / 36.) * ramp((left - right).abs() / 42.),
-        ])
+        Self(
+            [
+                weight(left, 45.),
+                weight(right, 45.),
+                weight(left, 90.),
+                weight(right, 90.),
+                ramp((left.max(right) - 23.) / 36.) * ramp((left - right).abs() / 42.),
+            ],
+            None,
+        )
     }
 
     /// Weight for a named hem shape, leaving all other shapes alone.
     #[must_use]
     pub fn weight(&self, name: &str) -> Option<f32> {
+        if name.starts_with("hemDrape") {
+            return self.1.as_ref()?.weight(name);
+        }
         Self::NAMES
             .iter()
             .position(|&n| n == name)

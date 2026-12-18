@@ -30,7 +30,7 @@ mod clip;
 pub mod feet;
 mod gait;
 mod hem;
-pub use hem::HemLift;
+pub use hem::{Drape, HemLift};
 mod importers;
 mod layers;
 mod loops;

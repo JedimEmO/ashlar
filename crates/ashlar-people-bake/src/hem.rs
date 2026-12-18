@@ -1,5 +1,6 @@
-//! Pose-space corrections for a short tunic. The skinning pass comes after
+//! Leg-driven folds for tunics and full skirts. The skinning pass comes after
 //! the morphs, so each target must undo the blended turn of the cloth first.
+mod drape;
 use ashlar_people::{
     FittedSkeleton, compute_smooth_normals,
     cooked::{CookedMesh, CookedMorph},
@@ -11,6 +12,8 @@ fn ramp(x: f32) -> f32 {
     let t = x.clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
+
+const LONG: f32 = 0.375;
 
 struct Panel {
     waist: f32,
@@ -40,7 +43,7 @@ impl Panel {
             .map(|p| p[1])
             .fold(f32::INFINITY, f32::min);
         // A floor-length dress needs a different cut around the knees.
-        if !(0.55..1.65).contains(&scale) || !(0.155..0.375).contains(&((waist - hem) / scale)) {
+        if !(0.55..1.65).contains(&scale) || !(0.155..LONG).contains(&((waist - hem) / scale)) {
             return None;
         }
         Some(Self {
@@ -132,7 +135,7 @@ impl Panel {
     }
 }
 
-pub(super) fn fit(mesh: &mut CookedMesh, skeleton: &FittedSkeleton) {
+pub(super) fn fit(mesh: &mut CookedMesh, skeleton: &FittedSkeleton, closed: bool) {
     if !mesh.morphs.is_empty()
         || mesh.joint_weights.len() != mesh.positions.len()
         || mesh.joint_indices.len() != mesh.positions.len()
@@ -140,7 +143,13 @@ pub(super) fn fit(mesh: &mut CookedMesh, skeleton: &FittedSkeleton) {
     {
         return;
     }
-    let Some(panel) = Rig::new(skeleton).and_then(|rig| Panel::of(&rig, mesh)) else {
+    let Some(rig) = Rig::new(skeleton) else {
+        return;
+    };
+    let Some(panel) = Panel::of(&rig, mesh) else {
+        if closed {
+            drape::fit(mesh, &rig);
+        }
         return;
     };
     panel.rig(mesh);

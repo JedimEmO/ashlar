@@ -575,7 +575,11 @@ impl PeopleWorkshop {
             let mesh_i = push_mesh(drawn, piece, None, Order::Cache);
             let cooked = &mut drawn.meshes[mesh_i as usize];
             if self.moving_hems && piece.name.ends_with("_skirt") {
-                crate::hem::fit(cooked, &equipped.character.skeleton);
+                crate::hem::fit(
+                    cooked,
+                    &equipped.character.skeleton,
+                    piece.name.ends_with("dress_skirt"),
+                );
             }
             let morph_weights = count16(cooked.morphs.len());
             let mat_i = self.push_garment_material(drawn, baked, &piece.material, size)?;
