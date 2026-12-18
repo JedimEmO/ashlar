@@ -17,6 +17,7 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 use ashlar_people_packer::{gltf_pack, lookdev};
+mod recipe;
 mod review;
 
 use std::{
@@ -619,9 +620,15 @@ struct CastAsk {
     /// The `.bodypack` to cook.
     #[arg(long)]
     pack: PathBuf,
-    /// The roles, a RON `RoleTable`.
+    /// The roles, a RON `RoleTable`. Use with --person to draw a new cast.
+    #[arg(long, required_unless_present = "recipe", conflicts_with = "recipe")]
+    roles: Option<PathBuf>,
+    /// A saved JSON recipe with each person's choices, in place of --roles and --person.
+    #[arg(long, conflicts_with = "people")]
+    recipe: Option<PathBuf>,
+    /// Save all the choices to a new JSON file to edit or reuse with --recipe.
     #[arg(long)]
-    roles: PathBuf,
+    record: Option<PathBuf>,
     /// A person, as `NAME=ROLE:SEED`. Given more than once for more people.
     #[arg(long = "person")]
     people: Vec<String>,
@@ -662,32 +669,21 @@ fn shown(colour: [f32; 3]) -> String {
 /// Cooks every person `ask` names, cast on its pack from its table of roles.
 fn cook_cast(ask: &CastAsk) -> Result<()> {
     use ashlar_people_bake::PeopleWorkshop;
-    use ashlar_people_cast::RoleTable;
     let bytes = fs::read(&ask.pack).with_context(|| format!("reading {}", ask.pack.display()))?;
     let body_pack = decode_body_pack(&bytes)?;
-    let text = fs::read_to_string(&ask.roles)
-        .with_context(|| format!("reading the roles {}", ask.roles.display()))?;
-    let table: RoleTable = ron::from_str(&text)
-        .with_context(|| format!("parsing the roles {}", ask.roles.display()))?;
-    for role in table.roles.values() {
-        role.check(&body_pack)?;
-    }
-    if ask.people.is_empty() {
-        bail!("nobody to cook: name each person with --person NAME=ROLE:SEED");
-    }
+    let recipe = recipe::resolve(ask, &body_pack)?;
     let imported = read_clips(&ask.clips, &ask.looped)?;
     let workshop = PeopleWorkshop::new(body_pack, ask.detail.detail());
     fs::create_dir_all(&ask.out).with_context(|| format!("making {}", ask.out.display()))?;
-    for person in &ask.people {
-        let asked = person.split_once('=').and_then(|(name, cast)| {
-            let (role, seed) = cast.rsplit_once(':')?;
-            Some((name.trim(), role.trim(), seed.trim().parse::<u64>().ok()?))
-        });
-        let Some((name, role, seed)) = asked else {
-            bail!("the person `{person}` is not NAME=ROLE:SEED, with a whole number for a seed");
-        };
-        let cast = table.cast_on(seed, role, workshop.pack())?;
-        println!("{name}: `{role}` from seed {seed}");
+    if let Some(path) = &ask.record {
+        recipe.save(path)?;
+    }
+    for recipe::Named { name, cast } in &recipe.people {
+        println!(
+            "{name}: `{}` from seed {}",
+            cast.role.as_str(),
+            cast.spec.seed
+        );
         for (slider, value) in &cast.spec.sliders {
             println!("  {slider} {value:+.2}");
         }
