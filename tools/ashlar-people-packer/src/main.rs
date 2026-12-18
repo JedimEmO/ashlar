@@ -81,6 +81,9 @@ enum Command {
         /// Optional `.bodypack.ron` sidecar manifest declaring sliders, regions, sockets, and landmarks.
         #[arg(long)]
         manifest: Option<PathBuf>,
+        /// Independent versioned RON catalogue of cuts for the measured scalp.
+        #[arg(long, requires = "manifest")]
+        grooms: Option<PathBuf>,
         /// Output `.bodypack` path.
         #[arg(short, long)]
         out: PathBuf,
@@ -638,6 +641,9 @@ struct CastAsk {
     /// Save all the choices to a new JSON file to edit or reuse with --recipe.
     #[arg(long)]
     record: Option<PathBuf>,
+    /// Draw or validate the recipe without cooking any meshes. Requires --record.
+    #[arg(long, requires = "record")]
+    record_only: bool,
     /// A person, as `NAME=ROLE:SEED`. Given more than once for more people.
     #[arg(long = "person")]
     people: Vec<String>,
@@ -687,6 +693,22 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
     let bytes = fs::read(&ask.pack).with_context(|| format!("reading {}", ask.pack.display()))?;
     let body_pack = decode_body_pack(&bytes)?;
     let recipe = recipe::resolve(ask, &body_pack)?;
+    if ask.record_only {
+        return recipe.save(ask.record.as_deref().context("supply --record")?);
+    }
+    if recipe
+        .people
+        .iter()
+        .any(|p| p.cast.wardrobe != ashlar_people_wardrobe::WardrobeSpec::nothing())
+    {
+        body_pack
+            .needs(ashlar_people::PackAbility::Measures)
+            .map_err(|why| {
+                anyhow::anyhow!(
+                    "check the base's bone roles and skin regions before cutting clothes: {why}"
+                )
+            })?;
+    }
     let imported = read_clips(&ask.clips, &ask.looped)?;
     let workshop = PeopleWorkshop::new(body_pack, ask.detail.detail())
         .with_sleeve_roots(ask.sleeve_roots)
@@ -1070,6 +1092,28 @@ fn inspect_pack(bytes: &[u8], list: bool) -> Result<()> {
     Ok(())
 }
 
+fn pack_gltf(
+    glb: &Path,
+    manifest: Option<&Path>,
+    grooms: Option<&Path>,
+    out: &Path,
+    hero_rig: bool,
+) -> Result<()> {
+    let library = if let Some(path) = grooms {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading hair catalogue {}", path.display()))?;
+        Some(
+            ron::from_str(&text)
+                .with_context(|| format!("parsing hair catalogue {}", path.display()))?,
+        )
+    } else {
+        None
+    };
+    let pack = gltf_pack::compile_with_grooms(glb, manifest, hero_rig, library.as_ref())?;
+    write_pack(&pack, out)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -1092,12 +1136,10 @@ fn main() -> Result<()> {
         Command::PackGltf {
             glb,
             manifest,
+            grooms,
             out,
             hero_rig,
-        } => {
-            let pack = gltf_pack::compile_gltf_pack(&glb, manifest.as_deref(), hero_rig)?;
-            write_pack(&pack, &out)?;
-        }
+        } => pack_gltf(&glb, manifest.as_deref(), grooms.as_deref(), &out, hero_rig)?,
         Command::CookCharacter {
             pack,
             clips,

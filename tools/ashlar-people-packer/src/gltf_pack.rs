@@ -43,6 +43,8 @@ use ashlar_people::{
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
+mod cuts;
+pub use cuts::{GroomLibrary, Scalp};
 mod eye;
 mod groom;
 mod identity;
@@ -100,6 +102,8 @@ pub struct GltfPackManifest {
     /// boots. Each names the glTF meshes or materials it is made of. What no part names
     /// is the body.
     pub parts: Vec<GltfPartSpec>,
+    /// Where to fit a separate catalogue supplied at pack time.
+    pub scalp: Option<Scalp>,
     /// The colours of the character a declaration sets by name: each name, such as
     /// `hair` or `dress`, and the glTF materials it dyes together.
     pub dyes: BTreeMap<String, Vec<String>>,
@@ -158,6 +162,7 @@ impl Default for GltfPackManifest {
             hair_materials: Vec::new(),
             sways: Vec::new(),
             parts: Vec::new(),
+            scalp: None,
             dyes: BTreeMap::new(),
             traits: Vec::new(),
             build_sliders: true,
@@ -293,7 +298,21 @@ pub fn compile_gltf_pack(
     manifest_path: Option<&Path>,
     force_hero_rig: bool,
 ) -> Result<BodyPack> {
-    let manifest = if let Some(path) = manifest_path {
+    compile_with_grooms(gltf_path, manifest_path, force_hero_rig, None)
+}
+
+/// Compile the same base with an optional independent catalogue of cuts.
+///
+/// # Errors
+///
+/// Reject incompatible measurements or parts as well as unreadable files.
+pub fn compile_with_grooms(
+    gltf_path: &Path,
+    manifest_path: Option<&Path>,
+    force_hero_rig: bool,
+    grooms: Option<&GroomLibrary>,
+) -> Result<BodyPack> {
+    let mut manifest = if let Some(path) = manifest_path {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading manifest {}", path.display()))?;
         let m: GltfPackManifest = ron::from_str(&text)
@@ -302,6 +321,13 @@ pub fn compile_gltf_pack(
     } else {
         None
     };
+    if let Some(cuts) = grooms {
+        cuts.apply(
+            manifest
+                .as_mut()
+                .context("a hair catalogue needs a base manifest")?,
+        )?;
+    }
     let bytes = std::fs::read(gltf_path)
         .with_context(|| format!("reading glTF {}", gltf_path.display()))?;
     let parsed = gltf::Gltf::from_slice(&bytes)
