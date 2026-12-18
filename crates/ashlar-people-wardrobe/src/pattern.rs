@@ -1,6 +1,7 @@
 //! Measured raglan jackets with a sewn waist, shaped sleeves, and a vented skirt.
 
 mod dress;
+mod lace;
 pub use dress::{DressNeckline, DressPattern};
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -274,6 +275,12 @@ impl JacketPattern {
         legs: Option<&BakedMesh>,
     ) -> TailoredOutput {
         let cut = Cut::new(profile, self);
+        let woven = fabric.material == "cloth:linen_tunic";
+        let fabric = if woven {
+            fabric.with_param("repeat_v", MaterialParam::Bool(true))
+        } else {
+            fabric
+        };
         let mut upper = Panels::default();
         let mut trim = Panels::default();
         for front in [true, false] {
@@ -307,18 +314,21 @@ impl JacketPattern {
             let blades = ((-dz / cut.scale - 0.016) / 0.034).clamp(0., 1.)
                 * ((pt.p.x.abs() / profile.height - 0.033) / 0.02).clamp(0., 1.)
                 * ((pt.p.y - cut.pit) / (0.045 * cut.scale) + 0.7).clamp(0., 1.);
-            let reach = if pt.p.x.abs() > 0.055 * profile.height {
-                near_pit.max(blades)
-            } else {
-                blades
-            };
-            if reach > 0.0 && pt.p.x.abs() < 0.16 * profile.height && dz.abs() > 0.012 * cut.scale {
+            // A hard lateral threshold made adjacent yarns jump from the
+            // ribs to the front of the chest, folding the panel back on itself.
+            // Taper the allowance on both sides of the armhole.
+            let x = pt.p.x.abs() / profile.height;
+            let lateral = ((x - 0.017) / 0.037).clamp(0., 1.);
+            let outside = ((0.169 - x) / 0.027).clamp(0., 1.);
+            let depth = ((dz.abs() / cut.scale - 0.005) / 0.021).clamp(0., 1.);
+            let reach = (near_pit * lateral * lateral).max(blades).sqrt() * outside * depth;
+            if reach > 0. {
                 let direction = Vec3::Z * dz.signum();
                 let start = pt.p + direction * 0.16 * cut.scale;
                 if let Some(depth) = chest.radius(start, -direction, 0.22 * cut.scale) {
                     pt.p += direction
                         * ((0.16 * cut.scale - depth + cut.pattern.ease_m * cut.scale).max(0.0)
-                            * reach.sqrt());
+                            * reach);
                 }
             }
             let authored = (pt.joints, pt.weights);
@@ -344,13 +354,18 @@ impl JacketPattern {
         for pt in &mut upper.points {
             fit_upper(pt);
         }
+        if woven {
+            for first in [0, 33 * (BODY_ROWS + 1)] {
+                upper.weave(first, 32, BODY_ROWS, LINEN_TILE * cut.scale);
+            }
+        }
         // Trim stands off the cloth under it: fitted to one shell, the two fought for
         // each pixel in blocks of the cloth's grid.
         let fit_trim = |pt: &mut Point| {
             fit_upper(pt);
             surface.lift(pt, TRIM_M * cut.scale);
         };
-        cut.collar(&mut trim);
+        cut.collar(&mut trim, woven);
         trim.points.iter_mut().for_each(&fit_trim);
         for side in [-1.0, 1.0] {
             let arm = cut.arm(side);
@@ -360,7 +375,10 @@ impl JacketPattern {
                 fit_upper(pt);
             }
             ease_underarm(&mut upper.points[first..]);
-            cut.cuff(&mut trim, &upper.points[first..], side);
+            if woven {
+                upper.weave(first, 3 * YOKE_ROWS, SLEEVE_ROWS, LINEN_TILE * cut.scale);
+            }
+            cut.cuff(&mut trim, &upper.points[first..], side, woven);
             // The yoke goes over the top of the shoulder, and a board over the yoke.
             let (cut, arm, surface, fit_upper) = (&cut, &arm, &surface, &fit_upper);
             let on_sleeve = |u: [f32; 2], v: [f32; 2], lift: f32| {
@@ -414,7 +432,11 @@ impl JacketPattern {
             }
         }
         let mut fasteners = Panels::default();
-        cut.closure(&mut trim, &mut fasteners, fit_trim);
+        if woven && self.closure == ClosureCut::Laced {
+            lace::sew(&upper.points, &mut trim, &mut fasteners, cut.scale);
+        } else {
+            cut.closure(&mut trim, &mut fasteners, fit_trim);
+        }
         let mut thread = facing.clone();
         if let Some(MaterialParam::Color(color)) = facing.params.get("trim") {
             thread.fallback.base_color = [color[0], color[1], color[2], 1.];
@@ -423,8 +445,19 @@ impl JacketPattern {
                 .insert("dye".into(), MaterialParam::Color(*color));
             thread.params.remove("trim");
         }
-        let skirt =
-            (self.skirt_length_m > 0.0).then(|| cut.skirt(name, fabric.clone(), legs, None));
+        let skirt = (self.skirt_length_m > 0.0).then(|| {
+            let mut lower = fabric.clone();
+            if woven && let Some(&trim) = facing.params.get("trim") {
+                lower = lower
+                    .with_param("trim", trim)
+                    .with_param("edge_trim", MaterialParam::Float(1.))
+                    .with_param(
+                        "band_scale",
+                        MaterialParam::Float(self.skirt_length_m / 0.036),
+                    );
+            }
+            cut.skirt(name, lower, legs, None)
+        });
         let mut bag = fabric.clone();
         for channel in &mut bag.fallback.base_color[..3] {
             *channel *= POCKET_SHADE;
@@ -455,6 +488,8 @@ impl JacketPattern {
     }
 }
 
+/// A 16 cm repeat resolves a 2.5 mm yarn even on a 256 texel map.
+const LINEN_TILE: f32 = 0.16;
 const YOKE_ROWS: usize = 8;
 const SLEEVE_ROWS: usize = 24;
 const BODY_ROWS: usize = 20;
@@ -779,12 +814,27 @@ impl<'a, 'b> Cut<'a, 'b> {
         });
     }
 
-    fn cuff(&self, trim: &mut Panels, sleeve: &[Point], side: f32) {
+    fn cuff(&self, trim: &mut Panels, sleeve: &[Point], side: f32, woven: bool) {
         let cols = 3 * YOKE_ROWS;
         let stride = cols + 1;
         let end = &sleeve[sleeve.len() - stride..];
         let start = &sleeve[sleeve.len() - 2 * stride..sleeve.len() - stride];
         let center = end[..cols].iter().map(|pt| pt.p).sum::<Vec3>() / cols as f32;
+        if woven {
+            // Copy the last three fitted rows so the embroidered cuff rides
+            // on exactly the same joints and folds as the short sleeve.
+            trim.patch(cols, 5, side > 0., |u, v| {
+                let i = (u * cols as f32).round() as usize;
+                let row = (v * 5.).round() as usize;
+                let back = 3_usize.saturating_sub(row);
+                let mut pt = sleeve[sleeve.len() - (back + 1) * stride + i];
+                let radial = (end[i].p - center).normalize_or_zero();
+                pt.p += radial * [0.0025, 0.0035, 0.0035, 0.002, 0.004, -0.004][row] * self.scale;
+                let across = [0.0, 0.315, 0.63, 0.94, 0.97, 1.0][row];
+                (pt, Vec2::new(2. * u, across))
+            });
+            return;
+        }
         // The last row returns into the sleeve opening, exposing the thickness of the facing.
         trim.grid(cols, 3, side > 0.0, |u, v| {
             let i = (u * cols as f32).round() as usize;
@@ -887,10 +937,16 @@ impl<'a, 'b> Cut<'a, 'b> {
         }
     }
 
-    fn collar(&self, panels: &mut Panels) {
+    fn collar(&self, panels: &mut Panels, woven: bool) {
         let turned = matches!(self.pattern.collar, CollarCut::TurnDown);
-        panels.grid(48, 4, false, |u, v| {
-            let gap = if turned { 0.09 + v * 0.52 } else { 0.09 };
+        panels.patch(48, 4, false, |u, v| {
+            let gap = if turned {
+                0.09 + v * 0.52
+            } else if woven {
+                0.
+            } else {
+                0.09
+            };
             let theta = gap + u * (TAU - 2.0 * gap);
             let (s, c) = theta.sin_cos();
             let base = self.neckline(theta);
@@ -906,11 +962,18 @@ impl<'a, 'b> Cut<'a, 'b> {
                     )
                 }
             } else if self.pattern.collar == CollarCut::Bound {
-                (0.011 * v, -0.007 * v + 0.003 * (v * PI).sin())
+                if woven {
+                    (0.020 * v, -0.019 * v + 0.004 * (v * PI).sin())
+                } else {
+                    (0.011 * v, -0.007 * v + 0.003 * (v * PI).sin())
+                }
             } else {
                 (0.004 * (v * PI).sin(), v * self.pattern.collar_m)
             };
-            self.body_point(base + Vec3::new(s * out, rise, c * out) * self.scale)
+            (
+                self.body_point(base + Vec3::new(s * out, rise, c * out) * self.scale),
+                Vec2::new(if woven { 2. * u } else { u }, 1. - v),
+            )
         });
     }
 
@@ -960,7 +1023,13 @@ impl<'a, 'b> Cut<'a, 'b> {
                 seat.depth = (front - back) * 0.5;
             }
         }
-        let uv_width = PI * (seat.width + seat.depth) / (0.52 * self.scale);
+        let braided = material.params.contains_key("band_scale");
+        let tile = if braided { 0.164 } else { 0.52 } * self.scale;
+        let mut uv_width = PI * (seat.width + seat.depth) / tile;
+        if braided {
+            // End on a complete motif at the centre seam.
+            uv_width = (uv_width * 5.).round() / 5.;
+        }
         let vent_row =
             ((1.0 - self.pattern.vent_fraction.clamp(0.0, 1.0)) * ROWS as f32).round() as usize;
         let hip_fit = legs.and_then(|mesh| {
@@ -1076,8 +1145,8 @@ impl<'a, 'b> Cut<'a, 'b> {
                 }
                 let hung = ((self.waist - y) / (0.14 * self.scale)).clamp(0.0, 1.0);
                 guide.fit(&mut pt, 0.012 * self.scale, hung.max(close));
-                curr[col] =
-                    panels.vertex(pt, Vec2::new(u * uv_width, v * hem / (0.52 * self.scale)));
+                let along = if braided { v } else { v * hem / tile };
+                curr[col] = panels.vertex(pt, Vec2::new(u * uv_width, along));
                 let pin = 0.17 + 0.83 * (1.0 - v).powi(3);
                 pins.push(if hip_surface.is_some() {
                     pin.max(((0.30 - hip_depth) / 0.12).clamp(0., 1.))
@@ -1115,7 +1184,7 @@ impl<'a, 'b> Cut<'a, 'b> {
         }
         let mesh = panels.finish_sewn(
             format!("{name}_skirt"),
-            material.with_param("repeat_v", MaterialParam::Bool(true)),
+            material.with_param("repeat_v", MaterialParam::Bool(!braided)),
         );
         let mut sim = ClothSimData::from_mesh(&mesh, pins, self.pattern.cloth);
         // Two UVs at the front seam share one position on the sewn pullover.
@@ -1316,6 +1385,50 @@ mod tests {
         }
         for ring in sleeve.points.as_chunks::<STRIDE>().0 {
             assert!(ring[0].p.distance(ring[STRIDE - 1].p) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn fitted_tunic_repeats_the_weave_and_closes_the_braid_on_whole_diamonds() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        let cloth =
+            MaterialBinding::new("cloth:linen_tunic", ashlar_people::PbrFallback::default());
+        let trim = cloth
+            .clone()
+            .with_param("trim", MaterialParam::Color([0.6, 0.4, 0.2]));
+        let tunic = JacketPattern::tunic().build("woven", &profile, cloth, trim);
+        let piece = |name: &str| {
+            tunic
+                .meshes
+                .iter()
+                .find(|m| m.name == name)
+                .expect("tunic piece")
+        };
+        let upper = piece("woven_upper");
+        assert!(upper.material.repeats_v());
+        assert!(upper.uvs.iter().any(|uv| uv.y.abs() > 1.5));
+        let hem = piece("woven_skirt");
+        assert!(!hem.material.repeats_v());
+        assert!(hem.uvs.iter().all(|uv| (0.0..=1.0).contains(&uv.y)));
+        let count = 5. * hem.uvs.iter().map(|uv| uv.x).fold(0., f32::max);
+        assert!(count > 10. && (count - count.round()).abs() < 0.0001);
+        let ties = piece("woven_fasteners");
+        assert!(ties.positions.len() >= 8 * 12 * 5, "missing eyelets");
+        for mesh in &tunic.meshes {
+            assert!(mesh.positions.iter().all(|p| p.is_finite()));
+            assert!(mesh.uvs.iter().all(|uv| uv.is_finite()));
+            assert!(
+                mesh.joint_weights
+                    .iter()
+                    .all(|w| (w.iter().sum::<f32>() - 1.).abs() < 0.001)
+            );
         }
     }
 

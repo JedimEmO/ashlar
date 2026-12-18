@@ -94,6 +94,38 @@ impl PanelMesh {
         }
     }
 
+    /// Lay the grain along the rows of a fitted panel. A constant tile size
+    /// keeps the gauge of the yarn across the bodice, sleeve and lower panels.
+    /// Follow the length of each row, averaging warp lengths across it so a
+    /// wrinkle cannot bend just one thread out of line.
+    pub(crate) fn weave(&mut self, first: usize, cols: usize, rows: usize, tile: f32) {
+        let stride = cols + 1;
+        let mut along = 0.;
+        for row in 0..=rows {
+            let begin = first + row * stride;
+            let line = &self.points[begin..begin + stride];
+            if row > 0 {
+                along += line
+                    .iter()
+                    .zip(&self.points[begin - stride..begin])
+                    .map(|(a, b)| a.p.distance(b.p))
+                    .sum::<f32>()
+                    / stride as f32;
+            }
+            let mut across = 0.;
+            let uv = &mut self.uv[begin..begin + stride];
+            for col in 0..stride {
+                if col > 0 {
+                    across += line[col].p.distance(line[col - 1].p);
+                }
+                uv[col] = Vec2::new(across, -along) / tile;
+            }
+            for coord in uv {
+                coord.x -= 0.5 * across / tile;
+            }
+        }
+    }
+
     /// Bake a two-sided mesh with smooth normals and tangent space for a normal map.
     pub fn finish(self, name: String, material: MaterialBinding) -> BakedMesh {
         self.bake(name, material, false)

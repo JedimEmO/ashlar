@@ -220,6 +220,8 @@ enum Command {
 enum CookDetail {
     /// `PeopleDetail::STREET`.
     Street,
+    /// Street rig and animation, with 512 texel garment maps for conversations.
+    Dialogue,
     /// `PeopleDetail::PORTRAIT`.
     Portrait,
 }
@@ -333,6 +335,10 @@ impl CookDetail {
     const fn detail(self) -> ashlar_people_bake::PeopleDetail {
         match self {
             Self::Street => ashlar_people_bake::PeopleDetail::STREET,
+            Self::Dialogue => ashlar_people_bake::PeopleDetail {
+                garments: 512,
+                ..ashlar_people_bake::PeopleDetail::STREET
+            },
             Self::Portrait => ashlar_people_bake::PeopleDetail::PORTRAIT,
         }
     }

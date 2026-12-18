@@ -787,6 +787,11 @@ impl TrouserPattern {
                 Vec2::new(u, v * 1.8)
             },
         );
+        if mesh.material.material == "cloth:wool_trousers" {
+            for uv in &mut mesh.uvs {
+                *uv *= 3.;
+            }
+        }
         mesh
     }
 }

@@ -1578,9 +1578,9 @@ impl TorsoBuilder {
             ),
             TorsoStyle::Tunic => (
                 "linen_tunic",
-                "cloth:linen",
-                "cloth:linen",
-                w.trim_color.map(|c| c * 0.65),
+                "cloth:linen_tunic",
+                "cloth:linen_tunic",
+                w.primary_dye,
             ),
             TorsoStyle::NobleDoublet => (
                 "noble_doublet",
@@ -1626,7 +1626,14 @@ impl EquipmentPartBuilder for LegsBuilder {
         let mat = if suit {
             make_material_binding("cloth:ripstop", w.primary_dye, None, 0.0, 0.85, w.wear)
         } else {
-            make_material_binding("cloth:wool", w.secondary_dye, None, 0.0, 0.89, w.wear)
+            make_material_binding(
+                "cloth:wool_trousers",
+                w.secondary_dye,
+                None,
+                0.0,
+                0.89,
+                w.wear,
+            )
         };
         let cut = w.trousers.unwrap_or_else(|| {
             if self.breeches {

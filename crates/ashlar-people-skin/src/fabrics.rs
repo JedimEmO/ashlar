@@ -269,12 +269,12 @@ const SLOPE_SIZES: [u32; 4] = [256, 512, 1024, 2048];
 /// multiple.
 const BUILTIN_SLOPES: [(&str, [f32; 4]); 28] = [
     ("cloth:linen", [1.74, 1.61, 0.997, 0.506]),
-    ("cloth:linen_tunic", [1.74, 1.61, 0.997, 0.506]),
+    ("cloth:linen_tunic", [2.3, 1.23, 0.64, 0.33]),
     ("cloth:calico", [1.74, 1.61, 0.997, 0.506]),
     ("cloth:satin", [1.0, 1.0, 1.0, 1.0]),
     ("cloth:silk", [1.0, 1.0, 1.0, 1.0]),
     ("cloth:wool", [4.33, 1.66, 1.02, 0.446]),
-    ("cloth:wool_trousers", [4.33, 1.66, 1.02, 0.446]),
+    ("cloth:wool_trousers", [5.0, 2.45, 1.08, 0.52]),
     ("cloth:gambeson", [3.63, 1.91, 1.01, 0.527]),
     ("cloth:velvet", [7.04, 2.23, 1.0, 0.466]),
     ("cloth:cloak", [6.24, 2.35, 1.1, 0.561]),
@@ -316,7 +316,11 @@ fn slope_at(slope: &[f32; 4], size: u32) -> f32 {
 /// sample to a flat field.
 fn sized_builtin(graph: &MaterialGraph, size: u32, slope: &[f32; 4]) -> MaterialGraph {
     let mut sized = match graph.id.as_str() {
-        "cloth:linen" | "cloth:linen_tunic" | "cloth:calico" if size == 512 => {
+        // The jacket and trousers reserve four samples per crossing. Two can
+        // put both samples on the same flank, one always lands on the crest.
+        "cloth:linen_tunic" if size < 4 * LINEN_THREADS => cloth_linen(&graph.id, false, size / 4),
+        "cloth:wool_trousers" if size < 512 => cloth_wool(&graph.id, size / 4),
+        "cloth:linen" | "cloth:calico" if size == 512 => {
             cloth_linen(&graph.id, graph.id == "cloth:calico", LINEN_THREADS / 2)
         }
         _ => graph.clone(),
@@ -336,8 +340,8 @@ pub fn people_material_library() -> MaterialGraphLibrary {
         cloth_linen("cloth:calico", true, LINEN_THREADS),
         cloth_satin("cloth:satin"),
         cloth_satin("cloth:silk"),
-        cloth_wool("cloth:wool"),
-        cloth_wool("cloth:wool_trousers"),
+        cloth_wool("cloth:wool", 128),
+        cloth_wool("cloth:wool_trousers", 128),
         cloth_gambeson("cloth:gambeson"),
         cloth_velvet("cloth:velvet", Emblem::None),
         cloth_velvet("cloth:cloak", Emblem::None),
@@ -638,6 +642,7 @@ fn cloth_linen(id: &str, printed: bool, threads: u32) -> MaterialGraph {
         .pattern(WeavePattern::Plain)
         .width(0.86)
         .seed(211);
+    let homespun = id == "cloth:linen_tunic";
     // Calico's trim is its ink.
     let trim = if printed {
         [0.88, 0.70, 0.49]
@@ -661,14 +666,53 @@ fn cloth_linen(id: &str, printed: bool, threads: u32) -> MaterialGraph {
             "weave_shade",
             m(
                 Mul,
-                Mix::new(0.84, 1.08, "weave_h"),
-                m(Mul, remap("slub", 0.92, 1.08), remap("mottle", 0.90, 1.08)),
+                if homespun {
+                    Mix::new(0.67, 1.14, "weave_h")
+                } else {
+                    Mix::new(0.84, 1.08, "weave_h")
+                },
+                if homespun {
+                    m(Mul, remap("slub", 0.66, 1.22), remap("mottle", 0.53, 1.20))
+                } else {
+                    m(Mul, remap("slub", 0.92, 1.08), remap("mottle", 0.90, 1.08))
+                },
+            ),
+        );
+    g = if homespun {
+        // Long streaks from the dye bath run with the warp. Small irregular
+        // flecks of raw flax show through at the tops of raised threads.
+        g.node(
+            "dye_bath",
+            Noise::perlin().periods(64, 4).octaves(2).seed(219),
+        )
+        .node(
+            "thread_rgb",
+            m(
+                Mul,
+                p("dye"),
+                m(Mul, "weave_shade", remap("dye_bath", 0.56, 1.34)),
             ),
         )
-        .node("cloth_rgb", m(Mul, p("dye"), "weave_shade"));
+        .node(
+            "flecks",
+            m(Mul, ramp("slub", 0.60, 0.81), ramp("weave_h", 0.55, 0.9)),
+        )
+        .node(
+            "cloth_rgb",
+            Mix::new(
+                "thread_rgb",
+                [0.49, 0.41, 0.32],
+                m(Mul, "flecks", m(Add, 0.13, p("wear"))),
+            ),
+        )
+    } else {
+        g.node("cloth_rgb", m(Mul, p("dye"), "weave_shade"))
+    };
 
     if printed {
         g = calico_print(g);
+    } else if homespun {
+        g = tablet_braid(g);
     } else {
         g = g
             .node(
@@ -736,6 +780,51 @@ fn cloth_linen(id: &str, printed: bool, threads: u32) -> MaterialGraph {
         0.5,
         0.000_49,
     )
+}
+
+/// Five linked lozenges with contrasting eyes, between two lines of
+/// backstitch. The band either fills a narrow facing or occupies just the
+/// last few centimetres of a longer panel. Keep the same yarn and ageing
+/// as the field, lifting the lighter thread where it crosses the dark warp.
+fn tablet_braid(g: MaterialGraphBuilder) -> MaterialGraphBuilder {
+    use MathOp::{Abs, Add, Max, Mul, Sub};
+    g.param(Param::float("band_scale", 1.).range(1., 32.))
+        .node("along", from_line("u", 5.))
+        .node("across", m(Mul, p("band_scale"), Invert::new("v")))
+        .node("radius", Math::unary(Abs, m(Sub, "across", 0.5)))
+        .node("diamond", m(Add, "along", m(Mul, "radius", 1.54)))
+        .node("outline", v_band("diamond", 0.345, 0.51))
+        .node("eye", Invert::new(ramp("diamond", 0.09, 0.16)))
+        .node(
+            "stitch",
+            m(
+                Mul,
+                v_band("radius", 0.365, 0.425),
+                Invert::new(ramp(from_line("u", 30.), 0.31, 0.43)),
+            ),
+        )
+        .node("pattern", m(Max, m(Max, "eye", "outline"), "stitch"))
+        .node(
+            "band",
+            m(
+                Mul,
+                m(Mul, p("has_trim"), p("edge_trim")),
+                Invert::new(ramp("radius", 0.47, 0.5)),
+            ),
+        )
+        .node("border_mask", m(Mul, "band", "pattern"))
+        .node(
+            "ground",
+            Mix::new("cloth_rgb", m(Mul, "cloth_rgb", 0.19), "band"),
+        )
+        .node(
+            "dyed_rgb",
+            Mix::new(
+                "ground",
+                m(Mul, p("trim"), Mix::new(0.57, 1.15, "weave_h")),
+                "border_mask",
+            ),
+        )
 }
 
 /// Calico's print: a staggered repeat of five-petal flowers with a pair of leaves each,
@@ -924,14 +1013,15 @@ fn cloth_satin(id: &str) -> MaterialGraph {
     )
 }
 
-fn cloth_wool(id: &str) -> MaterialGraph {
+fn cloth_wool(id: &str, threads: u32) -> MaterialGraph {
     use MathOp::{Add, Mul};
     let cloth = Weave::new()
-        .x(128)
-        .y(128)
+        .x(threads)
+        .y(threads)
         .pattern(WeavePattern::Twill { step: 4 })
         .width(0.90)
         .seed(223);
+    let breeches = id == "cloth:wool_trousers";
     let g = MaterialGraph::builder(id)
         .param(Param::color("dye", [0.06, 0.05, 0.045]))
         .param(Param::float("wear", 0.22).range(0.0, 1.0))
@@ -946,8 +1036,16 @@ fn cloth_wool(id: &str) -> MaterialGraph {
                 p("dye"),
                 m(
                     Mul,
-                    Mix::new(0.88, 1.07, "weave_h"),
-                    m(Mul, remap("felt", 0.92, 1.07), remap("fuzz", 0.95, 1.04)),
+                    if breeches {
+                        Mix::new(0.64, 1.11, "weave_h")
+                    } else {
+                        Mix::new(0.88, 1.07, "weave_h")
+                    },
+                    if breeches {
+                        m(Mul, remap("felt", 0.6, 1.22), remap("fuzz", 0.72, 1.16))
+                    } else {
+                        m(Mul, remap("felt", 0.92, 1.07), remap("fuzz", 0.95, 1.04))
+                    },
                 ),
             ),
         )
@@ -2315,6 +2413,43 @@ mod tests {
             .filter(|&x| smooth[x] >= mean && smooth[(x + 1023) % 1024] < mean)
             .count();
         assert_eq!(peaks, 90);
+    }
+
+    #[test]
+    fn tailored_weaves_resolve_on_street_and_dialogue_maps() {
+        for key in ["cloth:linen_tunic", "cloth:wool_trousers"] {
+            for size in [256, 512] {
+                let planes = bake(&binding(key), size);
+                let slope = rms_slope(&planes);
+                assert!((0.035..0.21).contains(&slope), "{key} {size} slope {slope}");
+            }
+        }
+    }
+
+    #[test]
+    fn tablet_braid_follows_the_cut_and_only_uses_the_last_band_of_a_skirt() {
+        let linen = binding("cloth:linen_tunic").with_param("trim", GOLD);
+        let band = bake(&linen, 256);
+        let hem = bake(
+            &linen
+                .clone()
+                .with_param("band_scale", MaterialParam::Float(8.)),
+            256,
+        );
+        let bare = bake(
+            &linen.with_param("edge_trim", MaterialParam::Float(0.)),
+            256,
+        );
+        for i in 0..5 {
+            let eye = i as f32 / 5.;
+            let dark = eye + 0.046;
+            assert!(luma(&band, eye, 0.5) > luma(&band, dark, 0.5) * 3.);
+            assert!(luma(&hem, eye, 0.9375) > luma(&hem, dark, 0.9375) * 3.);
+        }
+        for y in 0..220 {
+            let at = texel(&hem, 0.5, y as f32 / 256.);
+            assert_eq!(hem.base_color[at], bare.base_color[at]);
+        }
     }
 
     #[test]
