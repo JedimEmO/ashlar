@@ -841,19 +841,7 @@ pub(crate) fn build_belt_panels(
         };
     // A long bell sleeve can cross belt height in bind pose. Exclude its arm
     // weights when finding the outer waist, keeping oversized bodices intact.
-    let arms: Vec<_> = [
-        "upperarm_l",
-        "upperarm_r",
-        "lowerarm_l",
-        "lowerarm_r",
-        "forearm_l",
-        "forearm_r",
-        "hand_l",
-        "hand_r",
-    ]
-    .iter()
-    .filter_map(|name| profile.skeleton.find_any_standard(&[name]))
-    .collect();
+    let limbs = crate::folds::LimbWeights::new(profile.skeleton);
     let fit = support.and_then(|mesh| {
         crate::band::BandFit::measure_where(
             mesh,
@@ -861,15 +849,7 @@ pub(crate) fn build_belt_panels(
             waist_y + belt_h * 0.5,
             segs,
             0.003 * scale,
-            |i| {
-                mesh.joint_indices[i]
-                    .iter()
-                    .zip(mesh.joint_weights[i])
-                    .filter(|(id, _)| arms.contains(id))
-                    .map(|(_, weight)| weight)
-                    .sum::<f32>()
-                    < 0.5
-            },
+            |i| limbs.arm_share(mesh.joint_indices[i], mesh.joint_weights[i]) < 0.5,
         )
     });
     let (belt_joints, belt_weights) = if let Some(joint) = rigid_joint.filter(|_| fit.is_some()) {

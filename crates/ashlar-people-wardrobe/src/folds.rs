@@ -351,7 +351,7 @@ struct Share {
 }
 
 /// Which part of the body each bone belongs to.
-struct LimbWeights {
+pub(crate) struct LimbWeights {
     part: Vec<Part>,
 }
 
@@ -363,28 +363,57 @@ enum Part {
 }
 
 impl LimbWeights {
-    fn new(skeleton: &FittedSkeleton) -> Self {
-        let part = skeleton
-            .bones
-            .iter()
-            .map(|bone| {
-                let name = bone.name.as_str();
-                if ["upperarm", "lowerarm", "forearm", "hand"]
+    pub(crate) fn new(skeleton: &FittedSkeleton) -> Self {
+        use ashlar_people::BoneRole;
+        let mut part = Vec::with_capacity(skeleton.bones.len());
+        for bone in &skeleton.bones {
+            let name = bone.name.as_str();
+            let region = match &bone.role {
+                Some(
+                    BoneRole::UpperArmLeft
+                    | BoneRole::UpperArmRight
+                    | BoneRole::LowerArmLeft
+                    | BoneRole::LowerArmRight
+                    | BoneRole::HandLeft
+                    | BoneRole::HandRight
+                    | BoneRole::Finger { .. },
+                ) => Part::Arm,
+                Some(
+                    BoneRole::ThighLeft
+                    | BoneRole::ThighRight
+                    | BoneRole::CalfLeft
+                    | BoneRole::CalfRight
+                    | BoneRole::FootLeft
+                    | BoneRole::FootRight
+                    | BoneRole::ToeLeft
+                    | BoneRole::ToeRight,
+                ) => Part::Leg,
+                _ if ["upperarm", "lowerarm", "forearm", "hand"]
                     .iter()
-                    .any(|p| name.starts_with(p))
+                    .any(|p| name.starts_with(p)) =>
                 {
                     Part::Arm
-                } else if ["thigh", "calf", "shin", "foot", "ball"]
+                }
+                _ if ["thigh", "calf", "shin", "foot", "ball"]
                     .iter()
-                    .any(|p| name.starts_with(p))
+                    .any(|p| name.starts_with(p)) =>
                 {
                     Part::Leg
-                } else {
-                    Part::Trunk
                 }
-            })
-            .collect();
+                // Packs may drive an entire sleeve with twist joints. The
+                // fitted skeleton has parents before children.
+                _ => bone
+                    .parent
+                    .and_then(|i| part.get(i as usize).copied())
+                    .unwrap_or(Part::Trunk),
+            };
+            part.push(region);
+        }
         Self { part }
+    }
+
+    pub(crate) fn arm_share(&self, joints: [u16; 4], weights: [f32; 4]) -> f32 {
+        self.shares(joints, weights).arm
     }
 
     fn shares(&self, joints: [u16; 4], weights: [f32; 4]) -> Share {
@@ -700,6 +729,22 @@ mod tests {
 
     fn radius(p: Vec3) -> f32 {
         p.x.hypot(p.z)
+    }
+
+    #[test]
+    fn twist_bones_dont_turn_a_sleeve_into_a_waist_measurement() {
+        let mut rig = skeleton();
+        let forearm = rig.find_bone("lowerarm_l").expect("left arm");
+        let mut twist = rig.bones[forearm as usize].clone();
+        twist.parent = Some(forearm);
+        twist.role = Some(ashlar_people::BoneRole::Twist);
+        twist.name = "roll_02".into();
+        let index = rig.bones.len() as u16;
+        rig.bones.push(twist);
+        let spine = rig.find_bone("spine_01").expect("spine");
+        let limbs = LimbWeights::new(&rig);
+        let share = limbs.arm_share([index, forearm, spine, 0], [0.6, 0.1, 0.3, 0.]);
+        assert!((share - 0.7).abs() < 0.001);
     }
 
     #[test]
