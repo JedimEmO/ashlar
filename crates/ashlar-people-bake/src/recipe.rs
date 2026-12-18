@@ -900,6 +900,7 @@ fn triangles_by_material(ids: &[u16], triangles: usize) -> (Vec<(u16, Vec<usize>
 /// the pack's images became in the set, once it is put in, and what the character's dyes
 /// do to each material.
 struct OwnMaps<'a> {
+    face: bool,
     /// The images put in as they are, by their place in the pack.
     images: Vec<Option<u32>>,
     /// The colour maps put in dyed: which image, the colour it was multiplied by and
@@ -1005,6 +1006,7 @@ impl PeopleWorkshop {
             _ => Side::Whole,
         };
         let mut maps = OwnMaps {
+            face: side != Side::Body && !matches!(own, Own::Part(_)),
             images: vec![None; self.pack.images.len()],
             dyed: Vec::new(),
             recolors: &recolors,
@@ -1051,7 +1053,7 @@ impl PeopleWorkshop {
             let aux = changed.as_ref().unwrap_or(aux);
             let mesh_i = push_mesh(drawn, aux, None, Order::Cache);
             let mat_i = match of_pack {
-                Some(index) => self.push_pack_material(drawn, index, &mut maps, equipped),
+                Some(index) => self.push_pack_material(drawn, index, &mut maps, equipped, None),
                 None => push_material(
                     drawn,
                     CookedMaterial {
@@ -1167,8 +1169,8 @@ impl PeopleWorkshop {
         }
         for (at, material, cut, list) in &pieces {
             let mut piece = baked_piece(body, list);
-            let material = &material;
-            let hair = self.is_hair(usize::from(**material));
+            let index = usize::from(*material);
+            let hair = self.is_hair(index);
             if hair {
                 crate::mass::lit_as_a_mass(&mut piece);
             }
@@ -1190,7 +1192,7 @@ impl PeopleWorkshop {
                     .iter()
                     .any(|delta| delta.length_squared() > 1e-12)
             });
-            let own = self.pack.materials.get(usize::from(**material));
+            let own = self.pack.materials.get(index);
             if let Some(own) = own {
                 swaying.shape(&mut piece, &own.name);
             }
@@ -1199,8 +1201,11 @@ impl PeopleWorkshop {
                 name = format!("{name}_{}", cuts[cut].0);
                 Shown::Uncovered(cuts[cut].1)
             });
+            let tile = (side == Side::Head)
+                .then(|| crate::complexion::Tile::for_head(&self.pack, index, &mut piece.uvs))
+                .flatten();
             let mesh_i = push_mesh(drawn, &piece, shade, Order::Cache);
-            let mat_i = self.push_pack_material(drawn, usize::from(**material), maps, equipped);
+            let mat_i = self.push_pack_material(drawn, index, maps, equipped, tile);
             drawn.parts.push(CookedPart {
                 casts_shadows: self.own_part_casts_shadows(drawn, mat_i, &piece),
                 name,
@@ -1324,12 +1329,120 @@ impl PeopleWorkshop {
         ([lit, lit, lit, alpha], Some(at))
     }
 
+    fn pack_image(
+        &self,
+        drawn: &mut CookedDrawn,
+        maps: &mut OwnMaps<'_>,
+        slot: Option<u32>,
+        role: TextureRole,
+    ) -> Option<u32> {
+        let pack = &self.pack;
+        let image = pack.images.get(slot? as usize)?;
+        let at = maps.images.get_mut(slot? as usize)?;
+        if at.is_none() {
+            let rgba = ashlar_people_skin::RgbaImage {
+                width: image.width,
+                height: image.height,
+                is_srgb: image.srgb,
+                data: image.rgba.clone(),
+            };
+            *at = Some(push_image(
+                drawn,
+                rgba_to_cooked(&rgba, role, wrap_of(image)),
+            ));
+        }
+        *at
+    }
+
+    fn pack_maps(
+        &self,
+        drawn: &mut CookedDrawn,
+        index: usize,
+        maps: &mut OwnMaps<'_>,
+        equipped: &EquippedCharacter,
+        material: &ashlar_people::PackMaterial,
+        tile: Option<crate::complexion::Tile>,
+    ) -> ([f32; 4], Option<u32>, Option<u32>, Option<u32>) {
+        let pack = &self.pack;
+        let color_role = match material.alpha {
+            PackAlpha::Mask(_) => TextureRole::Cutout,
+            _ => TextureRole::Color,
+        };
+        let recolor = maps.recolors.get(index).copied().flatten();
+        let [red, green, blue, _] = material.base_color;
+        if let Some(frame) = material.complexion.filter(|_| maps.face) {
+            use crate::complexion::{Channel, Layer};
+            let mut layer: Option<Layer> = None;
+            let mut tint = material.base_color;
+            let mut paint = |slot: Option<u32>, role: TextureRole, channel: Channel| {
+                let image = pack.images.get(slot? as usize)?;
+                let size = (image.width, image.height);
+                if layer.as_ref().is_some_and(|known| known.size() != size) {
+                    layer = None;
+                }
+                let marks = layer.get_or_insert_with(|| {
+                    Layer::new(pack, index, frame, &equipped.character.spec, size)
+                });
+                let data = if let (Channel::Colour, Some(dye)) = (channel, recolor) {
+                    let (pixels, most) = dyed_map(image, [red, green, blue], &dye);
+                    let light = dye.gain * most;
+                    tint = [light, light, light, tint[3]];
+                    pixels
+                } else {
+                    image.rgba.clone()
+                };
+                let mut rgba = ashlar_people_skin::RgbaImage {
+                    width: image.width,
+                    height: image.height,
+                    is_srgb: image.srgb,
+                    data,
+                };
+                marks.apply(&mut rgba, channel);
+                if let Some(tile) = tile {
+                    tile.crop(&mut rgba);
+                }
+                Some(push_image(
+                    drawn,
+                    rgba_to_cooked(&rgba, role, wrap_of(image)),
+                ))
+            };
+            let colour = paint(material.base_color_map, color_role, Channel::Colour);
+            let normal = paint(material.normal_map, TextureRole::Normal, Channel::Normal);
+            let rough = paint(
+                material.metallic_roughness_map,
+                TextureRole::Data,
+                Channel::Roughness,
+            );
+            (tint, colour, normal, rough)
+        } else {
+            let (dyed, colour) = match recolor {
+                Some(recolor) => self.dyed_colour(drawn, maps, material, &recolor, color_role),
+                None => (
+                    material.base_color,
+                    self.pack_image(drawn, maps, material.base_color_map, color_role),
+                ),
+            };
+            (
+                dyed,
+                colour,
+                self.pack_image(drawn, maps, material.normal_map, TextureRole::Normal),
+                self.pack_image(
+                    drawn,
+                    maps,
+                    material.metallic_roughness_map,
+                    TextureRole::Data,
+                ),
+            )
+        }
+    }
+
     fn push_pack_material(
         &self,
         drawn: &mut CookedDrawn,
         index: usize,
         maps: &mut OwnMaps<'_>,
         equipped: &EquippedCharacter,
+        tile: Option<crate::complexion::Tile>,
     ) -> u32 {
         let Some(material) = self.pack.materials.get(index) else {
             return push_material(
@@ -1340,40 +1453,10 @@ impl PeopleWorkshop {
                 },
             );
         };
-        let pack = &self.pack;
-        let map = |drawn: &mut CookedDrawn,
-                   maps: &mut OwnMaps<'_>,
-                   slot: Option<u32>,
-                   role: TextureRole| {
-            let image = pack.images.get(slot? as usize)?;
-            let at = maps.images.get_mut(slot? as usize)?;
-            if at.is_none() {
-                let rgba = ashlar_people_skin::RgbaImage {
-                    width: image.width,
-                    height: image.height,
-                    is_srgb: image.srgb,
-                    data: image.rgba.clone(),
-                };
-                *at = Some(push_image(
-                    drawn,
-                    rgba_to_cooked(&rgba, role, wrap_of(image)),
-                ));
-            }
-            *at
-        };
-        let color_role = match material.alpha {
-            PackAlpha::Mask(_) => TextureRole::Cutout,
-            _ => TextureRole::Color,
-        };
         let recolor = maps.recolors.get(index).copied().flatten();
         let [red, green, blue, _] = material.base_color;
-        let (dyed, base_color_texture) = match recolor {
-            Some(recolor) => self.dyed_colour(drawn, maps, material, &recolor, color_role),
-            None => (
-                material.base_color,
-                map(drawn, maps, material.base_color_map, color_role),
-            ),
-        };
+        let (dyed, base_color_texture, normal_map_texture, metallic_roughness_texture) =
+            self.pack_maps(drawn, index, maps, equipped, material, tile);
         // What follows the material's colour, such as the pigment of its hair, follows
         // the dye by as much as it changed the material on average.
         let ratio = recolor.map_or([1.0; 3], |recolor| recolor.ratio);
@@ -1381,21 +1464,26 @@ impl PeopleWorkshop {
         let base = CookedStandard {
             base_color: dyed,
             base_color_texture,
-            normal_map_texture: map(drawn, maps, material.normal_map, TextureRole::Normal),
-            metallic_roughness_texture: map(
+            normal_map_texture,
+            metallic_roughness_texture,
+            occlusion_texture: self.pack_image(
                 drawn,
                 maps,
-                material.metallic_roughness_map,
+                material.occlusion_map,
                 TextureRole::Data,
             ),
-            occlusion_texture: map(drawn, maps, material.occlusion_map, TextureRole::Data),
             emissive: [
                 material.emissive[0],
                 material.emissive[1],
                 material.emissive[2],
                 1.0,
             ],
-            emissive_texture: map(drawn, maps, material.emissive_map, TextureRole::Color),
+            emissive_texture: self.pack_image(
+                drawn,
+                maps,
+                material.emissive_map,
+                TextureRole::Color,
+            ),
             metallic: material.metallic,
             perceptual_roughness: material.roughness,
             alpha: match material.alpha {

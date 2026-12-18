@@ -320,6 +320,9 @@ pub struct PackMaterial {
     /// Otherwise it is drawn with the standard material.
     #[serde(default)]
     pub skin: bool,
+    /// For skin with a unique UV layout, where to bake fine facial details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexion: Option<crate::FaceFrame>,
     /// Drawn with the people's hair shader, as the cards of a head of hair made
     /// elsewhere: cut out softly by this material's own alpha, and lit as the mass of hair
     /// the cards make up, not card by card. See
@@ -1496,6 +1499,17 @@ impl BodyPack {
             )));
         }
         for material in &self.materials {
+            if material.complexion.is_some_and(|f| {
+                !material.skin
+                    || !f.valid()
+                    || material.base_color_map.is_none()
+                    || !is_uv_identity(&material.uv_transform)
+            }) {
+                return Err(PackError::Malformed(format!(
+                    "material {} needs skin, measured landmarks and a base colour map with untransformed UVs for complexion",
+                    material.name
+                )));
+            }
             if let Some(map) = material
                 .maps()
                 .into_iter()
@@ -3366,6 +3380,7 @@ mod tests {
         pack.materials.push(PackMaterial {
             name: "fur".into(),
             skin: true,
+            complexion: None,
             hair: false,
             base_color: [0.8, 0.7, 0.6, 1.0],
             metallic: 0.0,

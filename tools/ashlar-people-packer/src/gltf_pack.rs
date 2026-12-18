@@ -44,7 +44,17 @@ use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 mod identity;
-pub use identity::FaceFrame;
+pub use ashlar_people::FaceFrame;
+
+/// What to do with the imported skin maps.
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum Complexion {
+    /// Use the original skin.
+    #[default]
+    Original,
+    /// Bake age and complexion from the character into the measured face.
+    Measured,
+}
 
 /// Optional `.bodypack.ron` sidecar manifest controlling how a glTF/Blender
 /// character is compiled into a `.bodypack` v3 archive.
@@ -108,6 +118,10 @@ pub struct GltfPackManifest {
     pub identity_morphs: Vec<String>,
     /// Landmarks in the neutral bind for building independent face sliders.
     pub face_frame: Option<FaceFrame>,
+    /// Bake fine facial detail into the skin's maps. Requires a measured
+    /// face and unique, untransformed UVs for the face on the primary mesh.
+    #[serde(default)]
+    pub complexion: Complexion,
     /// Optional head-swap seam specification for shared-body composition.
     pub head_swap: Option<GltfHeadSwapSpec>,
     /// How tall the character is cooked. By default the size it was drawn at, stood on the
@@ -140,6 +154,7 @@ impl Default for GltfPackManifest {
             sliders: Vec::new(),
             identity_morphs: Vec::new(),
             face_frame: None,
+            complexion: Complexion::Original,
             head_swap: None,
             height_policy: HeightPolicy::PreserveAuthored { ground_y: true },
             hero_rig: false,
@@ -1270,7 +1285,19 @@ fn compile_gltf_document(
         traits,
     };
     if let Some(frame) = &cfg.face_frame {
-        frame.add_sliders(&mut pack, body_vertices)?;
+        identity::add_sliders(*frame, &mut pack, body_vertices)?;
+    }
+    if matches!(cfg.complexion, Complexion::Measured) {
+        let frame = cfg.face_frame.context("complexion needs face_frame")?;
+        let mut found = false;
+        for &index in &pack.mesh.face_materials {
+            let material = &mut pack.materials[index as usize];
+            if material.skin {
+                material.complexion = Some(frame);
+                found = true;
+            }
+        }
+        anyhow::ensure!(found, "complexion needs a primary skin material");
     }
     populate_standard_landmarks(&mut pack);
     if cfg.hero_rig || force_hero_rig {
@@ -2191,6 +2218,7 @@ impl<'a> Materials<'a> {
         let alpha = pack_alpha(material);
         let pack = PackMaterial {
             skin: self.skin.contains(&name),
+            complexion: None,
             hair: self.hair.contains(&name),
             name,
             base_color: pbr.base_color_factor(),

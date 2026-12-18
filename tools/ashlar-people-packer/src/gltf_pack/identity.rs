@@ -2,133 +2,87 @@
 //! on either side of a UV split and on each mesh that meets there, so eyelids,
 //! brows and lashes stay together. The live expressions keep their full range.
 use anyhow::{Result, ensure};
+use ashlar_people::FaceFrame;
 use ashlar_people::{BodyPack, MorphCategory, MorphTargetDef, SliderDef, SliderRule};
 use glam::{Vec3, vec3};
-use serde::{Deserialize, Serialize};
 
-/// Measurements of an upright face looking along +Z, in metres in the pack's bind.
-/// Measure the eyes at the centres of the eyeballs. Measure the other heights
-/// vertically down from the line through those centres.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FaceFrame {
-    /// Midpoint of the eyes.
-    pub eyes: [f32; 3],
-    /// Separation of the eyes.
-    pub span: f32,
-    /// Drop to the tip of the nose.
-    pub nose: f32,
-    /// Drop to the line where the lips meet.
-    pub mouth: f32,
-    /// Drop to the underside of the chin.
-    pub chin: f32,
-}
+pub(super) fn add_sliders(
+    frame: FaceFrame,
+    pack: &mut BodyPack,
+    body_vertices: usize,
+) -> Result<()> {
+    ensure!(
+        frame.valid(),
+        "face_frame expects eye centres and positive drops to nose, mouth and chin in metres"
+    );
 
-// Millimetres on a face with a 60 mm eye separation. The drops distinguish
-// a tall midface from a long chin. Map each interval separately and put a
-// displacement back into the character's scale only once.
-impl FaceFrame {
-    fn validate(self) -> Result<()> {
+    // A strand crossing a cheek and a necklace below the chin belong to
+    // the wardrobe. Include attached features such as lashes and brows,
+    // but leave removable pieces in their own fit.
+    let mut attached = vec![false; pack.mesh.positions.len()];
+    attached[..body_vertices].fill(true);
+    for mesh in &pack.aux_submeshes {
+        if pack.part_of(&mesh.name).is_none() {
+            for &i in mesh.quads.iter().flatten() {
+                attached[i as usize] = true;
+            }
+        }
+    }
+    let points: Vec<_> = pack
+        .mesh
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(id, _)| attached[*id])
+        .filter_map(|(id, &at)| {
+            let p = frame.point(at);
+            (p.x.abs() < 105. && (-154.0..78.).contains(&p.y) && (-103.0..95.).contains(&p.z))
+                .then_some((id, p))
+        })
+        .collect();
+    for (label, centre, radius) in [
+        ("eye", vec3(30., 0., 12.), 15.),
+        ("other eye", vec3(-30., 0., 12.), 15.),
+        ("lips", vec3(0., -69., 30.), 18.),
+        ("chin", vec3(0., -108., 18.), 18.),
+    ] {
         ensure!(
-            Vec3::from(self.eyes).is_finite()
-                && (0.02..=0.2).contains(&self.span)
-                && (0.2..=1.2).contains(&(self.nose / self.span))
-                && (0.15..=1.).contains(&((self.mouth - self.nose) / self.span))
-                && (0.25..=1.5).contains(&((self.chin - self.mouth) / self.span)),
-            "face_frame expects eye centres and positive drops to nose, mouth and chin in metres"
+            points
+                .iter()
+                .any(|&(id, p)| id < body_vertices && p.distance(centre) < radius),
+            "face_frame cannot find skin near {label} on the primary mesh. Check the neutral bind, units and facing"
         );
-        Ok(())
     }
 
-    fn point(self, at: Vec3) -> Vec3 {
-        let relative = at - Vec3::from(self.eyes);
-        let d = -relative.y;
-        let drop = if d < 0. {
-            d * 60. / self.span
-        } else if d < self.nose {
-            d * 36. / self.nose
-        } else if d < self.mouth {
-            36. + (d - self.nose) * 33. / (self.mouth - self.nose)
-        } else {
-            69. + (d - self.mouth) * 46. / (self.chin - self.mouth)
-        };
-        vec3(
-            relative.x * 60. / self.span,
-            -drop,
-            relative.z * 60. / self.span,
-        )
+    let mut offsets = vec![Vec3::ZERO; pack.mesh.positions.len()];
+    for &(name, field) in FIELDS {
+        let key = format!("face.{name}");
+        ensure!(
+            !pack.sliders.iter().any(|s| s.name == key)
+                && !pack.morphs.iter().any(|m| m.name == key),
+            "face_frame would replace an existing control named {key}"
+        );
+        for &(id, p) in &points {
+            offsets[id] = displacement(name, field, p) * (frame.span / 60.);
+        }
+        let morph = MorphTargetDef::from_dense(&key, MorphCategory::Identity, &offsets, 1e-6);
+        ensure!(
+            !morph.deltas.is_empty(),
+            "face_frame has no vertices under {key}"
+        );
+        pack.morphs.push(morph);
+        pack.sliders.push(SliderDef {
+            name: key.clone(),
+            min: -1.,
+            max: 1.,
+            default: 0.,
+            rule: SliderRule::Direct {
+                target: key,
+                bias: 0.,
+            },
+        });
     }
-
-    pub(super) fn add_sliders(self, pack: &mut BodyPack, body_vertices: usize) -> Result<()> {
-        self.validate()?;
-        // A strand crossing a cheek and a necklace below the chin belong to
-        // the wardrobe. Include attached features such as lashes and brows,
-        // but leave removable pieces in their own fit.
-        let mut attached = vec![false; pack.mesh.positions.len()];
-        attached[..body_vertices].fill(true);
-        for mesh in &pack.aux_submeshes {
-            if pack.part_of(&mesh.name).is_none() {
-                for &i in mesh.quads.iter().flatten() {
-                    attached[i as usize] = true;
-                }
-            }
-        }
-        let points: Vec<_> = pack
-            .mesh
-            .positions
-            .iter()
-            .enumerate()
-            .filter(|(id, _)| attached[*id])
-            .filter_map(|(id, &at)| {
-                let p = self.point(at);
-                (p.x.abs() < 105. && (-154.0..78.).contains(&p.y) && (-103.0..95.).contains(&p.z))
-                    .then_some((id, p))
-            })
-            .collect();
-        for (label, centre, radius) in [
-            ("eye", vec3(30., 0., 12.), 15.),
-            ("other eye", vec3(-30., 0., 12.), 15.),
-            ("lips", vec3(0., -69., 30.), 18.),
-            ("chin", vec3(0., -108., 18.), 18.),
-        ] {
-            ensure!(
-                points
-                    .iter()
-                    .any(|&(id, p)| id < body_vertices && p.distance(centre) < radius),
-                "face_frame cannot find skin near {label} on the primary mesh. Check the neutral bind, units and facing"
-            );
-        }
-
-        let mut offsets = vec![Vec3::ZERO; pack.mesh.positions.len()];
-        for &(name, field) in FIELDS {
-            let key = format!("face.{name}");
-            ensure!(
-                !pack.sliders.iter().any(|s| s.name == key)
-                    && !pack.morphs.iter().any(|m| m.name == key),
-                "face_frame would replace an existing control named {key}"
-            );
-            for &(id, p) in &points {
-                offsets[id] = displacement(name, field, p) * (self.span / 60.);
-            }
-            let morph = MorphTargetDef::from_dense(&key, MorphCategory::Identity, &offsets, 1e-6);
-            ensure!(
-                !morph.deltas.is_empty(),
-                "face_frame has no vertices under {key}"
-            );
-            pack.morphs.push(morph);
-            pack.sliders.push(SliderDef {
-                name: key.clone(),
-                min: -1.,
-                max: 1.,
-                default: 0.,
-                rule: SliderRule::Direct {
-                    target: key,
-                    bias: 0.,
-                },
-            });
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 // Compact support. Past the radius no vertex has to travel in the pack.
@@ -231,17 +185,25 @@ const FIELDS: &[(&str, Field)] = &[
 
 fn maturity(p: Vec3) -> Vec3 {
     let s = side(p);
-    let jowl = both(p, vec3(37., -85., 5.), vec3(27., 32., 52.));
-    let orbit = both(p, vec3(32., -15., 12.), vec3(23., 12., 20.)) * (1. - socket(p));
-    let fold = both(p, vec3(24., -57., 19.), vec3(13., 25., 19.));
-    let brow = both(p, vec3(40., 17., 11.), vec3(28., 15., 29.));
-    vec3(-2. * s, -4., -5.) * cheek(p)
-        + vec3(4. * s, -6., 2.) * jowl
-        + vec3(0., -1.4, 2.6) * orbit
-        + vec3(0., -2., -2.2) * fold
-        + vec3(0., -3., 0.) * brow
-        + vec3(0., -0.19 * (p.y + 69.), -1.5) * lips(p)
-        + vec3(0., -3., 1.5) * spot(p, vec3(0., -40., 39.), vec3(19., 28., 27.))
+    let jowl = both(p, vec3(35., -87., 1.), vec3(32., 34., 56.));
+    let orbit = both(p, vec3(32., -15., 12.), vec3(24., 13., 20.));
+    let fold = both(p, vec3(23., -58., 19.), vec3(14., 29., 24.));
+    let brow = both(p, vec3(40., 18., 11.), vec3(31., 17., 29.));
+    let corners = both(p, vec3(21., -70., 21.), vec3(19., 24., 28.));
+    let temple = both(p, vec3(58., 11., -10.), vec3(19., 45., 31.));
+    let hollow = both(p, vec3(44., -51., 1.), vec3(35., 33., 37.));
+    let neckline = spot(p, vec3(0., -112., -11.), vec3(55., 31., 40.));
+    vec3(-1.7 * s, -5.3, -4.) * cheek(p)
+        + vec3(-2.6 * s, -1.1, -2.1) * hollow
+        + vec3(-3.2 * s, 0., -1.5) * temple
+        + vec3(4.1 * s, -8., 3.) * jowl
+        + vec3(0., -2.6, 3.8) * orbit
+        + vec3(0., -2., -2.65) * fold
+        + vec3(0., -4.75, 0.) * brow
+        + vec3(0., -2.45, -1.3) * corners
+        + vec3(0., -0.28 * (p.y + 69.), -2.1) * lips(p)
+        + vec3(0., -6., 5.3) * neckline
+        + vec3(0., -4.45, 1.6) * spot(p, vec3(0., -40., 39.), vec3(20., 32., 28.))
 }
 
 #[cfg(test)]
@@ -265,7 +227,7 @@ mod tests {
             chin: 0.15,
             ..FRAME
         };
-        frame.validate().expect("plausible landmarks");
+        assert!(frame.valid());
         for (drop, desired) in [(0., 0.), (0.06, 36.), (0.09, 69.), (0.15, 115.)] {
             let at = Vec3::from(frame.eyes) + vec3(0.04, -drop, 0.);
             assert!(frame.point(at).distance(vec3(30., -desired, 0.)) < 0.001);
@@ -285,7 +247,7 @@ mod tests {
             },
             FaceFrame { nose: 36., ..FRAME },
         ] {
-            assert!(invalid.validate().is_err());
+            assert!(!invalid.valid());
         }
     }
 
@@ -317,7 +279,7 @@ mod tests {
         }
         let socket_edge = vec3(30., 0., 13.);
         assert_eq!(socket(socket_edge), 1.);
-        assert_eq!(maturity(socket_edge), Vec3::ZERO);
+        assert_eq!(displacement("maturity", maturity, socket_edge), Vec3::ZERO);
     }
 
     #[test]
@@ -350,10 +312,8 @@ mod tests {
         pack.parts = vec![
             ron::from_str(r#"(name:"cut", slot:"hair", meshes:["fringe"])"#).expect("hair part"),
         ];
-        assert!(FRAME.add_sliders(&mut pack, 2).is_err());
-        FRAME
-            .add_sliders(&mut pack, 10)
-            .expect("enough vertices for every control");
+        assert!(add_sliders(FRAME, &mut pack, 2).is_err());
+        add_sliders(FRAME, &mut pack, 10).expect("enough vertices for every control");
         assert_eq!(pack.morphs.len(), before + FIELDS.len());
         for morph in &pack.morphs[before..] {
             assert_eq!(morph.category, MorphCategory::Identity);
@@ -370,6 +330,6 @@ mod tests {
                     .any(|s| s.name == morph.name && s.default == 0.)
             );
         }
-        assert!(FRAME.add_sliders(&mut pack, 10).is_err());
+        assert!(add_sliders(FRAME, &mut pack, 10).is_err());
     }
 }
