@@ -94,6 +94,7 @@ pub struct PeopleWorkshop {
     pub(crate) shapes: Option<Vec<String>>,
     pub(crate) threads: NonZeroUsize,
     pub(crate) sleeve_roots: bool,
+    pub(crate) moving_hems: bool,
 }
 
 impl PeopleWorkshop {
@@ -110,7 +111,16 @@ impl PeopleWorkshop {
             shapes: None,
             threads: NonZeroUsize::MIN,
             sleeve_roots: false,
+            moving_hems: false,
         }
+    }
+
+    /// Fit short tunic hems with five shapes driven by the legs in
+    /// ashlar-people-bevy. Leave disabled on a renderer without that driver.
+    #[must_use]
+    pub const fn with_moving_hems(mut self, enabled: bool) -> Self {
+        self.moving_hems = enabled;
+        self
     }
 
     /// Cut a removable piece of skin at the root of each arm for the

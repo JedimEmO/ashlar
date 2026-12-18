@@ -1532,7 +1532,18 @@ pub(crate) fn animate_people<G: PeopleGround + Resource>(
         };
         let pulse = 0.55 + 0.45 * (t * 2.2).sin();
 
+        // Only fitted hems need the measurement. Cache it across every
+        // panel of this person for this frame, after the feet have settled.
+        let lap = std::cell::OnceCell::new();
         let weight = |name: &str| {
+            if name.starts_with("hem")
+                && let Some(rig) = rig
+                && let Some(value) = lap
+                    .get_or_init(|| anim::HemLift::of(&rig.0, &s.pose))
+                    .weight(name)
+            {
+                return value;
+            }
             let laid = face.map_or(0.0, |face| face.weight(name));
             let shaped = shaped_eyes.and_then(|eyes| eyes.weight(name, eye_look));
             let gaze_follow = match (shaped, name) {

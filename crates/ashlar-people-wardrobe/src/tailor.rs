@@ -526,14 +526,25 @@ impl<'a> BodyProfile<'a> {
         any.then_some((mn, mx))
     }
 
-    /// Measure the exact waist height (`y_waist`) directly from pelvis & spine landmarks.
+    /// Height of the waist seam shared by the bodice, belt and lower garments.
     pub fn waist_y(&self) -> f32 {
         let pelvis = self.bone_pos(&["pelvis", "hips"], Vec3::new(0.0, 0.52, 0.0));
         let spine1 = self.bone_pos(&["spine_01", "spine"], Vec3::new(0.0, 0.60, 0.0));
-        pelvis.y.lerp(spine1.y, 0.45).clamp(
-            self.min_y + 0.51 * self.height,
-            self.min_y + 0.60 * self.height,
-        )
+        // A short first spine segment can put the belt through the seated
+        // thigh. Allow for the hip crease using the length of the trunk.
+        let high_hip = |name| self.bone_pos(&[name], Vec3::new(0., 0.48, 0.)).y;
+        let hip = f32::midpoint(high_hip("thigh_l"), high_hip("thigh_r"));
+        let neck = self
+            .bone_pos(&["neck_01", "neck"], Vec3::new(0., 0.83, 0.))
+            .y;
+        pelvis
+            .y
+            .lerp(spine1.y, 0.45)
+            .max(hip.lerp(neck, 0.22))
+            .clamp(
+                self.min_y + 0.51 * self.height,
+                self.min_y + 0.625 * self.height,
+            )
     }
 
     /// Measure the base-of-neck collar height.

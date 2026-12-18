@@ -29,6 +29,8 @@ mod bank;
 mod clip;
 pub mod feet;
 mod gait;
+mod hem;
+pub use hem::HemLift;
 mod importers;
 mod layers;
 mod loops;

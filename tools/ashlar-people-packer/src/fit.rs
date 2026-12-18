@@ -53,14 +53,37 @@ fn triangle(vertices: &[Vec3], ids: &[u32]) -> Tri {
     std::array::from_fn(|i| vertices[ids[i] as usize])
 }
 
-fn skin(mesh: &CookedMesh, matrices: &[Mat4]) -> Vec<Vec3> {
+fn skin(
+    mesh: &CookedMesh,
+    matrices: &[Mat4],
+    clip: Option<&ashlar_people_anim::CompressedClip>,
+    seconds: f32,
+    lap: &ashlar_people_anim::HemLift,
+) -> Vec<Vec3> {
+    let shapes: Vec<_> = mesh
+        .morphs
+        .iter()
+        .filter_map(|target| {
+            Some((
+                target,
+                lap.weight(&target.name)
+                    .or_else(|| clip?.shape(&target.name, seconds))?,
+            ))
+        })
+        .filter(|(_, weight)| weight.abs() > 1e-6)
+        .collect();
     mesh.positions
         .iter()
         .zip(&mesh.joint_indices)
         .zip(&mesh.joint_weights)
-        .map(|((&p, ids), w)| {
+        .enumerate()
+        .map(|(index, ((&p, ids), w))| {
+            let mut point = Vec3::from(p);
+            for (target, weight) in &shapes {
+                point += Vec3::from(target.positions[index]) * *weight;
+            }
             (0..4)
-                .map(|i| matrices[usize::from(ids[i])].transform_point3(Vec3::from(p)) * w[i])
+                .map(|i| matrices[usize::from(ids[i])].transform_point3(point) * w[i])
                 .sum()
         })
         .collect()
@@ -239,7 +262,13 @@ impl<'a> Fit<'a> {
             stitches,
         })
     }
-    fn check<'c>(&self, name: &'c str, seconds: f32, pose: &Pose) -> Frame<'c> {
+    fn check<'c>(
+        &self,
+        name: &'c str,
+        seconds: f32,
+        pose: &Pose,
+        clip: Option<&ashlar_people_anim::CompressedClip>,
+    ) -> Frame<'c> {
         // Pose::world is a change from the bind frame. Reconstruct the
         // posed frame before applying the inverse bind transform.
         let transforms: Vec<_> = self
@@ -254,6 +283,7 @@ impl<'a> Fit<'a> {
                 ) * Mat4::from_cols_array(bind)
             })
             .collect();
+        let lap = ashlar_people_anim::HemLift::of(&self.rig, pose);
         let mut layers = Vec::new();
         let mut body = Vec::new();
         for (i, mesh) in self.beneath.iter().enumerate() {
@@ -262,7 +292,7 @@ impl<'a> Fit<'a> {
             } else {
                 &mut body
             };
-            let points = skin(mesh, &transforms);
+            let points = skin(mesh, &transforms, clip, seconds, &lap);
             inner.extend(
                 mesh.indices
                     .as_chunks::<3>()
@@ -273,7 +303,7 @@ impl<'a> Fit<'a> {
         }
         let skin_tree = Tree::build(&mut body);
         let layer_tree = Tree::build(&mut layers);
-        let panel = skin(self.panel, &transforms);
+        let panel = skin(self.panel, &transforms, clip, seconds, &lap);
         let seam_mm = self
             .stitches
             .iter()
@@ -326,7 +356,7 @@ pub(super) fn scan(ask: &Ask) -> Result<()> {
         println!("{}", serde_json::to_string(&sample)?);
         Ok(())
     };
-    show(fit.check("bind", 0., &pose))?;
+    show(fit.check("bind", 0., &pose, None))?;
     for requested in &ask.clip {
         let (name, at) = requested
             .rsplit_once(':')
@@ -342,7 +372,7 @@ pub(super) fn scan(ask: &Ask) -> Result<()> {
             );
             clip.sample_into(time, &mut pose);
             fit.rig.apply_twist_bones(&mut pose);
-            show(fit.check(name, time, &pose))
+            show(fit.check(name, time, &pose, Some(clip)))
         };
         if let Some(time) = at {
             sample(time.parse()?)?;

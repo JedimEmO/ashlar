@@ -647,6 +647,9 @@ struct CastAsk {
     /// Cut the skin beneath short sleeves as a separate, removable piece.
     #[arg(long)]
     sleeve_roots: bool,
+    /// Generate leg-driven shape corrections on short tunic skirts.
+    #[arg(long)]
+    moving_hems: bool,
     /// The directory the people are written to.
     #[arg(short, long)]
     out: PathBuf,
@@ -679,8 +682,9 @@ fn cook_cast(ask: &CastAsk) -> Result<()> {
     let body_pack = decode_body_pack(&bytes)?;
     let recipe = recipe::resolve(ask, &body_pack)?;
     let imported = read_clips(&ask.clips, &ask.looped)?;
-    let workshop =
-        PeopleWorkshop::new(body_pack, ask.detail.detail()).with_sleeve_roots(ask.sleeve_roots);
+    let workshop = PeopleWorkshop::new(body_pack, ask.detail.detail())
+        .with_sleeve_roots(ask.sleeve_roots)
+        .with_moving_hems(ask.moving_hems);
     fs::create_dir_all(&ask.out).with_context(|| format!("making {}", ask.out.display()))?;
     if let Some(path) = &ask.record {
         recipe.save(path)?;

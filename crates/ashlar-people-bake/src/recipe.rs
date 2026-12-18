@@ -573,6 +573,11 @@ impl PeopleWorkshop {
                 continue;
             }
             let mesh_i = push_mesh(drawn, piece, None, Order::Cache);
+            let cooked = &mut drawn.meshes[mesh_i as usize];
+            if self.moving_hems && piece.name.ends_with("_skirt") {
+                crate::hem::fit(cooked, &equipped.character.skeleton);
+            }
+            let morph_weights = count16(cooked.morphs.len());
             let mat_i = self.push_garment_material(drawn, baked, &piece.material, size)?;
             drawn.parts.push(CookedPart {
                 name: piece.name.clone(),
@@ -581,7 +586,7 @@ impl PeopleWorkshop {
                 attach: CookedAttach::Skin,
                 casts_shadows: self.part_casts_shadows(&piece.name, true),
                 visible_to: None,
-                morph_weights: count16(piece.morph_targets.len()),
+                morph_weights,
                 role: PartRole::Other,
                 shown: Shown::Always,
             });

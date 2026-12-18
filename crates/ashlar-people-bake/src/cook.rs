@@ -64,8 +64,9 @@ pub struct ImportedClip {
 /// hair map's baked bytes as its first level, bakes the cards from their planes, keeps the
 /// layered parts in their authored triangle order, colours a bald head's far pieces from
 /// the bake its near head is drawn with, and puts back the far skin's normals and the
-/// garments' stand-off of half a level's error.
-pub const COOK_REVISION: u32 = 8;
+/// garments' stand-off of half a level's error. Revision 9 measures the waist
+/// above the hip crease and can bake leg-driven corrections into short hems.
+pub const COOK_REVISION: u32 = 9;
 
 /// Parts whose shadows are dropped when `PeopleDetail::small_shadows` is false.
 const SHADOWLESS: [&str; 13] = part_names::THIN_SHADOW;
@@ -1384,6 +1385,46 @@ mod tests {
             }
         }
         assert!(met >= 8, "the head meets the body at {met} vertices");
+    }
+
+    #[test]
+    fn a_short_hem_follows_both_knees_only_when_requested() {
+        let cook = |moving| {
+            let garments = workshop()
+                .with_moving_hems(moving)
+                .cook_garments(&CharacterSpec::default(), &OutfitPreset::Commoner.build())
+                .expect("cut the tunic");
+            let torso = garments
+                .iter()
+                .find(|g| g.slot == "torso")
+                .expect("torso garment");
+            let read = CookedGarment::from_bytes(&torso.to_bytes().expect("encode torso"))
+                .expect("decode torso");
+            let panel = read
+                .drawn
+                .parts
+                .iter()
+                .find(|part| part.name.ends_with("_skirt"))
+                .expect("hem");
+            let mesh = &read.drawn.meshes[panel.mesh as usize];
+            assert_eq!(usize::from(panel.morph_weights), mesh.morphs.len());
+            for m in &mesh.morphs {
+                assert!(m.positions.iter().flatten().all(|v| v.is_finite()));
+                assert!(m.positions.iter().flatten().any(|v| v.abs() > 0.001));
+            }
+            (
+                read.fits,
+                mesh.morphs
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (off, names) = cook(false);
+        assert_eq!(names, Vec::<String>::new());
+        let (on, names) = cook(true);
+        assert_eq!(off, on);
+        assert_eq!(names, ashlar_people_anim::HemLift::NAMES);
     }
 
     #[test]
