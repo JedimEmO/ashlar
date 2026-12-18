@@ -1098,7 +1098,9 @@ impl PeopleWorkshop {
             let aux = changed.as_ref().unwrap_or(aux);
             let mesh_i = push_mesh(drawn, aux, None, Order::Cache);
             let mat_i = match of_pack {
-                Some(index) => self.push_pack_material(drawn, index, &mut maps, equipped, None),
+                Some(index) => {
+                    self.push_pack_material(drawn, mesh_i, index, &mut maps, equipped, None)
+                }
                 None => push_material(
                     drawn,
                     CookedMaterial {
@@ -1293,7 +1295,7 @@ impl PeopleWorkshop {
                 .then(|| crate::complexion::Tile::for_head(&self.pack, index, &mut piece.uvs))
                 .flatten();
             let mesh_i = push_mesh(drawn, &piece, shade, Order::Cache);
-            let mat_i = self.push_pack_material(drawn, index, maps, equipped, tile);
+            let mat_i = self.push_pack_material(drawn, mesh_i, index, maps, equipped, tile);
             drawn.parts.push(CookedPart {
                 casts_shadows: self.own_part_casts_shadows(drawn, mat_i, &piece),
                 name,
@@ -1540,9 +1542,35 @@ impl PeopleWorkshop {
         }
     }
 
+    fn wet_eye(
+        &self,
+        mesh: Option<&mut CookedMesh>,
+        material: &ashlar_people::PackMaterial,
+        base: &CookedStandard,
+    ) -> Option<CookedMaterial> {
+        let layout = material.iris?;
+        let map = self.pack.images.get(material.base_color_map? as usize)?;
+        let mesh = mesh.filter(|m| !m.tangents.is_empty())?;
+        let uv_transform = crate::iris::cornea(&mut mesh.uvs, map, layout, base.uv_transform)?;
+        Some(CookedMaterial {
+            kind: MaterialKind::Eye {
+                params: [0.007, IRIS_RADIUS_UV, 0., 0.],
+            },
+            base: CookedStandard {
+                uv_transform,
+                perceptual_roughness: 0.105,
+                ior: 1.336,
+                clearcoat: 1.,
+                clearcoat_perceptual_roughness: 0.025,
+                ..base.clone()
+            },
+        })
+    }
+
     fn push_pack_material(
         &self,
         drawn: &mut CookedDrawn,
+        mesh_index: u32,
         index: usize,
         maps: &mut OwnMaps<'_>,
         equipped: &EquippedCharacter,
@@ -1600,6 +1628,10 @@ impl PeopleWorkshop {
             uv_transform: material.uv_transform,
             ..standard_default()
         };
+        if let Some(eye) = self.wet_eye(drawn.meshes.get_mut(mesh_index as usize), material, &base)
+        {
+            return push_material(drawn, eye);
+        }
         let kind = if material.skin {
             // The skin shader over the pack's own maps; its pores are the maps' own.
             MaterialKind::Skin {

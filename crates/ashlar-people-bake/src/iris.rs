@@ -6,6 +6,35 @@ use ashlar_people::{CharacterSpec, PackImage, pack::Iris};
 use ashlar_people_skin::RgbaImage;
 use glam::{Vec3, vec2, vec3};
 
+/// The eye shader measures the iris in a centred, square UV frame. Map
+/// vertices there, then apply the inverse transform for texture sampling.
+/// The source can be a rectangle and the pupil can be off centre. Keep
+/// rotated and mirrored atlases on their original tangent basis.
+pub(super) fn cornea(
+    uvs: &mut [[f32; 2]],
+    image: &PackImage,
+    layout: Iris,
+    transform: [f32; 6],
+) -> Option<[f32; 6]> {
+    use ashlar_people_skin::IRIS_RADIUS_UV;
+    let [sx, skew_y, skew_x, sy, x, y] = transform;
+    if uvs.is_empty() || skew_x != 0. || skew_y != 0. || sx <= 0. || sy <= 0. {
+        return None;
+    }
+    let centre = glam::Vec2::from(layout.centre);
+    let size =
+        vec2(1., image.width as f32 / image.height as f32) * (layout.radius / IRIS_RADIUS_UV);
+    if !size.is_finite() || size.min_element() < 1e-5 {
+        return None;
+    }
+    for uv in uvs {
+        let at = glam::Vec2::from(*uv) * vec2(sx, sy) + vec2(x, y);
+        *uv = ((at - centre) / size + glam::Vec2::splat(0.5)).to_array();
+    }
+    let offset = centre - size * 0.5;
+    Some([size.x, 0., 0., size.y, offset.x, offset.y])
+}
+
 fn fade(a: f32, b: f32, t: f32) -> f32 {
     let u = ((t - a) / (b - a)).clamp(0., 1.);
     u * u * (3. - 2. * u)
@@ -70,6 +99,42 @@ pub(super) fn paint(image: &PackImage, layout: Iris, spec: &CharacterSpec) -> Rg
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_displaced_iris_on_a_rectangular_atlas_is_centred_then_reads_its_own_pixels() {
+        let source = PackImage {
+            name: "cornea".into(),
+            width: 128,
+            height: 64,
+            srgb: true,
+            repeat_u: false,
+            repeat_v: false,
+            rgba: vec![255; 128 * 64 * 4],
+        };
+        let layout = Iris {
+            centre: [0.43, 0.54],
+            radius: 0.11,
+        };
+        let initial = [[0.66, 0.54], [0.88, 0.54], [0.66, 0.76], [0.11, 0.09]];
+        let mut projected = initial;
+        let transform = [0.5, 0., 0., 1., 0.1, 0.];
+        let [width, _, _, height, left, top] =
+            cornea(&mut projected, &source, layout, transform).expect("iris transform");
+        let radius = ashlar_people_skin::IRIS_RADIUS_UV;
+        let centre = glam::Vec2::splat(0.5);
+        for (i, [u, v]) in projected.into_iter().enumerate() {
+            let [x, y] = initial[i];
+            let sampled = vec2(left + width * u, top + height * v);
+            assert!(sampled.distance(vec2(0.5 * x + 0.1, y)) < 1e-6);
+            if i < 3 {
+                let r = if i == 0 { 0. } else { radius };
+                assert!((vec2(u, v).distance(centre) - r).abs() < 1e-6);
+            }
+        }
+        let before = projected;
+        assert!(cornea(&mut projected, &source, layout, [0., 1., -1., 0., 0., 0.]).is_none());
+        assert_eq!(before, projected);
+    }
+
     #[test]
     fn changing_eye_colour_leaves_the_white_and_the_pupil_alone() {
         let source = PackImage {
