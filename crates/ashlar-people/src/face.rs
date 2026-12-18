@@ -56,3 +56,17 @@ impl FaceFrame {
         )
     }
 }
+
+mod moves;
+pub(crate) use moves::Motion;
+
+impl FaceFrame {
+    /// Each measured control's short name and offset in metres at a bind
+    /// point. Evaluate the same field on every skin island, brow and lash.
+    pub fn controls(
+        self,
+    ) -> impl ExactSizeIterator<Item = (&'static str, impl Fn(Vec3) -> Vec3 + Copy)> {
+        moves::fields()
+            .map(move |(name, field)| (name, move |p| field(self.point(p)) * (self.span / 60.)))
+    }
+}

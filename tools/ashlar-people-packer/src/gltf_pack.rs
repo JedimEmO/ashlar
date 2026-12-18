@@ -1025,6 +1025,9 @@ fn compile_gltf_document(
                 identity.insert(pos);
                 identity.insert(neg);
             }
+            SliderRule::Facial { .. } => {
+                anyhow::bail!("measured sliders are generated with face_frame");
+            }
             // It moves the body about its bones and names no shape.
             SliderRule::Reshape { .. } => {}
         }

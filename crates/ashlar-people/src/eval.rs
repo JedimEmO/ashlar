@@ -363,12 +363,24 @@ pub fn generate_character_with_head(
     generate(pack, body, Some(head), hidden_regions)
 }
 
+struct ExpressionSpace {
+    held: BTreeMap<String, f32>,
+    motion: Option<crate::face::Motion>,
+}
+impl ExpressionSpace {
+    fn delta(&self, pack: &BodyPack, vertex: u32, by: Vec3) -> Vec3 {
+        self.motion
+            .as_ref()
+            .map_or(by, |m| m.delta(pack, vertex, by))
+    }
+}
+
 /// Deformed rest positions, height scale, and any resting expression morph
 /// weights that were baked via `spec.sculpt_overrides`.
 struct DeformedRest {
     positions: Vec<Vec3>,
     height_scale: f32,
-    baked_expr_weights: BTreeMap<String, f32>,
+    expressions: ExpressionSpace,
     /// What the pack's reshape sliders did beside moving the vertices, if any did.
     reshape: Option<Reshape>,
 }
@@ -378,7 +390,10 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec, rigging: &Rigging<'_>) -> Defor
     // 1. Identity morphs, and the resting expressions in `sculpt_overrides`.
     let mut deformed = cm.positions.clone();
     let weights = resolve_identity_weights(pack, spec);
-    let mut baked_expr_weights = BTreeMap::new();
+    let mut expressions = ExpressionSpace {
+        held: BTreeMap::new(),
+        motion: crate::face::Motion::of(pack, &weights),
+    };
     for morph in &pack.morphs {
         let is_override = spec.sculpt_overrides.contains_key(morph.name.as_str());
         if morph.category != MorphCategory::Identity && !is_override {
@@ -388,11 +403,17 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec, rigging: &Rigging<'_>) -> Defor
             && w.abs() > 1e-5
         {
             if morph.category != MorphCategory::Identity {
-                baked_expr_weights.insert(morph.name.clone(), w);
+                expressions.held.insert(morph.name.clone(), w);
             }
             for &delta in &morph.deltas {
                 if let Some(pos) = deformed.get_mut(delta.vertex as usize) {
-                    *pos += morph.decode_delta(delta) * w;
+                    let by = morph.decode_delta(delta);
+                    let shifted = if morph.category == MorphCategory::Identity {
+                        by
+                    } else {
+                        expressions.delta(pack, delta.vertex, by)
+                    };
+                    *pos += shifted * w;
                 }
             }
         }
@@ -430,7 +451,7 @@ fn deform(pack: &BodyPack, spec: &CharacterSpec, rigging: &Rigging<'_>) -> Defor
     DeformedRest {
         positions: deformed,
         height_scale,
-        baked_expr_weights,
+        expressions,
         reshape,
     }
 }
@@ -445,7 +466,7 @@ fn put_head(
     deformed: &mut [Vec3],
     body_scale: f32,
     theirs: &CharacterSpec,
-) -> (Vec<f32>, f32, BTreeMap<String, f32>) {
+) -> (Vec<f32>, f32, ExpressionSpace) {
     let head_rest = deform(pack, theirs, rigging);
     let head_bone_idx = pack
         .head_swap
@@ -471,7 +492,7 @@ fn put_head(
             *position += (*target - shift - *position) * r;
         }
     }
-    (reach, head_rest.height_scale, head_rest.baked_expr_weights)
+    (reach, head_rest.height_scale, head_rest.expressions)
 }
 
 /// How much each of the pack's vertices is the head's: 0 on the body, along the edge where
@@ -1069,7 +1090,7 @@ fn generate(
         norm_h != *spec
     });
 
-    let (active_spec, head_reach_opt, morph_height_scale, baked_expr_weights) = if head_differs {
+    let (active_spec, head_reach_opt, morph_height_scale, expressions) = if head_differs {
         let h = head.expect("head_differs implies head is Some");
         let mut theirs = h.clone();
         theirs.phenotype.height_m = spec.phenotype.height_m;
@@ -1088,18 +1109,13 @@ fn generate(
         theirs.phenotype.height_m = spec.phenotype.height_m;
         theirs.rig = spec.rig;
         theirs.lod = spec.lod;
-        (
-            theirs,
-            None,
-            body_rest.height_scale,
-            body_rest.baked_expr_weights,
-        )
+        (theirs, None, body_rest.height_scale, body_rest.expressions)
     } else {
         (
             spec.clone(),
             None,
             body_rest.height_scale,
-            body_rest.baked_expr_weights,
+            body_rest.expressions,
         )
     };
 
@@ -1199,12 +1215,13 @@ fn generate(
             continue;
         }
         let delta_scale =
-            morph_height_scale * unbaked_share(&baked_expr_weights, morph.name.as_str());
+            morph_height_scale * unbaked_share(&expressions.held, morph.name.as_str());
 
         coarse_scratch.fill(Vec3::ZERO);
         for &delta in &morph.deltas {
             if let Some(slot) = coarse_scratch.get_mut(delta.vertex as usize) {
-                let moved = morph.decode_delta(delta) * delta_scale;
+                let moved =
+                    expressions.delta(pack, delta.vertex, morph.decode_delta(delta)) * delta_scale;
                 *slot = reshape.map_or(moved, |reshape| reshape.delta(delta.vertex, moved));
             }
         }
@@ -1300,7 +1317,8 @@ fn generate(
                 &deformed,
                 &skeleton,
                 &Deltas {
-                    scale: &|morph| morph_height_scale * unbaked_share(&baked_expr_weights, morph),
+                    expressions: &expressions,
+                    scale: &|morph| morph_height_scale * unbaked_share(&expressions.held, morph),
                     reshape,
                 },
                 filter_hero,
@@ -1318,7 +1336,7 @@ fn generate(
                     &rigging,
                     &deformed,
                     active_spec.phenotype.height_m,
-                    &|morph| morph_height_scale * unbaked_share(&baked_expr_weights, morph),
+                    &|morph| morph_height_scale * unbaked_share(&expressions.held, morph),
                     filter_hero,
                 ),
             };
@@ -1424,6 +1442,7 @@ fn pack_colors(pack: &BodyPack, canon: impl Iterator<Item = u32>) -> Vec<[f32; 4
 /// How a shape's deltas are taken onto a character: `scale` times for the shape of that
 /// name, and stretched as the reshaped body is where each is.
 struct Deltas<'a> {
+    expressions: &'a ExpressionSpace,
     scale: &'a dyn Fn(&str) -> f32,
     reshape: Option<&'a Reshape>,
 }
@@ -1581,7 +1600,10 @@ fn aux_shapes(
         let mut most = 0.0_f32;
         for &delta in &morph.deltas {
             if let Some(targets) = canon_to_new.get(&delta.vertex) {
-                let moved = morph.decode_delta(delta) * scale;
+                let moved = deltas
+                    .expressions
+                    .delta(pack, delta.vertex, morph.decode_delta(delta))
+                    * scale;
                 let moved = reshape.map_or(moved, |reshape| reshape.delta(delta.vertex, moved));
                 most = most.max(moved.length());
                 for &v in targets {
@@ -1906,6 +1928,11 @@ fn resolve_identity_weights(pack: &BodyPack, spec: &CharacterSpec) -> BTreeMap<S
     for slider in &pack.sliders {
         let val = pack.slider_value(slider, spec);
         match &slider.rule {
+            SliderRule::Facial { .. } => {
+                if val.abs() > 1e-5 {
+                    map.insert(slider.name.clone(), val);
+                }
+            }
             SliderRule::Direct { target, bias } => {
                 let w = val + *bias;
                 if w.abs() > 1e-5 {

@@ -225,6 +225,12 @@ pub enum SliderRule {
         /// What each unit of the slider adds to each bone's piece.
         bones: Vec<BoneGrowth>,
     },
+    /// Weigh the measured shape of the same name. Carry its displacement
+    /// through expression endpoints on the face, including brows and lashes.
+    Facial {
+        /// Measurements used to generate the neutral shape.
+        frame: crate::FaceFrame,
+    },
 }
 
 /// What a unit of a [`SliderRule::Reshape`] slider adds to the piece of the body about
@@ -906,6 +912,31 @@ impl BodyPack {
         Ok(())
     }
 
+    fn validate_face(&self) -> Result<(), PackError> {
+        let mut measured = None;
+        for slider in &self.sliders {
+            let SliderRule::Facial { frame } = slider.rule else {
+                continue;
+            };
+            let known = slider
+                .name
+                .strip_prefix("face.")
+                .is_some_and(|key| frame.controls().any(|(name, _)| name == key));
+            let found = self
+                .morphs
+                .iter()
+                .any(|m| m.name == slider.name && m.category == MorphCategory::Identity);
+            if !frame.valid() || measured.is_some_and(|other| other != frame) || !known || !found {
+                return Err(PackError::Malformed(format!(
+                    "the measured slider {} needs a known face control, matching shape and common frame",
+                    slider.name
+                )));
+            }
+            measured = Some(frame);
+        }
+        Ok(())
+    }
+
     /// Checks that each reshape slider grows bones the pack has, by amounts that are
     /// numbers.
     fn validate_reshapes(&self) -> Result<(), PackError> {
@@ -1467,6 +1498,7 @@ impl BodyPack {
         self.validate_dyes()?;
         self.validate_traits()?;
         self.validate_reshapes()?;
+        self.validate_face()?;
         let m = &self.mesh;
         let v_count = m.positions.len();
         let q_count = m.quads.len();
