@@ -38,6 +38,11 @@ struct Frame<'a> {
     seconds: f32,
     /// Largest opening between coincident vertices of the panel in bind pose.
     seam_mm: f32,
+    /// Visible and hidden panel area together relative to the bind pose.
+    area_ratio: f64,
+    /// Worst absolute principal strain per triangle, averaged by rest area.
+    /// Unlike area alone, stretching one way and shrinking the other cannot cancel.
+    mean_strain: f64,
     /// Number of outer triangles crossed by the inner surface.
     crossing: usize,
     skin: usize,
@@ -309,11 +314,14 @@ impl<'a> Fit<'a> {
             .iter()
             .map(|&(i, j)| panel[i].distance(panel[j]) * 1000.)
             .fold(0., f32::max);
+        let mut change = Deformation::default();
         let mut centres = Vec::new();
         let mut flesh = 0;
         let mut cloth = 0;
         for ids in self.panel.indices.as_chunks::<3>().0 {
             let face = triangle(&panel, ids);
+            let rest = ids.map(|i| Vec3::from(self.panel.positions[i as usize]));
+            change.measure(rest, face);
             let area = Bounds::of(&[face]);
             let hits_skin = skin_tree.crosses(face, &area);
             let hits_cloth = layer_tree.crosses(face, &area);
@@ -331,12 +339,52 @@ impl<'a> Fit<'a> {
             clip: name,
             seconds,
             seam_mm,
+            area_ratio: change.area / change.rest.max(f64::EPSILON),
+            mean_strain: change.strain / change.rest.max(f64::EPSILON),
             skin: flesh,
             cloth,
             stitched_pairs: self.stitches.len(),
             crossing: centres.len(),
             centres,
         }
+    }
+}
+
+// A triangle's two edges span its material coordinates. Compare their
+// Gram matrices before and after the pose. The two roots of that
+// generalised eigenproblem are the squared principal stretches.
+#[derive(Default)]
+struct Deformation {
+    rest: f64,
+    area: f64,
+    strain: f64,
+}
+
+impl Deformation {
+    fn measure(&mut self, before: Tri, after: Tri) {
+        let gram = |[origin, x, y]: Tri| {
+            let first = (x - origin).as_dvec3();
+            let second = (y - origin).as_dvec3();
+            (
+                first.length_squared(),
+                first.dot(second),
+                second.length_squared(),
+                first.cross(second).length(),
+            )
+        };
+        let (xx, xy, yy, rest) = gram(before);
+        if rest < 1e-13 {
+            return;
+        }
+        let (uu, uv, vv, area) = gram(after);
+        let trace = (xx * vv + yy * uu - 2. * xy * uv) / (rest * rest);
+        let det = area / rest;
+        let delta = (trace * trace - 4. * det * det).max(0.).sqrt();
+        let high = f64::midpoint(trace, delta).max(0.).sqrt();
+        let low = f64::midpoint(trace, -delta).max(0.).sqrt();
+        self.rest += rest;
+        self.area += area;
+        self.strain += rest * (high - 1.).max(1. - low);
     }
 }
 
@@ -389,6 +437,17 @@ pub(super) fn scan(ask: &Ask) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strain_distinguishes_rotation_from_a_stretch_that_preserves_area() {
+        let face = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        let mut change = Deformation::default();
+        change.measure(face, [Vec3::ZERO, Vec3::Y, Vec3::Z]);
+        assert!(change.strain.abs() < 1e-8);
+        change.measure(face, [Vec3::ZERO, Vec3::X * 2., Vec3::Y * 0.5]);
+        assert!((change.area - change.rest).abs() < 1e-8);
+        assert!((change.strain / change.rest - 0.5).abs() < 1e-8);
+    }
 
     #[test]
     fn seams_that_touch_are_not_crossings() {

@@ -36,12 +36,19 @@ impl Leg {
         let approach = blend((depth + 0.106) / 0.56);
         let rise = (depth + 0.105).clamp(0., 0.51) / 0.51;
         let shin = blend((depth - 0.34) / 0.39);
-        let z = (knee * (0.93 * approach + 0.059 * roll)).max(self.foot.z * shin * 0.82);
+        let travel = (knee * (0.93 * approach + 0.059 * roll)).max(self.foot.z * shin * 0.80);
+        // The flared cut already has slack in front. A long straight
+        // step uses it up and lifts the hem over the leading toe. With
+        // the thigh folded to the chest that extra lift is unnecessary.
+        let stride = blend((self.foot.z - 0.31) / 0.24) * (1. - blend((lift - 0.33) / 0.095));
+        let slack = (0.117 - 0.055 * stride) * blend((depth - 0.02) / 0.59);
+        let z = (travel - slack).max(travel * 0.25);
         // When the pelvis pitches forward on the way out of a chair,
         // the knee can rise above the belt in pelvis space. Keep the
         // skirt on top of the thighs even near the root of the fold.
         let deep = (lift - 0.433).max(0.);
-        let y = (lift * 1.17).min(0.63) * rise
+        let y = stride * shin * 0.090
+            + (lift * 1.17).min(0.63) * rise
             + deep * 0.88 * blend((depth + 0.13) / 0.081) * (1. - rise).powi(2);
         [y, z]
     }
@@ -50,8 +57,13 @@ impl Leg {
         let foot = (-self.foot.z).max(0.);
         let past = blend((depth - 0.02) / 0.46);
         let shin = blend((depth - 0.13) / 0.42);
-        let z = (knee * past).max(foot * shin) * 1.05;
-        let y = (self.knee.y.max(0.) * past).max(self.foot.y.max(0.) * shin * 0.45);
+        let travel = (knee * past).max(foot * shin);
+        // The raised heel can be behind the knee even when the knee
+        // has only just passed the hip. Leave room for the boot.
+        let kick = blend((self.foot.y - 0.21) / 0.22) * blend(foot / 0.126);
+        let slack = (0.128 * (1. - kick)) * blend((depth + 0.01) / 0.61);
+        let z = (travel - slack).max(travel * 0.18) + 0.049 * kick * shin;
+        let y = (self.knee.y.max(0.) * past).max(self.foot.y.max(0.) * shin * 0.39);
         [y, z]
     }
     fn width(self, sign: f32, depth: f32) -> f32 {
@@ -89,7 +101,11 @@ impl Drape {
             (high - h) / (high - depth)
         };
         let left = blend((p.x + 0.154) / 0.308);
-        let front = blend((p.z + 0.127) / 0.254);
+        // Spread the motion over the wider hem. A fixed width here
+        // stretches the narrow strip at each side seam as the legs part.
+        let reach = (0.137 + 0.27 * h.max(0.)).min(0.42);
+        let back = reach.min(0.224);
+        let front = blend((back + p.z) / (back + reach));
         let channel = match index % CHANNELS {
             0 => Vec3::Y * front * left,
             1 => Vec3::Z * front * left,
@@ -97,8 +113,8 @@ impl Drape {
             3 => Vec3::Z * front * (1. - left),
             4 => Vec3::Y * (1. - front),
             5 => Vec3::NEG_Z * (1. - front),
-            6 => Vec3::X * blend(p.x / 0.19),
-            _ => Vec3::NEG_X * blend(-p.x / 0.19),
+            6 => Vec3::X * blend(p.x / 0.235) * front,
+            _ => Vec3::NEG_X * blend(-p.x / 0.235) * front,
         };
         channel * ramp.max(0.)
     }
@@ -130,17 +146,21 @@ impl Drape {
             let seated = blend((left.foot.z.min(right.foot.z) - 0.075) / 0.32);
             // The raised knee takes up slack across the lap. The calf on the
             // other side can still carry the back of the skirt on a long step.
-            let by = lby.max(rby) * 0.69;
+            let by = lby.max(rby) * (0.77 - 0.08 * seated);
             let bz = lbz.max(rbz) - 0.51 * lz.min(rz) * blend((d - 0.27) / 0.49) * seated;
+            // Pull the sides of the front panel in as the step uses
+            // its fullness. The back must still clear a lifted heel.
+            let tighten =
+                (lz.max(rz) + bz.max(0.)) * blend((d - 0.07) / 0.53) * 0.095 * (1. - seated);
             out[row * CHANNELS..][..CHANNELS].copy_from_slice(&[
-                ly + 0.68 * joined * (ry - ly).max(0.),
-                lz + 0.72 * joined * (rz - lz).max(0.),
-                ry + 0.68 * joined * (ly - ry).max(0.),
-                rz + 0.72 * joined * (lz - rz).max(0.),
+                ly + 0.88 * joined * (ry - ly).max(0.),
+                lz + 0.70 * joined * (rz - lz).max(0.),
+                ry + 0.88 * joined * (ly - ry).max(0.),
+                rz + 0.70 * joined * (lz - rz).max(0.),
                 by,
                 bz,
-                left.width(1., d),
-                right.width(-1., d),
+                left.width(1., d) - tighten,
+                right.width(-1., d) - tighten,
             ]);
         }
         Self(out)
@@ -170,12 +190,29 @@ mod tests {
             knee: Vec3::new(0.05, 0.434, 0.434),
             foot: Vec3::new(0.05, 0.43, 0.46),
         };
+        // The flared cut already has slack in front. A long straight
+        // step uses it up and lifts the hem over the leading toe. With
+        // the thigh folded to the chest that extra lift is unnecessary.
         let stride = Drape::around([bent, Leg::default()]);
         let front = Vec3::new(0.157, -0.462, 0.169);
         let other = Vec3::new(-front.x, front.y, front.z);
         let step = displacement(&stride, front);
         let joined = displacement(&stride, other);
-        assert!(step.y > 0.42 && step.z > 0.4 && step.x > 0.);
+        assert!(step.y > 0.42);
+        let straight = Leg {
+            knee: bent.knee.with_x(0.),
+            foot: bent.foot.with_x(0.),
+        };
+        let straight_front = displacement(&Drape::around([straight, Leg::default()]), front);
+        assert!(step.x > straight_front.x + 0.01);
+        // Count the room in the pattern as well as the displacement.
+        // Moving the entire front out by the full leg travel balloons
+        // the skirt by the amount it already cleared the knee at rest.
+        let clearance = front.z + step.z - bent.knee.z;
+        assert!(
+            (0.026..0.102).contains(&clearance),
+            "knee clearance {clearance}"
+        );
         assert!(joined.z < step.z && joined.z > step.z * 0.5);
         assert_eq!(
             displacement(&stride, Vec3::new(0.08, 0.135, 0.12)),
