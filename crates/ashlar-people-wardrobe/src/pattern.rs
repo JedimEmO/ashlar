@@ -1019,7 +1019,14 @@ impl<'a, 'b> Cut<'a, 'b> {
         // Denser gores catch the narrower silk pleats, especially
         // at the hem. Reuse both rows while sewing the rings.
         let damask = material.material == "cloth:damask";
-        let (columns, rows): (usize, usize) = if damask { (112, 28) } else { (64, 18) };
+        let wool = material.material == "cloth:bound_wool";
+        let (columns, rows): (usize, usize) = if damask {
+            (112, 28)
+        } else if wool {
+            (96, 24)
+        } else {
+            (64, 18)
+        };
         let mut panels = Panels::default();
         let mut pins = Vec::new();
         let mut stitches = Vec::new();
@@ -1058,7 +1065,13 @@ impl<'a, 'b> Cut<'a, 'b> {
         let mut uv_width = PI * (seat.width + seat.depth) / tile;
         if braided {
             // End on a complete motif at the centre seam.
-            let repeats = if damask { 4. } else { 5. };
+            let repeats = if damask {
+                4.
+            } else if wool {
+                12.
+            } else {
+                5.
+            };
             uv_width = (uv_width * repeats).round() / repeats;
         }
         let vent_row =
@@ -1117,7 +1130,10 @@ impl<'a, 'b> Cut<'a, 'b> {
                     + side * (opening * front.powi(6) - 0.060 * vent * back.powi(8));
                 let waist = self.waist_point(theta, hip_surface);
                 let dir = Vec3::new(theta.sin(), 0.0, theta.cos());
-                let hem = self.pattern.skirt_length_m * self.scale * (1.0 - 0.10 * front.powi(3));
+                // The open coat curves away from the front split. A sewn
+                // gown needs just enough rise for the instep.
+                let rise = if wool { 0.024 } else { 0.10 };
+                let hem = self.pattern.skirt_length_m * self.scale * (1.0 - rise * front.powi(3));
                 let y = self.waist - v * hem;
                 // Pleats: rounded ridges between narrow valleys, uneven in width, that deepen
                 // towards the hem as the cloth falls away from the hips.
@@ -1126,6 +1142,12 @@ impl<'a, 'b> Cut<'a, 'b> {
                     let pleat = 7.0 * theta + wander + 0.23 * (theta * 3.0 + v * 5.0).sin();
                     let flounce = 0.52 * (4.0 * theta + v * 2.0).cos();
                     2.85 * (pleat.sin().abs() - 0.48) + flounce
+                } else if wool {
+                    // A thick wool fold turns gradually. Keep the centre
+                    // front on a broad crest between the pleats.
+                    let bias = 1. - front.powi(4);
+                    let angle = 9. * theta + 1.45 * bias * wander + 0.6 * v;
+                    1.22 * angle.cos() - 0.26 * (2. * angle).cos()
                 } else {
                     HEM_PLEAT_DEPTH * ((4.5 * theta + wander + 0.3 * v).sin().abs() - 0.55)
                 };
@@ -1506,6 +1528,48 @@ mod tests {
             assert_eq!(closed.joint_weights[start], closed.joint_weights[end]);
             assert_ne!(open.positions[start], open.positions[end]);
         }
+    }
+
+    #[test]
+    fn the_wool_gown_keeps_a_level_sewn_hem() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        let pattern = JacketPattern {
+            closure: ClosureCut::Laced,
+            vent_fraction: 0.,
+            skirt_length_m: 0.84,
+            flare_m: 0.18,
+            fold_depth_m: 0.025,
+            ..JacketPattern::traveler_coat()
+        };
+        assert!(pattern.closed_gown());
+        let fabric =
+            MaterialBinding::new("cloth:bound_wool", ashlar_people::PbrFallback::default())
+                .with_param("band_scale", MaterialParam::Float(23.));
+        let cut = Cut::new(&profile, pattern);
+        let (gown, sim) = cut.skirt("gown", fabric, None, None);
+        assert!(sim.closed_skirt);
+        let hem: Vec<_> = gown
+            .positions
+            .iter()
+            .zip(&gown.uvs)
+            .filter_map(|(p, uv)| ((uv.y - 1.).abs() < f32::EPSILON).then_some(*p))
+            .collect();
+        assert!(hem.len() > 64);
+        assert_eq!(hem.first(), hem.last());
+        let back = hem[hem.len() / 2];
+        let rise = hem[0].y - back.y;
+        assert!((0.01..0.032).contains(&(rise / cut.scale)));
+        assert!(
+            hem.iter()
+                .all(|p| p.y >= back.y - 1e-5 && p.y <= hem[0].y + 1e-5)
+        );
     }
 
     #[test]
