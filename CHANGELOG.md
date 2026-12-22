@@ -12,6 +12,10 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **People load faster** (2026-12-22). A cooked person reads and draws as before.
+  - Added: the feature `zstd_c` of `ashlar-people` and `ashlar-people-bevy`, which unpacks a cooked person with the C library in place of `ruzstd`. It needs a C compiler, so it is off by default and a web build leaves it off.
+  - Added: `CookedDrawn::split`, which hands over the meshes a caller keeps and the rest as two bodies without copying either.
+  - Changed: the loader moves a person's maps and meshes into Bevy's images and meshes, where it copied them.
 - **What a game on the landscape found** (2026-12-11). Changes to what existing games draw first.
   - Changed: the glow round a low sun goes from white through gold to orange. It went through a dusky pink, and the sky toward a sun between ten and twenty degrees up was mauve.
   - Changed: `library:weathered-wood`'s `lichen` grows in colonies, crusts of every size gathered in patches with specks between them and one crust in eight orange. It was one round dot to a cell of an even lattice, and read as polka dots. A definition with `lichen` 0 draws as before.

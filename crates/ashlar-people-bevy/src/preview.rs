@@ -278,7 +278,7 @@ fn materials_of(drawn: &CookedDrawn, stores: &mut CharacterMaterialStores<'_>) -
     let images: Vec<Handle<Image>> = drawn
         .images
         .iter()
-        .map(|image| stores.images.add(image_of(image)))
+        .map(|image| stores.images.add(image_of(image.clone())))
         .collect();
     drawn
         .materials
@@ -401,7 +401,7 @@ pub fn spawn_preview_person(
     let meshes: Vec<Handle<Mesh>> = drawn
         .meshes
         .iter()
-        .map(|mesh| stores.meshes.add(mesh_of(mesh)))
+        .map(|mesh| stores.meshes.add(mesh_of(mesh.clone())))
         .collect();
 
     let mut body_entity = root;
@@ -659,7 +659,7 @@ mod tests {
                 normals: vec![[0.0; 3]; 3],
             }],
         };
-        let skinned = mesh_of(&cooked);
+        let skinned = mesh_of(cooked);
         assert!(skinned.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX));
         assert!(skinned.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT));
         assert!(skinned.has_morph_targets());
