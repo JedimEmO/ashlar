@@ -826,6 +826,49 @@ fn encode_image_blob(data: &[u8]) -> Result<Vec<u8>, CookedError> {
     Ok(out)
 }
 
+/// Unpacks a zstd frame of at most [`MAX_DECODED_BYTES`] with the C library, into a buffer
+/// of the size the frame says it holds. A frame that does not say is read as a stream.
+#[cfg(feature = "zstd_c")]
+fn decompress(payload: &[u8], what: &'static str) -> Result<Vec<u8>, CookedError> {
+    let bad = |why: String| CookedError::Decompress { what, why };
+    let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(payload) else {
+        let stream =
+            zstd::stream::read::Decoder::new(payload).map_err(|err| bad(err.to_string()))?;
+        return bounded(stream, what);
+    };
+    if size > MAX_DECODED_BYTES {
+        return Err(bad("image blob exceeded maximum decoded size".into()));
+    }
+    let size = usize::try_from(size).map_err(|err| bad(err.to_string()))?;
+    zstd::bulk::decompress(payload, size).map_err(|err| bad(err.to_string()))
+}
+
+/// Unpacks a zstd frame of at most [`MAX_DECODED_BYTES`] in pure Rust.
+#[cfg(not(feature = "zstd_c"))]
+fn decompress(payload: &[u8], what: &'static str) -> Result<Vec<u8>, CookedError> {
+    let stream = ruzstd::decoding::StreamingDecoder::new(payload).map_err(|err| {
+        CookedError::Decompress {
+            what,
+            why: format!("{err:?}"),
+        }
+    })?;
+    bounded(stream, what)
+}
+
+/// Reads all of `stream`, unless it is more than [`MAX_DECODED_BYTES`].
+fn bounded(stream: impl Read, what: &'static str) -> Result<Vec<u8>, CookedError> {
+    let bad = |why: String| CookedError::Decompress { what, why };
+    let mut raw = Vec::new();
+    stream
+        .take(MAX_DECODED_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| bad(err.to_string()))?;
+    if raw.len() as u64 > MAX_DECODED_BYTES {
+        return Err(bad("image blob exceeded maximum decoded size".into()));
+    }
+    Ok(raw)
+}
+
 fn decode_image_blob(bytes: &[u8], what: &'static str) -> Result<Vec<u8>, CookedError> {
     let (&kind, payload) = bytes.split_first().ok_or_else(|| CookedError::Decode {
         what,
@@ -833,29 +876,7 @@ fn decode_image_blob(bytes: &[u8], what: &'static str) -> Result<Vec<u8>, Cooked
     })?;
     match kind {
         IMAGE_RAW => Ok(payload.to_vec()),
-        IMAGE_ZSTD => {
-            let stream = ruzstd::decoding::StreamingDecoder::new(payload).map_err(|err| {
-                CookedError::Decompress {
-                    what,
-                    why: format!("{err:?}"),
-                }
-            })?;
-            let mut raw = Vec::new();
-            let mut limited = stream.take(MAX_DECODED_BYTES + 1);
-            limited
-                .read_to_end(&mut raw)
-                .map_err(|err| CookedError::Decompress {
-                    what,
-                    why: err.to_string(),
-                })?;
-            if raw.len() as u64 > MAX_DECODED_BYTES {
-                return Err(CookedError::Decompress {
-                    what,
-                    why: "image blob exceeded maximum decoded size".into(),
-                });
-            }
-            Ok(raw)
-        }
+        IMAGE_ZSTD => decompress(payload, what),
         other => Err(CookedError::Decode {
             what,
             why: format!("unknown image blob codec {other}"),
@@ -1242,6 +1263,24 @@ mod tests {
             decode_clip_blob(&longer, 2, "motion").is_err(),
             "a trailing byte"
         );
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn a_packed_image_reads_back_and_one_cut_short_is_refused() {
+        let texels: Vec<u8> = (0..40_000_u32).map(|at| (at / 97) as u8).collect();
+        let packed = encode_image_blob(&texels).expect("it packs");
+        assert_eq!(packed[0], IMAGE_ZSTD);
+        assert_eq!(
+            decode_image_blob(&packed, "body").expect("it reads"),
+            texels
+        );
+        assert!(decode_image_blob(&packed[..packed.len() / 2], "body").is_err());
+        // A frame that says it holds more than any map may is refused before it is read.
+        let mut huge = vec![IMAGE_ZSTD, 0x28, 0xb5, 0x2f, 0xfd, 0xe0];
+        huge.extend_from_slice(&(MAX_DECODED_BYTES * 4).to_le_bytes());
+        huge.extend_from_slice(&packed[14..]);
+        assert!(decode_image_blob(&huge, "body").is_err());
     }
 
     #[test]

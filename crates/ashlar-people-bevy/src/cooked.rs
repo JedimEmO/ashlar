@@ -427,9 +427,10 @@ impl AssetLoader for HeadLoader {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
         let head = CookedHead::from_bytes(&bytes)?;
+        drop(bytes);
         let is_skin = |part: &CookedPart| matches!(part.shown, Shown::Uncovered(_));
         let eye_shapes = crate::EyeShapes::of(&head.drawn.meshes);
-        let skin = head.drawn.only(is_skin);
+        let (mut skin, face) = head.drawn.split(is_skin);
         let tone = skin.parts.first().and_then(|part| {
             let material = skin.materials.get(part.material as usize)?;
             let MaterialKind::Skin { params } = material.kind else {
@@ -444,32 +445,32 @@ impl AssetLoader for HeadLoader {
         let skin_map = if let Some(part) = skin.parts.first()
             && let Some(material) = skin.materials.get(part.material as usize)
             && let Some(tex_idx) = material.base.base_color_texture
-            && let Some(image) = skin.images.get(tex_idx as usize)
+            && (tex_idx as usize) < skin.images.len()
         {
-            Some(load_image(image, "skin-map", context))
+            Some(load_image(
+                skin.images.swap_remove(tex_idx as usize),
+                "skin-map",
+                context,
+            ))
         } else {
             None
         };
         let meshes: Vec<(Handle<Mesh>, u32)> = skin
             .meshes
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(index, mesh)| {
+                let triangles = triangles(&mesh);
                 (
                     context.add_labeled_asset(format!("skin{index}"), mesh_of(mesh)),
-                    triangles(mesh),
+                    triangles,
                 )
             })
             .collect();
         Ok(HeadAsset {
             fits: head.fits,
             morph_names: head.morph_names,
-            parts: drawables(
-                head.drawn.only(|part| !is_skin(part)),
-                context,
-                self.materials.as_ref(),
-                &Of::Head,
-            ),
+            parts: drawables(face, context, self.materials.as_ref(), &Of::Head),
             skin: skin
                 .parts
                 .into_iter()
@@ -530,7 +531,7 @@ impl AssetLoader for GarmentLoader {
 
 /// The image of a map of a file: its own, added to the load under `label`, or the one
 /// in the map file beside it that it names, which everything that names it shares.
-fn load_image(image: &CookedImage, label: &str, context: &mut LoadContext<'_>) -> Handle<Image> {
+fn load_image(image: CookedImage, label: &str, context: &mut LoadContext<'_>) -> Handle<Image> {
     let Some(name) = &image.shared else {
         return context.add_labeled_asset(label.to_owned(), image_of(image));
     };
@@ -560,7 +561,7 @@ impl AssetLoader for MapLoader {
     ) -> Result<Image, PersonLoadError> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        Ok(image_of(&CookedImage::from_map_bytes(&bytes)?))
+        Ok(image_of(CookedImage::from_map_bytes(&bytes)?))
     }
 
     fn extensions(&self) -> &[&str] {
@@ -578,7 +579,7 @@ fn drawables(
     of: &Of,
 ) -> Vec<Drawable> {
     let mut images = Vec::with_capacity(drawn.images.len());
-    for (index, image) in drawn.images.iter().enumerate() {
+    for (index, image) in drawn.images.into_iter().enumerate() {
         images.push(load_image(image, &format!("image{index}"), context));
     }
     let materials: Vec<AnyMaterial> = drawn
@@ -615,14 +616,17 @@ fn drawables(
                 .unwrap_or_else(|| material_of(material, &images, &label, context))
         })
         .collect();
-    let meshes: Vec<(Handle<Mesh>, u32)> = drawn
+    let meshes: Vec<(Handle<Mesh>, u32, Vec<String>)> = drawn
         .meshes
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(index, mesh)| {
+            let triangles = triangles(&mesh);
+            let shapes = mesh.morphs.iter().map(|morph| morph.name.clone()).collect();
             (
                 context.add_labeled_asset(format!("mesh{index}"), mesh_of(mesh)),
-                triangles(mesh),
+                triangles,
+                shapes,
             )
         })
         .collect();
@@ -630,12 +634,7 @@ fn drawables(
         .parts
         .into_iter()
         .map(|part| {
-            let (mesh, triangles) = meshes[part.mesh as usize].clone();
-            let shapes = drawn.meshes[part.mesh as usize]
-                .morphs
-                .iter()
-                .map(|morph| morph.name.clone())
-                .collect();
+            let (mesh, triangles, shapes) = meshes[part.mesh as usize].clone();
             Drawable {
                 mesh,
                 material: materials[part.material as usize].clone(),
@@ -693,7 +692,7 @@ pub fn clip_of(clip: &CookedClip) -> Option<Clip> {
 }
 
 /// A cooked map as a Bevy image, with its levels and its sampler.
-pub(crate) fn image_of(cooked: &CookedImage) -> Image {
+pub(crate) fn image_of(cooked: CookedImage) -> Image {
     let format = match (cooked.encoding, cooked.srgb) {
         (MapEncoding::Rgba8, true) => TextureFormat::Rgba8UnormSrgb,
         (MapEncoding::Rgba8, false) => TextureFormat::Rgba8Unorm,
@@ -701,26 +700,18 @@ pub(crate) fn image_of(cooked: &CookedImage) -> Image {
         (MapEncoding::Bc7, false) => TextureFormat::Bc7RgbaUnorm,
         (MapEncoding::Bc5, _) => TextureFormat::Bc5RgUnorm,
     };
-    // `Image::new` wants the first level alone and checks its length; the levels after
-    // it go in with the count.
-    let (width, height) = cooked.level_size(0);
-    let first = cooked
-        .encoding
-        .level_bytes(width, height)
-        .min(cooked.data.len());
-    let mut image = Image::new(
+    let mut image = Image::new_uninit(
         Extent3d {
             width: cooked.width,
             height: cooked.height,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        cooked.data[..first].to_vec(),
         format,
         RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.mip_level_count = cooked.mip_levels.max(1);
-    image.data = Some(cooked.data.clone());
+    image.data = Some(cooked.data);
     let address = |repeat| {
         if repeat {
             ImageAddressMode::Repeat
@@ -746,37 +737,37 @@ pub(crate) fn image_of(cooked: &CookedImage) -> Image {
 }
 
 /// A cooked mesh as a Bevy mesh, with its skinning and its shapes where it has them.
-pub(crate) fn mesh_of(cooked: &CookedMesh) -> Mesh {
+pub(crate) fn mesh_of(cooked: CookedMesh) -> Mesh {
+    let vertices = cooked.positions.len();
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
     );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, cooked.positions.clone());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, cooked.normals.clone());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, cooked.positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, cooked.normals);
     if !cooked.tangents.is_empty() {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, cooked.tangents.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, cooked.tangents);
     }
     if !cooked.uvs.is_empty() {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, cooked.uvs.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, cooked.uvs);
     }
     if !cooked.colors.is_empty() {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, cooked.colors.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, cooked.colors);
     }
     if !cooked.joint_indices.is_empty() {
         mesh.insert_attribute(
             Mesh::ATTRIBUTE_JOINT_INDEX,
-            VertexAttributeValues::Uint16x4(cooked.joint_indices.clone()),
+            VertexAttributeValues::Uint16x4(cooked.joint_indices),
         );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, cooked.joint_weights.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, cooked.joint_weights);
         // A seated actor can move a small part entirely outside its
         // bind-pose bounds. Keep the per-joint boxes after extraction.
         if let Err(error) = mesh.generate_skinned_mesh_bounds() {
             warn!("Could not calculate character bounds: {error}");
         }
     }
-    mesh.insert_indices(Indices::U32(cooked.indices.clone()));
+    mesh.insert_indices(Indices::U32(cooked.indices));
     if !cooked.morphs.is_empty() {
-        let vertices = cooked.positions.len();
         let mut packed = Vec::with_capacity(cooked.morphs.len() * vertices);
         for morph in &cooked.morphs {
             for vertex in 0..vertices {
@@ -796,13 +787,7 @@ pub(crate) fn mesh_of(cooked: &CookedMesh) -> Mesh {
             }
         }
         mesh.set_morph_targets(packed);
-        mesh.set_morph_target_names(
-            cooked
-                .morphs
-                .iter()
-                .map(|morph| morph.name.clone())
-                .collect(),
-        );
+        mesh.set_morph_target_names(cooked.morphs.into_iter().map(|morph| morph.name).collect());
     }
     mesh
 }
@@ -948,10 +933,10 @@ mod tests {
             indices: vec![0, 1, 2],
             ..Default::default()
         };
-        assert!(mesh_of(&trim).skinned_mesh_bounds().is_none());
+        assert!(mesh_of(trim.clone()).skinned_mesh_bounds().is_none());
         trim.joint_indices = vec![[4, 7, 0, 0]; 3];
         trim.joint_weights = vec![[0.95, 0.05, 0., 0.]; 3];
-        let mut mesh = mesh_of(&trim);
+        let mut mesh = mesh_of(trim.clone());
         let _upload = mesh.take_gpu_data().expect("render mesh");
         let bounds = mesh.skinned_mesh_bounds().expect("posed bounds");
         assert_eq!(bounds.aabbs.len(), 2);

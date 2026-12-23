@@ -14,6 +14,8 @@ categories = ["game-development", "graphics"]
 
 [features]
 default = []
+# Decode people's maps with the C library, as Bevy's `zstd_c` does a KTX2 file's.
+zstd_c = ["ashlar-people/zstd_c"]
 # The studio's live preview: a person spawned from the cook's own recipe, and cloth
 # simulated on the CPU. Off by default so a game linking `ashlar-people-bevy` never
 # pulls the cook, the skin and wardrobe generators or the material graph engine.

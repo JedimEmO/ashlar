@@ -17,6 +17,9 @@ default = []
 # Enable Zstandard compression for writing `.bodypack` files (used by `ashlar-people-packer`).
 # Runtime decoding uses pure-Rust `ruzstd` with zero C dependencies.
 encode = ["dep:zstd"]
+# Decode the maps of cooked people with the C library, which takes a quarter of the time
+# `ruzstd` does. For a game that links it already, as one with Bevy's `zstd_c` does.
+zstd_c = ["dep:zstd"]
 
 [dependencies]
 ashlar-surface.workspace = true

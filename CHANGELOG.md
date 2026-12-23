@@ -12,6 +12,24 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **People load faster** (2026-12-22). A cooked person reads and draws as before.
+  - Added: the feature `zstd_c` of `ashlar-people` and `ashlar-people-bevy`, which unpacks a cooked person with the C library in place of `ruzstd`. It needs a C compiler, so it is off by default and a web build leaves it off.
+  - Added: `CookedDrawn::split`, which hands over the meshes a caller keeps and the rest as two bodies without copying either.
+  - Changed: the loader moves a person's maps and meshes into Bevy's images and meshes, where it copied them.
+- **A face, hair and better clothes for a character of your own** (2026-12-19). Changes to what existing games draw first. The cook's revision is 10, so what was cooked before is cooked again.
+  - Changed: the wardrobe's own cuts. Short sleeves fit the measured shoulders and are sewn into a dress's panels, closed skirts drape over both knees, belts leave the arms out of their measure, and boots join the moving ankle.
+  - Changed: planted heels and toes stay clear of the floor while two poses blend.
+  - Changed: the iris is lit through the cornea by lamps close by.
+  - Added: `face_frame` in a glTF pack's manifest. Six measurements give the character sliders for the midface, temples, eyes, brows, nose and lips, and brows, lashes and expressions follow them.
+  - Added: `complexion: Measured` bakes a character's age and complexion into the skin it came with. `FaceFrame::finishes` lists the rest: weathering, scars, marks, stubble and cosmetics.
+  - Added: `irises` names the iris on an eye's map, and the character's eye colour is baked into it.
+  - Added: `figure_frame` fits the contours of the torso and the legs without moving a joint.
+  - Added: `groom` on a part grows hair on a measured scalp in place of importing it: `Knot`, `Plait`, `Bob`, `Crop`, `Crown`, `Coils` or `Waves`. `pack-gltf --grooms FILE` fits a catalogue of cuts kept apart from the character.
+  - Added: `include_meshes` in the manifest imports only the meshes it names, and `license` records the artwork's SPDX identifier.
+  - Added: `Jewellery` in the wardrobe, a brooch and a necklace fitted after the cut; silk damask with a sash; and a shoulder cape that a brooch can pin.
+  - Added: `cook-cast --record FILE` saves every choice of a cast and `--recipe FILE` cooks it again, whatever has become of the roles and the seeds. `--record-only` cooks nothing.
+  - Added: `cook-cast --jobs N` cooks up to four pieces at once, `--sleeve-roots` cuts the skin under short sleeves as a piece of its own, and `--moving-hems` makes the shapes that carry a short skirt with the legs (`HemLift`). `Dialogue` is a level of detail for people seen in conversation.
+  - Added: `scan-fit` looks through a skinned garment in motion for gaps at its seams and surfaces that cross.
 - **One role casts on any pack** (2026-12-17).
   - Added: a pack declares what of it follows a person, in `BodyPack::traits`. `PackTrait::Slider` moves a slider by a `PersonMeasure`, and `PackTrait::Dye` sets a dye from a `PersonColour`. `BodyPack::slider_value` and `dyes_of` give where a slider stands and what a person's colours are. A pack as it was made is the default person, so an empty spec cooks as before.
   - Added: `traits` in a glTF pack's manifest, and `build_traits`: `build.weight`, `build.muscle`, `build.shoulders` and `build.hips` follow a person's weight, muscle and breadths without a declaration. A spec with a weight or a muscle of its own now changes a character that has those sliders.

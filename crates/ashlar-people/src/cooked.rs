@@ -340,56 +340,112 @@ impl CookedDrawn {
     /// The parts `keep` chooses, with only the meshes, materials and maps they use.
     #[must_use]
     pub fn only(&self, keep: impl Fn(&CookedPart) -> bool) -> Self {
-        let mut out = Self {
-            sways: self.sways.clone(),
-            ..Self::default()
-        };
-        let mut meshes = Vec::new();
-        let mut materials = Vec::new();
-        let mut images = Vec::new();
-        let at = |seen: &mut Vec<(u32, u32)>, old: u32, len: usize| {
-            if let Some((_, new)) = seen.iter().find(|(was, _)| *was == old) {
-                (*new, false)
-            } else {
-                let new = count(len);
-                seen.push((old, new));
-                (new, true)
-            }
-        };
-        for part in self.parts.iter().filter(|part| keep(part)) {
-            let mut part = part.clone();
-            let (mesh, new) = at(&mut meshes, part.mesh, out.meshes.len());
-            if new {
-                out.meshes.push(self.meshes[part.mesh as usize].clone());
-            }
-            part.mesh = mesh;
-            let (material, new) = at(&mut materials, part.material, out.materials.len());
-            if new {
-                let mut cooked = self.materials[part.material as usize].clone();
-                let base = &mut cooked.base;
-                for texture in [
-                    &mut base.base_color_texture,
-                    &mut base.emissive_texture,
-                    &mut base.metallic_roughness_texture,
-                    &mut base.normal_map_texture,
-                    &mut base.occlusion_texture,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let (image, new) = at(&mut images, *texture, out.images.len());
-                    if new {
-                        out.images.push(self.images[*texture as usize].clone());
-                    }
-                    *texture = image;
-                }
-                out.materials.push(cooked);
-            }
-            part.material = material;
-            out.parts.push(part);
-        }
+        let mut out = gather(
+            &self.parts,
+            &self.materials,
+            keep,
+            |mesh| self.meshes[mesh].clone(),
+            |image| self.images[image].clone(),
+        );
+        out.sways.clone_from(&self.sways);
         out
     }
+
+    /// The parts `keep` chooses and the others, each with only the meshes, materials and
+    /// maps they use. Only what both use is copied.
+    #[must_use]
+    pub fn split(self, keep: impl Fn(&CookedPart) -> bool) -> (Self, Self) {
+        let mut meshes: Vec<Option<CookedMesh>> = self.meshes.into_iter().map(Some).collect();
+        let mut images: Vec<Option<CookedImage>> = self.images.into_iter().map(Some).collect();
+        let mut shared_meshes = vec![false; meshes.len()];
+        let mut shared_images = vec![false; images.len()];
+        for part in self.parts.iter().filter(|part| !keep(part)) {
+            shared_meshes[part.mesh as usize] = true;
+            for image in textures(&mut self.materials[part.material as usize].base.clone()) {
+                shared_images[*image as usize] = true;
+            }
+        }
+        let mut kept = gather(
+            &self.parts,
+            &self.materials,
+            &keep,
+            |mesh| hand_over(&mut meshes[mesh], shared_meshes[mesh]),
+            |image| hand_over(&mut images[image], shared_images[image]),
+        );
+        let mut rest = gather(
+            &self.parts,
+            &self.materials,
+            |part| !keep(part),
+            |mesh| hand_over(&mut meshes[mesh], false),
+            |image| hand_over(&mut images[image], false),
+        );
+        kept.sways.clone_from(&self.sways);
+        rest.sways = self.sways;
+        (kept, rest)
+    }
+}
+
+/// What `held` holds: a copy if it is asked for `again`, or the thing itself.
+fn hand_over<T: Clone>(held: &mut Option<T>, again: bool) -> T {
+    if again { held.clone() } else { held.take() }.expect("a mesh or a map is handed over once")
+}
+
+/// The maps a standard material names.
+fn textures(base: &mut CookedStandard) -> impl Iterator<Item = &mut u32> {
+    [
+        &mut base.base_color_texture,
+        &mut base.emissive_texture,
+        &mut base.metallic_roughness_texture,
+        &mut base.normal_map_texture,
+        &mut base.occlusion_texture,
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The parts `keep` chooses, with the materials they use. `mesh` and `image` are asked once
+/// for each of the meshes and the maps they use.
+fn gather(
+    parts: &[CookedPart],
+    materials: &[CookedMaterial],
+    keep: impl Fn(&CookedPart) -> bool,
+    mut mesh: impl FnMut(usize) -> CookedMesh,
+    mut image: impl FnMut(usize) -> CookedImage,
+) -> CookedDrawn {
+    let mut out = CookedDrawn::default();
+    let (mut meshes, mut worn, mut images) = (Vec::new(), Vec::new(), Vec::new());
+    let at = |seen: &mut Vec<(u32, u32)>, old: u32, len: usize| {
+        if let Some((_, new)) = seen.iter().find(|(was, _)| *was == old) {
+            (*new, false)
+        } else {
+            let new = count(len);
+            seen.push((old, new));
+            (new, true)
+        }
+    };
+    for part in parts.iter().filter(|part| keep(part)) {
+        let mut part = part.clone();
+        let (to, new) = at(&mut meshes, part.mesh, out.meshes.len());
+        if new {
+            out.meshes.push(mesh(part.mesh as usize));
+        }
+        part.mesh = to;
+        let (to, new) = at(&mut worn, part.material, out.materials.len());
+        if new {
+            let mut cooked = materials[part.material as usize].clone();
+            for texture in textures(&mut cooked.base) {
+                let (to, new) = at(&mut images, *texture, out.images.len());
+                if new {
+                    out.images.push(image(*texture as usize));
+                }
+                *texture = to;
+            }
+            out.materials.push(cooked);
+        }
+        part.material = to;
+        out.parts.push(part);
+    }
+    out
 }
 
 /// The index of `item` in `list`, pushed there if it is not there yet.
@@ -2035,5 +2091,18 @@ mod tests {
             (1, 1, 1)
         );
         only.check(0).expect("every index points at something");
+        // Both halves hold the map they share and what swings, and each only its own mesh.
+        held.sways.push(CookedSway {
+            name: "plait".into(),
+            bone: 0,
+            rest: [0.; 3],
+            rate: 1.,
+            damping: 0.5,
+            reach: 0.1,
+        });
+        let (kept, rest) = held.clone().split(|part| part.mesh == 1);
+        assert_eq!(kept, held.only(|part| part.mesh == 1));
+        assert_eq!(rest, held.only(|part| part.mesh != 1));
+        assert_eq!((kept.sways.len(), rest.sways.len()), (1, 1));
     }
 }

@@ -608,6 +608,26 @@ Dye the skin alike in both specs: the cook does not match the neck's colour for 
 
 A game spawns the recipe as before. A body cooked this way and spawned alone, with a `PersonBody`, has no head.
 
+### Its face and its hair
+
+A brought face can't be reshaped until we know where its features are.
+Measure it once in the neutral pose, and the manifest does the rest.
+
+| Field | What it gives |
+| :--- | :--- |
+| `face_frame` | Sliders for the midface, temples, eyes, brows, nose and lips. Brows, lashes and expressions follow. |
+| `complexion: Measured` | Age and complexion, baked into the skin's own maps, with sliders for weathering, scars, stubble and cosmetics. |
+| `irises` | The iris on the eye's map, so the character's eye colour is baked into it. |
+| `figure_frame` | Contours for the torso and the legs. The joints stay where they are, so every clip still fits. |
+
+`complexion: Measured` needs a face with UVs of its own: no mirrored halves, no tiling.
+Two halves on the same pixels would share every scar.
+
+Hair can be grown instead of imported. Give a part a `groom` with the measured scalp and a style:
+`Knot`, `Plait`, `Bob`, `Crop`, `Crown`, `Coils` or `Waves`.
+It is a part like any other, so it can be dyed and taken off.
+To give several characters the same cuts, keep them in a file of their own and pass it to `pack-gltf --grooms`.
+
 ### Its colours
 
 Two people of one body in the same brown hair and the same red dress are one person twice.
@@ -778,6 +798,9 @@ cargo run --release -p ashlar-people-packer -- \
 
 It writes `ada.body`, a `.garment` for each part she wears and each garment of her wardrobe, and `ada.person`.
 It prints who she is and what was drawn for her.
+
+A cast drawn from a role changes when the role does.
+Add `--record cast.json` to save every choice, and cook the same people later with `--recipe cast.json`.
 
 Every draw by a pack's name is fixed by the seed, the role's key and that name.
 So adding a slider, a shape, a dye or a slot to a role changes nothing else of anybody already cast.
