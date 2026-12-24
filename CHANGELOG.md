@@ -12,6 +12,9 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Light on the vertices over the cores** (2026-12-24). The cooked bytes are the same, whatever the number of threads.
+  - Changed: `occlusion::bake_mesh_surface_data` casts its rays on every free core, shared by the bakes running at once.
+  - Added: `occlusion::limit_bake_threads`, which holds them to a budget; `Content::threads` sets it.
 - **What a game on the landscape found** (2026-12-11). Changes to what existing games draw first.
   - Changed: the glow round a low sun goes from white through gold to orange. It went through a dusky pink, and the sky toward a sun between ten and twenty degrees up was mauve.
   - Changed: `library:weathered-wood`'s `lichen` grows in colonies, crusts of every size gathered in patches with specks between them and one crust in eight orange. It was one round dot to a cell of an even lattice, and read as polka dots. A definition with `lichen` 0 draws as before.

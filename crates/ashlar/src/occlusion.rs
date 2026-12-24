@@ -24,7 +24,11 @@
     reason = "SAH BVH construction, ray-triangle intersection and topological curvature"
 )]
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicU16, AtomicUsize, Ordering},
+};
 
 use glam::{DVec3, Vec3};
 
@@ -625,14 +629,129 @@ pub fn compute_signed_curvature(mesh: &TriangleMesh) -> Vec<u8> {
         .collect()
 }
 
+/// Threads casting rays now, over every bake of the process, so that buildings
+/// cooking side by side share the cores and the last of them has them all.
+static THREADS: Threads = Threads {
+    busy: AtomicUsize::new(0),
+    limit: AtomicUsize::new(0),
+};
+
+/// Cast the rays of every bake in this process on at most `threads` threads in
+/// all; `None`, the default, is one per core. A bake always runs on the thread
+/// that asked for it, so more bakes at once than this are more threads.
+pub fn limit_bake_threads(threads: Option<NonZeroUsize>) {
+    let limit = threads.map_or(0, NonZeroUsize::get);
+    THREADS.limit.store(limit, Ordering::Relaxed);
+}
+
+/// Samples one thread takes at a time: some milliseconds of rays, so a small
+/// mesh starts no thread.
+const SHARE: usize = 64;
+
+struct Threads {
+    busy: AtomicUsize,
+    /// `0` is one per core.
+    limit: AtomicUsize,
+}
+
+/// One busy thread, until it is dropped.
+struct Seat<'a>(&'a AtomicUsize);
+
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Threads {
+    /// `work` for each of `things`, in their order. The calling thread works
+    /// too, takes on a helper whenever a core is free, and does it all where no
+    /// thread can be started, as in a browser. A helper leaves when other bakes
+    /// have begun and there are more threads than cores.
+    fn share<T: Sync>(&self, things: &[T], work: impl Fn(&T) -> [u8; 2] + Sync) -> Vec<[u8; 2]> {
+        if things.len() <= SHARE {
+            return things.iter().map(work).collect();
+        }
+        let limit = match self.limit.load(Ordering::Relaxed) {
+            0 => std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            limit => limit,
+        };
+        let done: Vec<AtomicU16> = things.iter().map(|_| AtomicU16::new(0)).collect();
+        let next = AtomicUsize::new(0);
+        // Does the next share, or answers that there is none.
+        let turn = || {
+            let from = next.fetch_add(SHARE, Ordering::Relaxed);
+            if from >= things.len() {
+                return false;
+            }
+            for (thing, slot) in things[from..].iter().zip(&done[from..]).take(SHARE) {
+                slot.store(u16::from_le_bytes(work(thing)), Ordering::Relaxed);
+            }
+            true
+        };
+        self.busy.fetch_add(1, Ordering::Relaxed);
+        let own = Seat(&self.busy);
+        let help = |seat: Seat| while seat.0.load(Ordering::Relaxed) <= limit && turn() {};
+        std::thread::scope(|scope| {
+            loop {
+                while next.load(Ordering::Relaxed) + SHARE < things.len()
+                    && let Some(seat) = self.free_seat(limit)
+                {
+                    let helper = std::thread::Builder::new();
+                    if helper.spawn_scoped(scope, || help(seat)).is_err() {
+                        break;
+                    }
+                }
+                if !turn() {
+                    break;
+                }
+            }
+        });
+        drop(own);
+        done.into_iter()
+            .map(|slot| slot.into_inner().to_le_bytes())
+            .collect()
+    }
+
+    fn free_seat(&self, limit: usize) -> Option<Seat<'_>> {
+        let more = |busy: usize| (busy < limit).then_some(busy + 1);
+        self.busy
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, more)
+            .ok()
+            .map(|_| Seat(&self.busy))
+    }
+}
+
+/// Where rays are cast from for every vertex of one key.
+struct Sample {
+    /// The first of those vertices.
+    vertex: usize,
+    at: DVec3,
+    normal: DVec3,
+}
+
 /// Pack `[local_ao, sky_visibility, signed_curvature, flags]` per vertex of
 /// `mesh`, averaging Dual-AO across `placements` (`&[Pose]`; pass
 /// `&[Pose::default()]` for building-space groups or standalone props).
 ///
 /// `wind_weights` optionally supplies per-vertex `[0.0, 1.0]` wind animation
 /// weights (quantized to 6 bits in `flags >> 2`).
+///
+/// The rays are cast on as many threads as are free ([`limit_bake_threads`]);
+/// the bytes are the same whatever the count.
 #[must_use]
 pub fn bake_mesh_surface_data(
+    mesh: &TriangleMesh,
+    placements: &[Pose],
+    bvh: &OccluderBvh,
+    tangent_w_neg: &[bool],
+    wind_weights: Option<&[f32]>,
+) -> Vec<[u8; 4]> {
+    bake_on(&THREADS, mesh, placements, bvh, tangent_w_neg, wind_weights)
+}
+
+fn bake_on(
+    threads: &Threads,
     mesh: &TriangleMesh,
     placements: &[Pose],
     bvh: &OccluderBvh,
@@ -671,7 +790,10 @@ pub fn bake_mesh_surface_data(
     // so UV-seam vertices share identical AO & sky visibility with zero seams, while
     // large architectural quads pull sample origins up to `4.5 cm` away from razor-thin
     // trim/baseboard lips at vertex corners!
-    let mut ao_cache: HashMap<([i64; 3], [i32; 3]), [u8; 2]> = HashMap::with_capacity(v_count);
+    // The first vertex with a key is sampled for all that share it.
+    let mut sample_ids: HashMap<([i64; 3], [i32; 3]), usize> = HashMap::with_capacity(v_count);
+    let mut samples: Vec<Sample> = Vec::new();
+    let mut sample_of = Vec::with_capacity(v_count);
     let active_poses: &[Pose] = if placements.is_empty() {
         &[Pose::default()]
     } else {
@@ -682,7 +804,6 @@ pub fn bake_mesh_surface_data(
     };
     let inv_poses = 1.0 / active_poses.len() as f32;
 
-    let mut out = Vec::with_capacity(v_count);
     for i in 0..v_count {
         let p_raw = mesh.positions[i];
         let n = mesh.normals.get(i).copied().unwrap_or(DVec3::Y);
@@ -713,38 +834,58 @@ pub fn bake_mesh_surface_data(
             ],
         );
 
-        let [ao_u8, sky_u8] = *ao_cache.entry(key).or_insert_with(|| {
-            let mut sum_ao = 0.0_f32;
-            let mut sum_sky = 0.0_f32;
-            for pose in active_poses {
-                let wp = pose.transform_point(p).as_vec3();
-                let wn = (pose.rotation * n).as_vec3();
-                let [mut ao, mut sky, mut buried] = sample_dual_ao_buried(bvh, wp, wn);
-                // A vertex buried behind dressing (under a sill, behind a quoin or a
-                // stud) would shade the whole triangle it belongs to as if indoors.
-                // Its faces are mostly in the open, so sample part way into each
-                // and keep the least buried answer.
-                if buried > 0.5 {
-                    for center in &face_centers[i] {
-                        let toward = p_raw + (*center - p_raw) * 0.35;
-                        let [a, s, b] =
-                            sample_dual_ao_buried(bvh, pose.transform_point(toward).as_vec3(), wn);
-                        if b < buried || (b <= buried && s > sky) {
-                            ao = a;
-                            sky = s;
-                            buried = b;
-                        }
+        let sample = *sample_ids.entry(key).or_insert_with(|| {
+            samples.push(Sample {
+                vertex: i,
+                at: p,
+                normal: n,
+            });
+            samples.len() - 1
+        });
+        sample_of.push(sample);
+    }
+
+    let light = threads.share(&samples, |sample| {
+        let &Sample {
+            vertex,
+            at: p,
+            normal: n,
+        } = sample;
+        let p_raw = mesh.positions[vertex];
+        let mut sum_ao = 0.0_f32;
+        let mut sum_sky = 0.0_f32;
+        for pose in active_poses {
+            let wp = pose.transform_point(p).as_vec3();
+            let wn = (pose.rotation * n).as_vec3();
+            let [mut ao, mut sky, mut buried] = sample_dual_ao_buried(bvh, wp, wn);
+            // A vertex buried behind dressing (under a sill, behind a quoin or a
+            // stud) would shade the whole triangle it belongs to as if indoors.
+            // Its faces are mostly in the open, so sample part way into each
+            // and keep the least buried answer.
+            if buried > 0.5 {
+                for center in &face_centers[vertex] {
+                    let toward = p_raw + (*center - p_raw) * 0.35;
+                    let [a, s, b] =
+                        sample_dual_ao_buried(bvh, pose.transform_point(toward).as_vec3(), wn);
+                    if b < buried || (b <= buried && s > sky) {
+                        ao = a;
+                        sky = s;
+                        buried = b;
                     }
                 }
-                sum_ao += ao;
-                sum_sky += sky;
             }
-            [
-                (sum_ao * inv_poses * 255.0).round().clamp(0.0, 255.0) as u8,
-                (sum_sky * inv_poses * 255.0).round().clamp(0.0, 255.0) as u8,
-            ]
-        });
+            sum_ao += ao;
+            sum_sky += sky;
+        }
+        [
+            (sum_ao * inv_poses * 255.0).round().clamp(0.0, 255.0) as u8,
+            (sum_sky * inv_poses * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]
+    });
 
+    let mut out = Vec::with_capacity(v_count);
+    for i in 0..v_count {
+        let [ao_u8, sky_u8] = light[sample_of[i]];
         let is_cut = u8::from(cut_per_vertex[i]);
         let hand_neg = u8::from(tangent_w_neg.get(i).copied().unwrap_or(false));
         let wind_6 = wind_weights
@@ -859,6 +1000,94 @@ mod tests {
             assert!(
                 c > 155,
                 "every convex 90-degree cube corner must have curvature > 155, got {c}"
+            );
+        }
+    }
+
+    /// A wall `across` by `up` vertices with a stone's relief on it.
+    fn wall(across: u32, up: u32) -> TriangleMesh {
+        let mut mesh = TriangleMesh::default();
+        for j in 0..up {
+            for i in 0..across {
+                let (x, y) = (f64::from(i) * 0.12, f64::from(j) * 0.12);
+                let relief = 0.04 * (x * 7.0).sin() * (y * 5.0).cos();
+                let normal = DVec3::new(0.2 * (x * 7.0).cos(), 0.0, 1.0);
+                mesh.positions.push(DVec3::new(x, y, relief));
+                mesh.normals.push(normal.normalize());
+                mesh.uvs.push([x, y]);
+            }
+        }
+        for j in 0..up - 1 {
+            for i in 0..across - 1 {
+                let a = j * across + i;
+                let [b, c, d] = [a + 1, a + across + 1, a + across];
+                mesh.indices.extend([a, b, c, a, c, d]);
+            }
+        }
+        mesh.sources = vec![crate::FaceSource::default(); mesh.indices.len() / 3];
+        mesh
+    }
+
+    /// Two placements of `mesh`, with ledges across the first that bury some of its
+    /// vertices.
+    fn among(mesh: &TriangleMesh) -> (OccluderBvh, [Pose; 2]) {
+        let placements = [Pose::default(), Pose::at([0.0, 0.0, 3.0])];
+        let mut occluders = Vec::new();
+        for pose in placements {
+            append_world_triangles(mesh, pose, &mut occluders);
+        }
+        for y in [1.21, 2.39] {
+            let at = |x: f32, z: f32| Vec3::new(x, y, z);
+            occluders.push([at(-1.0, -0.1), at(80.0, 0.5), at(80.0, -0.1)]);
+            occluders.push([at(-1.0, -0.1), at(-1.0, 0.5), at(80.0, 0.5)]);
+        }
+        (OccluderBvh::build(&occluders), placements)
+    }
+
+    fn threads(limit: usize) -> Threads {
+        Threads {
+            busy: AtomicUsize::new(0),
+            limit: AtomicUsize::new(limit),
+        }
+    }
+
+    #[test]
+    fn a_bake_is_the_same_bytes_on_any_number_of_threads() {
+        let mesh = wall(60, 30);
+        let (bvh, placements) = among(&mesh);
+        let bake = |threads: &Threads| bake_on(threads, &mesh, &placements, &bvh, &[], None);
+        let alone = bake(&threads(1));
+        let shades: std::collections::BTreeSet<_> = alone.iter().map(|it| it[0]).collect();
+        assert!(shades.len() > 20, "the wall is lit alike all over");
+        for limit in [2, 3, 7, 32] {
+            let threads = threads(limit);
+            assert!(bake(&threads) == alone, "{limit} threads bake other bytes");
+            assert_eq!(threads.busy.into_inner(), 0, "a seat was not given back");
+        }
+        // Three bakes at once want more threads than there are seats.
+        let crowded = threads(2);
+        std::thread::scope(|scope| {
+            let bakes = [(); 3].map(|()| scope.spawn(|| bake(&crowded)));
+            for baked in bakes {
+                assert_eq!(baked.join().expect("it bakes"), alone);
+            }
+        });
+    }
+
+    /// What the threads win on a wall of a keep:
+    /// `cargo test --release -p ashlar --lib occlusion -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing"]
+    fn a_wall_of_a_keep() {
+        let mesh = wall(500, 200);
+        let (bvh, placements) = among(&mesh);
+        for limit in [1, 0] {
+            let started = std::time::Instant::now();
+            let baked = bake_on(&threads(limit), &mesh, &placements, &bvh, &[], None);
+            println!(
+                "limit {limit}: {} vertices in {:.2?}",
+                baked.len(),
+                started.elapsed()
             );
         }
     }

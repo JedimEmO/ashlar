@@ -411,8 +411,9 @@ impl Content {
     /// [`write_materials_as`](Self::write_materials_as), which then share the
     /// [`threads`](Self::threads) budget between them, and buildings cooking
     /// in [`write_buildings`](Self::write_buildings) and [`ship`](Self::ship),
-    /// one thread each. Two by default: a cook of a large scene holds hundreds
-    /// of megabytes, and the budget is the caller's to raise. Never more than
+    /// one thread each, with what is left of the budget to light their
+    /// vertices. Two by default: a cook of a large scene holds hundreds of
+    /// megabytes, and the budget is the caller's to raise. Never more than
     /// [`threads`](Self::threads) where that is set. The files are the same
     /// bytes whatever the count.
     #[must_use]
@@ -1250,6 +1251,7 @@ impl Content {
         &self,
         mut baked: ashlar::BakedBuilding,
     ) -> Result<(Vec<u8>, Vec<u8>, Vec<usize>), ContentError> {
+        ashlar::occlusion::limit_bake_threads(self.threads);
         let data = if self.cooked_buildings {
             baked.cull_abutments();
             baked.write_cooked(&mikktspace_tangents)?
